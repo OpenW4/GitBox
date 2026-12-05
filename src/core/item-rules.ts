@@ -13,12 +13,20 @@ export const sameLabel = (a: string, b: string): boolean => a.toLowerCase() === 
 export const REFEREE_MAX_FAILURES = 3;
 export const REFEREE_RETRY_MS = 60 * 60_000;
 
-/** The labels a pass would add to the item: its settled type, the security and needs-decision flags. Null when nothing is settled or a type label conflicts. */
-export function labelsToAdd(settled: { type: string; security: boolean; needsDecision: boolean } | null, existing: string[]): string[] | null {
-  const s = settled;
-  if (!s) return null;
-  if (existing.some((l) => isTypeLabel(l) && !sameLabel(l, s.type))) return null;
-  const want = [s.type, ...(s.security ? ["security"] : []), ...(s.needsDecision ? ["needs decision"] : [])];
+/** Priority labels, one per level P0..P4 (labels/set.ts PRIORITY_LABELS). */
+export const PRIORITY_LABEL_NAMES = ["critical", "high", "normal", "low", "wishlist"];
+export const isPriorityLabel = (name: string): boolean => PRIORITY_LABEL_NAMES.includes(name.toLowerCase());
+
+/**
+ * The labels a pass would add to the item: its settled type, the security and needs-decision flags, unless nothing is settled or
+ * a type label conflicts; and `priority` (a PR's priority label, or null), unless the item has a priority label already. The two
+ * parts are independent. Null when neither part is due.
+ */
+export function labelsToAdd(settled: { type: string; security: boolean; needsDecision: boolean } | null, existing: string[], priority: string | null): string[] | null {
+  const s = settled && !existing.some((l) => isTypeLabel(l) && !sameLabel(l, settled.type)) ? settled : null;
+  const p = priority !== null && !existing.some(isPriorityLabel) ? [priority] : [];
+  if (!s && !p.length) return null;
+  const want = [...(s ? [s.type, ...(s.security ? ["security"] : []), ...(s.needsDecision ? ["needs decision"] : [])] : []), ...p];
   return want.filter((w) => !existing.some((e) => sameLabel(e, w)));
 }
 

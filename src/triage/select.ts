@@ -14,6 +14,8 @@ import { loadBacklogRefs, loadInScope, loadStartedRefs } from "../data/control/i
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems, loadItemsWithHashes, openItemKeys } from "../data/mirror/index.ts";
+import { PRIORITY_LABEL_OF } from "../labels/set.ts";
+import { levelWith, type Level } from "../priority/score.ts";
 import type { KeySource } from "../data/keys.ts";
 import { listQuietPrs } from "../data/security/index.ts";
 import { loadLabeledNotes } from "../data/stages/index.ts";
@@ -48,6 +50,8 @@ export type TriageFacts = {
     jevFailed: boolean;
   };
   embedHash: string; embeddedHash: string | null; priorityHash: string | null; scannedHash: string | null;
+  /** The stored priority level (of the text `priorityHash` names); null when unrated. */
+  priority: Level | null;
   pairsToCheck: number; inCompareSet: boolean;
   labels: { quietFix: boolean; existing: string[]; labeledNote: string | null };
 };
@@ -86,8 +90,16 @@ export function triageActions(f: TriageFacts): TriageAction[] {
   if (f.inCompareSet) out.push(act("dupes-compare"));
   if (f.run && live && !f.held) {
     const settled = c.status === "settled" && c.label ? { type: c.label, security: c.flags.includes("security") && !f.labels.quietFix, needsDecision: c.flags.includes("needs decision") } : null;
-    const add = labelsToAdd(settled, f.labels.existing);
-    if (add && add.length && !alreadyLabeled(f.labels.labeledNote, add)) out.push(act("label", { add }));
+    // A PR's priority label, from its rating for its current text; security raises it as it raises the flag, not on a quiet fix.
+    const priority = f.kind === "pr" && f.priority !== null && f.priorityHash !== null && f.priorityHash === f.embedHash
+      ? PRIORITY_LABEL_OF[levelWith(f.priority, settled?.security ?? false)] : null;
+    const add = labelsToAdd(settled, f.labels.existing, priority) ?? [];
+    // Each part the previous pass added already (a person took it off since) is left out apart, so a priority label that comes
+    // later brings back no type label.
+    const typed = add.filter((a) => a !== priority);
+    const due = [...(typed.length && !alreadyLabeled(f.labels.labeledNote, typed) ? typed : []),
+      ...(priority !== null && add.includes(priority) && !alreadyLabeled(f.labels.labeledNote, [priority]) ? [priority] : [])];
+    if (due.length) out.push(act("label", { add: due }));
   }
   return out;
 }
@@ -182,6 +194,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
         jevFailed: classHash !== null && t.jevFailedHash === classHash,
       },
       embedHash: r.embed_hash ?? hashOfText(text!.title, text!.body), embeddedHash: t.embeddedHash, priorityHash: t.priority?.hash ?? null, scannedHash: t.scannedHash,
+      priority: t.priority?.impact ?? null,
       pairsToCheck: t.pairsToCheck, inCompareSet: t.compare !== null,
       labels: { quietFix: quiet.has(ref), existing: json<unknown[]>(r.labels, []).map(String), labeledNote: stages.get(ref) ?? null },
     };

@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { PRIORITY_LABELS } from "../src/labels/set.ts";
 import { loadTriage, triageDue, triageRefusal } from "../src/triage/select.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { T0, world } from "./world-db.ts";
@@ -29,4 +30,33 @@ test("triage follows the repo switch, a person's start and the backlog", async (
   assert.deepEqual((await triageDue(w.db, "label", { run: "r1" })).map((d) => d.facts.number), [1, 2], "on: every item, started first");
   await setRow(w.db, 2, { state: "parked", parked: { kind: "backlog", by: "bob", at: T0 } });
   assert.deepEqual((await triageDue(w.db, "label", { run: "r1" })).map((d) => d.facts.number), [1], "the backlog takes its labels back");
+});
+
+test("a PR rated for its current text gets a priority label; security raises it unless the fix is quiet", async () => {
+  const w = await (await world()).repo();
+  for (const n of [1, 4, 5, 6]) await w.pr(n);
+  for (const n of [2, 3]) await w.pr(n, { flags: ["security"] });
+  await w.issue(7, { impact: "P2" });
+  await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
+  // Rated alike for the current text, except 4 (unrated) and 5 (rated for an older text).
+  for (const n of [1, 2, 3, 6]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', 5, 'old', 'P2', 0, 'jev', ?)").run(T0);
+  // 3 is the quiet PR of a security finding.
+  await w.db.run(w.db.k.insertInto("security_findings").values({ repo: "app", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", fix_pr: 3, created_at: "t", updated_at: "t" }));
+  const names = PRIORITY_LABELS.map((l) => l.name);
+  // 6 carries a priority label a person set, in another case and not the one its rating gives.
+  await w.db.prepare("UPDATE items SET labels = ? WHERE repo = 'app' AND number = 6").run(JSON.stringify([names[names.length - 1]!.toUpperCase()]));
+
+  const triaged = await loadTriage(w.db, { run: "r1" });
+  const addOf = (n: number): string[] => (triaged.find((t) => t.facts.number === n)?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
+  const priorityOf = (n: number): string[] => addOf(n).filter((l) => names.includes(l));
+  const rank = (n: number): number => { const p = priorityOf(n); assert.equal(p.length, 1, `#${n} gets one priority label`); return names.indexOf(p[0]!); };
+
+  assert.ok(rank(2) < rank(1), "security makes the same rating more urgent");
+  assert.equal(rank(3), rank(1), "a quiet security fix is not raised");
+  assert.deepEqual(priorityOf(4), [], "an unrated PR gets none");
+  assert.deepEqual(priorityOf(5), [], "a rating of an older text gives none");
+  assert.deepEqual(priorityOf(6), [], "a priority label already there blocks another");
+  assert.ok(addOf(6).length > 0 && addOf(6).every((l) => !names.includes(l)), "but the type label still goes on");
+  assert.deepEqual(priorityOf(7), [], "an issue gets none");
 });
