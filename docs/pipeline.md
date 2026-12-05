@@ -125,10 +125,10 @@ One key per open item decides what the pipeline works on next, for issues and PR
 
 Writes each settled type label and flag, and the priority label of pull requests, to GitHub. No model.
 
-- Only settled types are labelled. A label a person set is never changed: items with a different type label are skipped and reported.
+- Only settled types are labelled. A label a person set is never changed: an item with a different type label gets no type label or flags and is reported, though a pull request still gets its priority label.
 - Pull requests also get a priority label for their level: critical, high, normal, low or wishlist for P0 to P4. The security flag raises it one step, except on a quiet security fix. Only a rating of the current text counts, and the label is added only when the pull request has no priority label yet. Issues get none.
 - Needs the repo to be On, or the item started by a person. Otherwise the stage only plans.
-- Writes in batches; label changes create no content and are not paced. A re-run skips items already labelled. Each batch first reads the live state of its items; an item that is no longer open is skipped, counted and its mirror row updated.
+- Writes in batches; label changes create no content and are not paced. A re-run skips items already labelled, and a label a pass added is not added again after a person removes it. Right before the write, each item's planned labels must all still be due, or the item is skipped. Each batch first reads the live state of its items; an item that is no longer open is skipped, counted and its mirror row updated.
 
 ## Starting and answering
 

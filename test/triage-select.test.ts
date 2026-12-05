@@ -4,9 +4,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { PRIORITY_LABELS } from "../src/labels/set.ts";
+import { addStageEvents } from "../src/data/stages/index.ts";
+import { guardLabels } from "../src/github/guard.ts";
 import { loadTriage, triageDue, triageRefusal } from "../src/triage/select.ts";
 import type { Db } from "./helpers/raw-db.ts";
-import { T0, world } from "./world-db.ts";
+import { T0, T1, world } from "./world-db.ts";
 
 const kinds = async (db: Db, n: number): Promise<string[]> =>
   (await loadTriage(db, { refs: [`app#${n}`], run: "r1" }))[0]?.actions.map((a) => a.kind).sort() ?? [];
@@ -34,12 +36,15 @@ test("triage follows the repo switch, a person's start and the backlog", async (
 
 test("a PR rated for its current text gets a priority label; security raises it unless the fix is quiet", async () => {
   const w = await (await world()).repo();
-  for (const n of [1, 4, 5, 6]) await w.pr(n);
-  for (const n of [2, 3]) await w.pr(n, { flags: ["security"] });
+  for (const n of [1, 4, 5, 6, 12]) await w.pr(n);
+  for (const n of [2, 3, 11]) await w.pr(n, { flags: ["security"] });
+  // 11's classification is not settled (Jev unsure, no second verdict); 12 carries a type label a person set that is not its verdict.
+  await w.db.prepare(`UPDATE classifications SET probs = '{"top":0.5}' WHERE repo = 'app' AND number = 11`).run();
+  await w.db.prepare(`UPDATE items SET labels = '["infra"]' WHERE repo = 'app' AND number = 12`).run();
   await w.issue(7, { impact: "P2" });
   await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
   // Rated alike for the current text, except 4 (unrated) and 5 (rated for an older text).
-  for (const n of [1, 2, 3, 6]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  for (const n of [1, 2, 3, 6, 11, 12]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
   await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', 5, 'old', 'P2', 0, 'jev', ?)").run(T0);
   // 3 is the quiet PR of a security finding.
   await w.db.run(w.db.k.insertInto("security_findings").values({ repo: "app", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", fix_pr: 3, created_at: "t", updated_at: "t" }));
@@ -59,4 +64,32 @@ test("a PR rated for its current text gets a priority label; security raises it 
   assert.deepEqual(priorityOf(6), [], "a priority label already there blocks another");
   assert.ok(addOf(6).length > 0 && addOf(6).every((l) => !names.includes(l)), "but the type label still goes on");
   assert.deepEqual(priorityOf(7), [], "an issue gets none");
+  assert.equal(rank(11), rank(1), "the security flag of an unsettled classification does not raise it");
+  assert.ok(priorityOf(12).length === 1 && addOf(12).length === 1, "a conflicting type label blocks the type part only");
+});
+
+test("a label a pass added and a person removed stays off, and a write whose plan went stale is refused", async () => {
+  const w = await (await world()).repo();
+  for (const n of [1, 2, 3]) await w.pr(n);
+  await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
+  for (const n of [1, 2, 3]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  const plan = async (n: number): Promise<string[]> =>
+    ((await loadTriage(w.db, { refs: [`app#${n}`], run: "r1" }))[0]?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
+  const [type, priority] = await plan(1);
+  assert.ok(type && priority, "an unlabelled rated PR is due for its type and priority labels");
+
+  // 1: a pass added the type, a person took it off, then a pass added the priority label. 2: the other way round.
+  const pass = (number: number, at: string, label: string) => addStageEvents(w.db, [{ repo: "app", number, stage: "labeled", at, actor: "labels", note: `added: ${label}` }]);
+  await pass(1, T0, type); await pass(1, T1, priority);
+  await pass(2, T0, priority); await pass(2, T1, type);
+  await w.db.prepare("UPDATE items SET labels = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify([priority]));
+  await w.db.prepare("UPDATE items SET labels = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify([type]));
+  assert.deepEqual(await plan(1), [], "the type label a person removed is not added again");
+  assert.deepEqual(await plan(2), [], "the priority label a person removed is not added again");
+
+  // 3: planned with its type, then a person sets another type label before the write.
+  const planned = await plan(3);
+  assert.ok(!("refused" in await guardLabels(w.db, { repo: "app", number: 3 }, "pipeline", "r1", planned)), "the plan still holds");
+  await w.db.prepare(`UPDATE items SET labels = '["infra"]' WHERE repo = 'app' AND number = 3`).run();
+  assert.ok("refused" in await guardLabels(w.db, { repo: "app", number: 3 }, "pipeline", "r1", planned), "a planned type label that conflicts now is refused");
 });

@@ -115,7 +115,7 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     // Each item is guarded right before its labels are written: its labels must still be due.
     const grants = new Map<number, GuardedItem>();
     for (const r of writable) {
-      const g = await guardLabels(db, { repo, number: r.number }, o.by ?? CLI_BY, o.runId);
+      const g = await guardLabels(db, { repo, number: r.number }, o.by ?? CLI_BY, o.runId, r.add);
       if ("refused" in g) { log(`${repo}#${r.number}: not labelled: ${g.refused}`); res.skipped++; } else grants.set(r.number, g);
     }
     const guarded = writable.filter((r) => grants.has(r.number));

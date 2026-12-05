@@ -223,16 +223,20 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
 }
 
 /**
- * The grant for a triage label write on an item (src/labels): its labels are still due at the current classification run
+ * The grant for a triage label write on an item (src/labels): every label of `add`, the planned write, is still due at the current classification run
  * (src/triage/select.ts) and may be written for `by` (the global switch for the pipeline's own jobs; the repo's switch unless
  * a person started or approved the item). Read right before the write. Made as the app.
  */
-export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promise<GuardedItem | Refused> {
+export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: readonly string[]): Promise<GuardedItem | Refused> {
   const name = `${ref.repo}#${ref.number}`;
   const [t] = await loadTriage(db, { refs: [name], run });
   if (!t) return { refused: `${name}: not an open item the pipeline tracks`, code: "untracked" };
   const due = t.actions.find((a) => a.kind === "label");
   if (!due) return { refused: `${name}: no labels are due for it any more`, code: "unplanned" };
+  // Every planned label must still be due: a type or priority label a person set since, or a changed rating, drops it.
+  const now = (due.params?.add as string[] | undefined) ?? [];
+  const stale = add.filter((a) => !now.some((d) => d.toLowerCase() === a.toLowerCase()));
+  if (stale.length) return { refused: `${name}: ${stale.join(", ")} no longer due`, code: "unplanned" };
   const why = triageRefusal(t.facts, due, by);
   if (why) return { refused: `${name}: ${why}` };
   return { scope: "item", action: { kind: "label" }, repo: ref.repo, number: ref.number, as: "app" } as unknown as GuardedItem;
