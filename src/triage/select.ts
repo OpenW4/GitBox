@@ -4,7 +4,7 @@
 import type { Item } from "../classify/parse.ts";
 import { JEV_FLAG_NO, JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "../classify/parse.ts";
 import { needsDecisionOf, refereeClosed, securityOf, settle, topOf, SURE, type Referee, type SettledStatus } from "../classify/settled.ts";
-import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd } from "../core/item-rules.ts";
+import { PRIORITY_LABEL_NAMES, REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd } from "../core/item-rules.ts";
 import { byScore } from "../core/work-score.ts";
 import { embedderId, modelName } from "../embed/model.ts";
 import { classifyHash, embedHash as hashOfText, SCHEME_ID } from "../itemhash.ts";
@@ -94,11 +94,10 @@ export function triageActions(f: TriageFacts): TriageAction[] {
     const priority = f.kind === "pr" && f.priority !== null && f.priorityHash !== null && f.priorityHash === f.embedHash
       ? PRIORITY_LABEL_OF[levelWith(f.priority, settled?.security ?? false)] : null;
     const add = labelsToAdd(settled, f.labels.existing, priority) ?? [];
-    // Each part the previous pass added already (a person took it off since) is left out apart, so a priority label that comes
-    // later brings back no type label.
-    const typed = add.filter((a) => a !== priority);
-    const due = [...(typed.length && !alreadyLabeled(f.labels.labeledNote, typed) ? typed : []),
-      ...(priority !== null && add.includes(priority) && !alreadyLabeled(f.labels.labeledNote, [priority]) ? [priority] : [])];
+    // A label a pass added once is not added again (a person may have taken it off since), and once a pass added any priority
+    // label no other one is added: the mirror can lag behind that write, and a person who took it off keeps it off.
+    const note = f.labels.labeledNote;
+    const due = add.filter((a) => (a === priority ? !PRIORITY_LABEL_NAMES.some((n) => alreadyLabeled(note, [n])) : !alreadyLabeled(note, [a])));
     if (due.length) out.push(act("label", { add: due }));
   }
   return out;

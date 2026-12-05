@@ -13,7 +13,7 @@ export const sameLabel = (a: string, b: string): boolean => a.toLowerCase() === 
 export const REFEREE_MAX_FAILURES = 3;
 export const REFEREE_RETRY_MS = 60 * 60_000;
 
-/** Priority labels, one per level P0..P4 (labels/set.ts PRIORITY_LABELS). */
+/** Priority labels, one per level P0..P4: the names of labels/set.ts PRIORITY_LABELS, in the same order; rename both together. */
 export const PRIORITY_LABEL_NAMES = ["critical", "high", "normal", "low", "wishlist"];
 export const isPriorityLabel = (name: string): boolean => PRIORITY_LABEL_NAMES.includes(name.toLowerCase());
 

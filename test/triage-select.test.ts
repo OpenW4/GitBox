@@ -70,9 +70,9 @@ test("a PR rated for its current text gets a priority label; security raises it 
 
 test("a label a pass added and a person removed stays off, and a write whose plan went stale is refused", async () => {
   const w = await (await world()).repo();
-  for (const n of [1, 2, 3]) await w.pr(n);
+  for (const n of [1, 2, 3, 4]) await w.pr(n);
   await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
-  for (const n of [1, 2, 3]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  for (const n of [1, 2, 3, 4]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
   const plan = async (n: number): Promise<string[]> =>
     ((await loadTriage(w.db, { refs: [`app#${n}`], run: "r1" }))[0]?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
   const [type, priority] = await plan(1);
@@ -86,6 +86,11 @@ test("a label a pass added and a person removed stays off, and a write whose pla
   await w.db.prepare("UPDATE items SET labels = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify([type]));
   assert.deepEqual(await plan(1), [], "the type label a person removed is not added again");
   assert.deepEqual(await plan(2), [], "the priority label a person removed is not added again");
+
+  // 4: a pass added the priority label, the mirror has not caught up, and the rating moved since.
+  await pass(4, T0, priority);
+  await w.db.prepare("UPDATE item_priority SET impact = 'P0' WHERE repo = 'app' AND number = 4").run();
+  assert.deepEqual(await plan(4), [type], "no second priority label once a pass added one");
 
   // 3: planned with its type, then a person sets another type label before the write.
   const planned = await plan(3);

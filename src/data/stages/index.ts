@@ -37,7 +37,7 @@ export async function loadLabeledNotes(db: Db, keys: ItemKeys): Promise<Map<RefK
     const ref = refKey(l.repo, l.number);
     const have = added.get(ref) ?? [];
     added.set(ref, have);
-    for (const a of l.note ? l.note.replace(/^added: /, "").split(", ") : []) if (a && !have.some((h) => h.toLowerCase() === a.toLowerCase())) have.push(a);
+    for (const a of l.note?.startsWith("added: ") ? l.note.slice(7).split(", ") : []) if (a && !have.some((h) => h.toLowerCase() === a.toLowerCase())) have.push(a);
   }
   for (const [ref, a] of added) out.set(ref, a.length ? `added: ${a.join(", ")}` : null);
   return out;
