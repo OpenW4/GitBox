@@ -112,7 +112,7 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     const writable = chunk.filter((r) => live(r)?.id && !gone.includes(r));
     for (const r of chunk) if (!live(r)?.id) res.failed.push(r.number);
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
-    // Each item is guarded right before its labels are written: its labels must still be due.
+    // Each item of the batch is guarded just before the batch's write: its planned labels must still be due.
     const grants = new Map<number, GuardedItem>();
     for (const r of writable) {
       const g = await guardLabels(db, { repo, number: r.number }, o.by ?? CLI_BY, o.runId, r.add);

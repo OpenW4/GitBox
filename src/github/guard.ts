@@ -225,7 +225,7 @@ export async function guardImplementTask(db: Db, ref: Ref, taskId: number): Prom
 /**
  * The grant for a triage label write on an item (src/labels): every label of `add`, the planned write, is still due at the current classification run
  * (src/triage/select.ts) and may be written for `by` (the global switch for the pipeline's own jobs; the repo's switch unless
- * a person started or approved the item). Read right before the write. Made as the app.
+ * a person started or approved the item). Read just before the write (src/labels guards a whole batch, then writes it in one request). Made as the app.
  */
 export async function guardLabels(db: Db, ref: Ref, by: By, run: string, add: readonly string[]): Promise<GuardedItem | Refused> {
   const name = `${ref.repo}#${ref.number}`;
