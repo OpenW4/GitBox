@@ -244,8 +244,10 @@ test("tracked-only sync reads only the tracked repos under their owners, in the 
   // A poll in which a read fails does not move the org high water: the repo may have items older than a later high water.
   const held = (await loadSyncState(db)).org_high_water;
   const failing = { ...client, async query(q: string, v: Record<string, unknown>) { if (v.name === "companion" && v.states !== undefined) throw new Error("boom"); return client.query(q, v); } };
+  const polled = (await loadSyncState(db)).polled_at;
   await runSync(db, failing, trackedOnly, new Date("2026-11-02T10:35:00Z"));
   assert.equal((await loadSyncState(db)).org_high_water, held, "the org high water stays while a read fails");
+  assert.equal((await loadSyncState(db)).polled_at, polled, "a poll with a failed read is not recorded as finished");
 
   // With nothing tracked, nothing is read.
   await db.run(db.k.deleteFrom("tracked_repos"));
