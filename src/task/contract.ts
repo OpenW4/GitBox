@@ -643,10 +643,11 @@ export function deniedPush(g: GateResult): { detail: string; workflows: boolean 
 
 /**
  * What an implement push names on its result: the PR it opened, the parts its session was given (made by the push, so the issue
- * marks them fixed), and the issue's parts the hand-over planned on the PR instead.
+ * marks them fixed; empty when it was given none, absent when they are not known), and the issue's parts the hand-over planned on
+ * the PR instead.
  */
 export function implementedParts(pr: number | undefined, given: readonly number[] | undefined, handed: readonly number[] | undefined): Pick<TaskResult, "openedPr" | "fixedParts" | "handedParts"> {
-  return { ...(pr !== undefined && { openedPr: pr }), ...(given?.length ? { fixedParts: [...given] } : {}), ...(handed?.length ? { handedParts: [...handed] } : {}) };
+  return { ...(pr !== undefined && { openedPr: pr }), ...(given ? { fixedParts: [...given] } : {}), ...(handed?.length ? { handedParts: [...handed] } : {}) };
 }
 
 /** A gate pass as kept on its run (task_runs.gate). */

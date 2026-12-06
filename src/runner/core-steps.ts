@@ -11,6 +11,7 @@ import { mergeAdapter, type MergeAdapter, type MergeEvent, type MergeJob, type M
 import { queueStatusEffects } from "../prstatus/write.ts";
 import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
+import { handLate } from "../task/kinds/implement.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
@@ -399,12 +400,15 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
  */
 async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
   const event = endEvent(task, runId, end, at);
+  // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
+  const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   try {
     return await db.write(async () => {
-      if (!(await endRun(db, runId, end, { at }))) return false;
+      const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
+      if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event);
       return true;
-    }, { locks: [itemDomain(task.item)] });
+    }, { locks: [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])] });
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endRun(db, runId, end, { at }))) return false;

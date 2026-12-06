@@ -968,8 +968,12 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
     const { key } = x;
     const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
-    await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
-    await handToPr(db, s, x, by, now, said, req.text);
+    // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
+    // issue saying the part is on the PR while the PR never got it.
+    await s.write(db, async () => {
+      await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+      await handToPr(db, s, x, by, now, said, req.text);
+    });
     const v = await s.view(db, key);
     results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
   }

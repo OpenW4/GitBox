@@ -481,9 +481,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
             : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         }
         if (c.instructions) {
-          // Instructions after the implementation started do not reach its session: the open implementation PR plans them (the
-          // part is handed to it, and the request reduces them onto the PR), or the running implementation's hand-over does once
-          // its PR opens (handOver). Either way a fix makes them before the merge.
+          // Instructions after the implementation started reach its session only if it starts its prompt again (its push then
+          // makes them). Otherwise the open implementation PR plans them (the part is handed to it, and the request reduces them
+          // onto the PR), or the running implementation's hand-over does once its PR opens (handOver, and again at the run's end).
+          // Either way a fix makes them before the merge.
           const implementing = o.live.pushing?.task.kind === "implement" && o.live.pushing.claimed ? o.live.pushing.task : null;
           const pr = row.kind === "issue" ? o.implementationPr ?? null : null;
           if (pr !== null) {
@@ -491,7 +492,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
             r.parts = r.parts.map((p) => (p.source === "person" && p.state === "planned" && titles.has(p.title) ? { ...p, handedTo: pr } : p));
             lines.push(t("Your instructions are made on #{pr}, before it merges.", { pr }));
           } else if (implementing && row.kind === "issue") {
-            lines.push(t("Task {id} is implementing the issue: your instructions are made on its pull request once it opens, before it merges.", { id: implementing.id }));
+            lines.push(t("Task {id} is implementing the issue: your instructions are made before it merges, in the implementation if its session starts again, otherwise on its pull request once it opens.", { id: implementing.id }));
           } else lines.push(t("Your instructions are part of the implementation."));
         }
         break;

@@ -5,9 +5,10 @@ import { test } from "node:test";
 import type { Db } from "../src/db/index.ts";
 import type { By, Facts, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { ensureItemRow, eventLines, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
-import { handOver, prText } from "../src/task/kinds/implement.ts";
+import { handLate, handOver, prText } from "../src/task/kinds/implement.ts";
 import { reviewFacts } from "../src/item/facts.ts";
 import type { ReduceDeps } from "../src/item/reduce.ts";
+import type { RunEnd } from "../src/task/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -120,6 +121,29 @@ test("instructions that came while the implementation ran go to its PR as planne
     assert.deepEqual(planned(pr), [late.title], "and still gets the instructions");
   } finally {
     await kept.close();
+  }
+});
+
+test("the run's end hands the PR the instructions that came after the push's hand-over, and only those", async () => {
+  const part = (n: number, title: string) => ({ n, title, source: "person" as const, blocking: false, state: "planned" as const });
+  const planned = (row: ItemRow | null) => (row?.parts ?? []).filter((p) => p.state === "planned" && p.source === "person").map((p) => p.title);
+  const db = await world({ goal: "merge", started: mira, approved: ola, parts: [part(1, "Export at 2x scale"), part(2, "Keep the alpha channel")] });
+  try {
+    const handed = await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] });
+    const issue = await loadItemRow(db, ISSUE);
+    assert.ok(issue && await writeItemRow(db, { ...issue, parts: [...issue.parts, part(3, "Name the file after the layer")] }, issue.version));
+    const end: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", openedPr: PR.number, fixedParts: [1], handedParts: handed } };
+    const ended = await handLate(db, ISSUE, end, T1, { reduce });
+    assert.ok(ended.end === "outcome" && ended.outcome === "pushed");
+    assert.deepEqual(ended.result.handedParts, [2, 3]);
+    assert.deepEqual(planned(await loadItemRow(db, PR)), ["Keep the alpha channel", "Name the file after the layer"]);
+    const lines = (await eventLines(db, PR)).length;
+    assert.equal(await handLate(db, ISSUE, ended, T1, { reduce }), ended, "nothing came since: the end is as it was");
+    assert.equal((await eventLines(db, PR)).length, lines);
+    const unknown: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", openedPr: PR.number } };
+    assert.equal(await handLate(db, ISSUE, unknown, T1, { reduce }), unknown, "a run that did not record what it was given hands nothing");
+  } finally {
+    await db.close();
   }
 });
 
