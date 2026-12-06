@@ -1500,7 +1500,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     }
     // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
     const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
-    const waitsOn = foundOf(k).map((l): WaitLink => {
+    // A head whose whole file list touches no manifest only inherits its pins from its base: the base update brings the default
+    // branch's pins, so none of them is the PR's to repin (pinsInherited). Its manifest links wait on nothing and start no repin.
+    const paths = (files.get(key) ?? []).map((f) => f.path);
+    const inherited = pinsInherited(paths, prs.get(key)?.item.changed_files);
+    const waitsOn = foundOf(k).filter((l) => !(inherited && l.source === "manifest")).map((l): WaitLink => {
       const ran = repinRan(l.on);
       return {
         item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: linkState(upstreams.get(keyOf(l.on))), pin: l.pin, head: l.source === "manifest" ? l.head : null,
@@ -1512,14 +1516,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       waitsOn.push({ item: on, source: "after", state: linkState(upstreams.get(keyOf(on))), pin: null, head: null, atHead: true, repinRan: false, hold: true });
     }
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
-    const paths = (files.get(key) ?? []).map((f) => f.path);
     const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests(paths);
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    // A head whose whole file list touches no manifest only inherits its pins from its base: the base update brings the default
-    // branch's pins, so none of them is the PR's to repin (pinsInherited).
-    const inherited = pinsInherited(paths, prs.get(key)?.item.changed_files);
     const offDefault = (itemHead !== null && stored?.head === itemHead && !inherited ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
       .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
     const chain = (row.kind === "pr" && row.goal === "merge" && waitsOn.length) || (row.goal !== null && waitsOn.some((l) => l.hold)) ? findCycle(waitGraph, k) : null;

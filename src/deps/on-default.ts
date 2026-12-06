@@ -24,8 +24,8 @@ export const tryDue = (d: OnDefault, nowMs: number): boolean => !d.fails || !d.a
 /**
  * Whether the head changes pin `p` compared with its repo's default branch (`base`: that branch's stored pins, repo_deps): no
  * pin there of the same repo builds the same commit. Only such pins must be on their upstream's default branch: a pin the PR
- * leaves as the default branch has it changes nothing the merge brings. Only a head that changes a manifest is compared: one whose
- * complete file list touches none only inherits its pins and is not checked at all (pinsInherited).
+ * leaves as the default branch has it changes nothing the merge brings. The function compares any pin; its callers skip a head
+ * whose complete file list touches no manifest, since that head only inherits its pins (pinsInherited).
  */
 export function changedFrom(base: readonly DepPin[], p: DepPin): boolean {
   const commit = pinCommit(p);

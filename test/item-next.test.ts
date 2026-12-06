@@ -655,6 +655,17 @@ describe("next() on a pull request", () => {
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
     assert.equal(decide(pr({ row: row({ goal: "review", started: MIRA }), links: await linksOf(app5) })).type, "start-task", "a review goal gets its review now");
 
+    // The same pin on a head whose complete file list touches no manifest is inherited from its base: no wait, no autorepin.
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
+    assert.deepEqual((await linksOf(app5))?.waitsOn, [], "an inherited pin on an open upstream PR waits on nothing");
+    assert.equal((await decideAt(app5)).type, "merge", "the PR does not wait on the upstream PR");
+    await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
+    assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for an inherited pin");
+    await db.script(`UPDATE items SET state = 'OPEN' WHERE repo = 'lib' AND number = 12;
+      DELETE FROM pr_files WHERE repo = 'app' AND number = 5;
+      UPDATE items SET changed_files = NULL WHERE repo = 'app' AND number = 5`);
+
     // The upstream merges: the link stays while the head pins it, and one autorepin starts.
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     const merged = await decideAt(app5);
