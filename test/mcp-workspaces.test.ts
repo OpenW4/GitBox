@@ -113,7 +113,7 @@ test("a workspace opens on the current head by default, never on an unrecorded c
   assert.equal(v.owner, "maint");
   assert.equal(v.patch, "queued");
   assert.equal((await getWorkspace(w.db, v.id))!.owner, "agent:maint");
-  // The default cap is the agent build share's per-user default: the user opens until refused.
+  // The default cap is the agent_workspaces_per_login setting's default: the user opens until refused.
   let held = 1;
   for (;;) {
     const r = await call(maint, "workspace_open", { repo: "app" });
