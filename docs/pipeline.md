@@ -15,7 +15,7 @@ The stages, in order:
 2. Classify: Gives each open item one type label and two flags (security, needs decision). Jev goes first and Haiku gives a second opinion where Jev is unsure. The classification feeds the automatic merge rule.
 3. Priority: Gives each open item a level from P0 to P4, then orders the merge queue and the waiting tasks by a work rank.
 4. Duplicates: Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group. A duplicate is a signal on the items; it closes nothing and never holds a started item.
-5. Label: Writes each settled type label and flag to GitHub in repos whose switch is on. A label a person set is never changed.
+5. Label: Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed.
 6. Item work: Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.
 7. Status comments: Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.
 8. Nightly checks and self-evaluation: Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later.

@@ -96,12 +96,12 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "labels", title: "Labels", order: 5, runStage: 4, docSection: "Label", mode: "steps",
-    description: "Writes each settled type label and flag to GitHub in repos whose switch is on. A label a person set is never changed.",
+    description: "Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed.",
     steps: [{ name: "labels-ensure", maxMin: 10 }, { name: "labels-apply", maxMin: 30, label: "Label", limit: null }],
     lanes: [{ name: "labels", steps: ["labels-apply"], order: 6 }],
     models: [],
     promptIds: [], promptStage: "Label",
-    writes: [{ what: "Type and flag labels", approval: "label" }],
+    writes: [{ what: "Type, flag and priority labels", approval: "label" }],
     person: "Automatic work on, or a person's start",
   },
   {
