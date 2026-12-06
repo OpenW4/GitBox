@@ -15,8 +15,9 @@
 // A slot is given back when the session sees its command end (releaseAgentBuildSlot), when the command never got its pod, and
 // by the workspace launcher's pass (syncAgentBuildSlots): a granted row whose pod ended, or that has no pod and whose waiter has
 // not asked for GRANT_GRACE_MS. Each ask also drops the granted rows no pass covers: their workspace is no longer live, or their
-// environment is disabled or gone. An agent's build pod is placed ahead of AutoCraft's own by its priority class alone
-// (SESSION_BUILD_CLASS, src/build/workspace-pods.ts).
+// environment is disabled or gone. Under `workspacePriority` `craft` an agent's build pod is placed ahead of AutoCraft's own by
+// its priority class alone (SESSION_BUILD_CLASS, src/build/workspace-pods.ts); under `cluster-default` it names no class and
+// waits behind them, still within the share's caps.
 import type { Db } from "../db/index.ts";
 import { AGENT_BUILD_SLOTS } from "../db/domains.ts";
 import { askAgentSlot, countLiveOwnedWorkspaces, dropAgentSlot, dropAgentSlotIds, dropOrphanAgentSlots, dropStaleAgentWaiters, grantAgentSlots, loadAgentSlots, touchAgentSlot, type AgentSlotRow } from "../data/build/index.ts";

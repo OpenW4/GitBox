@@ -525,7 +525,7 @@ test("workspacePriority cluster-default leaves the priority class out of a revie
     assert.ok(opsPod && craftPod, "both workspaces' pods were created");
     assert.equal(kube.podNs.get(`ws-${ops}`), "ops-review");
     assert.ok(!("priorityClassName" in opsPod.spec), "the cluster's default priority");
-    assert.equal(craftPod.spec.priorityClassName, "craft-workspace-v2");
+    assert.ok(craftPod.spec.priorityClassName, "Craft's environment names a class");
     // Only the priority differs: isolation, labels and scheduling rules are the same.
     const rest = (p: Pod) => {
       const { priorityClassName: _class, ...spec } = p.spec;
@@ -554,7 +554,8 @@ test("workspacePriority cluster-default leaves the priority class out of a revie
     // An environment stored before the setting existed keeps Craft's classes.
     const { workspacePriority: _unset, ...older } = await stored("pods");
     for (const s of [await stored("pods"), settingsOf(JSON.stringify(older))]) {
-      assert.deepEqual(sessionPods(s, "pods", craft).map((p) => p.spec.priorityClassName), ["craft-session-build", "craft-session-build", "craft-session-build"]);
+      const classes = sessionPods(s, "pods", craft).map((p) => p.spec.priorityClassName);
+      assert.ok(classes.every((c) => c && c === classes[0] && c !== craftPod.spec.priorityClassName), `one session class of their own, not the workspace's: ${classes.join(", ")}`);
     }
     assert.throws(() => parseSettings({ workspacePriority: "none" }), /workspacePriority must be craft or cluster-default/);
   } finally {

@@ -385,7 +385,8 @@ test("under workspacePriority cluster-default an agent's build pod names no prio
     // Without the setting, a cluster that lacks only the session build class runs the agent's pod at the workspace's.
     kube.missingClasses = (c) => c === SESSION_BUILD_CLASS;
     const craft = await runAgent("pods", "ivan", 5600);
-    assert.equal(craft.spec.priorityClassName, "craft-workspace-v2");
+    const wsPod = workspacePodSpec({ s, envId: "pods", id: ws, appImage: "autocraft:test", toolchainImage: "toolchain:test", toolchain: "rust-stable", limits: { deadlineSec: 3600 } });
+    assert.equal(craft.spec.priorityClassName, wsPod.spec.priorityClassName, "the workspace pod's class");
   } finally {
     kube.missingClasses = () => false;
   }

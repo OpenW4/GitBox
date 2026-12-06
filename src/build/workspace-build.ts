@@ -9,7 +9,8 @@
 // the call's progress and in its result ("waiting for cluster room on <node>"); no limit of the job's fails it. One workspace
 // runs one build pod at a time: a heavy command waits for the workspace's other one to end. A heavy command of an agent
 // workspace (opened through the MCP Connector) first waits for a slot of the agent build share (agent-build-slots.ts), named
-// with its place in line; its pod carries the agent's label and a priority class above AutoCraft's own build pods. A command
+// with its place in line; its pod carries the agent's label and, under `workspacePriority` `craft`, a priority class above
+// AutoCraft's own build pods (under `cluster-default` it names none and waits behind them). A command
 // that starts an app or a server (`cargo run`) stays in the workspace pod, raised in place as before (workspace-cpu.ts), since
 // the session reaches what it starts from the workspace: windows on its display, ports on its localhost. So does every heavy
 // command while the setting workspace_build_pods is off, in a workspace pod whose helper predates build pods, and when the

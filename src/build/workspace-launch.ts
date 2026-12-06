@@ -113,8 +113,8 @@ export const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
 /**
- * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt, so a
- * full node rarely frees up soon.
+ * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt (their
+ * `craft` class does not, and under `cluster-default` they rank below every build pod), so a full node rarely frees up soon.
  */
 export const WARM_FULL_MS = 30_000;
 /** How long a warm node the scheduler found without the CPU or memory requested is passed over for new warm starts. */

@@ -28,8 +28,9 @@ export type CapPod = {
   unschedulable: boolean;
   /**
    * A workspace pod or one its session started (build, moved build or fetch pod; src/build/workspace-pods.ts). Builds never yield
-   * to one: its class already puts it ahead of build pods in the scheduler's queue and never preempts, and one pinned to its
-   * volume's node cannot get room from builds pausing everywhere.
+   * to one: under `workspacePriority` `craft` its class already puts it ahead of build pods in the scheduler's queue and never
+   * preempts; under `cluster-default` it names no class and waits behind build pods; and one pinned to its volume's node cannot
+   * get room from builds pausing everywhere.
    */
   workspace?: boolean;
 };
