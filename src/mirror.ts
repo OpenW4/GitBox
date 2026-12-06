@@ -661,13 +661,15 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
 // `progress(t)` runs in the write transaction of a page once every item updated before `t` is stored (see pageMark), so
 // a stopped run keeps what it finished. Once `pastBudget()` is true, no further request is sent (the first one always is):
 // the run returns `stopped` and leaves the repos' high water alone.
-export async function syncBySearch(db: Db, client: Querier, tracked: string[], since: string, until: string, closing: (() => Promise<void>)[], o: { progress?: (t: string) => Promise<void>; pastBudget?: () => boolean } = {}): Promise<SearchResult> {
-  const { progress, pastBudget } = o;
+// `trackedOnly`: no org search; every tracked repo is read one by one under its own owner, and `newest` takes what those reads found.
+export async function syncBySearch(db: Db, client: Querier, tracked: string[], since: string, until: string, closing: (() => Promise<void>)[], o: { progress?: (t: string) => Promise<void>; pastBudget?: () => boolean; trackedOnly?: boolean } = {}): Promise<SearchResult> {
+  const { progress, pastBudget, trackedOnly } = o;
   const trackedSet = new Set(tracked);
   // Before the first request: the read start every page of this run is stored with (see writePage).
   const startedAt = iso(new Date());
-  // Search covers the home org only; repos of other owners (all of them without a home org) are read one by one after it.
-  const home = homeOwner();
+  // Search covers the home org only; repos of other owners (all of them without a home org, or in tracked-only mode) are read one by
+  // one after it.
+  const home = trackedOnly ? null : homeOwner();
   const scope = `org:${home}`;
   // Applied once every window has been read, so a failed run leaves the repos' high water alone.
   const repoNewest = new Map<string, string>();
@@ -782,6 +784,8 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       readInFull.add(name);
       out.count += r.count;
       if (r.newest > (repoNewest.get(name) ?? "")) repoNewest.set(name, r.newest);
+      // These reads are the whole poll here: the org high water moves on with them, as it does after a search.
+      if (trackedOnly && r.newest > (out.newest ?? "")) out.newest = r.newest;
     } catch (e) {
       await failRepo(db, client, name, e);
     }
@@ -881,8 +885,13 @@ export function lowPriority(inner: Client, o: LowPriorityOpts): Querier {
  * `pastBudget`: true once the poll has used its time. It is asked before every GitHub request of the poll but the first of
  * the run, so each run moves the cursor; a poll past its budget stops there, keeps what it stored and leaves the rest to the
  * next run (see runSync).
+ * `trackedOnly` (AUTOCRAFT_SYNC_TRACKED_ONLY=1): a run without --repo or --all lists and searches no organization; it reads the
+ * tracked repos one by one under their recorded owners, for the poll, the catch-up and the metadata refresh alike.
  */
-type SyncOpts = { only: string[]; all: boolean; full: boolean; perRepo: boolean; pastBudget?: () => boolean };
+type SyncOpts = { only: string[]; all: boolean; full: boolean; perRepo: boolean; pastBudget?: () => boolean; trackedOnly?: boolean };
+
+/** Whether this run reads the tracked repos only: tracked-only mode, and neither --repo nor --all, which keep their meanings. */
+const trackedOnlyRun = (opts: SyncOpts): boolean => !!opts.trackedOnly && !opts.only.length && !opts.all;
 
 /**
  * How long a poll that runs the chores after it may read before it stops: well under the process limit of
@@ -914,8 +923,9 @@ async function writeRepoRows(db: Db, repos: (Node & { owner: string })[], inside
 }
 
 // Lists the home org's repos. Repos of other owners are tracked one by one by name, never listed;
-// a failure reading one is logged and leaves the rest of the sync alone.
-async function refreshRepoList(db: Db, client: Querier, tracked: string[], failing: Set<string>): Promise<string[]> {
+// a failure reading one is logged and leaves the rest of the sync alone. Without `list` (tracked-only mode) nothing is listed: every
+// tracked repo is read by name like those, and an archived one of the home owner is left out as the listing leaves it out.
+async function refreshRepoList(db: Db, client: Querier, tracked: string[], failing: Set<string>, o: { list: boolean } = { list: true }): Promise<string[]> {
   const fail = async (name: string, e: unknown): Promise<void> => {
     failing.add(name);
     await failRepo(db, client, name, e);
@@ -923,20 +933,20 @@ async function refreshRepoList(db: Db, client: Querier, tracked: string[], faili
   const home = homeOwner();
   const isHome = (n: string): boolean => !!home && ownerOf(n).toLowerCase() === home.toLowerCase();
   const repos: (Node & { owner: string })[] = [];
-  if (home) for (const r of await listRepos(client, home)) repos.push({ ...r, owner: home });
-  for (const name of tracked.filter((n) => !isHome(n))) {
+  if (home && o.list) for (const r of await listRepos(client, home)) repos.push({ ...r, owner: home });
+  for (const name of tracked.filter((n) => !o.list || !isHome(n))) {
     const owner = ownerOf(name);
     try {
       const r = (await client.query(REPO_QUERY, { owner, name })).repository;
-      if (r && r.owner?.login?.toLowerCase() === owner.toLowerCase()) repos.push({ ...r, owner });
-      else await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND"));
+      if (!r || r.owner?.login?.toLowerCase() !== owner.toLowerCase()) await fail(name, new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND"));
+      else if (!(r.isArchived && isHome(name))) repos.push({ ...r, owner });
     } catch (e) {
       await fail(name, e);
     }
   }
   // A tracked repo of the home org missing from the listing is archived, or moved or deleted: only the last two are errors.
   const listedNames = new Set(repos.map((r) => r.name as string));
-  for (const name of tracked.filter((n) => isHome(n) && !listedNames.has(n))) {
+  for (const name of tracked.filter((n) => o.list && isHome(n) && !listedNames.has(n))) {
     try {
       const r = (await client.query(REPO_QUERY, { owner: home, name })).repository;
       if (!r || r.owner?.login?.toLowerCase() !== home!.toLowerCase()) throw new GithubError("graphql error: repository not found under this owner", 0, "NOT_FOUND");
@@ -1009,7 +1019,7 @@ let syncFailures = 0;
 /** Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos: `stopped`, the rest unread. */
 async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: string[], plan: SyncPlan): Promise<{ total: number; stopped: boolean }> {
   // A --repo run reads the metadata of the named repos only.
-  const listed = opts.only.length ? await refreshNamedRepos(db, client, opts.only, tracked, plan.failing) : await refreshRepoList(db, client, tracked, plan.failing);
+  const listed = opts.only.length ? await refreshNamedRepos(db, client, opts.only, tracked, plan.failing) : await refreshRepoList(db, client, tracked, plan.failing, { list: !trackedOnlyRun(opts) });
   const names = selectSyncRepos(listed, tracked, opts);
   const gone = opts.only.length || opts.all ? [] : tracked.filter((n) => !listed.includes(n));
   if (gone.length) console.log(`tracked but not in the org (archived or renamed): ${gone.join(", ")}`);
@@ -1187,6 +1197,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
   const { synced, broken } = plan;
   const wantsSearch = !opts.only.length && !opts.all && !opts.full && !opts.perRepo && orgHigh !== null
     && tracked.every((n) => synced.has(n) || broken.has(n));
+  const trackedOnly = trackedOnlyRun(opts);
   const spent0 = client.spent;
   let mode = "per-repo";
   let items: number;
@@ -1212,7 +1223,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
     if (wantsSearch) {
       // Runs inside each page's transaction; a compare-and-set, so a rolled-back page leaves nothing to remember.
       const progress = async (t: string) => { await advanceOrgHighWater(db, t); };
-      const r = await syncBySearch(db, client, tracked, searchSince(orgHigh as string), started, closing, { progress, pastBudget: opts.pastBudget });
+      const r = await syncBySearch(db, client, tracked, searchSince(orgHigh as string), started, closing, { progress, pastBudget: opts.pastBudget, trackedOnly });
       mode = "search";
       items = r.count;
       stopped = r.stopped;
@@ -1231,11 +1242,11 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
           // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
           // following run, which would keep each of them from reaching the chores after the poll.
           await saveSyncState(db, { search_catchup_at: started });
-          const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing, { pastBudget: opts.pastBudget });
+          const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing, { pastBudget: opts.pastBudget, trackedOnly });
           items += c.count;
           catchupStopped = c.stopped;
         }
-        // One org-wide search covers every tracked repo, so each counts as synced now.
+        // One org-wide search (in tracked-only mode, a read of each tracked repo) covers every tracked repo, so each counts as synced now.
         // The search read every home-org repo, so errors of earlier runs other than not-found are stale; a failure of this run (at >= started) stays.
         const home = homeOwner();
         if (plan.failing.size && home) closing.push(() => clearRepoFailures(db, tracked.filter((x) => ownerOf(x).toLowerCase() === home.toLowerCase()), { kinds: ["transient", "error"], before: started }));
@@ -1257,7 +1268,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
           // The search already read every repo's items: a listing GitHub does not answer is tried again by the next run, and this
           // run goes on to the chores after the poll.
           try {
-            await refreshRepoList(db, client, tracked, plan.failing);
+            await refreshRepoList(db, client, tracked, plan.failing, { list: !trackedOnly });
           } catch (e) {
             if (isFenced(e)) throw e;
             console.warn(`repo list: not refreshed: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
@@ -1328,7 +1339,7 @@ const MAIN_CI_CHECK_MS = 30_000;
 export const SYNC_RESERVE = 1000;
 
 async function sync(args: string[]): Promise<void> {
-  const opts: SyncOpts = { only: [], all: false, full: false, perRepo: false };
+  const opts: SyncOpts = { only: [], all: false, full: false, perRepo: false, trackedOnly: envVar("SYNC_TRACKED_ONLY") === "1" };
   let reserve = SYNC_RESERVE;
   let keep = FULL_KEEP;
   let restart = false;

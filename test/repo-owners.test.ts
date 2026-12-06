@@ -180,3 +180,67 @@ test("a tracked repo without an owner is neither read nor written under a guesse
   await assert.rejects(ghClosePr({ db, login: "t" }, G("ownerless"), exec, { repo: "ownerless", number: 1 }, { by: "fixed" }, "x"), UnknownOwnerError);
   assert.deepEqual(ran, []);
 });
+
+test("tracked-only sync reads only the tracked repos under their owners, in the first poll and the next", async () => {
+  resetOwners();
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "owners-")), "o.db"));
+  await db.run(db.k.deleteFrom("tracked_repos"));
+  await setHomeOwner(db, "t", "fixture-home");
+  const exists = async (o: string, n: string) => o === "other-team" && n === "companion";
+  await trackRepoChecked(db, "t", "fixture-home/target", exists);
+  await trackRepoChecked(db, "t", "other-team/companion", exists);
+  const owners: Record<string, string> = { target: "fixture-home", companion: "other-team" };
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const asked: { q: string; v: Record<string, unknown> }[] = [];
+  const client = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(q: string, v: Record<string, unknown>) {
+      asked.push({ q, v });
+      const name = String(v.name);
+      if (q.includes("isArchived")) {
+        if (owners[name] !== v.owner) return { repository: null };
+        return { repository: { name, owner: { login: v.owner }, visibility: "PUBLIC", isArchived: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 1 } } };
+      }
+      if (v.states !== undefined && owners[name] === v.owner) {
+        const open = (v.states as string[]).includes("OPEN");
+        return { repository: { issues: conn(open ? [item(name, String(v.owner), 7)] : []), pullRequests: conn([]) } };
+      }
+      return {};
+    },
+  };
+  const onlyTracked = (run: string) => {
+    assert.ok(asked.length, `${run}: GitHub is read`);
+    assert.ok(!asked.some((a) => a.q.includes("repositoryOwner") || a.q.includes("search(")), `${run}: no organization is listed or searched`);
+    assert.ok(asked.every((a) => owners[String(a.v.name)] === a.v.owner), `${run}: every read names a tracked repo under its recorded owner`);
+  };
+  const stored = async () => (await db.all(db.k.selectFrom("items").select("repo").where("number", "=", 7))).map((r) => r.repo).sort();
+  const trackedOnly = { ...opts, trackedOnly: true };
+
+  // The first poll is per-repo.
+  const first = await runSync(db, client, trackedOnly, new Date("2026-11-02T09:00:00Z"));
+  assert.equal(first.mode, "per-repo");
+  onlyTracked("first poll");
+  assert.deepEqual(await stored(), ["companion", "target"]);
+  const before = await loadSyncState(db);
+
+  // The incremental poll, with the hourly catch-up and the metadata refresh due.
+  await db.run(db.k.deleteFrom("items"));
+  await saveSyncState(db, { repos_refreshed_at: "2026-11-01T00:00:00Z", search_catchup_at: null });
+  asked.length = 0;
+  const next = await runSync(db, client, trackedOnly, new Date("2026-11-02T10:05:00Z"));
+  assert.equal(next.mode, "search");
+  onlyTracked("incremental poll");
+  assert.ok(asked.some((a) => a.q.includes("isArchived")), "the metadata refresh ran");
+  assert.deepEqual(await stored(), ["companion", "target"]);
+  const after = await loadSyncState(db);
+  assert.ok(after.org_high_water! > before.org_high_water!, "the org high water moves on");
+  assert.ok(after.search_catchup_at, "the catch-up ran");
+  assert.ok(after.repos_refreshed_at! > "2026-11-01T00:00:00Z", "the metadata refresh is recorded");
+
+  // With nothing tracked, nothing is read.
+  await db.run(db.k.deleteFrom("tracked_repos"));
+  await saveSyncState(db, { repos_refreshed_at: "2026-11-01T00:00:00Z", search_catchup_at: null });
+  asked.length = 0;
+  await runSync(db, client, trackedOnly, new Date("2026-11-02T11:05:00Z"));
+  assert.deepEqual(asked, []);
+});
