@@ -376,13 +376,14 @@ export function findCycle(edges: readonly WaitEdge[], start: Key, maxDepth = 8):
   return null;
 }
 
-/** The open PRs with a goal, at their mirrored head: those whose head manifests the mirror may read. 1 statement. */
-export async function openPrsWithGoal(db: Db): Promise<{ item: Key; head: string; goal: string }[]> {
+/** The open PRs with a goal, at their mirrored head, with GitHub's count of their changed files: those whose head manifests the mirror may read. 1 statement. */
+export async function openPrsWithGoal(db: Db): Promise<{ item: Key; head: string; goal: string; changedFiles: number | null }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("items as i").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
-    .select(["i.repo", "i.number", "i.head_oid", "s.goal"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
+    .select(["i.repo", "i.number", "i.head_oid", "s.goal", "i.changed_files"]).where("i.kind", "=", "pr").where("i.state", "=", "OPEN")
     .where("i.head_oid", "is not", null).where("s.goal", "is not", null).orderBy("i.repo").orderBy("i.number"), { label: "deps.openPrsWithGoal" });
-  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, head: r.head_oid as string, goal: r.goal as string }));
+  return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, head: r.head_oid as string, goal: r.goal as string,
+    changedFiles: r.changed_files === null || r.changed_files === undefined ? null : Number(r.changed_files) }));
 }
 
 /**

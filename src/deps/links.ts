@@ -9,14 +9,14 @@ import { nextTurn } from "../loop-sections.ts";
 import { failPrDeps, findCycle, itemsAfter, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openItemsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type StoredLink } from "../data/deps/index.ts";
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
-import { loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
+import { loadFiles, loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
 import { itemId, OFF_DEFAULT_RECHECK_MS, type ItemEvent, type ItemKey } from "../item/contract.ts";
 import { emit } from "../item/events.ts";
 import { depFiles, lockField } from "../build/mirror-sources.ts";
 import { perAlias } from "../github/aliased.ts";
 import type { Querier } from "../mirror.ts";
 import { changedFrom, defaultKey, OFF_DEFAULT_MOVES, pinCheck, pinCommit, readOnDefault, tryDue, type DefaultAsk, type Reading } from "./on-default.ts";
-import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, readsDeps, slugsOf } from "./policy.ts";
+import { DEPS_GIVE_UP_FAILS, depsReadDue, MANIFEST_NAMES, pinsInherited, readsDeps, slugsOf } from "./policy.ts";
 import { readDeps, trackedPins, type DepPin, type OnDefault } from "./reader.ts";
 import { bodyRefs, holdRefs, namesDependency, NEEDS, statesDependency } from "./text.ts";
 
@@ -387,7 +387,8 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
 }
 
 /**
- * The pins of open PR heads with a goal that the head changes (changedFrom) and whose commit is not known to be on one of its
+ * The pins of open PR heads with a goal that the head changes (changedFrom), unless the head's complete file list touches no
+ * manifest (pinsInherited: its pins come from its base), and whose commit is not known to be on one of its
  * upstream's integration branches, checked again: one found off them once the default branch's head in the mirror moved past
  * the one it was read at (a merge there can bring the commit), or OFF_DEFAULT_RECHECK_MS after its last check (the commit can
  * reach another integration branch, or a pull request holding it merge, with no event the mirror sees), and one with no answer
@@ -405,22 +406,26 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
     return d?.head === x.head && d.pins.some((p) => p.onDefault && p.onDefault.on !== true) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
   });
   if (!heads.length) return 0;
+  // A head whose complete file list touches no manifest only inherits its pins (pinsInherited): none of them is checked.
+  const files = await loadFiles(db, heads.map((x) => x.item));
+  const inherited = new Set(heads.filter((x) => pinsInherited((files.get(keyOf(x.item)) ?? []).map((f) => f.path), x.changedFiles)).map((x) => keyOf(x.item)));
   const u = await upstreamsOf(db);
   const base = new Map<string, DepPin[]>();
   for (const r of await loadRepoDeps(db, { repos: [...new Set(heads.map((x) => x.item.repo))] })) base.set(r.repo, [...(base.get(r.repo) ?? []), ...r.pins]);
-  const dueIn = (repo: string) => (p: DepPin): boolean => {
+  const dueIn = (x: { item: ItemKey }) => (p: DepPin): boolean => {
     const d = p.onDefault;
-    if (!d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
+    const repo = x.item.repo;
+    if (inherited.has(keyOf(x.item)) || !d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
     if (d.on === null) return true;
     if (!d.checkedAt || nowMs - Date.parse(d.checkedAt) >= OFF_DEFAULT_RECHECK_MS) return true;
     const main = u.mains.get(d.upstream);
     return !!main && main !== d.main && main !== d.seen;
   };
-  const due = heads.filter((x) => x.pins.some(dueIn(x.item.repo))).slice(0, DEPS_PER_PASS);
+  const due = heads.filter((x) => x.pins.some(dueIn(x))).slice(0, DEPS_PER_PASS);
   if (!due.length) return 0;
   let got: Map<string, Reading>;
   try {
-    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x.item.repo)), x.item.repo, u)), nowMs);
+    got = await readOnDefault(client, due.flatMap((x) => asksOf(x.pins.filter(dueIn(x)), x.item.repo, u)), nowMs);
   } catch (e) {
     if (limited(e)) return 0;
     got = new Map();
@@ -428,7 +433,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
   const view = (d: OnDefault | undefined): string => (d ? `${pinCheck(d)}:${(d.moves ?? 0) >= OFF_DEFAULT_MOVES}:${d.branches?.join(",") ?? ""}:${d.merged?.number ?? ""}` : "");
   let told = 0;
   for (const x of due) {
-    const isDue = dueIn(x.item.repo);
+    const isDue = dueIn(x);
     let changed = false;
     const pins = x.pins.map((p): DepPin => {
       if (!isDue(p)) return p;

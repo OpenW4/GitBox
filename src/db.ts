@@ -425,6 +425,11 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["access", "workspaces", "INTEGER NOT NULL DEFAULT 0"],
   // 1: an operator turned the workspaces permission off for the login, which operators and maintainers otherwise have by default.
   ["access", "workspaces_off", "INTEGER NOT NULL DEFAULT 0"],
+  // An operator's per-login limits for the login's agent workspaces (`access limits`, src/build/agent-workspaces.ts) and agent
+  // build pods at once (src/build/agent-build-slots.ts), 1 to 1000; NULL: the instance setting (agent_workspaces_per_login,
+  // agent_build_slots_per_login) applies. Only operators write them.
+  ["access", "agent_workspaces_max", "INTEGER"],
+  ["access", "agent_build_slots_max", "INTEGER"],
   // The login whose own Task Runners run a try session's model call (src/build/workspace-session.ts).
   ["workspace_sessions", "for_login", "TEXT COLLATE NOCASE"],
   // Maintainer workflow (src/workflow): which model a repo runs (legacy | new, set by `workflow flip`), the parsed answer of a
@@ -717,6 +722,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "dispatch_rank", "INTEGER"],
   // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
   ["job_workers", "over_since", "TEXT"],
+  // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
+  ["item_state", "head_left", "TEXT"],
 ];
 
 const STATE_INDEXES = [

@@ -9,7 +9,7 @@ import { prepareEnvironment, type PreparedEnv, type SandboxInfo } from "./enviro
 import { removeContainer, runContainer, type RunOutcome } from "./container.ts";
 import { applyPatch } from "./patch.ts";
 import { discardDir, removeTree, STUCK_PREFIX } from "./rmtree.ts";
-import { downloadAndExtract, sourceFailure } from "./tarball.ts";
+import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, sourceDownloadCap, sourceFailure } from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
@@ -104,6 +104,15 @@ export function collectArtifacts(out: string, globs: string[], taken: Set<string
   return found;
 }
 
+/**
+ * The largest tree a task's source may unpack to: the repo's source size limit the task carries (the setting's default from a
+ * coordinator that sends none), capped by the worker's own `maxSourceMb` when it sets one.
+ */
+export function sourceMaxBytes(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "sourceMaxBytes">): number {
+  const limit = task.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
+  return cfg.maxSourceMb === undefined ? limit : Math.min(limit, cfg.maxSourceMb * 1024 ** 2);
+}
+
 export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: TaskSink, signal: AbortSignal, o: { fetchImpl?: typeof fetch; note?: (s: string) => void; crates?: CrateVerifier } = {}): Promise<ExecResult> {
   const note = o.note ?? (() => {});
   const crates = o.crates ?? (defaultVerifier ??= new CrateVerifier());
@@ -126,7 +135,8 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
 
     await emit("source", `fetching source for ${task.repo}@${task.headSha.slice(0, 12)}\n`);
     try {
-      const files = await downloadAndExtract(task.sourceUrl, paths.src, cfg.maxSourceMb * 1024 * 1024, undefined, o.fetchImpl);
+      const maxBytes = sourceMaxBytes(cfg, task);
+      const files = await downloadAndExtract(task.sourceUrl, paths.src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, o.fetchImpl);
       await emit("source", `unpacked ${files} files\n`);
     } catch (e) {
       await emit("source", `${sourceFailure(e)}\n`);

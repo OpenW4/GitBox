@@ -5,9 +5,10 @@ import { test } from "node:test";
 import type { Db } from "../src/db/index.ts";
 import type { By, Facts, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { ensureItemRow, eventLines, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
-import { handOver, prText } from "../src/task/kinds/implement.ts";
+import { handLate, handOver, prText } from "../src/task/kinds/implement.ts";
 import { reviewFacts } from "../src/item/facts.ts";
 import type { ReduceDeps } from "../src/item/reduce.ts";
+import type { RunEnd } from "../src/task/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -80,6 +81,67 @@ test("a PR a person already started keeps its own intent", async () => {
     const pr = await loadItemRow(db, PR);
     assert.equal(pr?.goal, "review");
     assert.equal(pr?.approved, null);
+  } finally {
+    await db.close();
+  }
+});
+
+test("instructions that came while the implementation ran go to its PR as planned parts, once; the parts it was given do not", async () => {
+  const given = { n: 1, title: "Export at 2x scale", source: "person" as const, blocking: false, state: "planned" as const };
+  const late = { n: 2, title: "Keep the alpha channel", source: "person" as const, blocking: false, state: "planned" as const };
+  const planned = (row: ItemRow | null) => (row?.parts ?? []).filter((p) => p.state === "planned" && p.source === "person").map((p) => p.title);
+  const db = await world({ goal: "merge", started: mira, approved: ola, parts: [given, late] });
+  try {
+    assert.deepEqual(await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] }), [2]);
+    const pr = await loadItemRow(db, PR);
+    assert.equal(pr?.goal, "merge", "the PR still takes the issue's intent in the same event");
+    assert.deepEqual(planned(pr), [late.title]);
+    const lines = (await eventLines(db, PR)).length;
+    await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] });
+    assert.equal((await eventLines(db, PR)).length, lines, "the second hand-over changes nothing");
+    assert.deepEqual(planned(await loadItemRow(db, PR)), [late.title]);
+  } finally {
+    await db.close();
+  }
+  const unknown = await world({ goal: "merge", started: mira, approved: ola, parts: [given, late] });
+  try {
+    assert.deepEqual(await handOver(unknown, ISSUE, PR.number, T1, { reduce }), [], "a run that did not record what it was given hands nothing");
+    assert.deepEqual(planned(await loadItemRow(unknown, PR)), []);
+  } finally {
+    await unknown.close();
+  }
+  const kept = await world({ goal: "merge", started: mira, approved: mira, parts: [given, late] });
+  try {
+    const own = await ensureItemRow(kept, PR, "pr", T1);
+    const wait = { kind: "runner" as const, ref: "login:ola" as const, since: T1, detail: { task: "review" as const } };
+    assert.ok(await writeItemRow(kept, { ...own, state: "waiting", wait, goal: "review", started: ola }, own.version));
+    assert.deepEqual(await handOver(kept, ISSUE, PR.number, T1, { reduce, given: [1] }), [2]);
+    const pr = await loadItemRow(kept, PR);
+    assert.deepEqual([pr?.goal, pr?.approved], ["review", null], "a PR a person started keeps its own intent");
+    assert.deepEqual(planned(pr), [late.title], "and still gets the instructions");
+  } finally {
+    await kept.close();
+  }
+});
+
+test("the run's end hands the PR the instructions that came after the push's hand-over, and only those", async () => {
+  const part = (n: number, title: string) => ({ n, title, source: "person" as const, blocking: false, state: "planned" as const });
+  const planned = (row: ItemRow | null) => (row?.parts ?? []).filter((p) => p.state === "planned" && p.source === "person").map((p) => p.title);
+  const db = await world({ goal: "merge", started: mira, approved: ola, parts: [part(1, "Export at 2x scale"), part(2, "Keep the alpha channel")] });
+  try {
+    const handed = await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] });
+    const issue = await loadItemRow(db, ISSUE);
+    assert.ok(issue && await writeItemRow(db, { ...issue, parts: [...issue.parts, part(3, "Name the file after the layer")] }, issue.version));
+    const end: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", openedPr: PR.number, fixedParts: [1], handedParts: handed } };
+    const ended = await handLate(db, ISSUE, end, T1, { reduce });
+    assert.ok(ended.end === "outcome" && ended.outcome === "pushed");
+    assert.deepEqual(ended.result.handedParts, [2, 3]);
+    assert.deepEqual(planned(await loadItemRow(db, PR)), ["Keep the alpha channel", "Name the file after the layer"]);
+    const lines = (await eventLines(db, PR)).length;
+    assert.equal(await handLate(db, ISSUE, ended, T1, { reduce }), ended, "nothing came since: the end is as it was");
+    assert.equal((await eventLines(db, PR)).length, lines);
+    const unknown: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", openedPr: PR.number } };
+    assert.equal(await handLate(db, ISSUE, unknown, T1, { reduce }), unknown, "a run that did not record what it was given hands nothing");
   } finally {
     await db.close();
   }

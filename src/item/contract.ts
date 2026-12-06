@@ -141,6 +141,11 @@ export type Part = {
    * the status comment shows it as a suggestion to the author. AutoCraft's own PR is edited instead (effect `pr-description`).
    */
   suggested?: { title?: string; edits: DescriptionEdit[] };
+  /**
+   * An issue's planned person part the implementation run never saw (a person's instructions that came while it ran): it was
+   * handed to this implementation PR, which plans it as its own part and makes it before the merge.
+   */
+  handedTo?: number;
 };
 
 // ---- waits (5.1) ----------------------------------------------------------------------------------------------------------
@@ -161,7 +166,7 @@ export type WaitRefs = {
   author: `login:${string}`;
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
-  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}` | `source-size:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
   infra: HealthLayer;
 };
@@ -186,6 +191,8 @@ export const refs = {
   /** `dry-run:<repo>`: the repo's merge queue runs dry (setting merge_dry_run); its queued items hold on it. */
   dryRun: (repo: string) => `dry-run:${repo}` as const,
   limit: (action: string) => `limit:${action}` as const,
+  /** `source-size:<repo>`: the repo's source size limit (src/build/source-limit.ts); a write of the setting re-checks it. */
+  sourceSize: (repo: string) => `source-size:${repo}` as const,
   task: (id: number) => `task:${id}` as const,
 };
 
@@ -245,9 +252,15 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}`>; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
-  | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never });
+  | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
+  /**
+   * A queued task whose last run found the source at `head` (the commit the task seeds at) at `bytes`, over the repo's source
+   * size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is raised above it (a
+   * write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
+   */
+  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string }> & { ref: `source-size:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
 /**
  * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
@@ -287,7 +300,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
-  paused: { waitsFor: "A switch, breaker or limit that covers this work", endsOn: "Resume; a raised limit; the limit's time", recheck: "Switch, breaker or limit change; the time coming due", delayedAfter: "until" },
+  paused: { waitsFor: "A switch, breaker or limit that covers this work, or a source over the repo's size limit", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit (event or the 10-minute sweep)", delayedAfter: "until" },
   backoff: { waitsFor: "A failure backoff", endsOn: "The time", recheck: "The time coming due", delayedAfter: "until" },
   infra: { waitsFor: "A layer of AutoCraft that is unhealthy or misconfigured", endsOn: "Its health check passes after the task's last failure and its backoff has ended; for AutoCraft's own fault, a deploy", recheck: "A health check of the layer; the backoff's end; every 60 minutes", delayedAfter: 0 },
 };
@@ -591,6 +604,13 @@ export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "sta
  */
 export type CarriedFrom = { item: ItemKey; author: string | null };
 
+/**
+ * A run's diff read found the PR's live head at `to` while the mirror still showed `from` (InfraEnd.movedTo), at `at`. The task
+ * was cancelled and the PR is read again; until the mirror's read after `at` or a head-moved event, next() starts no new work at
+ * `from` (ReviewFacts.headLeft).
+ */
+export type HeadLeft = { from: string; to: string; at: string };
+
 export type ItemRow = {
   item: ItemKey;
   kind: ItemKind;
@@ -656,6 +676,8 @@ export type ItemRow = {
   carry: Carry | null;
   /** On a PR AutoCraft opened to carry another (ItemEvent `carried`): that PR and its author. */
   carriedFrom?: CarriedFrom | null;
+  /** A run found the PR's live head moved while the mirror still shows the old one (HeadLeft); a head-moved event clears it. */
+  headLeft?: HeadLeft | null;
   version: number;
   updatedAt: string;
 };
@@ -682,6 +704,12 @@ export type Tries = {
   head: string | null; since: string | null; work: number; infra: number; own?: number; lastLayer?: InfraLayer; lastFault?: true; lastEndedAt?: string; nothingToDo?: boolean;
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
+  /**
+   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or the
+   * default branch's head the run read), the source's size and the setting that gave the limit then. queuedHold holds the task on
+   * it while the task still seeds at that commit and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
+   */
+  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string };
   /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop that
    * went on; for a queued or running task its ends before `since` count too.
@@ -762,7 +790,7 @@ export type PodFacts = {
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
@@ -913,6 +941,11 @@ export type ReviewFacts = {
   uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
   aheadOfMirror?: boolean;
+  /**
+   * The live head a run found while the mirror still shows the head it left (ItemRow.headLeft) and has not read the PR since:
+   * next() waits github "mirror" and starts no new work at the stale head.
+   */
+  headLeft?: string;
   /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
   ownPushUndone?: string | null;
 };
@@ -1047,6 +1080,13 @@ type FactsBase = {
   pods: PodFacts;
   /** Pauses that cover this item's steps, by task kind and `merge`. */
   paused: Partial<Record<TaskKind | "merge", Pause>>;
+  /**
+   * The item's repo's source size limit in bytes now (src/build/source-limit.ts): a task whose last run found its source over the
+   * limit (Tries.lastSource) waits until it covers the source. Absent: not read, and nothing holds such a task.
+   */
+  sourceMaxBytes?: number;
+  /** The setting that gives `sourceMaxBytes` now: the repo's `source_max_mib:<repo>` when set, else `source_max_mib`. */
+  sourceSetting?: string;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<HealthLayer, string>>;
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
@@ -1240,8 +1280,12 @@ export type Next =
 
 // ---- events (2.4, 2.6) ----------------------------------------------------------------------------------------------------
 
-/** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
-export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null; read?: ReadRecord };
+/**
+ * What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw.
+ * `handed`: on an implementation PR, the instructions its issue's people gave that the implementation did not make: each becomes a
+ * planned person part of the PR, made before the merge.
+ */
+export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null; read?: ReadRecord; handed?: string[] };
 /** `yes`: an unclear answer (`commands` null) the router read as a yes, too unsure to run: a proposal it answers stays open. */
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null; yes?: true; read?: ReadRecord };
 /**
@@ -1325,7 +1369,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
-  | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }
+  /** `movedTo`: the live head the run's diff read found when the PR had left the task's start head (InfraEnd.movedTo). */
+  | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string; movedTo?: string }
   /**
    * The sweep's correction of a task left running with no open run (src/item/sweep.ts): `runId` is its newest run, which ended
    * (null: it has none). Applied only while that still holds, it ends the task's try as the runner layer's failure: the retry
@@ -1355,6 +1400,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `signed-in`: `{ kind: "access", ref: "login:<login>" }`.
  * - `switch-changed`, `breaker-changed`, `limit-changed`: `{ kind: "paused", ref }` as in the wait ref table; a
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
+ * - `source-limit-changed`: `{ kind: "paused", ref: "source-size:<repo>" }`, per repo whose source size limit a write changed
+ *   (every tracked repo for the instance's `source_max_mib`).
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`, sent when a layer's check flips to failing and at each check that
  *   passes (src/runner/core-steps.ts healthFlips); new code's release of AutoCraft's own faults (layer `harness`, healthy)
  *   also re-checks every infra wait and the open failed-twice and cannot questions. A check that flips to passing
@@ -1377,6 +1424,7 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "switch-changed"; repo: string | null }
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
+  | { kind: "source-limit-changed"; repo: string }
   | { kind: "health-changed"; layer: HealthLayer; healthy: boolean; recovered?: true }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }

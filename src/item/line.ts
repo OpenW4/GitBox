@@ -388,6 +388,16 @@ function waitDraft(wait: Wait): Draft {
         const action = refTail(wait.ref);
         return said(t("Paused by the daily {action} limit; ends at {until} or when the limit is raised.", { action, until: when((wait as { until: string }).until) }), t("Paused by the daily {action} limit", { action }));
       }
+      if (wait.detail.by === "source-size") {
+        // Publicly without the sizes and the setting, as a daily limit shows.
+        const d = wait.detail;
+        // The size rounds up, so a source a few KiB over a limit of whole MiB never reads as equal to it.
+        const mib = (n: number) => String(Math.round((n / 1024 ** 2) * 10) / 10);
+        const mibUp = (n: number) => String(Math.ceil((n / 1024 ** 2) * 10) / 10);
+        const vars = { head: d.head.slice(0, 7), size: mibUp(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
+        return said(t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars),
+          t("Paused by the source size limit ({setting})", vars), t("Paused by the source size limit"));
+      }
       if (wait.detail.by === "dry-run") {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));

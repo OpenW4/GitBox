@@ -20,6 +20,7 @@ import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
 import { SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
+import { sourceLimit, sourceLimits } from "./source-limit.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
 
@@ -219,7 +220,8 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
   return (await cloneTasks(db, [id])).get(id)!;
 }
 
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+/** `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to. */
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; sourceMaxBytes: number; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -290,10 +292,11 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
   const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
+  const limits = await sourceLimits(db, [...records.values()].map((t) => t.repo));
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limits.get(t.repo)!, owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
@@ -317,17 +320,21 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
   removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
 }
 
-/** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
+/**
+ * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
+ * size limit, src/build/source-limit.ts), the patch, and each step's name and artifact patterns.
+ */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; sourceMaxBytes: number; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
+  const limit = (await sourceLimit(db, t.repo)).bytes;
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limit, owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),

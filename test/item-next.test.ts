@@ -655,6 +655,17 @@ describe("next() on a pull request", () => {
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
     assert.equal(decide(pr({ row: row({ goal: "review", started: MIRA }), links: await linksOf(app5) })).type, "start-task", "a review goal gets its review now");
 
+    // The same pin on a head whose complete file list touches no manifest is inherited from its base: no wait, no autorepin.
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
+    assert.deepEqual((await linksOf(app5))?.waitsOn, [], "an inherited pin on an open upstream PR waits on nothing");
+    assert.equal((await decideAt(app5)).type, "merge", "the PR does not wait on the upstream PR");
+    await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
+    assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for an inherited pin");
+    await db.script(`UPDATE items SET state = 'OPEN' WHERE repo = 'lib' AND number = 12;
+      DELETE FROM pr_files WHERE repo = 'app' AND number = 5;
+      UPDATE items SET changed_files = NULL WHERE repo = 'app' AND number = 5`);
+
     // The upstream merges: the link stays while the head pins it, and one autorepin starts.
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     const merged = await decideAt(app5);
@@ -777,6 +788,18 @@ describe("next() on a pull request", () => {
     const r5 = (await loadItemRow(db, app5))!;
     await writeItemRow(db, { ...r5, ignored: said.row.ignored }, r5.version);
     assert.equal((await decideAt(app5)).type, "merge", "the ignored pin no longer holds the merge");
+
+    // The same stale pin on a PR whose own diff touches no manifest: the pin comes from its old base, so the open question is
+    // withdrawn and the PR goes on to its base update and merge.
+    const staleQ: Question = { id: 9, item: app9, ...stale.ask, options: stale.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" };
+    const withQ = async () => pr({ item: app9, row: (await loadItemRow(db, app9))!, ...checked, question: staleQ, github: { ...pr().github, head: H }, links: (await factsOf(app9)).links });
+    assert.equal(causeHolds(staleQ, await withQ()), true, "the question holds while the PR's own files are unread");
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 9, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 9`);
+    assert.equal(causeHolds(staleQ, await withQ()), false, "an inherited pin withdraws the question");
+    assert.equal((await decideAt(app9)).type, "merge", "the PR goes on to its merge");
+    const behind = decide(pr({ item: app9, row: (await loadItemRow(db, app9))!, ...checked, github: { ...pr().github, head: H }, links: (await factsOf(app9)).links, merge: { ...pr().merge, mergeable: "conflicting" } }));
+    assert.ok(behind.type === "start-task" && behind.task.kind === "update", JSON.stringify(behind));
   });
 
   test("a maintainer's changes-requested review holds fix-ups, CI fixes and the merge until it is approved, and only the reviewer's own later instruction to work overrules it", async () => {
@@ -1469,5 +1492,51 @@ describe("a task past its infra retries", () => {
     const { lastLayer: _, ...ended } = tries(6).review;
     const h = queuedHold(task("review", { infraFailures: 6 }), pr({ now: at(60_000), tries: { review: ended } }));
     assert.ok(h === "harness" || h.kind !== "infra", JSON.stringify(h));
+  });
+});
+
+describe("a task whose source was over the repo's size limit", () => {
+  const MIB = 1024 ** 2;
+  const source = (head: string, on: "pr" | "default") => ({ head: "aaa1111", since: null, work: 0, infra: 0, lastSource: { head, on, bytes: 991 * MIB, setting: `source_max_mib:${REPO}` } });
+
+  test("holds on the source-size wait at the same head while the limit is below its size, naming the setting and the limit now", () => {
+    const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `source-size:${REPO}`, JSON.stringify(h));
+    assert.ok(h.detail.by === "source-size" && h.detail.setting === `source_max_mib:${REPO}` && h.detail.limitBytes === 512 * MIB && h.detail.bytes > h.detail.limitBytes, JSON.stringify(h.detail));
+    assert.equal(h.until, undefined, "no time ends it");
+  });
+
+  test("goes on once the head moved or the limit covers the source", () => {
+    const moved = queuedHold(task("review"), pr({ tries: { review: source("bbb2222", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(moved === "harness" || moved.ref !== `source-size:${REPO}`, JSON.stringify(moved));
+    const raised = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 2048 * MIB }));
+    assert.ok(raised === "harness" || raised.ref !== `source-size:${REPO}`, JSON.stringify(raised));
+  });
+
+  test("an issue's task keys on the default branch's head", () => {
+    const held = queuedHold(task("implement"), issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(held !== "harness" && held.ref === `source-size:${REPO}`, JSON.stringify(held));
+    const moved = queuedHold(task("implement"), issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB, github: { ...issue().github, defaultHead: "eee1111" } }));
+    assert.ok(moved === "harness" || moved.ref !== `source-size:${REPO}`, JSON.stringify(moved));
+  });
+
+  test("a task that seeds at a head other than the item's is held at its own head, and released when it seeds elsewhere", () => {
+    const merged = queuedHold(task("review", { headAtStart: "ccc3333" }), pr({ tries: { review: source("ccc3333", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(merged !== "harness" && merged.ref === `source-size:${REPO}`, JSON.stringify(merged));
+    const other = queuedHold(task("review", { headAtStart: "ddd4444" }), pr({ tries: { review: source("ccc3333", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(other === "harness" || other.ref !== `source-size:${REPO}`, JSON.stringify(other));
+  });
+
+  test("a seed at the default head holds while the mirror has no head or has not moved since the task was queued, and ends when it shows another", () => {
+    const at = (defaultHead: string | null) => issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB, github: { ...issue().github, defaultHead } });
+    const held = (defaultHead: string | null) => { const h = queuedHold(task("implement"), at(defaultHead)); return h !== "harness" && h.ref === `source-size:${REPO}`; };
+    assert.ok(held(null), "no head read yet");
+    assert.ok(held("aaa1111"), "the mirror still shows the head the task was queued at");
+    assert.ok(!held("eee1111"), "the mirror moved to another head");
+  });
+
+  test("names the setting in force now, not the one the run ended under", () => {
+    const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB, sourceSetting: "source_max_mib" }));
+    assert.ok(h !== "harness" && h.kind === "paused" && h.detail.by === "source-size" && h.detail.setting === "source_max_mib", JSON.stringify(h));
   });
 });

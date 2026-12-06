@@ -94,7 +94,8 @@ test("an implement try whose push failed is pushed again by the next try with no
     },
     inputs: {
       item: async () => ({ title: "Add a greeting", body: "Say hello.", comments: [] }),
-      parts: async () => [], question: async () => null, prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
+      parts: async () => [{ n: 1, title: "Greet in English", source: "person", blocking: false, state: "planned" }],
+      question: async () => null, prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
       defaultHead: async () => SEED,
     },
   };
@@ -110,6 +111,7 @@ test("an implement try whose push failed is pushed again by the next try with no
   const second = await runTask(db, task, run2, kind, deps);
   assert.equal(calls, 1, "the retry makes no model call");
   assert.ok(second.end === "outcome" && second.outcome === "pushed" && second.pushedHead === CHANGE && second.result.openedPr === 31, "the retry pushes the same change and opens its PR");
+  assert.deepEqual(second.end === "outcome" && second.result.fixedParts, [1], "the retry's push makes the parts the session was given");
   assert.equal(prs.length, 1);
   const head = prs[0]![prs[0]!.indexOf("--head") + 1]!;
   assert.match(head, new RegExp(`^${slugOf("app").split("/")[0]}:autocraft/impl-24`), "the PR's branch is in the repo itself");

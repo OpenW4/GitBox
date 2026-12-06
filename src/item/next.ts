@@ -49,9 +49,15 @@ function common(f: Facts): Next | null {
   // read backwards, a queued task or request seeded without it, green CI at the old head merging it without our fix). Only
   // running work goes on. The mirror's next read of the PR ends it: it shows our push, or a head still under it that check 8
   // reviews as the author's move.
-  const lagging = f.kind === "pr" && aheadOfMirror(f);
+  // A run found GitHub's head moved on from the mirror's (ItemRow.headLeft): work started now would start at a head the PR has
+  // left and fail the same way. The PR is read again, and that read or its head-moved event ends the wait.
+  const left = f.kind === "pr" ? f.review.headLeft ?? null : null;
+  const lagging = f.kind === "pr" && (aheadOfMirror(f) || left !== null);
   const live = lagging && !runningWork(f) ? null : liveDecision(f);
   if (live) return live;
+  if (lagging && left !== null) {
+    return githubWait(f, { what: "mirror", reason: `GitHub's head ${short(left)} is not in the mirror yet` }, `A run found the head at ${short(left)}, past the mirror's head ${short(f.github.head)}`);
+  }
   if (lagging) {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
@@ -733,6 +739,9 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
+  // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since.
+  const held = sourceHeld(task, tries, f);
+  if (held) return held;
   // infra. AutoCraft's own fault has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
   if (tries?.lastFault) {
@@ -1031,7 +1040,10 @@ function holdNext(f: Facts): Next | null {
  * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
  * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
  * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
- * sync asks again on the infra retry series (no answer through it is held as off). Null when nothing applies.
+ * sync asks again on the infra retry series (no answer through it is held as off). Only pins the PR's own diff can have set go
+ * through these rules: a head whose complete file list touches no manifest only inherits its pins from its base (pinsInherited),
+ * which the base update the merge brings fixes, so it has no offDefault, and an open pin-off-default question on it is
+ * withdrawn. Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   // The links that hold all of the PR's work are holdNext's.
@@ -1605,6 +1617,31 @@ function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, err
     kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer),
     detail: { layer, taskId, error, ...volumes, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
   };
+}
+
+/**
+ * The source-size wait of a task whose newest run ended on a source over the repo's size limit (Tries.lastSource), while the
+ * commit it refused is still the one the task seeds at and the limit now is below the source's size; null otherwise. Whoever asked
+ * for the task waits too: no try passes the limit.
+ *
+ * A seed at the task's own head (`on: "pr"`) is held while that head, `task.headAtStart` (the item's head when none is set), is the
+ * one refused: a post-merge review seeds at the merge commit and a read-only task a push did not cancel at its old head, neither
+ * of them the PR's head now. A seed at the default branch's head (`on: "default"`) is the head the run read live, while the facts
+ * hold the mirror's last read: it is held while the mirror has no head, shows the refused one, or has not moved since the task was
+ * queued (it may lag), and ends when the mirror shows another head. The setting named is the one in force now when it is known
+ * (`setting`, from the repo's override or the instance value), else the one the run ended under.
+ */
+function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): PausedWait | null {
+  const s = tries?.lastSource;
+  if (!s || f.sourceMaxBytes === undefined || s.bytes <= f.sourceMaxBytes) return null;
+  if (s.on === "pr") {
+    if ((task.headAtStart ?? (f.kind === "pr" ? f.github.head : f.github.defaultHead)) !== s.head) return null;
+  } else {
+    const mirror = f.github.defaultHead;
+    if (mirror !== null && mirror !== s.head && mirror !== task.headAtStart) return null;
+  }
+  const ref = refs.sourceSize(f.item.repo);
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

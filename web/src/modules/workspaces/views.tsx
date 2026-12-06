@@ -22,6 +22,7 @@ import { Segmented } from "../../ui/molecules/Segmented";
 import { Page } from "../../ui/organisms/Page";
 import { useUrlState } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
+import { t } from "../../../../src/i18n/index.ts";
 
 const STATE_TONE: Record<WorkspaceState, Tone> = { requested: "neutral", starting: "accent", seeding: "accent", ready: "ok", parked: "neutral", ended: "neutral", failed: "bad" };
 const STATE_LABEL: Record<WorkspaceState, string> = { requested: "Requested", starting: "Starting", seeding: "Seeding", ready: "Ready", parked: "Parked", ended: "Ended", failed: "Failed" };
@@ -60,6 +61,9 @@ function WorkspaceRow({ w }: { w: WorkspaceSummary }) {
 const where = (e: { workspace: number | null; call: number | null }) =>
   e.workspace !== null ? <Link to={`/workspaces/${e.workspace}`} className="code text-accent-ink hover:underline max-md:min-h-11">workspace {e.workspace}, command {e.call}</Link> : null;
 
+/** A limit with its number, marked when an operator set it for the viewer; the other is the instance setting. */
+const own = (n: number, what: string, override: boolean) => (override ? t("{n} {what} (an operator's limit for you)", { n, what }) : `${n} ${what}`);
+
 /**
  * Who uses the agent build share: the slots in use of the total, each user's agent workspaces and builds running and waiting,
  * and the builds in line, next first. Operators and maintainers only; other users' workspaces are named only to operators.
@@ -73,7 +77,12 @@ function AgentBuilds() {
       {d && (
         <div className="space-y-3 text-sm">
           <p className="text-xs text-ink/60">
-            Build commands of agents' workspaces run in at most {d.slots.total} slots over all users and {d.slots.perLogin} per user; more wait in a line that takes users in turn. The slots are not reserved: AutoCraft's own builds use the room agents leave.
+            {t("Build commands of agents' workspaces run in at most {total} slots over all users and {perLogin} per user unless an operator set a limit for that user; more wait in a line that takes users in turn. The slots are not reserved: AutoCraft's own builds use the room agents leave.", { total: d.slots.total, perLogin: d.slots.perLogin })}
+            {" "}
+            {t("Your limits: {builds}, {workspaces}.", {
+              builds: own(d.limits.builds, t("build pods at once"), d.limits.buildsOverride),
+              workspaces: own(d.limits.workspaces, t("live workspaces"), d.limits.workspacesOverride),
+            })}
           </p>
           {d.logins.length > 0 ? (
             <ul className="divide-y divide-line rounded border border-line" aria-label="Agent workspaces and builds by user">

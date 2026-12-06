@@ -323,6 +323,11 @@ export type TaskResult = {
   reportLost?: true;
   /** `implement`: the PR it opened. */
   openedPr?: number;
+  /**
+   * `implement` (pushed): the issue's planned person parts the run never saw, which the hand-over planned on the PR it opened
+   * (`openedPr`). The issue marks them handed to it (Part.handedTo); the parts the run was given are its `fixedParts`.
+   */
+  handedParts?: number[];
   /** `plan`: the implementation plan. */
   plan?: Plan;
   /** Review scope `investigate`: the bug's investigation, from which the harness builds the recommendation. */
@@ -462,7 +467,12 @@ export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result
 /** A person-only blocker found during a task. */
 /** `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds). */
 export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer };
-export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string };
+/**
+ * `movedTo`: on the github end of a run whose diff read found the PR's live head moved from the task's start head
+ * (HeadMovedError, headMovedEnd), that live head. The reducer cancels the task on such an end instead of retrying it at the
+ * stale head, and it counts toward no infra bound (triesAt).
+ */
+export type InfraEnd = { end: "infra"; layer: InfraLayer; error: string; movedTo?: string };
 /** How the error of a run whose call its bound Task Runner gave back starts: such a run never counts as an infra failure (retry.ts, data/task). */
 export const GIVEN_BACK = "call given back:";
 /**
@@ -512,14 +522,22 @@ export type FaultEnd = { end: "fault"; error: string };
  * HeadMovedError (headMovedEnd).
  */
 export type UnreadEnd = { end: "unread"; head: string; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd;
+/**
+ * The source the run was to be seeded with is over the repo's source size limit (src/build/source-limit.ts SourceTooLargeError):
+ * `bytes` against `limitBytes`, which setting `setting` gives. `head` is the item's head the seed came from: the PR's head (`on:
+ * "pr"`), or the default branch's for a seed at its head (`on: "default"`, an issue's task). No work try and no layer's failure,
+ * and no backoff: the task stays queued and the item waits on `paused` `source-size:<repo>` while that head is still the item's
+ * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
+ */
+export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
  * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a runner-layer end that the
  * reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
- * a github-layer infra end; for a review whose head the PR has left, the reducer cancels the task on that end instead of
- * retrying it at the stale head, and the review of the live head follows.
+ * a github-layer infra end that names the live head (InfraEnd.movedTo): the reducer cancels any PR task on that end instead
+ * of retrying it at the stale head, has the PR read again, and the work of the live head follows once the mirror has it.
  */
 export class HeadMovedError extends Error {
   readonly from: string;
@@ -564,7 +582,9 @@ export type RetryDecision =
   | { type: "fault" }
   | { type: "failed-twice"; tries: number; why: string }
   /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
-  | { type: "cannot"; block: CannotBlock };
+  | { type: "cannot"; block: CannotBlock }
+  /** A source over its size limit (SourceSizeEnd): the task is queued again with no backoff, and the item's wait holds it. */
+  | { type: "hold" };
 
 /**
  * Infra retries: infra failures 1, 2 and 3 at one head retry after 1, 5 and 15 minutes (wait backoff); the fourth is wait
@@ -618,8 +638,8 @@ export type LicenceFailure = { failed: string; tooLarge?: true };
 
 /** One gate pass. A refusal names every problem found up to the step that refused. */
 export type GateResult =
-  /** `pr`: the pull request the push opened (an `implement` task's own branch). */
-  | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
+  /** `pr`: the pull request the push opened (an `implement` task's own branch); `handed`: the issue's parts handed to it (handOver). */
+  | { pass: true; head: string; pr?: number; handed?: number[]; steps: { step: GateStep; ok: true }[] }
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
 
@@ -636,9 +656,19 @@ export function deniedPush(g: GateResult): { detail: string; workflows: boolean 
   return denied.length ? { detail: denied.map((p) => p.detail).join("; "), workflows: denied.some((p) => p.code === "push-workflows") } : null;
 }
 
+/**
+ * What an implement push names on its result: the PR it opened, the parts its session was given (made by the push, so the issue
+ * marks them fixed; empty when it was given none, absent when they are not known), and the issue's parts the hand-over planned on
+ * the PR instead.
+ */
+export function implementedParts(pr: number | undefined, given: readonly number[] | undefined, handed: readonly number[] | undefined): Pick<TaskResult, "openedPr" | "fixedParts" | "handedParts"> {
+  return { ...(pr !== undefined && { openedPr: pr }), ...(given ? { fixedParts: [...given] } : {}), ...(handed?.length ? { handedParts: [...handed] } : {}) };
+}
+
 /** A gate pass as kept on its run (task_runs.gate). */
 /** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */
-export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string };
+/** `given`: the parts the session was given (`GateInput.given`), which a later try that pushes the same commit made. */
+export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string; given?: number[] };
 
 /** A refusal at steps 2–5 goes back to the session at most twice per try; the third ends the try as failed. */
 export const GATE_REFUSALS_MAX = 2;
@@ -665,6 +695,11 @@ export type GateInput = {
   scopeSentence: string;
   /** The quiet security PR form: no giveaway wording. */
   quiet?: boolean;
+  /**
+   * `implement`: the numbers of the planned parts the session's prompt gave it. Its push makes them; the issue's planned person
+   * parts not among them are handed to the PR it opens (handOver). Absent: not known (a run begun before they were recorded).
+   */
+  given?: number[];
 };
 
 // ---- the item session (3.1) -----------------------------------------------------------------------------------------------

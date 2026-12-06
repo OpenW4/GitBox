@@ -10,6 +10,16 @@ import { createGunzip } from "node:zlib";
 
 export type ExtractLimits = { maxBytes: number; maxEntries: number };
 export const DEFAULT_EXTRACT_LIMITS: ExtractLimits = { maxBytes: 2 * 1024 ** 3, maxEntries: 200_000 };
+/**
+ * The default of setting `source_max_mib` (src/data/control/settings.ts): the largest source tree, in MiB, that a workspace is
+ * seeded with and a build pod unpacks. Here, so worker and pod code reads it without the database modules.
+ */
+export const SOURCE_MAX_MIB_DEFAULT = 2048;
+/**
+ * The download cap for a source whose tree may hold `maxBytes`: the tarball is gzip, which makes incompressible data slightly
+ * larger than the tar, so the cap leaves 1% over the tree's limit; the unpacked limit is the tree's.
+ */
+export const sourceDownloadCap = (maxBytes: number): number => maxBytes + Math.ceil(maxBytes / 100);
 
 export class TarError extends Error {}
 /**

@@ -279,6 +279,10 @@ export interface AccessEntry {
   note: string | null;
   /** active sessions */
   sessions: number;
+  /** An operator's limit for the login's live agent workspaces; null: the instance setting. */
+  agentWorkspaces: number | null;
+  /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
+  agentBuilds: number | null;
 }
 
 export interface SessionInfo {
@@ -415,6 +419,8 @@ export interface AccessOverview {
   entries: AccessEntry[];
   sessions: SessionInfo[];
   tokens: AccessToken[];
+  /** The instance settings a login without an operator's limit gets: agent_workspaces_per_login and agent_build_slots_per_login. */
+  agentDefaults: { workspaces: number; builds: number };
 }
 
 export interface AuditEntry {
@@ -1456,6 +1462,8 @@ export type AgentBuildQueue = {
   logins: { login: string; workspaces: { state: string; count: number }[]; running: number; waiting: number }[];
   running: { login: string; workspace: number | null; call: number | null; since: string }[];
   line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
+  /** The reader's own caps: build pods at once and live agent workspaces, and whether each is an operator's limit for the reader. */
+  limits: { builds: number; workspaces: number; buildsOverride: boolean; workspacesOverride: boolean };
 };
 
 export type WorkspaceSession = {

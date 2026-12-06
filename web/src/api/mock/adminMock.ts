@@ -121,13 +121,16 @@ function buildRepos(role: string): TrackedRepo[] {
 }
 
 const ACCESS: Omit<AccessEntry, "sessions">[] = [
-  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null },
-  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps." },
-  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null },
-  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report." },
-  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null },
-  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue." },
+  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2 },
+  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null },
+  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null },
+  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null },
 ];
+
+/** The instance settings agent_workspaces_per_login and agent_build_slots_per_login. */
+const AGENT_DEFAULTS = { workspaces: 8, builds: 8 };
 
 const UA = [
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
@@ -150,7 +153,7 @@ function buildSessions(): Omit<SessionInfo, "current">[] {
 let appRemoved = false;
 
 export const AUDIT_ACTIONS = [
-  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role",
+  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-agent-limits",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "usage-reserve", "my-repos", "max-calls", "sign-in", "sign-in-refused", "repo-track", "repo-untrack",
   "session-revoke", "sign-in", "sign-in-refused", "github-app-register", "github-app-register-failed", "github-app-remove", "github-identity", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "repo-track", "repo-untrack",
 ];
@@ -256,6 +259,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     entries: access.map((e) => ({ ...e, sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
+    agentDefaults: { ...AGENT_DEFAULTS },
   });
   const entry = (login: string) => {
     const e = access.find((x) => x.login.toLowerCase() === login.toLowerCase());
@@ -452,7 +456,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         requireOperator("manage access");
         if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login)) throw new Error(`not a GitHub login: "${login}"`);
         if (access.some((x) => x.login.toLowerCase() === login.toLowerCase())) throw new Error(`${login} is already on the access list`);
-        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null });
+        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null });
         log("access-add", login, { role });
         return write(overview());
       },
@@ -494,9 +498,29 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         log("mcp-token-revoke", t.login, { id });
         return write(overview());
       },
+      async setLimits(login, limits) {
+        requireOperator("manage access");
+        const e = entry(login);
+        const of = (v: number | null | undefined, what: string): number | null | undefined => {
+          if (v === undefined) return undefined;
+          if (v === null || v === 0) return null;
+          if (!Number.isInteger(v) || v < 1 || v > 1000) throw new Error(`${what} must be a whole number from 1 to 1000, or null or 0 for the instance setting`);
+          return v;
+        };
+        const workspaces = of(limits.workspaces, "workspaces"), builds = of(limits.builds, "builds");
+        if (workspaces === undefined && builds === undefined) throw new Error("give workspaces or builds");
+        const from = { workspaces: e.agentWorkspaces, builds: e.agentBuilds };
+        const to = { workspaces: workspaces === undefined ? from.workspaces : workspaces, builds: builds === undefined ? from.builds : builds };
+        if (to.workspaces !== from.workspaces || to.builds !== from.builds) {
+          e.agentWorkspaces = to.workspaces;
+          e.agentBuilds = to.builds;
+          log("access-agent-limits", e.login, { from, to });
+        }
+        return write(overview());
+      },
       audit(f) {
         if (me.role === "viewer") throw new Error("only operators and maintainers read the audit log");
-        const hidden = operator ? [] : ["access-add", "access-remove", "access-role", "session-revoke", "mcp-token-create", "mcp-token-revoke", "usage-reserve", "my-repos", "max-calls", "sign-in", "sign-in-refused", "account-change"];
+        const hidden = operator ? [] : ["access-add", "access-remove", "access-role", "access-agent-limits", "session-revoke", "mcp-token-create", "mcp-token-revoke", "usage-reserve", "my-repos", "max-calls", "sign-in", "sign-in-refused", "account-change"];
         const l = f.login?.trim().toLowerCase();
         const rows = auditLog.filter((e) => !hidden.includes(e.action) && (!l || e.login.toLowerCase() === l || e.target?.toLowerCase() === l) && (!f.action || e.action === f.action));
         const from = f.offset ?? 0;

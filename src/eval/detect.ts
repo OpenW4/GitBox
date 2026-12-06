@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
+import { SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
@@ -239,6 +240,9 @@ const runRef = (r: Run): Ref => ({ repo: r.repo, number: r.number });
 /** A run that ended because its Task Runner gave the call back (src/runner/core-route.ts giveBackCheck). */
 const givenBack = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith(GIVEN_BACK);
 
+/** A run that ended at the source size limit: the task waits for the limit or the head to change, so it is neither a failure nor a retry. */
+const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOURCE_SIZE_LAYER;
+
 /** A run that ended because its task was cancelled: the runner layer's end for a stopped job (src/runner/core-steps.ts). */
 const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
 
@@ -262,7 +266,7 @@ function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
 /**
  * step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task
  * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: a burst of give-backs whose tries went on
- * elsewhere is no failure. A run that ended because its task was cancelled is none either.
+ * elsewhere is no failure. A run that ended because its task was cancelled, or at the source size limit, is none either.
  */
 function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: number): void {
   const L = EVAL_LIMITS;
@@ -274,13 +278,14 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     runs.forEach((r, i) => place.set(r, { runs, i }));
   }
   const failed = f.taskRuns.filter((r) => r.error && r.endedAt && Date.parse(r.endedAt) >= day && (r.endKind === "infra" || r.outcome === "failed")
-    && !stopped(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
+    && !stopped(r) && !sourceSize(r) && (!givenBack(r) || giveBackCounts(place.get(r)!.runs, place.get(r)!.i, now)));
   for (const [k, rows] of groupBy(failed, (r) => `${r.kind}\u0000${normalizeError(r.error!)}`)) {
     if (rows.length < L.failuresPerDay) continue;
     const [kind, norm] = k.split("\u0000") as [string, string];
     for (const r of rows) collect(out, `task-failed:${kind}:${hash8(norm)}`, "step-failing", { id: `run:${r.id}`, at: r.endedAt!, note: `${kind} task ${r.taskId} try ${r.try} failed${r.endKind === "infra" ? ` (infrastructure${r.layer ? `: ${r.layer}` : ""})` : ""}: ${r.error!.slice(0, 200)}`, ref: runRef(r) });
   }
-  for (const [, rows] of byTask) {
+  for (const [, all] of byTask) {
+    const rows = all.filter((r) => !sourceSize(r));
     if (rows.length < L.taskRunsPerDay) continue;
     for (const r of rows) {
       const end = r.endedAt === null ? "running" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
