@@ -376,7 +376,7 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
   const sessions = await listSessions(db, nowMs);
   const perLogin = new Map<string, number>();
   for (const s of sessions) perLogin.set(s.login.toLowerCase(), (perLogin.get(s.login.toLowerCase()) ?? 0) + 1);
-  const defaults = await readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name]);
+  const defaults = await readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name, SETTINGS.agentBuildSlots.name]);
   return {
     entries: (await listAccess(db)).map((r) => ({
       login: r.login, role: r.role, addedBy: r.added_by, addedAt: r.added_at, note: r.note, sessions: perLogin.get(r.login.toLowerCase()) ?? 0,
@@ -387,7 +387,7 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
       userAgent: s.user_agent ? s.user_agent.slice(0, 200) : null, current: s.csrf === req.csrf,
     })),
     tokens: await listAllTokens(db),
-    agentDefaults: { workspaces: defaults.agentWorkspacesPerLogin, builds: defaults.agentBuildSlotsPerLogin },
+    agentDefaults: { workspaces: defaults.agentWorkspacesPerLogin, builds: Math.min(defaults.agentBuildSlotsPerLogin, defaults.agentBuildSlots) },
   };
 }
 

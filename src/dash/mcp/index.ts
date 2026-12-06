@@ -1971,9 +1971,9 @@ const NOT_OPERATOR = "only operators set agents' per-login limits";
 
 /** The per-login limits of agents: the instance settings and each login with an operator's limit. */
 async function agentLimits(db: Db): Promise<{ defaults: { workspaces: number; builds: number }; logins: { login: string; workspaces: number | null; builds: number | null }[] }> {
-  const [c, rows] = await Promise.all([readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name]), listAccess(db)]);
+  const [c, rows] = await Promise.all([readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name, SETTINGS.agentBuildSlots.name]), listAccess(db)]);
   return {
-    defaults: { workspaces: c.agentWorkspacesPerLogin, builds: c.agentBuildSlotsPerLogin },
+    defaults: { workspaces: c.agentWorkspacesPerLogin, builds: Math.min(c.agentBuildSlotsPerLogin, c.agentBuildSlots) },
     logins: rows.filter((r) => r.agent_workspaces_max !== null || r.agent_build_slots_max !== null)
       .map((r) => ({ login: r.login, workspaces: r.agent_workspaces_max === null ? null : Number(r.agent_workspaces_max), builds: r.agent_build_slots_max === null ? null : Number(r.agent_build_slots_max) })),
   };
@@ -1982,7 +1982,7 @@ async function agentLimits(db: Db): Promise<{ defaults: { workspaces: number; bu
 function agentLimitsText(l: Awaited<ReturnType<typeof agentLimits>>): string {
   const v = (n: number | null, d: number) => (n === null ? `${d} (default)` : String(n));
   return [
-    `Every login without its own limit: at most ${l.defaults.workspaces} live agent workspaces (agent_workspaces_per_login) and ${l.defaults.builds} agent build pods at once (agent_build_slots_per_login).`,
+    `Every login without its own limit: at most ${l.defaults.workspaces} live agent workspaces (agent_workspaces_per_login) and ${l.defaults.builds} agent build pods at once (agent_build_slots_per_login, never above agent_build_slots).`,
     ...(l.logins.length ? ["Logins with an operator's limit:", ...l.logins.map((e) => `  ${e.login}: ${v(e.workspaces, l.defaults.workspaces)} live workspaces, ${v(e.builds, l.defaults.builds)} build pods at once`)] : ["No login has its own limit."]),
   ].join("\n");
 }
