@@ -4,7 +4,7 @@
 import type { Item } from "../classify/parse.ts";
 import { JEV_FLAG_NO, JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "../classify/parse.ts";
 import { needsDecisionOf, refereeClosed, securityOf, settle, topOf, SURE, type Referee, type SettledStatus } from "../classify/settled.ts";
-import { PRIORITY_LABEL_NAMES, REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd } from "../core/item-rules.ts";
+import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd, sameLabel } from "../core/item-rules.ts";
 import { byScore } from "../core/work-score.ts";
 import { embedderId, modelName } from "../embed/model.ts";
 import { classifyHash, embedHash as hashOfText, SCHEME_ID } from "../itemhash.ts";
@@ -14,7 +14,7 @@ import { loadBacklogRefs, loadInScope, loadStartedRefs } from "../data/control/i
 import { loadOwnLogins } from "../data/access/index.ts";
 import { loadOwnIntegration } from "../data/merge/index.ts";
 import { loadItems, loadItemsWithHashes, openItemKeys } from "../data/mirror/index.ts";
-import { PRIORITY_LABEL_OF } from "../labels/set.ts";
+import { PRIORITY_LABEL_OF, PRIORITY_LABELS } from "../labels/set.ts";
 import { levelWith, type Level } from "../priority/score.ts";
 import type { KeySource } from "../data/keys.ts";
 import { listQuietPrs } from "../data/security/index.ts";
@@ -92,14 +92,16 @@ export function triageActions(f: TriageFacts): TriageAction[] {
     const settled = c.status === "settled" && c.label ? { type: c.label, security: c.flags.includes("security") && !f.labels.quietFix, needsDecision: c.flags.includes("needs decision") } : null;
     // A PR's priority label, from its rating for its current text; the security flag raises it whether or not the type is settled.
     // Labels are add-only, so it waits while Jev or Haiku, who decide that flag, are due (the referee does not touch it). A quiet fix gets none.
+    // None while the item has a priority label already, or a pass once added one: the mirror can lag behind that write, and a
+    // person who took it off keeps it off.
+    const note = f.labels.labeledNote;
+    const hasPriority = PRIORITY_LABELS.some(({ name }) => f.labels.existing.some((e) => sameLabel(e, name)) || alreadyLabeled(note, [name]));
     const priority = f.kind === "pr" && !f.labels.quietFix && f.priority !== null && f.priorityHash !== null && f.priorityHash === f.embedHash
-      && !((jevDue && !c.jevFailed) || haikuDue)
+      && !((jevDue && !c.jevFailed) || haikuDue) && !hasPriority
       ? PRIORITY_LABEL_OF[levelWith(f.priority, c.flags.includes("security"))] : null;
     const add = labelsToAdd(settled, f.labels.existing, priority) ?? [];
-    // A label a pass added once is not added again (a person may have taken it off since), and once a pass added any priority
-    // label no other one is added: the mirror can lag behind that write, and a person who took it off keeps it off.
-    const note = f.labels.labeledNote;
-    const due = add.filter((a) => (a === priority ? !PRIORITY_LABEL_NAMES.some((n) => alreadyLabeled(note, [n])) : !alreadyLabeled(note, [a])));
+    // A label a pass added once is not added again (a person may have taken it off since).
+    const due = add.filter((a) => !alreadyLabeled(note, [a]));
     if (due.length) out.push(act("label", { add: due }));
   }
   return out;
