@@ -73,7 +73,8 @@ function AgentBuilds() {
       {d && (
         <div className="space-y-3 text-sm">
           <p className="text-xs text-ink/60">
-            Build commands of agents' workspaces run in at most {d.slots.total} slots over all users and {d.slots.perLogin} per user; more wait in a line that takes users in turn. The slots are not reserved: AutoCraft's own builds use the room agents leave.
+            Build commands of agents' workspaces run in at most {d.slots.total} slots over all users and {d.slots.perLogin} per user unless an operator set a limit for that user; more wait in a line that takes users in turn. The slots are not reserved: AutoCraft's own builds use the room agents leave.
+            {(d.limits.buildsOverride || d.limits.workspacesOverride) && ` An operator set your limits: ${d.limits.builds} build${d.limits.builds === 1 ? "" : "s"} at once, ${d.limits.workspaces} live workspace${d.limits.workspaces === 1 ? "" : "s"}.`}
           </p>
           {d.logins.length > 0 ? (
             <ul className="divide-y divide-line rounded border border-line" aria-label="Agent workspaces and builds by user">

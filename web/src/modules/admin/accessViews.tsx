@@ -30,6 +30,7 @@ export function AccessView({ user }: ViewProps) {
       {data && (
         <>
           <AccessList entries={data.entries} me={user.login} />
+          <AgentLimits entries={data.entries} defaults={data.agentDefaults} me={user.login} />
           <Sessions sessions={data.sessions} />
           <AgentTokens tokens={data.tokens} />
         </>
@@ -180,6 +181,93 @@ function Remove({ e, write }: { e: AccessEntry; write: Write }) {
       loading={write.busy === `remove:${e.login}`}
       onConfirm={() => void write.run(`remove:${e.login}`, () => api.access.remove(e.login))}
     />
+  );
+}
+
+/** The limit typed in a field: empty is the instance setting (null); otherwise a whole number, which the server checks. */
+const limitOf = (v: string): number | null => (v.trim() === "" ? null : Number(v.trim()));
+
+/** An operator's limits for one login's agents: live agent workspaces and agent build pods at once, over the instance settings. */
+function AgentLimits({ entries, defaults, me }: { entries: AccessEntry[]; defaults: { workspaces: number; builds: number }; me: string }) {
+  const api = useApi();
+  const write = useWrite();
+  const [login, setLogin] = useState("");
+  const [workspaces, setWorkspaces] = useState("");
+  const [builds, setBuilds] = useState("");
+  const set = entries.filter((e) => e.agentWorkspaces !== null || e.agentBuilds !== null);
+  const pick = (l: string) => {
+    const e = entries.find((x) => x.login === l);
+    setLogin(l);
+    setWorkspaces(e?.agentWorkspaces != null ? String(e.agentWorkspaces) : "");
+    setBuilds(e?.agentBuilds != null ? String(e.agentBuilds) : "");
+  };
+  const save = () => void write.run("limits", () => api.access.setLimits(login, { workspaces: limitOf(workspaces), builds: limitOf(builds) }));
+  const shown = (v: number | null, d: number) => (v === null ? <span className="text-ink/40">{d} (default)</span> : v);
+  return (
+    <Block
+      className="mt-4"
+      flush
+      title={<span className="flex items-center gap-2">Agent limits per login <Count n={set.length} /></span>}
+      aside={`Without a limit here, a login holds at most ${defaults.workspaces} live agent workspaces (agent_workspaces_per_login) and runs at most ${defaults.builds} agent build pods at once (agent_build_slots_per_login).`}
+    >
+      <form
+        className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (login) save();
+        }}
+      >
+        <Select aria-label="Login" value={login} onChange={(e) => pick(e.target.value)}>
+          <option value="">Login…</option>
+          {entries.map((e) => (
+            <option key={e.login} value={e.login}>
+              {e.login}
+            </option>
+          ))}
+        </Select>
+        <Input type="number" min={1} max={1000} step={1} value={workspaces} onChange={(e) => setWorkspaces(e.target.value)} placeholder={`Workspaces: ${defaults.workspaces}`} aria-label="Live agent workspaces (empty: the default)" className="w-full sm:w-40" />
+        <Input type="number" min={1} max={1000} step={1} value={builds} onChange={(e) => setBuilds(e.target.value)} placeholder={`Build pods: ${defaults.builds}`} aria-label="Agent build pods at once (empty: the default)" className="w-full sm:w-40" />
+        <Button type="submit" variant="primary" disabled={!login} loading={write.busy === "limits"} className="max-md:h-11">
+          Save
+        </Button>
+      </form>
+      <ErrorLine error={write.error} className="px-4 pt-3" />
+      {set.length === 0 ? (
+        <EmptyState>Every login has the defaults.</EmptyState>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] border-collapse text-sm">
+            <thead className="bg-ink/[0.03] text-xs">
+              <tr className="border-b border-line">
+                <Th>Login</Th>
+                <Th right className="w-[170px]">Live workspaces</Th>
+                <Th right className="w-[170px]">Build pods at once</Th>
+                <th className="w-[160px]" aria-label="Clear" />
+              </tr>
+            </thead>
+            <tbody>
+              {set.map((e) => (
+                <tr key={e.login} className="h-10 border-b border-line last:border-0 hover:bg-ink/[0.03]">
+                  <td className="px-3">
+                    <Who login={e.login} me={me} />
+                  </td>
+                  <td className="num px-3 text-right">{shown(e.agentWorkspaces, defaults.workspaces)}</td>
+                  <td className="num px-3 text-right">{shown(e.agentBuilds, defaults.builds)}</td>
+                  <td className="px-3 text-right">
+                    <ConfirmButton
+                      label="Clear"
+                      confirmLabel={`Give ${e.login} the defaults`}
+                      loading={write.busy === `clear:${e.login}`}
+                      onConfirm={() => void write.run(`clear:${e.login}`, () => api.access.setLimits(e.login, { workspaces: null, builds: null }))}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Block>
   );
 }
 

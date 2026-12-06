@@ -15,6 +15,7 @@ import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
+import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits } from "../../access.ts";
 import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
@@ -48,7 +49,7 @@ import { availableEntries as listed } from "../../skills/registry.ts";
 import { runnableSkillNames } from "../../commands/skill.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import { onRepos } from "../../data/control/index.ts";
-import { loadTrips, OUTSIDE_SURGE_KEY, setting, SETTINGS } from "../../data/control/index.ts";
+import { loadTrips, OUTSIDE_SURGE_KEY, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { getItemV2, myItemsV2, runSkillV2, sendCommandV2, skillsV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
 import * as promptApi from "../api/prompts.ts";
@@ -602,6 +603,27 @@ export const TOKEN_MAKE_TOOLS = [
   },
 ] as const;
 
+const AGENT_LIMIT_ARG = (what: string) => ({ type: ["integer", "null"], minimum: 0, maximum: AGENT_LIMIT.max, description: `The most ${what} the login may have, ${AGENT_LIMIT.min} to ${AGENT_LIMIT.max}; 0 or null clears it so the instance setting applies; left out, it stays.` }) as const;
+
+/** Offered to operators only: an operator's per-login limits of agents' live workspaces and build pods at once (src/access.ts setAgentLimits). */
+export const ACCESS_LIMIT_TOOLS = [
+  {
+    name: "list_agent_limits",
+    description: "Operators only. The per-login limits of agents: the instance settings every login gets (agent_workspaces_per_login, agent_build_slots_per_login) and each login an operator set its own limit of live agent workspaces or agent build pods at once for.",
+    inputSchema: { type: "object", additionalProperties: false, properties: { format: FORMAT } },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "set_agent_limits",
+    description: "Operators only. Sets one login's own limits of agents, as the Access page's Agent limits per login does: workspaces (live agent workspaces) and builds (agent build pods at once, never above agent_build_slots). Audited as access-agent-limits.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["login"],
+      properties: { login: { type: "string", description: "The GitHub login on the access list." }, workspaces: AGENT_LIMIT_ARG("live agent workspaces"), builds: AGENT_LIMIT_ARG("agent build pods at once") },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+] as const;
+
 const WS_ID = { type: "integer", description: "The workspace id workspace_open gave." } as const;
 
 const WAIT = { type: "integer", minimum: 0, maximum: aw.WAIT_SEC.max, description: `Seconds to wait for the result (default ${aw.WAIT_SEC.default}); past it the answer names the call, and workspace_result reads it.` } as const;
@@ -619,7 +641,7 @@ export const WORKSPACE_TOOLS = [
   },
   {
     name: "workspace_open",
-    description: `Requests a workspace as your user, an operator or a maintainer with write access to the repo: a pod with a checkout of the default-branch commit \`base\` (default: the current head) plus \`patch\`, a virtual display and the workspace_* tools, for up to \`hours\` (default ${aw.HOURS.default}). Returns its id at once; it starts when a slot is free. At most agent_workspaces_per_login live workspaces per user (a setting, default ${SETTINGS.agentWorkspacesPerLogin.default}; a refusal names it), and over all users at most half of an environment's workspace slots; ${aw.LIMITS_NOTE}.`,
+    description: `Requests a workspace as your user, an operator or a maintainer with write access to the repo: a pod with a checkout of the default-branch commit \`base\` (default: the current head) plus \`patch\`, a virtual display and the workspace_* tools, for up to \`hours\` (default ${aw.HOURS.default}). Returns its id at once; it starts when a slot is free. At most agent_workspaces_per_login live workspaces per user (a setting, default ${SETTINGS.agentWorkspacesPerLogin.default}; an operator may set a login's own limit; a refusal names the one that applies), and over all users at most half of an environment's workspace slots; ${aw.LIMITS_NOTE}.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
@@ -666,7 +688,7 @@ export const WORKSPACE_TOOLS = [
   },
   {
     name: "workspace_queue",
-    description: "The agent build share: build commands of agent workspaces run within a number of slots over all users and per user, and further ones wait in a line that takes users in turn. Lists each user's live workspaces and builds running and waiting, the slots in use and free, and the line in order (other users' workspace ids only for operators).",
+    description: "The agent build share: build commands of agent workspaces run within a number of slots over all users and per user, and further ones wait in a line that takes users in turn. Lists your own limits (an operator may set a login's own), each user's live workspaces and builds running and waiting, the slots in use and free, and the line in order (other users' workspace ids only for operators).",
     inputSchema: { type: "object", additionalProperties: false, properties: { format: FORMAT } },
     annotations: { readOnlyHint: true },
   },
@@ -1945,6 +1967,52 @@ async function revokeRunner(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return { text: `Removed Task Runner ${a.id as number}.\n\n${runnersText(r).text}` };
 }
 
+const NOT_OPERATOR = "only operators set agents' per-login limits";
+
+/** The per-login limits of agents: the instance settings and each login with an operator's limit. */
+async function agentLimits(db: Db): Promise<{ defaults: { workspaces: number; builds: number }; logins: { login: string; workspaces: number | null; builds: number | null }[] }> {
+  const [c, rows] = await Promise.all([readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name]), listAccess(db)]);
+  return {
+    defaults: { workspaces: c.agentWorkspacesPerLogin, builds: c.agentBuildSlotsPerLogin },
+    logins: rows.filter((r) => r.agent_workspaces_max !== null || r.agent_build_slots_max !== null)
+      .map((r) => ({ login: r.login, workspaces: r.agent_workspaces_max === null ? null : Number(r.agent_workspaces_max), builds: r.agent_build_slots_max === null ? null : Number(r.agent_build_slots_max) })),
+  };
+}
+
+function agentLimitsText(l: Awaited<ReturnType<typeof agentLimits>>): string {
+  const v = (n: number | null, d: number) => (n === null ? `${d} (default)` : String(n));
+  return [
+    `Every login without its own limit: at most ${l.defaults.workspaces} live agent workspaces (agent_workspaces_per_login) and ${l.defaults.builds} agent build pods at once (agent_build_slots_per_login).`,
+    ...(l.logins.length ? ["Logins with an operator's limit:", ...l.logins.map((e) => `  ${e.login}: ${v(e.workspaces, l.defaults.workspaces)} live workspaces, ${v(e.builds, l.defaults.builds)} build pods at once`)] : ["No login has its own limit."]),
+  ].join("\n");
+}
+
+/** list_agent_limits: operators only (GET /api/access shows the same). */
+async function listAgentLimits(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const format = formatOf(objectArgs(raw, ["format"]));
+  const user = await env.user(false);
+  if (user.role !== "operator") throw new HttpError(403, NOT_OPERATOR);
+  const l = await agentLimits(env.db);
+  return format === "json" ? asJson(l) : { text: agentLimitsText(l) };
+}
+
+/** set_agent_limits: POST /api/access/limits, audited with via mcp. */
+async function setAgentLimitsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, ["login", "workspaces", "builds"]);
+  if (typeof o.login !== "string" || !o.login.trim()) throw new BadArgs(`missing argument "login"`);
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, NOT_OPERATOR);
+  let r: Awaited<ReturnType<typeof setAgentLimits>>;
+  try {
+    r = await setAgentLimits(env.db, user.login, o.login.trim(), { workspaces: o.workspaces, builds: o.builds }, { via: "mcp" });
+  } catch (e) {
+    if (e instanceof AccessError) throw new BadArgs(e.message);
+    throw e;
+  }
+  return { text: `${r.changed ? "Set" : "Unchanged"}: ${r.login}.\n\n${agentLimitsText(await agentLimits(env.db))}` };
+}
+
 /** check_prompt: POST /api/prompts/:id/check, or POST /api/repos/:repo/guidance/check with repo. */
 async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body"]);
@@ -2026,6 +2094,8 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "rename_runner": return await renameRunner(env, raw);
       case "set_runner_settings": return await setRunnerSettings(env, raw);
       case "revoke_runner": return await revokeRunner(env, raw);
+      case "list_agent_limits": return await listAgentLimits(env, raw);
+      case "set_agent_limits": return await setAgentLimitsTool(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
         if (tool) return await workspaceToolCall(env, tool, raw);
@@ -2091,7 +2161,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2122,7 +2192,7 @@ export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | 
 }
 
 /** Every tool the server may offer, whoever asks: the CLI maps each one or lists it as MCP-only (test/autocraft-cli-layout.test.ts). */
-const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS];
+const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS, ...ACCESS_LIMIT_TOOLS];
 export const ALL_TOOL_NAMES: readonly string[] = ALL_TOOLS.map((t) => t.name);
 /** The tools that write: their annotations say so. */
 const WRITE_TOOLS: ReadonlySet<string> = new Set(ALL_TOOLS.filter((t) => t.annotations.readOnlyHint === false).map((t) => t.name));
@@ -2150,6 +2220,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   rename_runner: ["POST /api/runners/rename"],
   set_runner_settings: ["POST /api/runners/settings"],
   revoke_runner: ["POST /api/runners/revoke"],
+  set_agent_limits: ["POST /api/access/limits"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
   unpick_model_call: ["POST /api/model-queue/:id/unpick"],
@@ -2172,6 +2243,6 @@ export async function handleMcp(env: McpEnv, msg: Msg): Promise<Reply | null> {
       + MODEL_CALL_INSTRUCTIONS + (steers ? MODEL_PICK_INSTRUCTIONS : "") + (workspaces ? WORKSPACE_INSTRUCTIONS : ""),
     tools: [...TOOLS, ...WORKFLOW_READ_TOOLS, ...(env.canAnswer && steers ? [...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS] : []), ...(env.run ? RUN_TOOLS : []),
       ...MODEL_CALL_TOOLS, ...(steers ? [...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...MERGE_REPORT_TOOLS] : []), ...PROMPT_READ_TOOLS, ...(steers ? PROMPT_EDIT_TOOLS : []),
-      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS, ...(workspaces ? WORKSPACE_TOOLS : [])].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
+      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS, ...(workspaces ? WORKSPACE_TOOLS : []), ...(role === "operator" ? ACCESS_LIMIT_TOOLS : [])].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
   }, msg);
 }
