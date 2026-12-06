@@ -234,7 +234,7 @@ export const STEPS: StepDef[] = [
     // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
     isolate: true,
     title: "Apply labels on GitHub",
-    description: "Puts the settled type label and flags of the current classification run onto the open items of one repo on GitHub, in a repo approved for labelling.",
+    description: "Puts the settled type label and flags of the current classification run, and the priority label of rated pull requests, onto the open items of one repo on GitHub, in a repo approved for labelling.",
     stage: runStage("labels-apply"),
     requires: "operator",
     params: [

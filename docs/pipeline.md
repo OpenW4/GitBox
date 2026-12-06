@@ -569,7 +569,7 @@ Each write of automatic work (on items nobody started) needs the repo to be On (
 
 | Action | By | Condition |
 |---|---|---|
-| Type labels and flags | Label | Repo On, or the item started by a person |
+| Type, flag and priority labels | Label | Repo On, or the item started by a person |
 | Push a fix, CI fix, conflict resolution or base update | A task, through the gate | The item's goal was set by a person or the automatic rule; the head is accepted |
 | Approve a contributor's held CI runs | Item work (effect) | A person started or approved the item, at an accepted head |
 | Rerun failed jobs | Item work (effect) | Red CI with a transient signature, up to two reruns at a head; an `AutoCraft CI` check that ended without a verdict, also after each backoff past those two |
