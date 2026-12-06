@@ -1031,7 +1031,10 @@ function holdNext(f: Facts): Next | null {
  * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
  * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
  * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
- * sync asks again on the infra retry series (no answer through it is held as off). Null when nothing applies.
+ * sync asks again on the infra retry series (no answer through it is held as off). Only pins the PR's own diff can have set go
+ * through these rules: a head whose complete file list touches no manifest only inherits its pins from its base (pinsInherited),
+ * which the base update the merge brings fixes, so it has no offDefault, and an open pin-off-default question on it is
+ * withdrawn. Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   // The links that hold all of the PR's work are holdNext's.

@@ -777,6 +777,18 @@ describe("next() on a pull request", () => {
     const r5 = (await loadItemRow(db, app5))!;
     await writeItemRow(db, { ...r5, ignored: said.row.ignored }, r5.version);
     assert.equal((await decideAt(app5)).type, "merge", "the ignored pin no longer holds the merge");
+
+    // The same stale pin on a PR whose own diff touches no manifest: the pin comes from its old base, so the open question is
+    // withdrawn and the PR goes on to its base update and merge.
+    const staleQ: Question = { id: 9, item: app9, ...stale.ask, options: stale.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" };
+    const withQ = async () => pr({ item: app9, row: (await loadItemRow(db, app9))!, ...checked, question: staleQ, github: { ...pr().github, head: H }, links: (await factsOf(app9)).links });
+    assert.equal(causeHolds(staleQ, await withQ()), true, "the question holds while the PR's own files are unread");
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 9, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 9`);
+    assert.equal(causeHolds(staleQ, await withQ()), false, "an inherited pin withdraws the question");
+    assert.equal((await decideAt(app9)).type, "merge", "the PR goes on to its merge");
+    const behind = decide(pr({ item: app9, row: (await loadItemRow(db, app9))!, ...checked, github: { ...pr().github, head: H }, links: (await factsOf(app9)).links, merge: { ...pr().merge, mergeable: "conflicting" } }));
+    assert.ok(behind.type === "start-task" && behind.task.kind === "update", JSON.stringify(behind));
   });
 
   test("a maintainer's changes-requested review holds fix-ups, CI fixes and the merge until it is approved, and only the reviewer's own later instruction to work overrules it", async () => {
