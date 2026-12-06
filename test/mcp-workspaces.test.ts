@@ -101,8 +101,10 @@ test("the workspace tools are offered to operators and maintainers only where a 
   }
 });
 
-test("a workspace opens on the current head by default, never on an unrecorded commit, at most three per user, and its patch is queued as its setup", async () => {
-  const w = await fresh();
+test("a workspace opens on the current head by default, never on an unrecorded commit, at most agent_workspaces_per_login per user, and its patch is queued as its setup", async () => {
+  const w = await fresh(false);
+  // Workspace slots enough that the agents' share over all users (half of them) does not refuse before the per-user cap.
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 40 } }, OPERATOR);
   const maint = envOf(w, "maintainer");
   assert.equal((await call(maint, "workspace_open", { repo: "app", base: "c".repeat(40) })).isError, true);
   assert.match((await call(maint, "workspace_open", { repo: "app", patch: "diff --git a/x b/x\nGIT binary patch\n" })).text, /binary/);
@@ -111,11 +113,27 @@ test("a workspace opens on the current head by default, never on an unrecorded c
   assert.equal(v.owner, "maint");
   assert.equal(v.patch, "queued");
   assert.equal((await getWorkspace(w.db, v.id))!.owner, "agent:maint");
-  await call(maint, "workspace_open", { repo: "app" });
-  await call(maint, "workspace_open", { repo: "app" });
-  const fourth = await call(maint, "workspace_open", { repo: "app" });
-  assert.equal(fourth.isError, true);
-  assert.match(fourth.text, /already has 3 live workspaces/);
+  // The default cap is the agent build share's per-user default: the user opens until refused.
+  let held = 1;
+  for (;;) {
+    const r = await call(maint, "workspace_open", { repo: "app" });
+    if (r.isError) {
+      assert.match(r.text, new RegExp(`already has ${held} live workspaces .*; ${held} live workspaces, the most one user may hold`));
+      break;
+    }
+    held++;
+    assert.ok(held <= 20, "the per-user cap refuses before the agents' share");
+  }
+  assert.ok(held > 3, `a user may hold more than 3 live workspaces (held ${held})`);
+  // The setting is read at each open: lowered below what the user holds, the refusal names the new cap and the count.
+  await w.db.run(w.db.k.insertInto("settings").values([{ key: "agent_workspaces_per_login", value: "2" }]));
+  const lowered = await call(maint, "workspace_open", { repo: "app" });
+  assert.equal(lowered.isError, true);
+  assert.match(lowered.text, new RegExp(`already has ${held} live workspaces .*; 2 live workspaces, the most one user may hold`));
+  const other = envOf(w, "maintainer", "other");
+  assert.equal((await call(other, "workspace_open", { repo: "app" })).isError, false);
+  assert.equal((await call(other, "workspace_open", { repo: "app" })).isError, false);
+  assert.match((await call(other, "workspace_open", { repo: "app" })).text, /already has 2 live workspaces .*; 2 live workspaces, the most one user may hold/);
   assert.equal((await call(envOf(w, "maintainer", "maint", false), "workspace_open", { repo: "app" })).isError, true, "a maintainer needs write access");
 });
 

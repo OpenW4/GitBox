@@ -140,6 +140,11 @@ export const SETTINGS = {
   /** Agent build pods one login runs at once, at most agent_build_slots. */
   agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
+   * Live agent workspaces (opened through the MCP Connector) one login may hold, parked and requested ones counted
+   * (src/build/agent-workspaces.ts). Read at each workspace_open.
+   */
+  agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
    * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
    * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.

@@ -619,7 +619,7 @@ export const WORKSPACE_TOOLS = [
   },
   {
     name: "workspace_open",
-    description: `Requests a workspace as your user, an operator or a maintainer with write access to the repo: a pod with a checkout of the default-branch commit \`base\` (default: the current head) plus \`patch\`, a virtual display and the workspace_* tools, for up to \`hours\` (default ${aw.HOURS.default}). Returns its id at once; it starts when a slot is free. At most ${aw.MAX_PER_LOGIN} live workspaces per user, and over all users at most half of an environment's workspace slots; ${aw.LIMITS_NOTE}.`,
+    description: `Requests a workspace as your user, an operator or a maintainer with write access to the repo: a pod with a checkout of the default-branch commit \`base\` (default: the current head) plus \`patch\`, a virtual display and the workspace_* tools, for up to \`hours\` (default ${aw.HOURS.default}). Returns its id at once; it starts when a slot is free. At most agent_workspaces_per_login live workspaces per user (a setting, default ${SETTINGS.agentWorkspacesPerLogin.default}; a refusal names it), and over all users at most half of an environment's workspace slots; ${aw.LIMITS_NOTE}.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
