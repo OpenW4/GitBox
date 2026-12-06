@@ -256,9 +256,9 @@ export type PausedWait =
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
-   * A queued task whose last run found the source at `head` (the item's head now) at `bytes`, over the repo's source size limit
-   * `limitBytes` (now), which setting `setting` gives (SourceSizeEnd). Ends when the limit is raised above it (a write of the
-   * setting re-checks it, event `source-limit-changed`) or the head moves; no time ends it.
+   * A queued task whose last run found the source at `head` (the commit the task seeds at) at `bytes`, over the repo's source
+   * size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is raised above it (a
+   * write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
    */
   | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string }> & { ref: `source-size:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
@@ -300,7 +300,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
-  paused: { waitsFor: "A switch, breaker or limit that covers this work", endsOn: "Resume; a raised limit; the limit's time", recheck: "Switch, breaker or limit change; the time coming due", delayedAfter: "until" },
+  paused: { waitsFor: "A switch, breaker or limit that covers this work, or a source over the repo's size limit", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit (event or the 10-minute sweep)", delayedAfter: "until" },
   backoff: { waitsFor: "A failure backoff", endsOn: "The time", recheck: "The time coming due", delayedAfter: "until" },
   infra: { waitsFor: "A layer of AutoCraft that is unhealthy or misconfigured", endsOn: "Its health check passes after the task's last failure and its backoff has ended; for AutoCraft's own fault, a deploy", recheck: "A health check of the layer; the backoff's end; every 60 minutes", delayedAfter: 0 },
 };
@@ -696,9 +696,9 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   /**
-   * The newest run ended on a source over its size limit (SourceSizeEnd): the item's head it was keyed on (`on`: the PR's head or
-   * the default branch's), the source's size and the setting that gave the limit then. queuedHold holds the task on it while that
-   * head is still the item's and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
+   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or the
+   * default branch's head the run read), the source's size and the setting that gave the limit then. queuedHold holds the task on
+   * it while the task still seeds at that commit and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
    */
   lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string };
   /**
@@ -1071,6 +1071,8 @@ type FactsBase = {
    * limit (Tries.lastSource) waits until it covers the source. Absent: not read, and nothing holds such a task.
    */
   sourceMaxBytes?: number;
+  /** The setting that gives `sourceMaxBytes` now: the repo's `source_max_mib:<repo>` when set, else `source_max_mib`. */
+  sourceSetting?: string;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<HealthLayer, string>>;
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */

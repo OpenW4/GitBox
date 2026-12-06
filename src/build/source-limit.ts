@@ -8,6 +8,8 @@ import { loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey, 
 
 const MIB = 1024 ** 2;
 const mib = (bytes: number): string => `${Math.round((bytes / MIB) * 10) / 10}`;
+/** A refused size in MiB, rounded up to 0.1: it never reads as the limit (a whole number of MiB) it is over. */
+const mibUp = (bytes: number): string => `${Math.ceil((bytes / MIB) * 10) / 10}`;
 
 /** A repo's source size limit in bytes, and the setting it comes from: `source_max_mib:<repo>` when set, else `source_max_mib`. */
 export type SourceLimit = { bytes: number; setting: string };
@@ -34,7 +36,7 @@ export class SourceTooLargeError extends Error {
 
 /** What a source over its limit says: the size, the limit and the setting that raises it. */
 export const sourceTooLargeText = (repo: string, sha: string, bytes: number, limitBytes: number, setting: string): string =>
-  `the source of ${repo}@${sha.slice(0, 8)} is ${mib(bytes)} MiB, over the ${mib(limitBytes)} MiB source size limit (setting ${setting})`;
+  `the source of ${repo}@${sha.slice(0, 8)} is ${mibUp(bytes)} MiB, over the ${mib(limitBytes)} MiB source size limit (setting ${setting})`;
 
 /** Whether an error text (a failed workspace's) is a source size refusal (sourceTooLargeText). */
 export const isSourceTooLargeText = (text: string): boolean => /, over the [\d.]+ MiB source size limit \(setting source_max_mib/.test(text);

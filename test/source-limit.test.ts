@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { KubeApi } from "../src/build/kube-api.ts";
-import { setSourceMaxMib, SourceTooLargeError } from "../src/build/source-limit.ts";
+import { setSourceMaxMib, SourceTooLargeError, sourceTooLargeText } from "../src/build/source-limit.ts";
 import { createWorkspace, getWorkspace } from "../src/build/workspaces.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
@@ -142,4 +142,11 @@ test("a run whose seed is over the limit ends on the source's size at the task's
   } finally {
     await t.close();
   }
+});
+
+test("a source a few KiB over its limit never reads as equal to it", () => {
+  const MIB = 1024 ** 2, limit = 2048 * MIB;
+  const text = sourceTooLargeText("r", "a".repeat(40), limit + 4096, limit, "source_max_mib");
+  const [, size, max] = /is ([\d.]+) MiB, over the ([\d.]+) MiB/.exec(text) ?? [];
+  assert.ok(Number(size) > Number(max), text);
 });

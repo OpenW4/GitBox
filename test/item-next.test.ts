@@ -1496,4 +1496,24 @@ describe("a task whose source was over the repo's size limit", () => {
     const moved = queuedHold(task("implement"), issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB, github: { ...issue().github, defaultHead: "eee1111" } }));
     assert.ok(moved === "harness" || moved.ref !== `source-size:${REPO}`, JSON.stringify(moved));
   });
+
+  test("a task that seeds at a head other than the item's is held at its own head, and released when it seeds elsewhere", () => {
+    const merged = queuedHold(task("review", { headAtStart: "ccc3333" }), pr({ tries: { review: source("ccc3333", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(merged !== "harness" && merged.ref === `source-size:${REPO}`, JSON.stringify(merged));
+    const other = queuedHold(task("review", { headAtStart: "ddd4444" }), pr({ tries: { review: source("ccc3333", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(other === "harness" || other.ref !== `source-size:${REPO}`, JSON.stringify(other));
+  });
+
+  test("a seed at the default head holds while the mirror has no head or has not moved since the task was queued, and ends when it shows another", () => {
+    const at = (defaultHead: string | null) => issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB, github: { ...issue().github, defaultHead } });
+    const held = (defaultHead: string | null) => { const h = queuedHold(task("implement"), at(defaultHead)); return h !== "harness" && h.ref === `source-size:${REPO}`; };
+    assert.ok(held(null), "no head read yet");
+    assert.ok(held("aaa1111"), "the mirror still shows the head the task was queued at");
+    assert.ok(!held("eee1111"), "the mirror moved to another head");
+  });
+
+  test("names the setting in force now, not the one the run ended under", () => {
+    const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB, sourceSetting: "source_max_mib" }));
+    assert.ok(h !== "harness" && h.kind === "paused" && h.detail.by === "source-size" && h.detail.setting === "source_max_mib", JSON.stringify(h));
+  });
 });

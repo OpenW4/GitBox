@@ -391,8 +391,10 @@ function waitDraft(wait: Wait): Draft {
       if (wait.detail.by === "source-size") {
         // Publicly without the sizes and the setting, as a daily limit shows.
         const d = wait.detail;
+        // The size rounds up, so a source a few KiB over a limit of whole MiB never reads as equal to it.
         const mib = (n: number) => String(Math.round((n / 1024 ** 2) * 10) / 10);
-        const vars = { head: d.head.slice(0, 7), size: mib(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
+        const mibUp = (n: number) => String(Math.ceil((n / 1024 ** 2) * 10) / 10);
+        const vars = { head: d.head.slice(0, 7), size: mibUp(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
         return said(t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars),
           t("Paused by the source size limit ({setting})", vars), t("Paused by the source size limit"));
       }

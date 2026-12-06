@@ -89,7 +89,8 @@ async function sourcePhase(e: PodEnv): Promise<number> {
   }
   e.log(`fetching source for ${t.repo}@${t.headSha.slice(0, 12)}`);
   // The repo's source size limit (setting source_max_mib) bounds the unpacked tree and, with gzip's margin, the download; a task
-  // from a coordinator that sends none takes the setting's default.
+  // from a coordinator that sends none takes the setting's default. The pod counts the files' bytes alone (extractTar), while the
+  // workspace seed counts the archive's headers and padding too (workspace-launch.ts sourceBytes): the pod's measure is the looser.
   const maxBytes = t.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
   try {
     e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, e.fetchImpl)} files`);

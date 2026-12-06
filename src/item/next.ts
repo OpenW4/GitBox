@@ -734,7 +734,7 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
   // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since.
-  const held = sourceHeld(tries, f);
+  const held = sourceHeld(task, tries, f);
   if (held) return held;
   // infra. AutoCraft's own fault has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
@@ -1611,17 +1611,28 @@ function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, err
 }
 
 /**
- * The source-size wait of a task whose newest run ended on a source over the repo's size limit (Tries.lastSource), while the head
- * it was keyed on is still the item's (the PR's head, or the default branch's for a seed at its head) and the limit now is below
- * the source's size; null otherwise. Whoever asked for the task waits too: no try passes the limit.
+ * The source-size wait of a task whose newest run ended on a source over the repo's size limit (Tries.lastSource), while the
+ * commit it refused is still the one the task seeds at and the limit now is below the source's size; null otherwise. Whoever asked
+ * for the task waits too: no try passes the limit.
+ *
+ * A seed at the task's own head (`on: "pr"`) is held while that head, `task.headAtStart` (the item's head when none is set), is the
+ * one refused: a post-merge review seeds at the merge commit and a read-only task a push did not cancel at its old head, neither
+ * of them the PR's head now. A seed at the default branch's head (`on: "default"`) is the head the run read live, while the facts
+ * hold the mirror's last read: it is held while the mirror has no head, shows the refused one, or has not moved since the task was
+ * queued (it may lag), and ends when the mirror shows another head. The setting named is the one in force now when it is known
+ * (`setting`, from the repo's override or the instance value), else the one the run ended under.
  */
-function sourceHeld(tries: Tries | undefined, f: Facts): PausedWait | null {
+function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): PausedWait | null {
   const s = tries?.lastSource;
   if (!s || f.sourceMaxBytes === undefined || s.bytes <= f.sourceMaxBytes) return null;
-  const head = s.on === "pr" && f.kind === "pr" ? f.github.head : f.github.defaultHead;
-  if (head !== s.head) return null;
+  if (s.on === "pr") {
+    if ((task.headAtStart ?? (f.kind === "pr" ? f.github.head : f.github.defaultHead)) !== s.head) return null;
+  } else {
+    const mirror = f.github.defaultHead;
+    if (mirror !== null && mirror !== s.head && mirror !== task.headAtStart) return null;
+  }
   const ref = refs.sourceSize(f.item.repo);
-  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: s.setting } };
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

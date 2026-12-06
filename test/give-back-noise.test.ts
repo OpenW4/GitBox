@@ -66,6 +66,15 @@ test("step-failing: runs of cancelled tasks are no step failure", () => {
   assert.deepEqual(stepFailing(cancelled.runs), [], "a stopped job of a cancelled task is no failure of its step");
 });
 
+test("step-failing and retries: runs that ended on a source over its size limit are neither a failure nor a retry", () => {
+  const over = runsOf();
+  // The same refusal of one task again and again, and of three tasks of one kind, each with the commit's sha and sizes in its text.
+  for (let n = 1; n <= 6; n++) over.run(1, 1, NOW - 3 * H + n * M, { endedAt: iso(NOW - 3 * H + n * M + 1_000), endKind: "infra", layer: "source-size", error: `the source of app@${n}abcdef0 is ${900 + n}.5 MiB, over the 512 MiB source size limit (setting source_max_mib)` });
+  for (let t = 2; t <= 4; t++) over.run(t, 1, NOW - 2 * H + t * M, { endedAt: iso(NOW - 2 * H + t * M + 1_000), endKind: "infra", layer: "source-size", error: `the source of app@${t}abcdef0 is 99${t}.5 MiB, over the 512 MiB source size limit (setting source_max_mib)` });
+  const groups = detect({ facts: facts(over.runs), checks: [], nowMs: NOW, runnerFreshMs: 0 });
+  assert.deepEqual(groups.map((g) => g.key), [], "source-size ends raise no group");
+});
+
 test("step-failing: a give-back whose next try did not start within the infra backoff counts, once that time has passed", () => {
   const late = runsOf();
   // Three tasks given back once each: one retried only after the backoff, two never retried, all long ago.
