@@ -34,7 +34,7 @@ test("triage follows the repo switch, a person's start and the backlog", async (
   assert.deepEqual((await triageDue(w.db, "label", { run: "r1" })).map((d) => d.facts.number), [1], "the backlog takes its labels back");
 });
 
-test("a PR rated for its current text gets a priority label; security raises it unless the fix is quiet", async () => {
+test("a PR rated for its current text gets a priority label; security raises it, and a quiet fix gets none", async () => {
   const w = await (await world()).repo();
   for (const n of [1, 4, 5, 6, 12]) await w.pr(n);
   for (const n of [2, 3, 11]) await w.pr(n, { flags: ["security"] });
@@ -58,7 +58,7 @@ test("a PR rated for its current text gets a priority label; security raises it 
   const rank = (n: number): number => { const p = priorityOf(n); assert.equal(p.length, 1, `#${n} gets one priority label`); return names.indexOf(p[0]!); };
 
   assert.ok(rank(2) < rank(1), "security makes the same rating more urgent");
-  assert.equal(rank(3), rank(1), "a quiet security fix is not raised");
+  assert.ok(addOf(3).length > 0 && priorityOf(3).length === 0, "a quiet security fix gets its type label but no priority label");
   assert.deepEqual(priorityOf(4), [], "an unrated PR gets none");
   assert.deepEqual(priorityOf(5), [], "a rating of an older text gives none");
   assert.deepEqual(priorityOf(6), [], "a priority label already there blocks another");
