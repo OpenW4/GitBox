@@ -9,7 +9,8 @@ import { join } from "node:path";
 import { audit } from "./dash/audit.ts";
 import { dataDir } from "./db.ts";
 import { isTracked } from "./repos.ts";
-import { buildReferenceIndex, referenceSearch } from "./data/external/index.ts";
+import { buildReferenceIndex, referenceSearch, shinglesPath } from "./data/external/index.ts";
+import { buildShingleFile } from "./reference-shingles.ts";
 import { isInstructionPath } from "./sandbox/instruction-paths.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -163,6 +164,8 @@ export const commands = {
             await saveStdin(file);
             const r = await importReference(await openDb(), "cli", rest[0], file, rest.includes("--replace"));
             console.log(`imported ${r.files} files (${r.bytes} bytes) for ${rest[0]}`);
+            const s = buildShingleFile(referenceDir(rest[0])!, shinglesPath(rest[0]));
+            console.log(`quote check hashes built: ${s.shingles} shingles of ${s.pages} pages`);
             await buildReferenceIndex(rest[0], {}, "force");
             console.log("search index built");
           } finally {

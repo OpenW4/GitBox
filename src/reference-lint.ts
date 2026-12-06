@@ -2,8 +2,8 @@
 // (shingles of five words shared with the reference pages, see quotedTexts) and a semantic one (does the text refer to
 // documentation or a vendor of another product: Jev first, Haiku for the unsure and while Jev is unavailable).
 // Both only run for a repo that has a reference folder.
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { basename } from "node:path";
 import { isHalt, NoTakerError, WaitLimitError } from "./agents/call.ts";
 import { jevAvailable } from "./agents/jev.ts";
 import { runModelStep } from "./agents/step.ts";
@@ -15,30 +15,17 @@ import { CLAUDE_PROMPTS } from "./prompts/index.ts";
 import { REFERENCE_HAIKU, REFERENCE_JEV } from "./agents/steps.ts";
 import { QUOTE_WORDS, REFERENCE_JEV_ACCEPT, REFERENCE_JEV_REJECT, type LintProblem } from "./replylint.ts";
 import type { Db } from "./db/index.ts";
+import { shinglesPath } from "./data/external/index.ts";
+import { has, parseShingleFile, SHINGLE_WORDS, shingleSet, stampOfStat, windowHash, words } from "./reference-shingles.ts";
+import type { ShingleBuild, ShingleBuilt } from "./reference-shingles-worker.ts";
+import { outsideJob } from "./runner/job-scope.ts";
+import { ThreadCall } from "./thread-call.ts";
+
+export { SHINGLE_WORDS, shingleSet, words };
 
 /** Text that names the reference folder or one of its pages. */
 export const REFERENCE_LEAK = /\/reference\b|\/repo-docs\b|\bAGENTS\.txt\b|\bp\d{4}\.txt\b/i;
 
-/** Letters of other scripts that read as Latin ones; a quote written with them compares as the Latin text. */
-const LOOKALIKE: Record<string, string> = {
-  а: "a", в: "b", е: "e", ё: "e", к: "k", м: "m", н: "h", о: "o", р: "p", с: "c", т: "t", у: "y", х: "x", і: "i", ї: "i", ј: "j", ѕ: "s", ԁ: "d", ԛ: "q", ԝ: "w", ɡ: "g", ı: "i",
-  α: "a", β: "b", ε: "e", η: "n", ι: "i", κ: "k", ν: "v", ο: "o", ρ: "p", τ: "t", υ: "u", χ: "x", ω: "w",
-};
-
-/**
- * Words as the overlap checks compare them: lower case, compatibility forms folded (NFKD), no format characters (a
- * zero-width space), accents or look-alike letters of other scripts, and a word split by a hyphen, dot or underscore
- * joined again. Both the posted text and the source go through it, so a changed character does not hide a quote.
- */
-export function words(s: string): string[] {
-  const t = s.normalize("NFKD").replace(/[\p{Cf}\p{M}]/gu, "").toLowerCase()
-    .replace(/[^\x00-\x7f]/g, (c) => LOOKALIKE[c] ?? c)
-    .replace(/(?<=[\p{L}\p{N}])[-\u2010-\u2015_.'\u2019\u00b7]+(?=[\p{L}\p{N}])/gu, "");
-  return t.match(/[\p{L}\p{N}]+/gu) ?? [];
-}
-
-/** Words per shingle: the unit the overlap checks compare. */
-export const SHINGLE_WORDS = 5;
 /** A text of at least this many shingles counts as a quote when this share of them is in the source. */
 const QUOTE_MIN_SHINGLES = 4;
 const QUOTE_SHARE = 0.5;
@@ -46,36 +33,6 @@ const QUOTE_SHARE = 0.5;
 const QUOTE_TOTAL = 16;
 /** Consecutive matching shingles that make a run of QUOTE_WORDS words. */
 const QUOTE_RUN = QUOTE_WORDS - SHINGLE_WORDS + 1;
-
-/** A 52-bit hash of a shingle: a false match needs a collision among a few million entries, about 1 in 10^9 per shingle. */
-function windowHash(w: string[], at: number): number {
-  let h1 = 0x811c9dc5, h2 = 0x1b873593;
-  for (let i = at; i < at + SHINGLE_WORDS; i++) {
-    const x = w[i]!;
-    for (let k = 0; k < x.length; k++) {
-      const c = x.charCodeAt(k);
-      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
-      h2 = Math.imul(h2 ^ c, 0x85ebca6b) >>> 0;
-      h2 ^= h2 >>> 13;
-    }
-    h1 = Math.imul(h1 ^ 32, 16777619) >>> 0;
-    h2 = Math.imul(h2 ^ 32, 0x85ebca6b) >>> 0;
-  }
-  return (h1 & 0xfffff) * 4294967296 + h2;
-}
-
-/** Sorted shingle hashes of source texts. */
-export function shingleSet(texts: readonly string[]): Float64Array {
-  let all = new Float64Array(1024), n = 0;
-  for (const t of texts) {
-    const w = words(t);
-    for (let i = 0; i + SHINGLE_WORDS <= w.length; i++) {
-      if (n === all.length) { const g = new Float64Array(all.length * 2); g.set(all); all = g; }
-      all[n++] = windowHash(w, i);
-    }
-  }
-  return all.slice(0, n).sort();
-}
 
 /**
  * The indexes of `texts` that quote the source: read as one stream in the given order (a post joins its fields, so a
@@ -103,52 +60,93 @@ export function quotedTexts(texts: readonly string[], source: Float64Array): Set
   return out;
 }
 
-function textFiles(dir: string): string[] {
-  const out: string[] = [];
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) out.push(...textFiles(p));
-    else if (e.isFile() && /\.(txt|md)$/.test(e.name)) out.push(p);
+/** Hashes read from a repo's shingle file, with the file's stat key and the folder stamp they were checked against. */
+const loaded = new Map<string, { fileKey: string; stamp: string; hashes: Float64Array }>();
+/** Shingle file rebuilds per reference folder: the running one, or the folder stamp and time of the last that failed. */
+const rebuilds = new Map<string, { running: Promise<void> } | { failedStamp: string; failedAt: number }>();
+/** A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. */
+const REBUILD_TIMEOUT_MS = 15 * 60_000;
+/** A failed rebuild is not tried again for the same folder within this time. */
+const REBUILD_RETRY_MS = 10 * 60_000;
+const shingleThread = new ThreadCall<ShingleBuild, ShingleBuilt>(new URL("./reference-shingles-worker.ts", import.meta.url), "reference shingles", undefined, { timeoutMs: REBUILD_TIMEOUT_MS });
+
+const code = (e: unknown): string | undefined => (e as NodeJS.ErrnoException).code;
+
+/** Starts the folder's shingle file rebuild on the worker thread unless one runs or failed lately; returns why the hashes are not there. */
+function rebuild(dir: string, file: string, stamp: string, why: string): string {
+  const r = rebuilds.get(dir);
+  if (r && "running" in r) return "being built";
+  if (r && r.failedStamp === stamp && Date.now() - r.failedAt < REBUILD_RETRY_MS) return `${why}, and their rebuild failed; tried again from ${new Date(r.failedAt + REBUILD_RETRY_MS).toISOString()}`;
+  // As no job's: the rebuild serves every job of the process, and its log lines go to the process log.
+  const running = outsideJob(() => {
+    const t0 = Date.now();
+    console.log(`reference shingles of ${dir}: rebuilding ${file} on a worker thread (${why})`);
+    return shingleThread.call({ dir, file }).then(
+      (b) => {
+        console.log(`reference shingles of ${dir}: built ${b.shingles} shingles of ${b.pages} pages in ${Date.now() - t0} ms`);
+        rebuilds.delete(dir);
+        loaded.delete(dir);
+      },
+      (e: unknown) => {
+        console.log(`reference shingles of ${dir}: rebuild failed: ${(e as Error).message}`);
+        rebuilds.set(dir, { failedStamp: stamp, failedAt: Date.now() });
+      },
+    );
+  });
+  rebuilds.set(dir, { running });
+  return `${why}; being built`;
+}
+
+/**
+ * The sorted shingle hashes of a reference folder's pages, from the repo's shingle file (src/reference-shingles.ts), which
+ * `reference import` writes. Kept in memory and checked with one stat of the file and one of the folder; no page is
+ * listed, stat'ed or read here. A missing, stale or unreadable file gives the reason instead and starts one rebuild on a
+ * worker thread, so the calling event loop never does the build.
+ */
+export async function referenceHashes(dir: string): Promise<{ hashes: Float64Array } | { skipped: string }> {
+  const file = shinglesPath(basename(dir));
+  let stamp: string;
+  try {
+    stamp = stampOfStat(await stat(dir));
+  } catch (e) {
+    return { skipped: `the folder is unreadable (${(e as Error).message})` };
   }
-  return out;
-}
-
-/** Changes whenever a page is added, removed, replaced or edited in place: folder mtime, file count, total size and newest file mtime. */
-function stampOf(dir: string): string {
-  const st = statSync(dir);
-  let count = 0, size = 0, newest = 0;
-  for (const f of textFiles(dir)) {
-    const s = statSync(f);
-    count++; size += s.size; newest = Math.max(newest, s.mtimeMs);
+  const r = rebuilds.get(dir);
+  if (r && "running" in r) return { skipped: "being built" };
+  let fileKey: string;
+  try {
+    const st = await stat(file);
+    fileKey = `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch (e) {
+    return { skipped: rebuild(dir, file, stamp, code(e) === "ENOENT" ? "missing" : `unreadable (${(e as Error).message})`) };
   }
-  return `${st.mtimeMs}:${st.ino}:${count}:${size}:${newest}`;
-}
-
-const cache = new Map<string, { stamp: string; hashes: Float64Array }>();
-
-/** Sorted shingle hashes of every page text of a reference folder, built once per process and rebuilt when the folder changes. */
-function windows(dir: string): Float64Array {
-  const stamp = stampOf(dir);
-  const hit = cache.get(dir);
-  if (hit?.stamp === stamp) return hit.hashes;
-  const hashes = shingleSet(textFiles(dir).map((f) => readFileSync(f, "utf8")));
-  cache.set(dir, { stamp, hashes });
-  return hashes;
-}
-
-function has(sorted: Float64Array, x: number): boolean {
-  let lo = 0, hi = sorted.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1, v = sorted[mid]!;
-    if (v === x) return true;
-    if (v < x) lo = mid + 1; else hi = mid - 1;
+  const hit = loaded.get(dir);
+  if (hit?.fileKey === fileKey) return hit.stamp === stamp ? { hashes: hit.hashes } : { skipped: rebuild(dir, file, stamp, "stale") };
+  let buf: Buffer;
+  try {
+    buf = await readFile(file);
+  } catch (e) {
+    return { skipped: rebuild(dir, file, stamp, code(e) === "ENOENT" ? "missing" : `unreadable (${(e as Error).message})`) };
   }
-  return false;
+  const hashes = parseShingleFile(buf, stamp);
+  if (!hashes) {
+    loaded.delete(dir);
+    return { skipped: rebuild(dir, file, stamp, "stale") };
+  }
+  loaded.set(dir, { fileKey, stamp, hashes });
+  return { hashes };
 }
 
-/** True when `text` quotes the reference pages of `dir` (see quotedTexts). */
-export function quotesReference(text: string, dir: string): boolean {
-  return quotedTexts([text], windows(dir)).size > 0;
+/** Settles when the folder's running shingle file rebuild (if any) has ended; for tests. */
+export async function referenceHashesReady(dir: string): Promise<void> {
+  const r = rebuilds.get(dir);
+  if (r && "running" in r) await r.running;
+}
+
+/** True when `text` quotes the reference pages of `dir` (see quotedTexts); null while their stored hashes are not there. */
+export async function quotesReference(text: string, dir: string): Promise<boolean | null> {
+  const r = await referenceHashes(dir);
+  return "hashes" in r ? quotedTexts([text], r.hashes).size > 0 : null;
 }
 
 export type SemanticDeps = {
@@ -231,11 +229,19 @@ export function statementProblems(texts: PublicText[], statements: readonly { te
 /**
  * Problems of public-facing texts: a mention of the reference folder or a page file, a verbatim quote of the reference
  * pages, and (when `semantic` is given) a reference to outside documentation. Only for a repo with a reference folder `dir`.
+ * While the pages' stored shingle hashes are missing or stale (see referenceHashes), the quote check is skipped and said so
+ * in the log; the other checks run.
  */
 export async function referenceProblems(texts: PublicText[], dir: string | undefined, semantic?: SemanticDeps, opts: { stage?: "first" | "fix"; otherProblems?: number } = {}): Promise<LintProblem[]> {
   const out: LintProblem[] = [];
   const clean: PublicText[] = [];
-  const quoted = dir ? quotedTexts(texts.map((t) => t.text), windows(dir)) : new Set<number>();
+  let quoted = new Set<number>();
+  if (dir) {
+    const r = await referenceHashes(dir);
+    if ("hashes" in r) quoted = quotedTexts(texts.map((t) => t.text), r.hashes);
+    // A note in the job's log: the other checks still run, and a missing quote check is no problem for the model to fix.
+    else console.log(`reference quote check of ${dir} skipped: the stored shingle hashes are ${r.skipped}; the other reference checks ran`);
+  }
   texts.forEach((t, k) => {
     if (REFERENCE_LEAK.test(t.text)) out.push({ field: t.field, message: "mentions the reference folder or one of its pages; state the behaviour in your own words", text: t.text });
     else if (quoted.has(k)) out.push({ field: t.field, message: "quotes the reference documentation; state the behaviour in your own words", text: t.text });
