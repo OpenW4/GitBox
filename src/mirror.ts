@@ -1296,7 +1296,7 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
         console.log(`${slices}${catchupStopped ? "; the catch-up stopped at the time budget" : ""}`);
         if (polls && pollSeen) {
           // A tracked-only poll with a failed read is not a finished poll: the next run polls again.
-          if (!r.unread) state.polled_at = started;
+          if (!trackedOnly || !r.unread) state.polled_at = started;
           if (pollSeen.count) {
             state.poll_missed_at = started;
             state.poll_missed = `${pollSeen.count} ${pollSeen.refs.join(" ")}`;

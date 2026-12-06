@@ -104,6 +104,7 @@ test("a failing fetch of another owner's repo leaves the storytold sync working"
   const r = await runSync(db, client, opts, new Date("2026-11-02T10:05:00Z"));
   assert.equal(r.mode, "search");
   assert.equal((await db.get(db.k.selectFrom("items").select((eb) => eb.fn.countAll<number>().as("n")).where("repo", "=", "designcraft")))!.n, 1);
+  assert.ok((await loadSyncState(db)).polled_at, "outside tracked-only mode the org search finishes the poll though one read failed");
 });
 
 test("sync --repo reads the metadata and items of the named repos only", async () => {
