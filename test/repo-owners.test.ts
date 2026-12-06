@@ -228,7 +228,7 @@ test("tracked-only sync reads only the tracked repos under their owners, in the 
   await saveSyncState(db, { repos_refreshed_at: "2026-11-01T00:00:00Z", search_catchup_at: null });
   asked.length = 0;
   const next = await runSync(db, client, trackedOnly, new Date("2026-11-02T10:05:00Z"));
-  assert.equal(next.mode, "search");
+  assert.equal(next.mode, "tracked");
   onlyTracked("incremental poll");
   assert.ok(asked.some((a) => a.q.includes("isArchived")), "the metadata refresh ran");
   assert.deepEqual(await stored(), ["companion", "target"]);
@@ -236,6 +236,12 @@ test("tracked-only sync reads only the tracked repos under their owners, in the 
   assert.ok(after.org_high_water! > before.org_high_water!, "the org high water moves on");
   assert.ok(after.search_catchup_at, "the catch-up ran");
   assert.ok(after.repos_refreshed_at! > "2026-11-01T00:00:00Z", "the metadata refresh is recorded");
+
+  // A poll in which a read fails does not move the org high water: the repo may have items older than a later high water.
+  const held = (await loadSyncState(db)).org_high_water;
+  const failing = { ...client, async query(q: string, v: Record<string, unknown>) { if (v.name === "companion" && v.states !== undefined) throw new Error("boom"); return client.query(q, v); } };
+  await runSync(db, failing, trackedOnly, new Date("2026-11-02T10:35:00Z"));
+  assert.equal((await loadSyncState(db)).org_high_water, held, "the org high water stays while a read fails");
 
   // With nothing tracked, nothing is read.
   await db.run(db.k.deleteFrom("tracked_repos"));
