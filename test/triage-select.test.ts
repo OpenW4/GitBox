@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { SCHEME_ID } from "../src/itemhash.ts";
 import { PRIORITY_LABELS } from "../src/labels/set.ts";
 import { addStageEvents } from "../src/data/stages/index.ts";
 import { guardLabels } from "../src/github/guard.ts";
@@ -85,6 +86,24 @@ test("a PR's priority label waits while Haiku is due to decide its security flag
   // Haiku gives another type, so the type stays unsettled, and calls it a security fix.
   await w.db.prepare(`INSERT INTO classifications (repo, number, classifier, run_id, at, type_label, flags, probs) VALUES ('app', 2, 'haiku', 'r1', ?, 'feature', '["security"]', '{}')`).run(T1);
   assert.ok(await rank(2) < await rank(1), "once Haiku calls it a security fix, the same rating gets a more urgent label");
+});
+
+test("a PR's priority label waits for its security flag after Jev's classify request failed", async () => {
+  const w = await (await (await world()).repo()).pr(1);
+  await w.pr(2);
+  // Jev's request for 2 failed at its current input before any verdict; it was rated all the same.
+  await w.db.prepare("DELETE FROM classifications WHERE repo = 'app' AND number = 2").run();
+  await w.db.prepare("UPDATE items SET embed_hash = 'h', class_hash = 'c', class_scheme = ? WHERE repo = 'app'").run(SCHEME_ID);
+  await w.db.prepare("INSERT INTO classify_state (kind, repo, number, value, at) VALUES ('jev_failed', 'app', 2, 'c', ?)").run(T0);
+  for (const n of [1, 2]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  const names = PRIORITY_LABELS.map((l) => l.name);
+  const actions = async (n: number) => (await loadTriage(w.db, { refs: [`app#${n}`], run: "r1" }))[0]?.actions ?? [];
+  const priorityOf = async (n: number): Promise<string[]> =>
+    (((await actions(n)).find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? []).filter((l) => names.includes(l));
+
+  assert.equal((await priorityOf(1)).length, 1, "a classified PR rated alike gets its priority label");
+  assert.ok((await actions(2)).some((a) => a.kind === "classify"), "Jev is still due for 2");
+  assert.deepEqual(await priorityOf(2), [], "no priority label while its security flag is undecided");
 });
 
 test("a label a pass added and a person removed stays off, and a write whose plan went stale is refused", async () => {

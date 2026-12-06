@@ -91,13 +91,14 @@ export function triageActions(f: TriageFacts): TriageAction[] {
   if (f.run && live && !f.held) {
     const settled = c.status === "settled" && c.label ? { type: c.label, security: c.flags.includes("security") && !f.labels.quietFix, needsDecision: c.flags.includes("needs decision") } : null;
     // A PR's priority label, from its rating for its current text; the security flag raises it whether or not the type is settled.
-    // Labels are add-only, so it waits while Jev or Haiku, who decide that flag, are due (the referee does not touch it). A quiet fix gets none.
+    // Labels are add-only, so it waits while Jev or Haiku, who decide that flag, are due (the referee does not touch it), even after a
+    // classify request failed for the current input: rating still goes ahead (above), the label waits for the flag. A quiet fix gets none.
     // None while the item has a priority label already, or a pass once added one: the mirror can lag behind that write, and a
     // person who took it off keeps it off.
     const note = f.labels.labeledNote;
     const hasPriority = PRIORITY_LABELS.some(({ name }) => f.labels.existing.some((e) => sameLabel(e, name)) || alreadyLabeled(note, [name]));
     const priority = f.kind === "pr" && !f.labels.quietFix && f.priority !== null && f.priorityHash !== null && f.priorityHash === f.embedHash
-      && !((jevDue && !c.jevFailed) || haikuDue) && !hasPriority
+      && !jevDue && !haikuDue && !hasPriority
       ? PRIORITY_LABEL_OF[levelWith(f.priority, c.flags.includes("security"))] : null;
     const add = labelsToAdd(settled, f.labels.existing, priority) ?? [];
     // A label a pass added once is not added again (a person may have taken it off since).
