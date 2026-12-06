@@ -25,7 +25,7 @@ export function stopsOfRuns(runs: readonly TaskRun[], exclude: number | null = n
   let wentOn = 0;
   let last: { run: TaskRun; goesOn: boolean } | null = null;
   for (const r of runs) {
-    if (r.end === null || r.id === exclude || r.end.end === "infra" || r.end.end === "fault" || r.end.end === "unread") continue;
+    if (r.end === null || r.id === exclude || r.end.end === "infra" || r.end.end === "fault" || r.end.end === "unread" || r.end.end === "source-size") continue;
     if (r.end.end !== "stopped") { last = { run: r, goesOn: false }; continue; }
     last = { run: r, goesOn: wentOn < STOPS_CONTINUED_MAX && r.end.wentOn !== false };
     if (r.end.wentOn === true) wentOn += 1;

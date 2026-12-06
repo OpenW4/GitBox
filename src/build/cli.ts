@@ -25,6 +25,7 @@ import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_IN
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { nodePlan } from "../worker/node.ts";
 import { isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
+import { setSourceMaxMib, sourceLimit, type SourceLimit } from "./source-limit.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
 import { LAYOUT_CI, warmOf } from "./workspace-layout.ts";
 import { listHelpers } from "../remote/helpers.ts";
@@ -55,6 +56,8 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
        autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
+       autocraft-server envs source-max [<MiB>|default] [--repo <repo>]   (the largest source tree a workspace is seeded with and a build
+         pod unpacks; with --repo the repo's own limit, default: the instance's applies. A write re-checks the items it holds)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
        autocraft-server tasks cancel <id>
@@ -268,6 +271,19 @@ async function envs(args: string[]): Promise<void> {
     try { v = await setRepoToolchain(db, repo, name, "cli"); } catch (e) { die((e as Error).message); }
     const c = await repoToolchain(db, repo);
     console.log(`${repo}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
+  } else if (sub === "source-max") {
+    const { pos, opt } = options(rest);
+    const repo = opt.get("repo") ?? null;
+    if (pos.length > 1 || [...opt.keys()].some((k) => k !== "repo")) die(USAGE);
+    const v = pos[0];
+    if (v !== undefined && v !== "default" && !/^\d+$/.test(v)) die("give the limit as a whole number of MiB, or default");
+    let limit: SourceLimit | null = null;
+    try {
+      limit = v !== undefined ? await setSourceMaxMib(db, repo, v === "default" ? null : Number(v), "cli") : repo !== null ? await sourceLimit(db, repo) : null;
+    } catch (e) { die((e as Error).message); }
+    const instance = (await readConfig(db, [SETTINGS.sourceMaxMib.name])).sourceMaxMib;
+    console.log(`${SETTINGS.sourceMaxMib.name} ${instance} MiB`);
+    if (repo !== null && limit) console.log(`${repo}: ${limit.bytes / 1024 ** 2} MiB (from ${limit.setting})`);
   } else if (sub === "warm-interval") {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
@@ -625,7 +641,7 @@ async function parkWaits(db: Db, args: string[]): Promise<void> {
 }
 
 export const commands = {
-  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto", run: async (args: string[]) => await envs(args) },
+  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto | source-max [<MiB>|default] [--repo <repo>]", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
   workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id> | park-waits [on|off]", run: async (args: string[]) => await workspace(args) },
 };

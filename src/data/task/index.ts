@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -265,6 +265,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
+    // Only a source-size end's data is read here (its size and head), not the outcomes' results.
+    .select((eb) => eb.case().when("r.layer", "=", SOURCE_SIZE_LAYER).then(eb.ref("r.end_data")).else(null).end().as("end_data"))
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));
@@ -327,7 +329,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     // A progress stop is never an own fault.
     const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
     const unread = r.end_kind === "infra" && r.layer === UNREAD_LAYER;
-    const own = !stopped && !unread && ownFault(r);
+    // A source over its size limit is no try and no infra failure; only the newest end's reading holds the item (lastSource).
+    const sourceSize = r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER;
+    const own = !stopped && !unread && !sourceSize && ownFault(r);
     const before = wentOn.get(taskId) ?? 0;
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
@@ -338,7 +342,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const inWindow = (since === null || ended >= since) && !applying;
     // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
     const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
-    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread) {
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize) {
       if (inWindow) e.infra += 1;
       if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
         e.infraBound = (e.infraBound ?? 0) + 1;
@@ -370,8 +374,13 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       delete e.lastLayer;
       delete e.lastFault;
       delete e.lastUnread;
+      delete e.lastSource;
       if (r.end_kind === "infra" && own) e.lastFault = true;
       else if (unread) e.lastUnread = (r.error as string | null) ?? "";
+      else if (sourceSize) {
+        const d = parse<Partial<SourceSizeData>>(r.end_data as string | null, {});
+        if (d.head && (d.on === "pr" || d.on === "default") && typeof d.bytes === "number") e.lastSource = { head: d.head, on: d.on, bytes: d.bytes, setting: d.setting ?? "" };
+      }
       else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
   }
@@ -399,6 +408,12 @@ type OutcomeData = { why?: string; result?: TaskResult; cannot?: CannotBlock; pu
  */
 export const UNREAD_LAYER = "diff-unread";
 type UnreadData = { head: string };
+/**
+ * A source over its size limit (SourceSizeEnd) is stored as end_kind `infra` with this layer, which no InfraLayer takes, as an
+ * unread diff is: no try and no infra failure. Its error is the end's `error`, the rest is in `end_data`.
+ */
+export const SOURCE_SIZE_LAYER = "source-size";
+type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
 
 /** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
 type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
@@ -417,6 +432,7 @@ function endOf(r: RunDbRow): RunEnd | null {
     return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
   const own = ownFault(r);
   if (r.end_kind === "infra") return own ? { end: "fault", error: r.error ?? "" } : { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
   const d = parse<OutcomeData>(r.end_data, {});
@@ -458,6 +474,9 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else if (end.end === "unread") {
     error = end.error;
     endData = json({ head: end.head } satisfies UnreadData);
+  } else if (end.end === "source-size") {
+    error = end.error;
+    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting } satisfies SourceSizeData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
@@ -468,8 +487,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => {
     const ended = (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),

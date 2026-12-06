@@ -81,6 +81,7 @@ import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
 import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
 import { syncAgentBuildSlots } from "./agent-build-slots.ts";
+import { sourceLimit, SourceTooLargeError, type SourceLimit } from "./source-limit.ts";
 import { loadPromisedSlots, sessionEnvs } from "./slot-promises.ts";
 
 export const SEED_LIMIT_MS = 10 * 60_000;
@@ -102,7 +103,6 @@ export const READY_LIMIT_MS = PENDING_LIMIT_MS + SEED_LIMIT_MS + 60_000;
 const LEASE_TOUCH_MS = 60_000;
 /** A bound call back in the queue (its Task Runner was lost) gets a fresh checkpoint for the next session's prompt, tried this often. */
 const REQUEUE_CHECKPOINT_MS = 60_000;
-export const MAX_SOURCE_BYTES = 512 * 1024 ** 2;
 export const MAX_CHECKPOINT_BYTES = 5 * 1024 ** 2;
 const CREATE_BACKOFF_MS = 60_000;
 const CHECKPOINT_FILE = "/work/.ws/checkpoint.diff";
@@ -1046,16 +1046,33 @@ async function lost(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
 
 // ---- seeding ---------------------------------------------------------------------
 
-/** The tar of `sha` from AutoCraft's clone of `repo`, fetching the commit first when the clone lacks it. Refuses sources over `maxBytes`. */
-export async function sourceArchive(repo: string, sha: string, maxBytes = MAX_SOURCE_BYTES): Promise<{ bytes: number; open: () => AsyncIterable<Buffer> }> {
+/**
+ * The size of the tar of `sha` from AutoCraft's clone of `repo` (fetching the commit first when the clone lacks it), from its tree:
+ * a 512-byte header per entry and each blob padded to 512 bytes. What the source size limit (`source_max_mib`) measures.
+ */
+export async function sourceBytes(repo: string, sha: string): Promise<number> {
+  return (await measured(repo, sha)).bytes;
+}
+
+async function measured(repo: string, sha: string): Promise<{ g: Git; bytes: number }> {
   const g = await cloneWith(repo, sha);
-  // The tar's size from the tree: a 512-byte header per entry and each blob padded to 512 bytes.
   let bytes = 1024;
   for (const e of (await g.must(["ls-tree", "-r", "-t", "-l", "-z", sha])).split("\0")) {
     const m = /^\d+ \w+ [0-9a-f]+ +(\d+|-)\t/.exec(e);
     if (m) bytes += 512 + (m[1] === "-" ? 0 : Math.ceil(Number(m[1]) / 512) * 512);
   }
-  if (bytes > maxBytes) throw new Error(`the source of ${repo}@${sha.slice(0, 8)} is ${Math.round(bytes / 1024 ** 2)} MiB, over the ${maxBytes / 1024 ** 2} MiB limit`);
+  return { g, bytes };
+}
+
+/**
+ * The tar of `sha` from AutoCraft's clone of `repo`, fetching the commit first when the clone lacks it. Refuses a source over
+ * `limit` (sourceBytes): over the repo's source size limit (src/build/source-limit.ts) with SourceTooLargeError, over a plain
+ * byte count (an extra checkout's) with an Error.
+ */
+export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number): Promise<{ bytes: number; open: () => AsyncIterable<Buffer> }> {
+  const { g, bytes } = await measured(repo, sha);
+  if (typeof limit !== "number" && bytes > limit.bytes) throw new SourceTooLargeError(repo, sha, bytes, limit);
+  if (typeof limit === "number" && bytes > limit) throw new Error(`the source of ${repo}@${sha.slice(0, 8)} is ${Math.round(bytes / 1024 ** 2)} MiB, over the ${limit / 1024 ** 2} MiB limit`);
   const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(g.dir) };
   return {
     bytes,
@@ -1128,9 +1145,9 @@ const SEED_RETRY_MS = 15_000;
 /**
  * A seed failure that passes: a git command of AutoCraft's clone ended by its time limit (a stalled share; the same command
  * normally takes a second), the exec connection to the pod failing (WorkspaceInfraError, a cluster API error that passes), or
- * a network failure (push-error.ts infraOf).
+ * a network failure (push-error.ts infraOf). A source over its size limit never does: the same commit is refused again.
  */
-const seedPasses = (e: unknown): boolean => infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e));
+const seedPasses = (e: unknown): boolean => !(e instanceof SourceTooLargeError) && (infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e)));
 
 /** The error of a `ws` call that failed: a WorkspaceInfraError when the exec connection failed before the command's exit status. */
 const wsFailure = (r: WsCallResult, message: string): Error => (r.transport ? new WorkspaceInfraError(502, message) : new Error(message));
@@ -1144,8 +1161,9 @@ async function seed(c: Ctx, id: number): Promise<void> {
   // The fetch row recorded for this seed but not yet started or dropped.
   let fetchRow: number | null = null;
   try {
-    // A volume made for this start: an earlier seed cut off by a restart may be wiped.
-    const src = await sourceArchive(w.repo, w.base_sha);
+    // A volume made for this start: an earlier seed cut off by a restart may be wiped. A source over the repo's limit fails the
+    // workspace at once (never tried again, seedPasses): the task that asked for it ends on the named wait (src/task/workspace.ts).
+    const src = await sourceArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo));
     const untar = async () => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline - c.now()) }, c.now);
     let r = await untar();
     if (r.header?.kind === "error" && r.header.code === "conflict") {

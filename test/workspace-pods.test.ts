@@ -21,6 +21,7 @@ import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIE
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
 import { seedFetchDir, seedFetchWait } from "../src/build/workspace-fetch.ts";
+import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -52,6 +53,18 @@ git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-
 const LOCK_SHA = git(src, "rev-parse", "HEAD");
 mkdirSync(join(dir, "fixups"));
 git(dir, "clone", "-q", "--bare", src, join(dir, "fixups", "open-app"));
+// A second repo whose tree is over 1 MiB: a file of 1.5 MiB beside the README.
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('big-app', 1)");
+await putRepos(db, { name: "big-app", visibility: "public" });
+const big = join(dir, "big");
+mkdirSync(big);
+git(big, "init", "-q");
+writeFileSync(join(big, "README.md"), "hello\n");
+writeFileSync(join(big, "blob.bin"), Buffer.alloc(1.5 * 1024 ** 2, 7));
+git(big, "add", "-A");
+git(big, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "big");
+const BIG_SHA = git(big, "rev-parse", "HEAD");
+git(dir, "clone", "-q", "--bare", big, join(dir, "fixups", "big-app"));
 
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);
@@ -228,6 +241,44 @@ test("a seed whose exec connection drops is tried once more; a second drop fails
     else assert.match(`${w.state} ${w.error}`, /^failed Seeding failed in 2 tries/);
     await endWorkspace(db, id, clock);
     await pass();
+  }
+});
+
+test("a source over the repo's size limit fails its seed once, naming the size, the limit and the setting; the repo's own limit wins", async () => {
+  const untars = () => kube.execs.filter((a) => a[1] === "untar").length;
+  const seeded = async () => {
+    const id = await createWorkspace(db, { repo: "big-app", baseSha: BIG_SHA, envId: "pods", owner: "cli" }, clock);
+    await pass();
+    kube.run(`ws-${id}`);
+    await pass();
+    return id;
+  };
+  try {
+    await setSourceMaxMib(db, "big-app", 1, "test");
+    const before = untars();
+    const id = await seeded();
+    let w = (await getWorkspace(db, id))!;
+    assert.equal(w.state, "failed", `${w.state} ${w.error}`);
+    assert.match(w.error ?? "", /Seeding failed: the source of big-app@\w+ is [\d.]+ MiB, over the 1 MiB source size limit \(setting source_max_mib:big-app\)/);
+    assert.doesNotMatch(w.error ?? "", /tries/, "no second seed");
+    assert.equal(untars(), before, "nothing went to the pod");
+    clock += 20_000;
+    await pass();
+    assert.equal(untars(), before, "a later pass seeds nothing again");
+    await endWorkspace(db, id, clock);
+    await pass();
+
+    // The instance's limit is below the source and the repo's above it: the repo's wins.
+    await setSourceMaxMib(db, null, 1, "test");
+    await setSourceMaxMib(db, "big-app", 8, "test");
+    const ok = await seeded();
+    w = (await getWorkspace(db, ok))!;
+    assert.equal(w.state, "ready", `${w.state} ${w.error}`);
+    await endWorkspace(db, ok, clock);
+    await pass();
+  } finally {
+    await setSourceMaxMib(db, null, null, "test");
+    await setSourceMaxMib(db, "big-app", null, "test");
   }
 });
 

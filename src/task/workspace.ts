@@ -13,7 +13,8 @@ import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
-import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
+import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive, sourceBytes } from "../build/workspace-launch.ts";
+import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
   type WorkspaceStateName,
@@ -48,7 +49,11 @@ export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | 
  * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
  * claimed run and its workspace slot at once.
  */
-export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void> };
+export type WorkspaceEnv = {
+  db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void>;
+  /** The size of the source at a commit as the source size limit measures it (default: src/build/workspace-launch.ts sourceBytes). */
+  sourceBytes?: (repo: string, sha: string) => Promise<number>;
+};
 
 /**
  * A task run's own workspace across its job's ends: `own` is the workspace the run noted before (its job parked or restarted
@@ -90,7 +95,9 @@ export async function sessionEnv(db: Db): Promise<string> {
  * as they call this once); the reseed first waits for a seed fetch still running on the workspace (seedFetchSettled). A lost
  * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
- * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet.
+ * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet. A source over the repo's
+ * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
+ * refused it: no other workspace is made for it.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv, run: RunWorkspace = {}): Promise<WorkspaceRef> {
   const at = seed.ref;
@@ -99,8 +106,23 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const stop = e.stop ?? (async () => {});
   const now = e.now ?? Date.now;
   const repo = session.item.repo;
+  const measure = e.sourceBytes ?? sourceBytes;
+  // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
+  // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed).
+  const sizeCheck = async (o: { failed?: true } = {}): Promise<void> => {
+    let bytes: number;
+    try {
+      bytes = await measure(repo, at);
+    } catch (err) {
+      e.log(`item session ${session.id}: the source at ${short(at)} could not be measured${o.failed ? "" : "; the seed checks it"}: ${(err as Error).message}`);
+      return;
+    }
+    const limit = await sourceLimit(db, repo);
+    if (bytes > limit.bytes) throw new SourceTooLargeError(repo, at, bytes, limit);
+  };
   let made = false;
   const make = async (why: string | null): Promise<number> => {
+    await sizeCheck();
     if (session.workspaceId !== null) await endWorkspace(db, Number(session.workspaceId), now());
     const envId = await sessionEnv(db);
     // Under the session's own domain, not the workspace slots' or the item's: the claim that started the run counted its slot as
@@ -143,6 +165,9 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     // A workspace a stop ended reads as lost: the stop, never a new workspace.
     await stop();
     if ("lost" in ready) {
+      // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure): measured
+      // again, it is the size's end while the source is still over the limit.
+      if (made && isSourceTooLargeText(ready.lost)) await sizeCheck({ failed: true });
       if (made) throw new InfraError("workspace", ready.lost);
       own = false;
       id = await make(ready.lost);
@@ -157,8 +182,10 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     await seedFetchIdle(db, id, { ...(e.now && { now: e.now }), ...(e.pollMs !== undefined && { pollMs: e.pollMs }), stop });
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
-      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at), SEED_LIMIT_MS, now);
+      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at, await sourceLimit(db, repo)), SEED_LIMIT_MS, now);
     } catch (err) {
+      // A new workspace would refuse the same source: the workspace stays as it is, and the run ends on the size.
+      if (err instanceof SourceTooLargeError) throw err;
       r = { ok: false, outdated: false, reason: `ws reseed: ${(err as Error).message}` };
     }
     await stop();

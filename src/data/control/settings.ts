@@ -17,6 +17,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
+import { SOURCE_MAX_MIB_DEFAULT } from "../../worker/tarball.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
@@ -38,6 +39,9 @@ const jsonOf = (raw: string | undefined): unknown => {
   try { return JSON.parse(raw) as unknown; } catch { return undefined; }
 };
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/** The highest source size limit a setting takes, in MiB (`source_max_mib`). */
+export const SOURCE_MAX_MIB_MAX = 16_384;
 
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
@@ -214,6 +218,13 @@ export const SETTINGS = {
   /** The gate's extra read-only checkouts (src/worker/ext-checkouts.ts); a stored value that does not check counts as none. */
   buildExtCheckouts: reg<ExtCheckout[]>("build_ext_checkouts", "json", [], { owner: "build" }, (r) => { try { return parseExtCheckouts(jsonOf(r ?? "[]")); } catch { return []; } }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
+  /**
+   * The largest source tree, in MiB, that a workspace is seeded with and a build pod unpacks, for repos without their own
+   * `source_max_mib:<repo>`. It measures the uncompressed tree as the workspace seed's archive counts it (src/build/workspace-launch.ts
+   * sourceBytes: a 512-byte header per entry and each file padded to 512 bytes). A source over it stops its task on a named
+   * wait (src/build/source-limit.ts); write it with `envs source-max`, which re-checks those waits.
+   */
+  sourceMaxMib: reg("source_max_mib", "int", SOURCE_MAX_MIB_DEFAULT, { owner: "build" }, (r) => intIn(r, 1, SOURCE_MAX_MIB_MAX, SOURCE_MAX_MIB_DEFAULT)),
   /** Whether AutoCraft starts implementing the follow-up issues of classed blocking post-merge findings (regression, off-purpose, security, data loss; src/effects/followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
@@ -281,6 +292,8 @@ export const REPO_SETTINGS = {
   ci: reg<"autocraft" | null>("ci", "text", null, { owner: "build", scope: "repo" }, (r) => (r === "autocraft" ? "autocraft" : null)),
   /** Extra package.json scripts AutoCraft CI runs after a Node repo's gate steps, as `name` or `name@postgres` in a comma list (src/autoci/scripts.ts). */
   ciScripts: reg<ExtraScript[]>("ci_scripts", "text", [], { owner: "build", scope: "repo" }, (r) => { const v = parseExtraScripts(r ?? ""); return Array.isArray(v) ? v : []; }),
+  /** The repo's own source size limit in MiB, measured as the instance's `source_max_mib`; null (unset): the instance value applies. */
+  sourceMaxMib: reg<number | null>("source_max_mib", "int", null, { owner: "build", scope: "repo" }, (r) => (r === undefined ? null : intIn(r, 1, SOURCE_MAX_MIB_MAX, 0) || null)),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
@@ -336,6 +349,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
     get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
+    get sourceMaxMib() { return at(REPO_SETTINGS.sourceMaxMib) as number | null; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }

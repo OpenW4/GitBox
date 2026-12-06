@@ -733,6 +733,9 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
+  // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since.
+  const held = sourceHeld(tries, f);
+  if (held) return held;
   // infra. AutoCraft's own fault has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
   if (tries?.lastFault) {
@@ -1605,6 +1608,20 @@ function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, err
     kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer),
     detail: { layer, taskId, error, ...volumes, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
   };
+}
+
+/**
+ * The source-size wait of a task whose newest run ended on a source over the repo's size limit (Tries.lastSource), while the head
+ * it was keyed on is still the item's (the PR's head, or the default branch's for a seed at its head) and the limit now is below
+ * the source's size; null otherwise. Whoever asked for the task waits too: no try passes the limit.
+ */
+function sourceHeld(tries: Tries | undefined, f: Facts): PausedWait | null {
+  const s = tries?.lastSource;
+  if (!s || f.sourceMaxBytes === undefined || s.bytes <= f.sourceMaxBytes) return null;
+  const head = s.on === "pr" && f.kind === "pr" ? f.github.head : f.github.defaultHead;
+  if (head !== s.head) return null;
+  const ref = refs.sourceSize(f.item.repo);
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: s.setting } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

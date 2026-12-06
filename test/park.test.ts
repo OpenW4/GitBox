@@ -549,7 +549,8 @@ async function startingWorkspace(db: Db, made: string[]): Promise<WorkspaceDeps>
   loadOwners(() => ({ rows: [{ name: item.repo, owner: "acme" }], home: "acme" }));
   await db.run(db.k.insertInto("build_envs").values({ id: "k8s", label: "cluster", kind: "kubernetes", enabled: 1, slots: 4, key_hash: "none", created_at: new Date().toISOString(),
     settings: JSON.stringify({ image: "x", toolchainImages: { "rust-stable": "y" }, workspaceSlots: 4 }) }));
-  const env = (d: import("../src/db/index.ts").Db, stop?: () => Promise<void>) => ({ db: d, api: {} as never, log: (l: string) => void made.push(l), pollMs: 10, ...(stop && { stop }) });
+  // A small source: the size check before a workspace is made reads no clone.
+  const env = (d: import("../src/db/index.ts").Db, stop?: () => Promise<void>) => ({ db: d, api: {} as never, log: (l: string) => void made.push(l), pollMs: 10, sourceBytes: async () => 1024, ...(stop && { stop }) });
   return { ...workspace, workspaceFor: (d, s, seed, stop, run) => workspaceFor(d, s, seed, env(d, stop), run), workspaceAsIs: (d, s, id) => workspaceAsIs(d, s, id, env(d)) };
 }
 

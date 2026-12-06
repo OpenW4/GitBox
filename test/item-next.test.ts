@@ -1471,3 +1471,29 @@ describe("a task past its infra retries", () => {
     assert.ok(h === "harness" || h.kind !== "infra", JSON.stringify(h));
   });
 });
+
+describe("a task whose source was over the repo's size limit", () => {
+  const MIB = 1024 ** 2;
+  const source = (head: string, on: "pr" | "default") => ({ head: "aaa1111", since: null, work: 0, infra: 0, lastSource: { head, on, bytes: 991 * MIB, setting: `source_max_mib:${REPO}` } });
+
+  test("holds on the source-size wait at the same head while the limit is below its size, naming the setting and the limit now", () => {
+    const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `source-size:${REPO}`, JSON.stringify(h));
+    assert.ok(h.detail.by === "source-size" && h.detail.setting === `source_max_mib:${REPO}` && h.detail.limitBytes === 512 * MIB && h.detail.bytes > h.detail.limitBytes, JSON.stringify(h.detail));
+    assert.equal(h.until, undefined, "no time ends it");
+  });
+
+  test("goes on once the head moved or the limit covers the source", () => {
+    const moved = queuedHold(task("review"), pr({ tries: { review: source("bbb2222", "pr") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(moved === "harness" || moved.ref !== `source-size:${REPO}`, JSON.stringify(moved));
+    const raised = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 2048 * MIB }));
+    assert.ok(raised === "harness" || raised.ref !== `source-size:${REPO}`, JSON.stringify(raised));
+  });
+
+  test("an issue's task keys on the default branch's head", () => {
+    const held = queuedHold(task("implement"), issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB }));
+    assert.ok(held !== "harness" && held.ref === `source-size:${REPO}`, JSON.stringify(held));
+    const moved = queuedHold(task("implement"), issue({ tries: { implement: source("fff0000", "default") }, sourceMaxBytes: 512 * MIB, github: { ...issue().github, defaultHead: "eee1111" } }));
+    assert.ok(moved === "harness" || moved.ref !== `source-size:${REPO}`, JSON.stringify(moved));
+  });
+});

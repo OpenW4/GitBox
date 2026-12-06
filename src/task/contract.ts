@@ -517,7 +517,15 @@ export type FaultEnd = { end: "fault"; error: string };
  * HeadMovedError (headMovedEnd).
  */
 export type UnreadEnd = { end: "unread"; head: string; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd;
+/**
+ * The source the run was to be seeded with is over the repo's source size limit (src/build/source-limit.ts SourceTooLargeError):
+ * `bytes` against `limitBytes`, which setting `setting` gives. `head` is the item's head the seed came from: the PR's head (`on:
+ * "pr"`), or the default branch's for a seed at its head (`on: "default"`, an issue's task). No work try and no layer's failure,
+ * and no backoff: the task stays queued and the item waits on `paused` `source-size:<repo>` while that head is still the item's
+ * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
+ */
+export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
@@ -569,7 +577,9 @@ export type RetryDecision =
   | { type: "fault" }
   | { type: "failed-twice"; tries: number; why: string }
   /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
-  | { type: "cannot"; block: CannotBlock };
+  | { type: "cannot"; block: CannotBlock }
+  /** A source over its size limit (SourceSizeEnd): the task is queued again with no backoff, and the item's wait holds it. */
+  | { type: "hold" };
 
 /**
  * Infra retries: infra failures 1, 2 and 3 at one head retry after 1, 5 and 15 minutes (wait backoff); the fourth is wait

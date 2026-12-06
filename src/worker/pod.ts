@@ -33,10 +33,9 @@ import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { checkoutRefs, checkoutsLine, resolveGate } from "./gate.ts";
 import { gateConfigOf } from "./ext-checkouts.ts";
 import { applyPatch } from "./patch.ts";
-import { downloadAndExtract, sourceFailure } from "./tarball.ts";
+import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, sourceDownloadCap, sourceFailure } from "./tarball.ts";
 import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
-const MAX_SOURCE_BYTES = 300 * 1024 * 1024;
 /** Kubernetes keeps at most 4096 bytes of a termination message. */
 const MESSAGE_MAX = 4096;
 
@@ -89,8 +88,11 @@ async function sourcePhase(e: PodEnv): Promise<number> {
     mkdirSync(d, { recursive: true });
   }
   e.log(`fetching source for ${t.repo}@${t.headSha.slice(0, 12)}`);
+  // The repo's source size limit (setting source_max_mib) bounds the unpacked tree and, with gzip's margin, the download; a task
+  // from a coordinator that sends none takes the setting's default.
+  const maxBytes = t.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
   try {
-    e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, MAX_SOURCE_BYTES, undefined, e.fetchImpl)} files`);
+    e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, e.fetchImpl)} files`);
   } catch (err) {
     return fail(sourceFailure(err));
   }

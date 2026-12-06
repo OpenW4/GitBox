@@ -26,6 +26,7 @@ import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
 import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
+import { setSourceMaxMib } from "../src/build/source-limit.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -165,6 +166,48 @@ test("a task stopped by AutoCraft's own fault waits for a deploy of new code, wi
     assert.equal((await loadItemRow(next, item))?.wait?.ref, "harness");
     await itemStep(next, "2026-12-01T09:30:00.000Z", { codeVersion: "v2" });
     assert.notEqual((await loadItemRow(next, item))?.wait?.ref, "harness");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a task whose source is over the size limit waits on one named wait, with no backoff, try or new run, until the limit is raised", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    await itemStep(db, START, { codeVersion: "v1" });
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    const at = "2026-12-01T08:05:00.000Z";
+    const MIB = 1024 ** 2;
+    const end = { end: "source-size" as const, head: HEAD, on: "pr" as const, bytes: 991 * MIB, limitBytes: 512 * MIB, setting: "source_max_mib", error: "the source of app@aaaaaaaa is 991 MiB, over the 512 MiB source size limit (setting source_max_mib)" };
+    // The instance's limit is below the source.
+    await setSourceMaxMib(db, null, 512, "test");
+    assert.ok(await endRun(db, run.id, end, { at }));
+    assert.deepEqual((await loadRun(db, run.id))?.end, end, "the end reads back as it was written");
+    await emit(db, { item, at, kind: "run-ended", taskId: task.id, runId: run.id });
+
+    const held = await loadItemRow(db, item);
+    assert.equal(held?.wait?.kind, "paused", JSON.stringify(held?.wait));
+    assert.equal(held?.wait?.ref, "source-size:app");
+    const queued = await loadTask(db, task.id);
+    assert.equal(queued?.state, "queued");
+    assert.equal(queued?.tries, task.tries);
+    assert.equal(queued?.infraFailures, task.infraFailures);
+    assert.equal(queued?.notBefore ?? null, null);
+
+    // Later item steps keep it there and start no run.
+    for (const m of [20, 40, 80]) await itemStep(db, new Date(Date.parse(at) + m * 60_000).toISOString(), { codeVersion: "v1" });
+    assert.equal((await loadItemRow(db, item))?.wait?.ref, "source-size:app");
+    assert.equal((await loadTask(db, task.id))?.state, "queued");
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    assert.equal((await q.all(q.k.selectFrom("main.task_runs").select("id").where("task_id", "=", task.id))).length, 1, "no new run");
+
+    // The repo's own limit, raised above the source, re-checks the item at once.
+    await setSourceMaxMib(db, "app", 2048, "test");
+    assert.notEqual((await loadItemRow(db, item))?.wait?.ref, "source-size:app", JSON.stringify((await loadItemRow(db, item))?.wait));
   } finally {
     await t.close();
   }

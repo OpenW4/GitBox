@@ -2,7 +2,7 @@
 // and flip-flopping questions, stale CI waits, stalled train cars, infrastructure retries and merge droughts. detectAll runs both
 // sets; `autocraft monitor` (src/eval/monitor.ts) and the hourly eval (src/eval/run.ts) read the same groups. Pure.
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
-import { isStopLayer } from "../data/task/index.ts";
+import { isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
 import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
@@ -291,9 +291,9 @@ type TaskRunRow = EvalFacts["taskRuns"][number];
 const noRoom = (r: TaskRunRow): boolean => r.endKind === "infra" && (r.error ?? "").startsWith(NO_ROOM);
 /**
  * A run end that says nothing about a failure, as the retry rule counts (src/data/task triesAt): a progress stop (kept as
- * `infra`), no room, a call given back by its Task Runner or a report lost with its session.
+ * `infra`), a source over its size limit (kept so too), no room, a call given back by its Task Runner or a report lost with its session.
  */
-const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || noRoom(r)
+const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || noRoom(r)
   || (r.layer === "runner" && ((r.error ?? "").startsWith(GIVEN_BACK) || (r.error ?? "").startsWith(REPORT_LOST))));
 
 function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {

@@ -776,13 +776,13 @@ Every call carries `Authorization: Bearer <worker key>`, which identifies the en
 | Call | Body | Answer |
 |---|---|---|
 | `POST /worker/hello` | `{ version, capabilities, slots }` | `{ envId, label, slots }` (slots capped by the operator's setting) |
-| `POST /worker/claim` | `{ free, pausedReason }` | `{ tasks: [{ id, repo, headSha, baseSha, requires, plan, sourceUrl }], cancel: [ids] }` |
+| `POST /worker/claim` | `{ free, pausedReason }` | `{ tasks: [{ id, repo, headSha, baseSha, requires, plan, sourceUrl, sourceMaxBytes }], cancel: [ids] }` |
 | `POST /worker/tasks/:id/start` | none | `{ cancel }` |
 | `POST /worker/tasks/:id/log` | `{ step, chunk }`, chunk at most 64 KB | `{ truncated }` |
 | `PUT /worker/tasks/:id/artifacts/:name` | raw bytes, at most 50 MB; the name is 1 to 100 of letters, digits, `.`, `_`, `-` | `{ bytes, contentType }` |
 | `POST /worker/tasks/:id/finish` | `{ results: [{ step, exitCode, durationMs, timedOut, peakMemBytes?, cpuMs?, oomKilled? }], summary }` | `{ state }`; retries return the same answer |
 | `POST /worker/tasks/:id/heartbeat` | none (every 15 s while running) | `{ cancel }` |
-| `GET /worker/pod/task` | none; build pod keys only | `{ id, repo, headSha, baseSha, sourceUrl, patch?, steps: [{ name, artifacts }] }` |
+| `GET /worker/pod/task` | none; build pod keys only | `{ id, repo, headSha, baseSha, sourceUrl, sourceMaxBytes, patch?, steps: [{ name, artifacts }] }` |
 
 A build pod key (`cwp_<task>_…`, see [Build pods](#build-pods)) may call only `GET /worker/pod/task` and the artifact upload of its own task; anything else is 403. `claim` with `free: 0` is allowed and refreshes the heartbeat and the paused reason. The task is `done` when every step exited 0 without a timeout, otherwise `failed` (empty results too). Errors are `{ "error": text }` with status 400 (bad body), 401 (key), 409 (the task is not running on this environment), 413 (size cap), 415 (artifact type), 429 (rate limit; `Retry-After`).
 
@@ -866,7 +866,7 @@ Run the worker as a separate OS user without access to the operator's home, toke
 
 `"display": true` says the worker can run tasks that render a UI (such as screenshot tasks, which require `display`); without it those tasks stay queued. For such a task the derived image adds software Vulkan and GL drivers (`mesa-vulkan-drivers`, `libvulkan1`, `libgl1-mesa-dri`, `libegl1`) and sets `WGPU_BACKEND=vulkan`; images of other tasks are unchanged. `gpu` is separate and only passes a GPU device through.
 
-`coordinatorUrl` may use plain `http` only for loopback, private-network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) and cluster-internal hosts (`.svc`, `.cluster.local`, `.internal`); any other host needs `https`. Only `coordinatorUrl`, `keyFile` and `workDir` are required. `workDir` must not contain commas, colons or spaces. Other keys: `userns` (default `keep-id`), `maxSourceMb` (300), `maxStepSec` (14400), `warmDir` (default `<workDir>/../warm`, same path rules as `workDir`) and `warmMaxGb` (60).
+`coordinatorUrl` may use plain `http` only for loopback, private-network (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7) and cluster-internal hosts (`.svc`, `.cluster.local`, `.internal`); any other host needs `https`. Only `coordinatorUrl`, `keyFile` and `workDir` are required. `workDir` must not contain commas, colons or spaces. Other keys: `userns` (default `keep-id`), `maxSourceMb` (unset: a local cap, in MiB, on the tree a task's source may unpack to, below the repo's source size limit the task carries; see [Source size limit](#source-size-limit)), `maxStepSec` (14400), `warmDir` (default `<workDir>/../warm`, same path rules as `workDir`) and `warmMaxGb` (60).
 
 The worker records each step's peak memory from the container's cgroup (v2) while the step runs and sends it as `peakMemBytes`; `oomKilled` is true when the kernel killed the step for reaching the memory limit (`limits.memoryGb`). Both are omitted when the cgroup cannot be read.
 
@@ -1506,6 +1506,20 @@ autocraft-server envs set <id> --postgres-image postgres:18.7@sha256:64c8b0d31e4
 A Node run's offline steps after `fetch deps` (the gate's steps and the extra scripts, with or without `@postgres`), when there are two or more, are one parallel run: they run at the same time in one pod, each copying the source for itself, and only the `@postgres` steps get the database. The check's summary and the run's log page list them under one "at the same time" item, each with its own outcome and time; while they run, the live check names all of them.
 
 AutoCraft's own suite on Postgres runs this way: `pnpm test:pg:ci` points `AUTOCRAFT_TEST_PG_URL` at `DATABASE_URL`, so `ci R scripts test:pg:ci@postgres` for AutoCraft's own repo adds it to its runs.
+
+### Source size limit
+
+`source_max_mib` (default 2048, 1 to 16384) is the largest source tree, in MiB, that a workspace is seeded with and a build pod unpacks. It measures the uncompressed tree as the workspace seed's archive counts it (`sourceBytes` in `src/build/workspace-launch.ts`, from `git ls-tree -l` of the commit): a 512-byte header per entry and each file padded to 512 bytes, so it is a little over the files' total size. A repo's own `source_max_mib:<repo>` replaces it for that repo; unset, the repo has the instance's. `autocraft-server envs source-max [<MiB>|default] [--repo <repo>]` sets either (default removes the value) and prints the limits; writing through it re-checks the items it holds (event `source-limit-changed`, ref `source-size:<repo>`, every tracked repo for the instance value), and the item sweep (every 10 minutes) covers a value written another way.
+
+The limit applies in three places, all from the same setting:
+
+- A session's workspace (`workspaceFor` in `src/task/workspace.ts`) measures the source at its seed before a workspace is requested; a reseed refuses it the same way. A source over the limit gets no workspace and no reseed, and the session's live workspace is kept as it is. A measure that fails (AutoCraft's clone cannot fetch the commit) leaves the check to the seed.
+- The workspace launcher's seed refuses a source over the limit once and is not tried again (`Seeding failed: the source of <repo>@<sha> is <n> MiB, over the <limit> MiB source size limit (setting <key>)`); the task that asked for it sees that error, measures again and ends on the size, with no other workspace made.
+- A build task carries the limit (`sourceMaxBytes` in the claim and the pod task): the source pod and the standalone worker unpack at most that much and download at most 1% more (gzip makes incompressible data slightly larger). A pod task from an older coordinator without it takes the default. A standalone worker's `maxSourceMb`, when set, caps it lower.
+
+A source over the limit is a condition of that commit, not an infrastructure failure. The run ends `source-size` (stored as an `infra` end with layer `source-size`, which no health check or retry series reads): no work try, no infra failure, no backoff. The task stays queued and the item waits on `paused` `source-size:<repo>`, whose line names the size, the limit and the setting to raise ("Paused by the source size limit" publicly). The wait is keyed on the item's head the seed came from (the pull request's head, or the default branch's head for an issue's task) and ends when the limit is raised above the size or that head moves; then the task runs again, once.
+
+At the default, a 2079 MiB tree (half random data, half text, 20,000 small files) took 109 to 114 s to seed in two runs of the workspace seed's commands (15 s for `git archive` into `tar -x`, 95 to 99 s for `git add -A`, under a second to commit), against the 10-minute `SEED_LIMIT_MS`; the exec stream from the runner to the pod adds its transfer time. The seeded tree with its git objects took about 4 GiB of the 40Gi workspace volume (`--workspace-storage`); a reseed unpacks the new tree beside the old one, so it needs the tree once more. Build pods keep their 200,000-entry limit and their own volume size (`--storage`).
 
 ### Workspace tools
 
