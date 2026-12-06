@@ -318,6 +318,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       break;
     case "head-moved": {
       row.triesSince = event.at;
+      // The mirror caught up with the head a run found, or moved past it: next() goes on from the head it shows.
+      if (row.headLeft && row.headLeft.from !== event.head) row.headLeft = null;
       if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;
       if (row.mergeStarted && row.mergeStarted.head !== event.head) row.mergeStarted = null;
       // A carry is for the head GitHub refused the push at: at a new head the work goes on here, and is carried again if refused.
@@ -501,15 +503,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const end = ctx.end;
       if (!task || !end || !endsTry(task, event.runId, ctx.newest)) break;
-      // A review of a head the PR has left whose run ended on the github layer (a head move no head-moved event cancelled it for:
-      // someone's push on top of its start head, or an own push) is not tried again: every retry would read the diff at the stale
-      // head and fail the same way. The task is cancelled, as a head move cancels it, with no try and no infra failure counted,
-      // and the review of the live head follows from next().
-      if (f?.kind === "pr" && end.end === "infra" && end.layer === "github" && task.kind === "review" && !task.pushes && task.scope !== "post-merge"
-        && task.headAtStart !== null && f.github.head !== task.headAtStart) {
-        it.moves.push(cancelMove(task.id, event.at));
-        break;
-      }
+      if (leftHead(it, f, task, end, event.at)) break;
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f), f?.kind === "pr" && f.github.ownPr === true);
       // A review that was kept through someone else's push ends at its start head while the PR is already at a newer one: its
       // question is asked at the head the PR has now, or the same step would withdraw it (causeHolds). The delta review of the
@@ -533,7 +527,9 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
     case "run-lost": {
       const task = ctx.task;
       if (!task || !endsTry(task, event.runId, ctx.newest)) break;
-      onRunEnd(it, task, { end: "infra", layer: event.layer, error: event.error }, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
+      const end: InfraEnd = { end: "infra", layer: event.layer, error: event.error, ...(event.movedTo !== undefined && { movedTo: event.movedTo }) };
+      if (leftHead(it, f, task, end, event.at)) break;
+      onRunEnd(it, task, end, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
     // A task the sweep found running with no open run: its try ended on the runner layer, and the retry rule queues the next
@@ -1217,6 +1213,32 @@ function nextOfRow(row: ItemRow, why: string): Next {
 }
 
 const sameWait = (a: Wait | null, b: Wait | null) => (a === null || b === null ? a === b : a.kind === b.kind && a.ref === b.ref);
+
+/**
+ * A PR task whose run ended at a head the PR has left is not tried again: every retry would read the diff at the stale head and
+ * fail the same way. It is cancelled, as a head move cancels it, with no try and no infra failure counted (no onRunEnd), and
+ * the work of the live head follows from next(). That holds for any PR task whose run's own diff read found the live head
+ * elsewhere (InfraEnd.movedTo); while the mirror still shows the start head, the row keeps that head (ItemRow.headLeft), so next()
+ * waits for the mirror's read instead of starting new work at the stale head. It also holds for a read-only review whose run
+ * ended on the github layer while the stored head has moved on (a head move no head-moved event cancelled it for: someone's push
+ * on top of its start head, or an own push). A person's read-only task (a question) goes back into the row's requests for the
+ * live head, so it still gets its answer. True when it cancelled the task.
+ */
+function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: string): boolean {
+  if (f?.kind !== "pr" || end.end !== "infra" || end.layer !== "github" || task.headAtStart === null) return false;
+  const movedTo = end.movedTo !== undefined && end.movedTo !== task.headAtStart ? end.movedTo : null;
+  const staleReview = task.kind === "review" && !task.pushes && task.scope !== "post-merge" && f.github.head !== task.headAtStart;
+  if (movedTo === null && !staleReview) return false;
+  it.moves.push(cancelMove(task.id, at));
+  // A person's read-only work (a question) is not a head-moved cancel's: nothing else would answer it. Its request is put back
+  // for the live head (headAtStart null), so it runs there and the person hears back.
+  if (!task.pushes && task.kind !== "review" && task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE && !task.trigger.preset) {
+    const again: TaskSpec = { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: null };
+    it.row.requests = [again, ...it.row.requests];
+  }
+  if (movedTo !== null && f.github.head === task.headAtStart) it.row.headLeft = { from: task.headAtStart, to: movedTo, at };
+  return true;
+}
 
 function sameRow(a: ItemRow, b: ItemRow): boolean {
   const strip = ({ version: _v, updatedAt: _u, ...rest }: ItemRow) => rest;

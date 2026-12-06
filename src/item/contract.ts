@@ -596,6 +596,13 @@ export type Carried = Pick<ItemRow, "goal" | "fullReview" | "afterReview" | "sta
  */
 export type CarriedFrom = { item: ItemKey; author: string | null };
 
+/**
+ * A run's diff read found the PR's live head at `to` while the mirror still showed `from` (InfraEnd.movedTo), at `at`. The task
+ * was cancelled and the PR is read again; until the mirror's read after `at` or a head-moved event, next() starts no new work at
+ * `from` (ReviewFacts.headLeft).
+ */
+export type HeadLeft = { from: string; to: string; at: string };
+
 export type ItemRow = {
   item: ItemKey;
   kind: ItemKind;
@@ -661,6 +668,8 @@ export type ItemRow = {
   carry: Carry | null;
   /** On a PR AutoCraft opened to carry another (ItemEvent `carried`): that PR and its author. */
   carriedFrom?: CarriedFrom | null;
+  /** A run found the PR's live head moved while the mirror still shows the old one (HeadLeft); a head-moved event clears it. */
+  headLeft?: HeadLeft | null;
   version: number;
   updatedAt: string;
 };
@@ -918,6 +927,11 @@ export type ReviewFacts = {
   uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
   aheadOfMirror?: boolean;
+  /**
+   * The live head a run found while the mirror still shows the head it left (ItemRow.headLeft) and has not read the PR since:
+   * next() waits github "mirror" and starts no new work at the stale head.
+   */
+  headLeft?: string;
   /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
   ownPushUndone?: string | null;
 };
@@ -1334,7 +1348,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
   | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
   | { kind: "run-ended"; taskId: number; runId: number }
-  | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string }
+  /** `movedTo`: the live head the run's diff read found when the PR had left the task's start head (InfraEnd.movedTo). */
+  | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string; movedTo?: string }
   /**
    * The sweep's correction of a task left running with no open run (src/item/sweep.ts): `runId` is its newest run, which ended
    * (null: it has none). Applied only while that still holds, it ends the task's try as the runner layer's failure: the retry

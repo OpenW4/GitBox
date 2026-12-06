@@ -49,9 +49,15 @@ function common(f: Facts): Next | null {
   // read backwards, a queued task or request seeded without it, green CI at the old head merging it without our fix). Only
   // running work goes on. The mirror's next read of the PR ends it: it shows our push, or a head still under it that check 8
   // reviews as the author's move.
-  const lagging = f.kind === "pr" && aheadOfMirror(f);
+  // A run found GitHub's head moved on from the mirror's (ItemRow.headLeft): work started now would start at a head the PR has
+  // left and fail the same way. The PR is read again, and that read or its head-moved event ends the wait.
+  const left = f.kind === "pr" ? f.review.headLeft ?? null : null;
+  const lagging = f.kind === "pr" && (aheadOfMirror(f) || left !== null);
   const live = lagging && !runningWork(f) ? null : liveDecision(f);
   if (live) return live;
+  if (lagging && left !== null) {
+    return githubWait(f, { what: "mirror", reason: `GitHub's head ${short(left)} is not in the mirror yet` }, `A run found the head at ${short(left)}, past the mirror's head ${short(f.github.head)}`);
+  }
   if (lagging) {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }

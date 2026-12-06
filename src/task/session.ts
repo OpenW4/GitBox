@@ -530,12 +530,15 @@ export class HarnessFault extends Error {}
  * still open while the push of its commit landed (the job was cut after the push and before the stage took its result;
  * own_pushes names no task, so the stage ties the push to this task). The end is the one the stage's report gives, as at the
  * gate. When only an earlier run's gate record shows the pass, the report went with that run's journal: the end says so and
- * marks no part fixed, so they are worked on again. Another move is the github layer's failure until that move's head-moved
- * event cancels the task, within the retry rule's bound.
+ * marks no part fixed, so they are worked on again. Another move is a github-layer end that names the live head it found
+ * (InfraEnd.movedTo): the reducer cancels the task on it, with no try and no infra failure counted, and the PR is read again.
  */
 async function headMovedEnd(db: Db, task: Task, run: TaskRun, kind: KindModule, e: HeadMovedError): Promise<RunEnd> {
-  const moved: RunEnd = { end: "infra", layer: "github", error: `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}` };
-  if (task.kind === "implement") return moved;
+  const error = `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}`;
+  // An implementation works on the issue, which no head move of a PR cancels: its end stays the github layer's failure, which
+  // the retry rule bounds.
+  if (task.kind === "implement") return { end: "infra", layer: "github", error };
+  const moved: RunEnd = { end: "infra", layer: "github", error, movedTo: e.head };
   const runs = await runsOf(db, task.id);
   const ids = [...new Set([run.id, ...runs.map((r) => r.id)])].sort((a, b) => b - a);
   for (const id of ids) {
