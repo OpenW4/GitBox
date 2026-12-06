@@ -215,12 +215,16 @@ test("tracked-only sync reads only the tracked repos under their owners, in the 
   };
   const stored = async () => (await db.all(db.k.selectFrom("items").select("repo").where("number", "=", 7))).map((r) => r.repo).sort();
   const trackedOnly = { ...opts, trackedOnly: true };
+  // A reused database: a merged PR of an untracked repo whose author id is unbound, which the global author-id backfill would read.
+  await putRepos(db, { name: "bystander", owner: "fixture-home" });
+  await db.run(db.k.insertInto("items").values({ repo: "bystander", number: 3, kind: "pr", state: "MERGED", title: "t", author: "old-dev", created_at: "2026-01-01T00:00:00Z", merged_at: "2026-01-02T00:00:00Z" }));
 
   // The first poll is per-repo.
   const first = await runSync(db, client, trackedOnly, new Date("2026-11-02T09:00:00Z"));
   assert.equal(first.mode, "per-repo");
   onlyTracked("first poll");
   assert.deepEqual(await stored(), ["companion", "target"]);
+  assert.equal((await loadSyncState(db)).author_ids_backfilled_at, null, "the global author-id backfill is left to unscoped runs");
   const before = await loadSyncState(db);
 
   // The incremental poll, with the hourly catch-up and the metadata refresh due.

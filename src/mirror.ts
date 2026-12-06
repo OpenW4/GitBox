@@ -1322,8 +1322,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
     await close();
   }
   // History written before ids were bound: one batched pass, nothing when every login is bound. Not after a poll past its budget,
-  // and not in a --repo run: the pass reads every repo's PRs.
-  if (!stopped && !catchupStopped && !opts.only.length && (opts.full || plan.state.author_ids_backfilled_at === null)) {
+  // and not in a --repo run or a tracked-only run: the pass reads every repo's PRs, tracked or not.
+  if (!stopped && !catchupStopped && !opts.only.length && !trackedOnly && (opts.full || plan.state.author_ids_backfilled_at === null)) {
     try {
       const { backfillAuthorIds } = await import("./author-ids.ts");
       const bound = await backfillAuthorIds(db, client);
