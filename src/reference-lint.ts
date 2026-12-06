@@ -16,7 +16,7 @@ import { REFERENCE_HAIKU, REFERENCE_JEV } from "./agents/steps.ts";
 import { QUOTE_WORDS, REFERENCE_JEV_ACCEPT, REFERENCE_JEV_REJECT, type LintProblem } from "./replylint.ts";
 import type { Db } from "./db/index.ts";
 import { shinglesPath } from "./data/external/index.ts";
-import { has, parseShingleFile, SHINGLE_WORDS, shingleSet, stampOfStat, windowHash, words } from "./reference-shingles.ts";
+import { has, readShingleFile, SHINGLE_WORDS, shingleSet, stampOfStat, windowHash, words } from "./reference-shingles.ts";
 import type { ShingleBuild, ShingleBuilt } from "./reference-shingles-worker.ts";
 import { outsideJob } from "./runner/job-scope.ts";
 import { ThreadCall } from "./thread-call.ts";
@@ -60,8 +60,12 @@ export function quotedTexts(texts: readonly string[], source: Float64Array): Set
   return out;
 }
 
-/** Hashes read from a repo's shingle file, with the file's stat key and the folder stamp they were checked against. */
-const loaded = new Map<string, { fileKey: string; stamp: string; hashes: Float64Array }>();
+/**
+ * What was read from a repo's shingle file, with the file's stat key: the folder stamp it was built for and its hashes,
+ * or null for both when the file is not a whole shingle file of this format. A file that was rejected stays here, so a
+ * rebuild that is held back does not make every lint call read it again.
+ */
+const loaded = new Map<string, { fileKey: string; file: { stamp: string; hashes: Float64Array } | null }>();
 /** Shingle file rebuilds per reference folder: the running one, or the folder stamp and time of the last that failed. */
 const rebuilds = new Map<string, { running: Promise<void> } | { failedStamp: string; failedAt: number }>();
 /** A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. */
@@ -120,21 +124,20 @@ export async function referenceHashes(dir: string): Promise<{ hashes: Float64Arr
   } catch (e) {
     return { skipped: rebuild(dir, file, stamp, code(e) === "ENOENT" ? "missing" : `unreadable (${(e as Error).message})`) };
   }
-  const hit = loaded.get(dir);
-  if (hit?.fileKey === fileKey) return hit.stamp === stamp ? { hashes: hit.hashes } : { skipped: rebuild(dir, file, stamp, "stale") };
-  let buf: Buffer;
-  try {
-    buf = await readFile(file);
-  } catch (e) {
-    return { skipped: rebuild(dir, file, stamp, code(e) === "ENOENT" ? "missing" : `unreadable (${(e as Error).message})`) };
+  let hit = loaded.get(dir);
+  if (hit?.fileKey !== fileKey) {
+    let buf: Buffer;
+    try {
+      buf = await readFile(file);
+    } catch (e) {
+      return { skipped: rebuild(dir, file, stamp, code(e) === "ENOENT" ? "missing" : `unreadable (${(e as Error).message})`) };
+    }
+    hit = { fileKey, file: readShingleFile(buf) };
+    loaded.set(dir, hit);
   }
-  const hashes = parseShingleFile(buf, stamp);
-  if (!hashes) {
-    loaded.delete(dir);
-    return { skipped: rebuild(dir, file, stamp, "stale") };
-  }
-  loaded.set(dir, { fileKey, stamp, hashes });
-  return { hashes };
+  if (!hit.file) return { skipped: rebuild(dir, file, stamp, "corrupt or of another format") };
+  if (hit.file.stamp !== stamp) return { skipped: rebuild(dir, file, stamp, "stale") };
+  return { hashes: hit.file.hashes };
 }
 
 /** Settles when the folder's running shingle file rebuild (if any) has ended; for tests. */
@@ -240,7 +243,7 @@ export async function referenceProblems(texts: PublicText[], dir: string | undef
     const r = await referenceHashes(dir);
     if ("hashes" in r) quoted = quotedTexts(texts.map((t) => t.text), r.hashes);
     // A note in the job's log: the other checks still run, and a missing quote check is no problem for the model to fix.
-    else console.log(`reference quote check of ${dir} skipped: the stored shingle hashes are ${r.skipped}; the other reference checks ran`);
+    else console.log(`reference quote check of ${dir} skipped (stored shingle hashes: ${r.skipped}); the other reference checks are not affected`);
   }
   texts.forEach((t, k) => {
     if (REFERENCE_LEAK.test(t.text)) out.push({ field: t.field, message: "mentions the reference folder or one of its pages; state the behaviour in your own words", text: t.text });

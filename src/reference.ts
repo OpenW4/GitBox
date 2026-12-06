@@ -164,8 +164,13 @@ export const commands = {
             await saveStdin(file);
             const r = await importReference(await openDb(), "cli", rest[0], file, rest.includes("--replace"));
             console.log(`imported ${r.files} files (${r.bytes} bytes) for ${rest[0]}`);
-            const s = buildShingleFile(referenceDir(rest[0])!, shinglesPath(rest[0]));
-            console.log(`quote check hashes built: ${s.shingles} shingles of ${s.pages} pages`);
+            // The lint rebuilds a missing or stale hash file itself, so a failure here must not keep the search index from being built.
+            try {
+              const s = buildShingleFile(referenceDir(rest[0])!, shinglesPath(rest[0]));
+              console.log(`quote check hashes built: ${s.shingles} shingles of ${s.pages} pages`);
+            } catch (e) {
+              console.error(`quote check hashes not built: ${(e as Error).message}`);
+            }
             await buildReferenceIndex(rest[0], {}, "force");
             console.log("search index built");
           } finally {

@@ -6,7 +6,7 @@
 // the folder stamp (UTF-8) padded with zeros to a multiple of 8, then the sorted hashes as little-endian float64.
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { endianness } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 /** Letters of other scripts that read as Latin ones; a quote written with them compares as the Latin text. */
 const LOOKALIKE: Record<string, string> = {
@@ -108,18 +108,38 @@ export function encodeShingles(stamp: string, hashes: Float64Array): Buffer {
 }
 
 /**
- * The hashes of a shingle file when it is whole, of this format and of a folder with `stamp`; else null. A view of `buf`
- * when the hashes are 8-byte aligned in it, else a copy: no per-hash work either way.
+ * The folder stamp and hashes of a shingle file when it is whole and of this format; else null (bad magic, another
+ * format version, truncated or too long). A view of `buf` when the hashes are 8-byte aligned in it, else a copy: no
+ * per-hash work either way.
  */
-export function parseShingleFile(buf: Buffer, stamp: string): Float64Array | null {
+export function readShingleFile(buf: Buffer): { stamp: string; hashes: Float64Array } | null {
   if (!LITTLE || buf.length < HEADER || buf.toString("latin1", 0, 8) !== MAGIC || buf.readUInt32LE(8) !== SHINGLE_FORMAT) return null;
   const len = buf.readUInt32LE(12), count = buf.readUInt32LE(16), at = HEADER + Math.ceil(len / 8) * 8;
-  if (buf.length !== at + count * 8 || buf.toString("utf8", HEADER, HEADER + len) !== stamp) return null;
+  if (buf.length !== at + count * 8) return null;
+  const stamp = buf.toString("utf8", HEADER, HEADER + len);
   const start = buf.byteOffset + at;
-  if (start % 8 === 0) return new Float64Array(buf.buffer, start, count);
+  if (start % 8 === 0) return { stamp, hashes: new Float64Array(buf.buffer, start, count) };
   const out = new Float64Array(count);
   new Uint8Array(out.buffer).set(buf.subarray(at));
-  return out;
+  return { stamp, hashes: out };
+}
+
+
+/** A temporary file this old is left by a build that was terminated or killed (a build runs for 15 minutes at most). */
+const STALE_TEMP_MS = 60 * 60_000;
+
+/** Removes the temporary files of earlier builds of `file` that never reached their rename; best effort. */
+function removeStaleTemps(file: string): void {
+  const prefix = `${basename(file)}.tmp-`;
+  try {
+    for (const name of readdirSync(dirname(file))) {
+      if (!name.startsWith(prefix)) continue;
+      const p = join(dirname(file), name);
+      try {
+        if (Date.now() - statSync(p).mtimeMs > STALE_TEMP_MS) rmSync(p, { force: true });
+      } catch { /* gone or not ours to remove: the next build tries again */ }
+    }
+  } catch { /* the folder cannot be listed: the write below reports it */ }
 }
 
 /**
@@ -132,6 +152,7 @@ export function buildShingleFile(dir: string, file: string): { pages: number; sh
   const pages = textFiles(dir);
   const hashes = shingleSet(pages.map((f) => readFileSync(f, "utf8")));
   mkdirSync(dirname(file), { recursive: true });
+  removeStaleTemps(file);
   const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
   try {
     writeFileSync(tmp, encodeShingles(stamp, hashes));
