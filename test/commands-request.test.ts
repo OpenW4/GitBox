@@ -676,3 +676,32 @@ test("try again and retry on a failed-twice question answer it with a yes, no re
   assert.equal(d.kind, "applied");
   assert.deepEqual(dash.events.map((x) => x.kind), ["answer"]);
 });
+
+test("instructions sent on an issue whose implementation PR is open are planned on that PR at once, and the reply names it", async () => {
+  const issueKey = { repo: "photocraft", number: 12 };
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  let issue = rowOf({ kind: "issue", state: "waiting", goal: "merge", started: mira, approved: mira, prNumber: 31 });
+  const events: ItemEvent[] = [];
+  const facts = (): Facts => ({
+    item: issueKey, kind: "issue", row: issue, question: null, asker: null, live: { pushing: null, readOnly: [] }, github: { author: "dev" },
+    reviewEnded: false, review: null, implementationPr: { number: 31, state: "open" },
+  }) as unknown as Facts;
+  const w = world(issue, null);
+  const store: Partial<RequestStore> = {
+    ...w.store,
+    facts: async () => facts(),
+    reduce: async (_db, e) => {
+      events.push(e);
+      if (e.kind === "command" && e.item.number === issueKey.number) {
+        issue = applyCommands(issue, e.commands, e.by, { question: null, head: null, live: { pushing: null, readOnly: [] }, implementationPr: 31 }).row;
+      }
+      return {} as Reduced;
+    },
+  };
+  const r = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: issueKey, items: [], text: "implement and merge: keep the alpha channel", via: "github" }, { store, readers: false, now: () => AT });
+  assert.equal(r.kind, "applied");
+  assert.match(r.kind === "applied" ? r.items.map((x) => x.line).join(" ") : "", /#31/);
+  const onPr = events.find((e) => e.item.number === 31);
+  assert.ok(onPr?.kind === "command" && onPr.commands.length === 0 && onPr.handed?.length === 1, `the PR gets the instructions: ${JSON.stringify(events)}`);
+  assert.equal(issue.parts.find((p) => p.source === "person")?.handedTo, 31, "the issue's part is handed to the PR");
+});

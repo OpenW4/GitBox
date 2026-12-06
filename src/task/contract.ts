@@ -323,6 +323,11 @@ export type TaskResult = {
   reportLost?: true;
   /** `implement`: the PR it opened. */
   openedPr?: number;
+  /**
+   * `implement` (pushed): the issue's planned person parts the run never saw, which the hand-over planned on the PR it opened
+   * (`openedPr`). The issue marks them handed to it (Part.handedTo); the parts the run was given are its `fixedParts`.
+   */
+  handedParts?: number[];
   /** `plan`: the implementation plan. */
   plan?: Plan;
   /** Review scope `investigate`: the bug's investigation, from which the harness builds the recommendation. */
@@ -618,8 +623,8 @@ export type LicenceFailure = { failed: string; tooLarge?: true };
 
 /** One gate pass. A refusal names every problem found up to the step that refused. */
 export type GateResult =
-  /** `pr`: the pull request the push opened (an `implement` task's own branch). */
-  | { pass: true; head: string; pr?: number; steps: { step: GateStep; ok: true }[] }
+  /** `pr`: the pull request the push opened (an `implement` task's own branch); `handed`: the issue's parts handed to it (handOver). */
+  | { pass: true; head: string; pr?: number; handed?: number[]; steps: { step: GateStep; ok: true }[] }
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
 
@@ -636,9 +641,18 @@ export function deniedPush(g: GateResult): { detail: string; workflows: boolean 
   return denied.length ? { detail: denied.map((p) => p.detail).join("; "), workflows: denied.some((p) => p.code === "push-workflows") } : null;
 }
 
+/**
+ * What an implement push names on its result: the PR it opened, the parts its session was given (made by the push, so the issue
+ * marks them fixed), and the issue's parts the hand-over planned on the PR instead.
+ */
+export function implementedParts(pr: number | undefined, given: readonly number[] | undefined, handed: readonly number[] | undefined): Pick<TaskResult, "openedPr" | "fixedParts" | "handedParts"> {
+  return { ...(pr !== undefined && { openedPr: pr }), ...(given?.length ? { fixedParts: [...given] } : {}), ...(handed?.length ? { handedParts: [...handed] } : {}) };
+}
+
 /** A gate pass as kept on its run (task_runs.gate). */
 /** `commit`: the commit the pass judged (`GateInput.commit`), so a later try can find the change whose push or PR failed. */
-export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string };
+/** `given`: the parts the session was given (`GateInput.given`), which a later try that pushes the same commit made. */
+export type GateRecord = { at: string; turn: number; result: GateResult; commit?: string; given?: number[] };
 
 /** A refusal at steps 2–5 goes back to the session at most twice per try; the third ends the try as failed. */
 export const GATE_REFUSALS_MAX = 2;
@@ -665,6 +679,11 @@ export type GateInput = {
   scopeSentence: string;
   /** The quiet security PR form: no giveaway wording. */
   quiet?: boolean;
+  /**
+   * `implement`: the numbers of the planned parts the session's prompt gave it. Its push makes them; the issue's planned person
+   * parts not among them are handed to the PR it opens (handOver). Absent: not known (a run begun before they were recorded).
+   */
+  given?: number[];
 };
 
 // ---- the item session (3.1) -----------------------------------------------------------------------------------------------

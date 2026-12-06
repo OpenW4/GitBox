@@ -141,6 +141,11 @@ export type Part = {
    * the status comment shows it as a suggestion to the author. AutoCraft's own PR is edited instead (effect `pr-description`).
    */
   suggested?: { title?: string; edits: DescriptionEdit[] };
+  /**
+   * An issue's planned person part the implementation run never saw (a person's instructions that came while it ran): it was
+   * handed to this implementation PR, which plans it as its own part and makes it before the merge.
+   */
+  handedTo?: number;
 };
 
 // ---- waits (5.1) ----------------------------------------------------------------------------------------------------------
@@ -1240,8 +1245,12 @@ export type Next =
 
 // ---- events (2.4, 2.6) ----------------------------------------------------------------------------------------------------
 
-/** What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw. */
-export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null; read?: ReadRecord };
+/**
+ * What a person sent, as applied: the reader's commands, already authorised (src/commands). `head`: the head the person saw.
+ * `handed`: on an implementation PR, the instructions its issue's people gave that the implementation did not make: each becomes a
+ * planned person part of the PR, made before the merge.
+ */
+export type CommandEvent = { kind: "command"; by: By; commands: Command[]; text: string; head?: string | null; read?: ReadRecord; handed?: string[] };
 /** `yes`: an unclear answer (`commands` null) the router read as a yes, too unsure to run: a proposal it answers stays open. */
 export type AnswerEvent = { kind: "answer"; by: By; questionId: number; text: string; commands: Command[] | null; head?: string | null; yes?: true; read?: ReadRecord };
 /**

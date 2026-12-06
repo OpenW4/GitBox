@@ -85,6 +85,44 @@ test("a PR a person already started keeps its own intent", async () => {
   }
 });
 
+test("instructions that came while the implementation ran go to its PR as planned parts, once; the parts it was given do not", async () => {
+  const given = { n: 1, title: "Export at 2x scale", source: "person" as const, blocking: false, state: "planned" as const };
+  const late = { n: 2, title: "Keep the alpha channel", source: "person" as const, blocking: false, state: "planned" as const };
+  const planned = (row: ItemRow | null) => (row?.parts ?? []).filter((p) => p.state === "planned" && p.source === "person").map((p) => p.title);
+  const db = await world({ goal: "merge", started: mira, approved: ola, parts: [given, late] });
+  try {
+    assert.deepEqual(await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] }), [2]);
+    const pr = await loadItemRow(db, PR);
+    assert.equal(pr?.goal, "merge", "the PR still takes the issue's intent in the same event");
+    assert.deepEqual(planned(pr), [late.title]);
+    const lines = (await eventLines(db, PR)).length;
+    await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] });
+    assert.equal((await eventLines(db, PR)).length, lines, "the second hand-over changes nothing");
+    assert.deepEqual(planned(await loadItemRow(db, PR)), [late.title]);
+  } finally {
+    await db.close();
+  }
+  const unknown = await world({ goal: "merge", started: mira, approved: ola, parts: [given, late] });
+  try {
+    assert.deepEqual(await handOver(unknown, ISSUE, PR.number, T1, { reduce }), [], "a run that did not record what it was given hands nothing");
+    assert.deepEqual(planned(await loadItemRow(unknown, PR)), []);
+  } finally {
+    await unknown.close();
+  }
+  const kept = await world({ goal: "merge", started: mira, approved: mira, parts: [given, late] });
+  try {
+    const own = await ensureItemRow(kept, PR, "pr", T1);
+    const wait = { kind: "runner" as const, ref: "login:ola" as const, since: T1, detail: { task: "review" as const } };
+    assert.ok(await writeItemRow(kept, { ...own, state: "waiting", wait, goal: "review", started: ola }, own.version));
+    assert.deepEqual(await handOver(kept, ISSUE, PR.number, T1, { reduce, given: [1] }), [2]);
+    const pr = await loadItemRow(kept, PR);
+    assert.deepEqual([pr?.goal, pr?.approved], ["review", null], "a PR a person started keeps its own intent");
+    assert.deepEqual(planned(pr), [late.title], "and still gets the instructions");
+  } finally {
+    await kept.close();
+  }
+});
+
 test("the PR of a data-loss follow-up names the class in its title and links the merged PR; any other PR reads as before", () => {
   const message = "Keep unsaved drafts on quit\n\nAsk before quitting.";
   const plain = prText({ number: 12, title: "Quit drops drafts" }, message);

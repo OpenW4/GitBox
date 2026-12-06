@@ -39,7 +39,7 @@ import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import { COMMAND_TEXT_MAX, type CommandPart, type Parsed } from "./parsed.ts";
-import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
+import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
@@ -726,7 +726,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), implementationPr: implementationPrOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
@@ -874,7 +874,7 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   const seen = facts.kind === "pr" ? req.head ?? null : null;
   const applied = applyCommands(row, commands, by, {
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
-    holds: holdsOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
+    holds: holdsOf(facts), implementationPr: implementationPrOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
   return { ok: true, applied, question, seen, commands };
 }
@@ -926,6 +926,20 @@ export async function previewRequest(db: Db, req: Request, o: RequestOptions = {
 }
 
 /**
+ * The instructions this message handed to an issue's open implementation PR (Part.handedTo, set by applyCommands): planned on the
+ * PR at once, as a command event with no commands that carries them (CommandEvent.handed), so a fix makes them before it merges.
+ */
+async function handToPr(db: Db, s: RequestStore, x: Target, by: By, now: string, said: string, text: string): Promise<void> {
+  const pr = implementationPrOf(x.facts);
+  if (pr === null) return;
+  const before = new Set(x.facts.row.parts.filter((p) => p.handedTo === pr).map((p) => p.n));
+  const after = await s.facts(db, x.key, now);
+  const titles = (after?.row.parts ?? []).filter((p) => p.handedTo === pr && p.state === "planned" && !before.has(p.n)).map((p) => p.title);
+  if (!titles.length) return;
+  await s.reduce(db, { item: { repo: x.key.repo, number: pr }, at: now, key: `${said}:pr`, kind: "command", by, text, commands: [], handed: titles });
+}
+
+/**
  * Applies a reading to the targets, as request() does; `results` holds the items refused before the reading. `said` is the key
  * of each item's command or answer event.
  */
@@ -955,6 +969,7 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
     const { key } = x;
     const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
     await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+    await handToPr(db, s, x, by, now, said, req.text);
     const v = await s.view(db, key);
     results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
   }

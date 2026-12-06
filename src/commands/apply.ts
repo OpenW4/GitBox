@@ -60,6 +60,11 @@ export type ApplyContext = {
    * `body` from the item's text. While one holds, pushing work a person sends waits in the row's requests.
    */
   holds?: readonly { item: ItemKey; source: "after" | "body" }[];
+  /**
+   * An issue's open implementation PR (IssueFacts.implementationPr): instructions an `implement` gives now are handed to it
+   * (Part.handedTo), and the request plans them on the PR.
+   */
+  implementationPr?: number | null;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -77,6 +82,11 @@ export function reviewedOf(f: Facts | null): Reviewed | undefined {
   return f.kind === "pr"
     ? { ended: f.review.fullCovered, recommendation: f.review.recommendation }
     : { ended: f.reviewEnded, recommendation: f.review?.recommendation ?? null };
+}
+
+/** An issue's open implementation PR (ApplyContext.implementationPr), or null. */
+export function implementationPrOf(f: Facts | null): number | null {
+  return f?.kind === "issue" && f.implementationPr?.state === "open" ? f.implementationPr.number : null;
 }
 
 /** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
@@ -470,7 +480,20 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
             ? t("Implementation started by {login}; the pull request merges when its review finds no blocker.", who)
             : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         }
-        if (c.instructions) lines.push(t("Your instructions are part of the implementation."));
+        if (c.instructions) {
+          // Instructions after the implementation started do not reach its session: the open implementation PR plans them (the
+          // part is handed to it, and the request reduces them onto the PR), or the running implementation's hand-over does once
+          // its PR opens (handOver). Either way a fix makes them before the merge.
+          const implementing = o.live.pushing?.task.kind === "implement" && o.live.pushing.claimed ? o.live.pushing.task : null;
+          const pr = row.kind === "issue" ? o.implementationPr ?? null : null;
+          if (pr !== null) {
+            const titles = new Set([c.instructions, recommended?.instructions].filter((x): x is string => !!x));
+            r.parts = r.parts.map((p) => (p.source === "person" && p.state === "planned" && titles.has(p.title) ? { ...p, handedTo: pr } : p));
+            lines.push(t("Your instructions are made on #{pr}, before it merges.", { pr }));
+          } else if (implementing && row.kind === "issue") {
+            lines.push(t("Task {id} is implementing the issue: your instructions are made on its pull request once it opens, before it merges.", { id: implementing.id }));
+          } else lines.push(t("Your instructions are part of the implementation."));
+        }
         break;
       }
       case "plan": {

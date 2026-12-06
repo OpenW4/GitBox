@@ -4,8 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { itemId } from "../src/item/contract.ts";
-import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, Question, Recommendation, Wait } from "../src/item/contract.ts";
-import type { RunEnd, SessionReport, Task, TaskRun, TaskSpec } from "../src/task/contract.ts";
+import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, PrFacts, Question, Recommendation, Wait } from "../src/item/contract.ts";
+import { implementedParts, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
@@ -1004,4 +1004,80 @@ test("Try again on a failed-twice do or plan task carries the instruction it rer
   const planAsk = failedTwiceAsk({ ...base, kind: "plan", instruction: "split it in two" }, 8);
   assert.deepEqual(planAsk.options?.[0]?.commands, planAsk.recommendation, "a plan's Try again is its own command");
   assert.deepEqual(failedTwiceAsk({ ...base, kind: "review", instruction: null }, 9).options?.[0]?.commands, [{ word: "yes" }]);
+});
+
+test("instructions sent while the implementation runs hold its PR's merge until a fix makes them, and a fix that cannot asks", () => {
+  const mira = { login: "mira", at: T0, via: "github" as const };
+  const ola = { login: "ola", at: at(5), via: "discord" as const };
+  const ready = { first: "mira", ready: true };
+  const late = "Keep the alpha channel";
+  const implement: Task = {
+    id: 5790, item: key(9), kind: "implement", scope: null, pushes: true, instruction: null, trigger: { plan: 3 }, requestedBy: null, headAtStart: "fff0000",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  };
+  const live = { pushing: { task: implement, claimed: true }, readOnly: [] };
+  const issueFacts = (r: ItemRow, o: Partial<IssueFacts> = {}): IssueFacts => ({
+    kind: "issue", item: key(9), row: r, now: at(5), question: null, live, tries: {},
+    runner: { review: ready, implement: ready, plan: ready }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "fff0000" },
+    reviewDone: false, reviewEnded: false, review: null, investigates: false, implementationPr: null, plan: null, closeRefused: null, ...o,
+  });
+
+  // 1. The issue is approved for merge with instructions the running implementation was given (part 1); more come while it runs.
+  const issue = rowOf(9, { kind: "issue", state: "working", goal: "merge", started: mira, approved: mira,
+    parts: [{ n: 1, title: "Export at 2x scale", source: "person", blocking: false, state: "planned" }] });
+  const sent: ItemEvent = { item: key(9), at: at(5), kind: "command", by: ola, commands: [{ word: "implement", thenMerge: true, instructions: late }], text: `implement and merge: ${late}` };
+  const told = applyIntent(issue, sent, { facts: issueFacts(issue) });
+  const part = told.row.parts.find((p) => p.title === late);
+  assert.equal(part?.state, "planned");
+  assert.match(told.line ?? "", /pull request/);
+  assert.doesNotMatch(told.line ?? "", /part of the implementation/, "the reply does not promise the running implementation makes them");
+
+  // 2. The run pushes and opens #10: the part it was given is fixed, the one it never saw is handed to the PR.
+  const ended: ItemEvent = { item: key(9), at: at(30), kind: "run-ended", taskId: implement.id, runId: 1 };
+  const pushed: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", ...implementedParts(10, [1], [part!.n]) } };
+  const after = applyIntent({ ...told.row }, ended, { facts: null, task: implement, end: pushed }).row;
+  assert.equal(after.prNumber, 10);
+  assert.equal(after.parts.find((p) => p.n === 1)?.state, "fixed");
+  assert.deepEqual([after.parts.find((p) => p.n === part!.n)?.state, after.parts.find((p) => p.n === part!.n)?.handedTo], ["planned", 10]);
+
+  // 3. The PR takes the issue's intent and the handed instructions in one event: with its full review done it fixes them, not merges.
+  const handover: ItemEvent = { item: key(10), at: at(30), kind: "command", by: mira, commands: [{ word: "merge", fullReview: true }], text: "The implementation of org/app#9 takes its intent", handed: [late] };
+  const pr = applyIntent(rowOf(10, { acceptedHead: "abc0001" }), handover, { facts: null }).row;
+  const prPart = pr.parts.find((p) => p.title === late);
+  assert.deepEqual([pr.goal, prPart?.state, prPart?.source], ["merge", "planned", "person"]);
+  const prFacts = (r: ItemRow): PrFacts => ({
+    kind: "pr", item: key(10), row: r, now: at(40), question: null, live: { pushing: null, readOnly: [] }, tries: {},
+    runner: { review: ready, fix: ready, "ci-fix": ready, conflict: ready, implement: ready }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", draft: false, head: "abc0001", base: "main", defaultBranch: "main", defaultHead: null, author: "autocraft", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null }, redMain: null,
+    ci: { head: "abc0001", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: null },
+    merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+  });
+  const fixing = next(prFacts(pr));
+  assert.ok(fixing.type === "start-task" && fixing.task.kind === "fix", `a fix starts first: ${JSON.stringify(fixing)}`);
+  assert.deepEqual(fixing.task.trigger.parts, [prPart!.n]);
+  const withoutPart = next(prFacts({ ...pr, parts: [] }));
+  assert.equal(withoutPart.type, "merge", "the same PR without the part goes to the merge");
+
+  // 4. The fix pushes: the part is fixed and the PR goes on to the merge.
+  const fix: Task = { ...implement, id: 5800, item: key(10), kind: "fix", trigger: { parts: [prPart!.n] }, headAtStart: "abc0001" };
+  const fixEnded: ItemEvent = { item: key(10), at: at(50), kind: "run-ended", taskId: fix.id, runId: 2 };
+  const fixed = applyIntent(pr, fixEnded, { facts: null, task: fix, end: { end: "outcome", outcome: "pushed", pushedHead: "abc0002", result: { summary: "Keep alpha" } }, startAccepted: true }).row;
+  assert.equal(fixed.parts.find((p) => p.n === prPart!.n)?.state, "fixed");
+  const merging = next({ ...prFacts(fixed), github: { ...prFacts(fixed).github, head: "abc0002" }, ci: { ...prFacts(fixed).ci, head: "abc0002" } });
+  assert.equal(merging.type, "merge", `nothing is left to fix: ${JSON.stringify(merging)}`);
+
+  // 5. A fix that cannot make them asks, and the PR does not merge.
+  const cannot: RunEnd = { end: "outcome", outcome: "failed", why: "the gate refused", cannot: { rule: "protected-file", detail: ".github/workflows/ci.yml" } };
+  const stopped = applyIntent(pr, fixEnded, { facts: null, task: fix, end: cannot });
+  assert.deepEqual(stopped.asks.map((a) => a.kind), ["cannot"], "a person is asked");
+  assert.equal(stopped.row.parts.find((p) => p.n === prPart!.n)?.state, "planned", "the part stays planned");
+  assert.notEqual(next(prFacts(stopped.row)).type, "merge");
+
+  // An open implementation PR takes the instructions directly: the issue's part is handed to it and the reply names it.
+  const open = applyCommands(issue, [{ word: "implement", thenMerge: true, instructions: late }], ola, { question: null, head: null, live: { pushing: null, readOnly: [] }, implementationPr: 10 });
+  assert.equal(open.row.parts.find((p) => p.title === late)?.handedTo, 10);
+  assert.match(open.line, /#10/);
 });

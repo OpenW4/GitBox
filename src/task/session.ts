@@ -46,7 +46,7 @@ import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
 import {
-  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
+  GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
   type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
@@ -777,10 +777,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, movedOk: true });
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
+      // A try that goes on from its last call keeps the parts its first prompt gave; one that starts again sends this prompt.
+      const given = await givenParts(db, task, run, input, cut.go.first !== null, now);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
       const pc = cut.record && kind.passes ? passContext(ws, session, input, files, await podBase(ws, resumed.ref), passBook(db, run.id, cut.record, true)) : null;
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
-      return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own, (p) => p);
+      return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own, (p) => p);
     }
     const cont = await continuation(db, task, run, kind, w);
     if (cont) {
@@ -792,6 +794,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const quiet = task.pushes && await d.quiet(db, task.item);
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
+      const given = await givenParts(db, task, run, input, false, now);
       // A stop in a passes plan's loop goes on in that loop: the plan is rebuilt from the stopped run's record, kept on this run too.
       const kept = kind.passes ? await loadPassRecord(db, cont.runId) : null;
       let plan: PassPlan | null = null, pc: PassCtx | null = null;
@@ -801,7 +804,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         pc = passContext(ws, session, input, files, await podBase(ws, cont.seed.ref), book);
         plan = await kind.passes(db, pc);
       }
-      return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, own,
+      return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
     }
     const seed = await seedOf(db, task, kind, d);
@@ -816,13 +819,14 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await w.placeInputs(db, ws, input, files);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
+    const given = await givenParts(db, task, run, input, false, now);
     const docs = files.filter(isDocFile);
     // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
     // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches.
     if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
     const pc = kind.passes ? passContext(ws, session, input, files, await podBase(ws, seed.ref), passBook(db, run.id, { plan: null, calls: {} })) : null;
     const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
-    return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs }, prompt, (p) => p);
+    return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, prompt, (p) => p);
   } catch (e) {
     if (e instanceof StoppedError || e instanceof HarnessFault) throw e;
     if (e instanceof HeadMovedError) {
@@ -1044,7 +1048,29 @@ type TurnsCtx = {
   record: (db: Db, runId: number, r: GateRecord) => Promise<void>; now: () => string; stopIfEnded: () => Promise<void>;
   /** The try's inputs, and the maintainer documents among its files, written again before every later turn. */
   input: SessionInput; docs: InputFile[];
+  /** `implement`: the planned parts the session's prompt gave it (givenParts), on the gate's input and its record. */
+  given?: number[];
 };
+
+/** The journal stage that keeps the parts an implement try's prompt gave its session. */
+const GIVEN_PARTS_STAGE = "implement-parts";
+
+/**
+ * The numbers of the planned parts an implement session was given: the parts its prompt lists (implementPrompt). A try that sends
+ * the prompt records them on the run's journal; one that goes on from the call a restart cut off (`resumed`) reads what its prompt
+ * gave, since instructions that came after it never reached the session. Undefined for other kinds, and for a resumed run that
+ * recorded none (begun before they were recorded): its push then marks nothing fixed and hands nothing over.
+ */
+async function givenParts(db: Db, task: Task, run: TaskRun, input: SessionInput, resumed: boolean, now: () => string): Promise<number[] | undefined> {
+  if (task.kind !== "implement") return undefined;
+  if (resumed) {
+    const parts = (await loadStage<{ parts?: unknown }, unknown>(db, run.id, GIVEN_PARTS_STAGE))?.data.parts;
+    return Array.isArray(parts) && parts.every((n) => Number.isSafeInteger(n)) ? parts as number[] : undefined;
+  }
+  const parts = input.parts.filter((p) => p.state === "planned").map((p) => p.n);
+  await beginStage(db, run.id, GIVEN_PARTS_STAGE, { parts }, now());
+  return parts;
+}
 
 /** Asked of a session whose report would post text the lint refused: every problem, then the whole report again. */
 export function lintMessage(problems: TextProblem[]): string {
@@ -1068,7 +1094,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
   // try pushes it again when the push failed in the github layer (implement's beforeRun).
   const recordGate = async (st: GateStageRow, g: GateResult): Promise<void> =>
-    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g });
+    await c.record(db, run.id, { at: c.now(), turn: st.data.turn, commit: st.data.input.commit, result: g, ...(st.data.input.given && { given: st.data.input.given }) });
   const settled = async (st: GateStageRow, g: GateResult): Promise<void> => {
     await endStage(db, run.id, st.stage, g, c.now());
     await recordGate(st, g);
@@ -1104,8 +1130,12 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       g = await inStage(stageRef(run.id, st.stage), () => c.gateOf(db, input));
       await settled(st, g);
     }
-    // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it.
-    if (g.pass) return { ...end, pushedHead: g.head, ...(g.pr !== undefined && { result: { ...end.result, openedPr: g.pr } }) };
+    // A push that opened a PR (an implementation's own branch) names it on the result, so the issue moves to it, with the parts the
+    // session was given, which the push made, and the parts the hand-over planned on the PR instead.
+    if (g.pass) {
+      const parts = task.kind === "implement" ? implementedParts(g.pr, st.data.input.given, g.handed) : g.pr !== undefined ? { openedPr: g.pr } : {};
+      return { ...end, pushedHead: g.head, ...(Object.keys(parts).length > 0 && { result: { ...end.result, ...parts } }) };
+    }
     if (g.infra) {
       // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
       await c.stopIfEnded();
@@ -1245,7 +1275,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       call: r.callId, turn: n, counts: { refusals, reportAsks, emptyAsks, unusableAsks, lintAsks }, report, ...(r.model !== undefined && { model: r.model }),
       input: {
         repo: task.item.repo, base: gateBase(task, c.seed), ...(c.seed.parents && { parents: c.seed.parents }), commit: change.commit, diff: change.diff,
-        scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }),
+        scopeSentence: scopeOf(kind, task), ...(c.quiet && { quiet: true }), ...(c.given && { given: c.given }),
       },
     };
     const stage = gateStage(r.callId);
