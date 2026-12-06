@@ -265,7 +265,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   const tasks = scoped(q.k.selectFrom("tasks as t")
     .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
-  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.end_data", "r.ended_at"])
+  const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
+    // Only infra ends need their data here (movedEnd): an outcome end's holds its whole result.
+    .select((eb) => eb.case().when("r.end_kind", "=", "infra").then(eb.ref("r.end_data")).else(null).end().as("end_data"))
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));

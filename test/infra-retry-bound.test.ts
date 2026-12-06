@@ -200,6 +200,23 @@ test("a fix task whose run found the PR's live head elsewhere is cancelled, not 
   assert.equal(plain.moves.find((m) => m.id === fix.id)?.patch.state, "queued", "a github end that found no move backs off as before");
 });
 
+test("a person's read-only do whose run found the head moved is cancelled and asked again at the live head", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const LIVE = "ddd4444ddd4444ddd4444ddd4444ddd4444ddd44";
+  const by = { login: "mira", at: NOW, via: "github" as const };
+  const ask = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "why is this slow?", trigger: {}, requestedBy: by, headAtStart: HEAD }, NOW);
+  const run = await insertRun(db, { taskId: ask.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+  await t.close();
+  const counts = { head: HEAD, since: null, work: 0, infra: 0 };
+  const it = applyIntent(row(), { item, at: NOW, kind: "run-lost", taskId: ask.id, runId: run.id, layer: "github", error: "head moved", movedTo: LIVE } as ItemEvent,
+    { facts: pr(counts), task: { ...ask, state: "running" } });
+  assert.equal(it.moves.find((m) => m.id === ask.id)?.patch.state, "cancelled");
+  assert.ok(!it.asks.length, "nobody is asked");
+  assert.equal(it.row.requests.length, 1, "the question is put back");
+  assert.ok(it.row.requests[0]!.kind === "do" && it.row.requests[0]!.instruction === "why is this slow?" && it.row.requests[0]!.headAtStart === null, "for the live head");
+});
+
 // Minutes after NOW, so each end has a later time than the one before it.
 const minute = (n: number) => new Date(Date.parse(NOW) + n * 60_000).toISOString();
 

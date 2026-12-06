@@ -278,7 +278,9 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     if (executing.has(run.id) || !run.end) continue;
     const task = await loadTask(db, run.taskId);
     if (!task) continue;
-    await emit(db, endEvent(task, run.id, run.end, run.endedAt ?? clock()));
+    const at = run.endedAt ?? clock();
+    await emit(db, endEvent(task, run.id, run.end, at));
+    await readMoved(db, task, run.end, at);
     lost++;
   }
 
@@ -415,8 +417,11 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endRun(db, runId, end, { at }))) return false;
-    await emit(db, event);
-    await readMoved(db, task, end, at);
+    try {
+      await emit(db, event);
+    } finally {
+      await readMoved(db, task, end, at);
+    }
     return true;
   }
 }
@@ -424,12 +429,13 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
 /**
  * A run whose diff read found the PR's live head moved on (InfraEnd.movedTo): the PR is read again, so the head-moved event of
  * the live head comes without waiting for a webhook or the poll, and next() starts the work there. A failed queue is logged; the
- * poll still reads the PR, and the run's end stands.
+ * poll still reads the PR, and the run's end stands. The request replaces one the PR has queued (`replace`), so a CI row does not
+ * keep it behind the other events and a read the drain has started at the old head does not remove it.
  */
 async function readMoved(db: Db, task: Task, end: RunEnd, at: string): Promise<void> {
   if (end.end !== "infra" || end.movedTo === undefined) return;
   try {
-    await queueSyncRequests(db, [{ repo: task.item.repo, number: task.item.number, event: "pull_request", requestedAt: at.replace(/\.\d+Z$/, "Z") }]);
+    await queueSyncRequests(db, [{ repo: task.item.repo, number: task.item.number, event: "pull_request", requestedAt: at.replace(/\.\d+Z$/, "Z") }], { replace: true });
   } catch (e) {
     console.error(`core: re-read of ${itemId(task.item)} at its live head ${end.movedTo.slice(0, 7)} not queued: ${e instanceof Error ? e.message : String(e)}`);
   }

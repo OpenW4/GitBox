@@ -1221,7 +1221,8 @@ const sameWait = (a: Wait | null, b: Wait | null) => (a === null || b === null ?
  * elsewhere (InfraEnd.movedTo); while the mirror still shows the start head, the row keeps that head (ItemRow.headLeft), so next()
  * waits for the mirror's read instead of starting new work at the stale head. It also holds for a read-only review whose run
  * ended on the github layer while the stored head has moved on (a head move no head-moved event cancelled it for: someone's push
- * on top of its start head, or an own push). True when it cancelled the task.
+ * on top of its start head, or an own push). A person's read-only task (a question) goes back into the row's requests for the
+ * live head, so it still gets its answer. True when it cancelled the task.
  */
 function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: string): boolean {
   if (f?.kind !== "pr" || end.end !== "infra" || end.layer !== "github" || task.headAtStart === null) return false;
@@ -1229,6 +1230,12 @@ function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: stri
   const staleReview = task.kind === "review" && !task.pushes && task.scope !== "post-merge" && f.github.head !== task.headAtStart;
   if (movedTo === null && !staleReview) return false;
   it.moves.push(cancelMove(task.id, at));
+  // A person's read-only work (a question) is not a head-moved cancel's: nothing else would answer it. Its request is put back
+  // for the live head (headAtStart null), so it runs there and the person hears back.
+  if (!task.pushes && task.kind !== "review" && task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE && !task.trigger.preset) {
+    const again: TaskSpec = { item: task.item, kind: task.kind, scope: task.scope, pushes: task.pushes, instruction: task.instruction, trigger: task.trigger, requestedBy: task.requestedBy, headAtStart: null };
+    it.row.requests = [again, ...it.row.requests];
+  }
   if (movedTo !== null && f.github.head === task.headAtStart) it.row.headLeft = { from: task.headAtStart, to: movedTo, at };
   return true;
 }
