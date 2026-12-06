@@ -397,7 +397,8 @@ export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<
     if (!layer) throw e;
     return { end: { end: "infra", layer, error: (e as Error).message } };
   }
-  if (logs.length && logs.every((l) => l.notYet)) {
+  // A log GitHub has not served yet beside one that is gone is read again too: a later read may find it.
+  if (logs.length && logs.every((l) => l.unread || l.notYet) && logs.some((l) => l.notYet)) {
     return { end: { end: "infra", layer: "github", error: `no failed step's log of ${logs.map((l) => l.check).join(", ")} could be read yet` } };
   }
   return { deps: { ...deps, inputs: { ...deps.inputs, ciLogs: async () => logs } }, logs };
@@ -407,14 +408,13 @@ export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<
 export type CiLogs = Awaited<ReturnType<InputDeps["ciLogs"]>>;
 
 /**
- * The failing checks of a task when none of them has a readable log: every entry of `logs` is `unread` and each check the
- * trigger names has one. Null when a log was read, the list is empty (no failure found, or no check named), or the log is
- * AutoCraft's own build and test's.
+ * The failing checks of a task when none of them has a readable log: no entry of `logs` was read (an empty list too: a failed
+ * read or a check missing from it), and none is only not served yet (`notYet`: logsFirst waits for it). The checks are those of
+ * `logs` and the trigger's. Null when a log was read, a log may still come, or the log is AutoCraft's own build and test's.
  */
 export function unreadChecks(task: Task, logs: CiLogs): string[] | null {
-  if (task.trigger.buildTask !== undefined || !logs.length || !logs.every((l) => l.unread)) return null;
-  const names = new Set(logs.map((l) => l.check));
-  if ((task.trigger.failingChecks ?? []).some((c) => !names.has(c))) return null;
+  if (task.trigger.buildTask !== undefined || !logs.every((l) => l.unread) || logs.some((l) => l.notYet)) return null;
+  const names = new Set([...logs.map((l) => l.check), ...(task.trigger.failingChecks ?? [])]);
   return [...names].sort();
 }
 

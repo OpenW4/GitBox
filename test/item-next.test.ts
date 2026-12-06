@@ -5,6 +5,7 @@ import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { causeHolds, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
+import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
@@ -682,6 +683,14 @@ describe("next() on a pull request", () => {
       assert.ok(!causeHolds(q, { ...f, question: q }), JSON.stringify(f.ci));
     }
     assert.ok(!causeHolds(q, { ...at({ head: "ccc3333" }), review: { ...pr().review, headAccepted: false } }));
+    // A check whose name holds ", " (a matrix job) and AutoCraft CI that ended without a verdict beside it are the same question.
+    for (const checks of [["test (ubuntu-latest, 20)"], ["Workers Builds", CI_CHECK_NAME]]) {
+      const f = at({ ci: { failing: checks.map((c) => ({ id: `check:${c}`, check: c })), failingChecks: checks, ...(checks.length > 1 && { ownCiUnrun: { reason: "no verdict", at: NOW, tries: 1, layer: "pod" as const, layerHealthy: true } }) } });
+      const shown = decide({ ...f, tries: { ...f.tries, "ci-fix": { ...f.tries["ci-fix"]!, undiagnosed: { taskId: 50, checks: checks.filter((c) => c !== CI_CHECK_NAME) } } } });
+      assert.ok(shown.type === "ask" && shown.ask.cause.kind === "cannot", JSON.stringify(shown));
+      const held: Question = JSON.parse(JSON.stringify({ id: 9, item: { repo: REPO, number: 7 }, ...shown.ask, options: shown.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" }));
+      assert.ok(causeHolds(held, { ...f, question: held }), checks.join(" | "));
+    }
     // A different failing set is no longer the undiagnosed one: the CI fix runs.
     const other = decide(at({ ci: { failing: [{ id: "lint", check: "lint" }], failingChecks: ["lint"] } }));
     assert.ok(other.type === "start-task" && other.task.kind === "ci-fix", JSON.stringify(other));
@@ -724,6 +733,13 @@ describe("next() on a pull request", () => {
     // At a head someone else pushed it does not.
     const away = at([], "eee9999", q);
     assert.ok(!causeHolds(q, { ...away, tries: { ...away.tries, update: { ...away.tries.update!, ownFrom: [] } } }));
+    // New code that released AutoCraft's own faults after it was asked withdraws it, as it did before this rule.
+    assert.ok(!causeHolds(q, { ...at([], "eee9999", q), released: "2026-12-06T00:00:00.000Z" }));
+    // The default branch failing the same checks ends a not-the-PR's question too: the default-branch wait comes first.
+    const twice = at([{ taskId: 50, tests: ["suite::slow"], head: "aaa1111" }, { taskId: 51, tests: ["suite::slow"] }]);
+    const notOursQ: Question = { ...q, cause: { kind: "failed-twice", head: "bbb2222", task: "ci-fix", taskId: 51, trigger: "test" } };
+    assert.ok(causeHolds(notOursQ, { ...twice, question: notOursQ }));
+    assert.ok(!causeHolds(notOursQ, { ...twice, question: notOursQ, ci: { ...twice.ci, onDefault: { sha: "fff0000", checks: ["test"] } } }));
   });
 
   test("an unclean merge of the default branch counts as a conflict only while the default branch stays at that head", () => {

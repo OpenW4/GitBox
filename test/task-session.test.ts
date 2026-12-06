@@ -170,10 +170,13 @@ test("an issue's task gets no PR diff, a CI fix whose failure logs are not serve
   // readable log, or a log that is gone (no `notYet`), goes to the model as before, read once.
   const fix = task(12, { kind: "ci-fix", scope: null, pushes: true, trigger: { failingChecks: ["gate (windows)", "gate (linux)"] } });
   const placeholder = (check: string, notYet: boolean) => ({ check, text: "(no failed step's log could be read)\n", ...(notYet && { notYet: true as const }) });
-  type Logs = { check: string; text: string; notYet?: true }[];
+  type Logs = { check: string; text: string; notYet?: true; unread?: true }[];
   const first = (logs: Logs) => logsFirst(db, fix, { turn: async () => { throw new Error("no turn"); }, inputs: { ...inputs, ciLogs: async () => logs } });
   const later = await first([placeholder("gate (windows)", true), placeholder("gate (linux)", true)]);
   assert.ok("end" in later && later.end.end === "infra" && later.end.layer === "github");
+  // One log not served yet beside one that is gone waits too: a later read may find it.
+  const mixed = await first([{ ...placeholder("gate (windows)", true), unread: true }, { ...placeholder("gate (linux)", false), unread: true }]);
+  assert.ok("end" in mixed && mixed.end.end === "infra" && mixed.end.layer === "github");
   for (const logs of [[placeholder("gate (windows)", true), { check: "gate (linux)", text: "error[E0308]" }], [placeholder("gate (windows)", false)]] as Logs[]) {
     const goes = await first(logs);
     assert.ok("deps" in goes && (await goes.deps.inputs!.ciLogs!(db, fix)).length === logs.length);

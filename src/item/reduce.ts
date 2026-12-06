@@ -317,7 +317,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       clearable();
       break;
     case "head-moved": {
-      row.triesSince = event.at;
+      // AutoCraft's own push keeps the window: the ends and updates triesAt carries from the heads before it (carryOwnChain) lie before it.
+      if (!event.own) row.triesSince = event.at;
       // The mirror caught up with the head a run found, or moved past it: next() goes on from the head it shows.
       if (row.headLeft && row.headLeft.from !== event.head) row.headLeft = null;
       if (row.mergeRefused && row.mergeRefused.head !== event.head) row.mergeRefused = null;

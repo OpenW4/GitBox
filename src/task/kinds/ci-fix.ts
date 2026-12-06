@@ -197,7 +197,7 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
 /** Whether a CI fix's end can count as not the PR's (notOursEnd), and so needs to say when it had no log to judge by. */
 const noLogNeeded = (task: Task): boolean => !onRedMain(task) && !task.trigger.failedBatch && task.trigger.buildTask === undefined;
 
-/** The failing checks' logs read once more for a resumed run; none when the read fails, so the end keeps no `noLog`. */
+/** The failing checks' logs read once more for a resumed run; none when the read fails, which counts as no log read. */
 async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<CiLogs> {
   try {
     return await (deps.session.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
@@ -208,14 +208,16 @@ async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<CiLogs> {
 
 /**
  * An end that pushed nothing, of a session that had no failed step's log of any failing check: its result says so
- * (TaskResult.noLog), with whether the default branch fails those checks too. A failed read of the default branch leaves that out.
+ * (TaskResult.noLog), with whether the default branch fails those checks too. A failed read of the default branch, or no known
+ * default-branch head to compare with, leaves that out: the end counts as one that found no failure there.
  */
 async function withNoLog(db: Db, task: Task, end: RunEnd, checks: string[], deps: CiFixDeps): Promise<RunEnd> {
   if (end.end !== "outcome" || end.outcome === "failed" || end.outcome === "pushed") return end;
   let onDefault = false;
   try {
     onDefault = await (deps.redOnDefault ?? checksRedOnDefault)(db, task.item.repo, checks);
-  } catch {
+  } catch (e) {
+    console.error(`task ${task.id}: the default branch's CI could not be read for the unreadable checks ${checks.join(", ")}: ${(e as Error).message}`);
     onDefault = false;
   }
   return { ...end, result: { ...end.result, noLog: { checks, ...(onDefault && { onDefault: true as const }) } } };

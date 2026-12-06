@@ -298,6 +298,10 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
     // The default branch fails them too: that is the evidence.
     const onMain = await run({ logs: unread, redOnDefault: async () => true });
     assert.ok(onMain.end === "outcome" && onMain.result?.noLog?.onDefault === true, JSON.stringify(onMain));
+    // A read that found no log of the check (an empty list) is no evidence either: the trigger's checks are named.
+    const empty = await run({ logs: async () => [] });
+    assert.ok(empty.end === "outcome" && empty.outcome === "nothing-to-do", JSON.stringify(empty));
+    assert.deepEqual(empty.result.noLog, { checks: ["Workers Builds"] });
     // A readable log: no mark.
     const read = await run();
     assert.ok(read.end === "outcome" && read.outcome === "nothing-to-do" && read.result.noLog === undefined, JSON.stringify(read));

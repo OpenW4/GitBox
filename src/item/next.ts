@@ -591,7 +591,7 @@ function undiagnosedAsk(f: PrFacts, u: NonNullable<Tries["undiagnosed"]>): Ask {
     : `AutoCraft cannot rerun ${many ? "these checks" : "this check"}: rerun ${many ? "them" : "it"} on GitHub, answer with instructions, or hold the PR?`;
   return {
     kind: "cannot",
-    text: `${shown} ${many ? "fail" : "fails"} on this pull request but not on the default branch, and no failed step's log of ${many ? "them" : "it"} could be read. CI fix task ${u.taskId} found nothing to change, so AutoCraft cannot tell what fails. ${how}`,
+    text: `${shown} ${many ? "fail" : "fails"} on this pull request, AutoCraft found no failure of ${many ? "them" : "it"} on the default branch, and no failed step's log of ${many ? "them" : "it"} could be read. CI fix task ${u.taskId} found nothing to change, so AutoCraft cannot tell what fails. ${how}`,
     recommendation: [],
     options: [...(rerun ? [{ label: "Rerun the failing checks", commands: [{ word: "yes" } as Command] }] : []), { label: "Hold", commands: [{ word: "hold" }] }],
     cause: { kind: "cannot", head: null, rule: "ci-undiagnosed", detail: checks.join(", "), taskId: u.taskId },
@@ -646,7 +646,7 @@ function notOursAsk(f: PrFacts): Ask | null {
   const tests = (last.tests.length ? last.tests : f.ci.failingChecks).map((t) => t.replace(/^check:/, ""));
   const shown = tests.slice(0, 5).join(", ") + (tests.length > 5 ? `, and ${tests.length - 5} more` : "");
   const head = short(f.github.head);
-  const holds = batchTests ? `A merge batch tests the PR on ${f.github.defaultBranch}` : `The branch holds ${f.github.defaultBranch}`;
+  const holds = batchTests ? `A merge batch tests the PR on ${f.github.defaultBranch}` : `The branch took ${f.github.defaultBranch}`;
   const what = shown ? `the failing tests (${shown})` : "the failing checks";
   return {
     kind: "failed-twice",
@@ -973,13 +973,16 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return f.kind === "pr" && !f.review.headAccepted && f.github.head === c.head;
     case "failed-twice": {
       const key = triesKey({ kind: c.task, taskId: c.taskId, trigger: c.onMain ? { onMain: true } : {} });
-      if (c.task === "ci-fix" && f.kind === "pr" && notOursAsk(f)) return true;
+      // Not while the default branch fails the same checks: that wait (check 17) comes first, as for any red CI it has too.
+      if (c.task === "ci-fix" && f.kind === "pr" && !f.ci.onDefault && !f.ci.fromDefault && notOursAsk(f)) return true;
       // The CI fix of an ejection on the car's base (its question names the failed batch) gives way to the one on the moved default
       // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before.
       if (c.task === "ci-fix" && !c.onMain && c.batch !== undefined && f.kind === "pr" && f.merge.ejected?.onMain) return false;
       // The PR's own red CI: the question stays while the same checks fail at its head or at one AutoCraft's own update made from
-      // it, and while CI runs again there, so a default-branch move, that update or a rerun does not withdraw it.
-      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && sameChecksHold(f, c.head, c.trigger)) return true;
+      // it, and while CI runs again there, so a default-branch move, that update or a rerun does not withdraw it. Not once new code
+      // released AutoCraft's own faults after it was asked (Facts.released): that withdraws it, as the count below does at its head.
+      const released = f.released !== undefined && f.released > question.askedAt;
+      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && !released && sameChecksHold(f, c.head, c.trigger)) return true;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
@@ -1034,7 +1037,21 @@ function sameChecksHold(f: PrFacts, askedHead: string | null, checks: string): b
   const ci = f.ci;
   if (ci.state === "pending" || ci.state === "unreported" || ci.state === "unread") return true;
   if (ci.state !== "red" || ci.noNewFailures === true || ci.onDefault || ci.fromDefault) return false;
-  return ci.running > 0 || sameSet(ci.failingChecks, checks.split(", ").filter(Boolean));
+  // The question names the checks without AutoCraft CI when that ended without a verdict (afterUndiagnosed, the CI fix's trigger).
+  const failing = ci.ownCiUnrun ? ci.failingChecks.filter((c) => c !== CI_CHECK_NAME) : ci.failingChecks;
+  return ci.running > 0 || joinsTo(failing, checks);
+}
+
+/**
+ * Whether `joined` is `names` joined with ", " in some order. A check name may hold ", " itself (a matrix job such as
+ * `test (ubuntu-latest, 20)`), so the string is not split.
+ */
+function joinsTo(names: readonly string[], joined: string): boolean {
+  if (!names.length) return joined === "";
+  return names.some((n, i) => {
+    const rest = names.filter((_, j) => j !== i);
+    return rest.length ? joined.startsWith(`${n}, `) && joinsTo(rest, joined.slice(n.length + 2)) : joined === n;
+  });
 }
 
 /**

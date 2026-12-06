@@ -632,6 +632,9 @@ test("work asked after an update starts only on a head that holds its merge, and
       s.head = "h2";
       await reduceItem(db, { item: key(3), at: at(4), kind: "head-moved", head: "h2", own: true, pusher: null }, deps);
       assert.deepEqual(doTasks(s).map((t) => t.headAtStart), ["h2"], "the work starts on the merged head");
+      assert.equal(s.rows.get(itemId(key(3)))!.triesSince, null, "AutoCraft's own push does not reset the tries window: the ends carried from the head before it stay in it");
+      await reduceItem(db, { item: key(3), at: at(5), kind: "head-moved", head: "h3", own: false, pusher: "lee" }, deps);
+      assert.equal(s.rows.get(itemId(key(3)))!.triesSince, at(5), "someone else's push does");
     }
 
     // Goal work set after the update (a fix-up) holds, with the reason, when the merge does not reach the branch; a person's next
