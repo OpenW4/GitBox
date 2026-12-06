@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { computeCapacity } from "../src/build/capacity.ts";
-import { createEnv, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
+import { createEnv, envSettings, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
 import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState } from "../src/build/launcher.ts";
@@ -19,7 +19,8 @@ import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { CHECKPOINT_EVERY_MS, IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
-import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
+import { FETCH_LABEL, fetchCommand, memberOptConfig, movedBuildPodSpec, workspaceBuildPodSpec, workspaceFetchPodSpec } from "../src/build/workspace-pods.ts";
+import { parseSettings, settingsOf, type KubeSettings } from "../src/build/pods.ts";
 import { seedFetchDir, seedFetchWait } from "../src/build/workspace-fetch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -76,7 +77,9 @@ class FakeKube implements KubeApi {
   nodes = new Map<string, KNode>([["node-a", { metadata: { name: "node-a" }, status: { conditions: [{ type: "Ready", status: "True" }] } }]]);
   async getNode(name: string) { return this.nodes.get(name) ?? null; }
   async listPods(_ns: string, sel: string) { return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel)); }
-  async createPod(_ns: string, pod: object) { const p = structuredClone(pod) as Pod; this.pods.set(p.metadata.name, { ...p, status: { phase: "Pending" } }); }
+  /** The namespace each pod was created in, by name. */
+  podNs = new Map<string, string>();
+  async createPod(ns: string, pod: object) { const p = structuredClone(pod) as Pod; this.pods.set(p.metadata.name, { ...p, status: { phase: "Pending" } }); this.podNs.set(p.metadata.name, ns); }
   async deletePod(_ns: string, name: string) { this.pods.delete(name); }
   async podLog() { return ""; }
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
@@ -455,6 +458,60 @@ test("the opt-level config names only the workspace's members, and only names a 
   assert.ok(!/\[profile\.dev\]|"\*"/.test(config), "the dev profile and the other packages keep their settings");
   assert.equal(memberOptConfig("not json"), null);
   assert.equal(memberOptConfig(JSON.stringify({ packages: [], workspace_members: [] })), null);
+});
+
+test("workspacePriority cluster-default leaves the priority class out of a review workspace and its session pods; without it they keep Craft's classes", async () => {
+  await createEnv(db, {
+    id: "ops", label: "Ops", kind: "kubernetes", slots: 1,
+    settings: { namespace: "ops-review", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, workspacePriority: "cluster-default" },
+  }, "op");
+  const stored = async (id: string) => envSettings((await loadEnvs(db, { ids: [id] }))[0]!);
+  const ops = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "ops", owner: "cli" }, clock);
+  const craft = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "pods", owner: "cli" }, clock);
+  try {
+    await pass();
+    const opsPod = kube.pods.get(`ws-${ops}`)!, craftPod = kube.pods.get(`ws-${craft}`)!;
+    assert.ok(opsPod && craftPod, "both workspaces' pods were created");
+    assert.equal(kube.podNs.get(`ws-${ops}`), "ops-review");
+    assert.ok(!("priorityClassName" in opsPod.spec), "the cluster's default priority");
+    assert.equal(craftPod.spec.priorityClassName, "craft-workspace-v2");
+    // Only the priority differs: isolation, labels and scheduling rules are the same.
+    const rest = (p: Pod) => {
+      const { priorityClassName: _class, ...spec } = p.spec;
+      const { "craft.build/env": _env, "craft.build/workspace": _id, ...labels } = p.metadata.labels!;
+      return { labels, securityContext: spec.securityContext, affinity: spec.affinity, nodeSelector: spec.nodeSelector, keys: Object.keys(spec).sort(),
+        containers: [...spec.initContainers, ...spec.containers].map((c: { name: string; securityContext: unknown }) => [c.name, c.securityContext]) };
+    };
+    assert.deepEqual(rest(opsPod), rest(craftPod));
+
+    // The session pods, built from the stored settings as the fetch, build and move jobs build them.
+    const sessionPods = (s: KubeSettings, envId: string, id: number) => {
+      const base = { s, envId, id, appImage: "autocraft:test", toolchainImage: "rust-stable:test", toolchain: "rust-stable", pvc: `ws-${id}` };
+      const ci = { checkout: "/src", prepared: { env: {}, checkouts: [], cacheVersion: null, cargoLock: null }, copy: null };
+      const build = workspaceBuildPodSpec({ ...base, name: `ws-${id}-build-1`, ci, n: 1, limitSec: 600, cwd: "/src", command: "cargo test", stdinFile: null, size: { cpuM: 4000, cpuLimitM: 8000, memoryRequest: "4Gi", memoryLimit: "8Gi", threads: 4 } });
+      const moved = movedBuildPodSpec({
+        s, name: `ws-${id}-build-1-m1`, labels: build.metadata.labels, appImage: "autocraft:test", ci, cargoLock: "d".repeat(64), storageBytes: 1e10,
+        use: { target: "pvc", node: "node-b", key: "k", commit: "b".repeat(40), bytes: 1e9, sameLock: true },
+        container: build.spec.containers[0]!, n: 1, limitSec: 600, cwd: "/src", command: "cargo test", stdinFile: null,
+      });
+      return [workspaceFetchPodSpec({ ...base, name: `ws-${id}-fetch-1`, command: fetchCommand("/work/src") }), build, moved];
+    };
+    for (const p of sessionPods(await stored("ops"), "ops", ops)) {
+      assert.ok(!("priorityClassName" in p.spec), `${p.metadata.name} names no priority class`);
+      assert.equal(p.metadata.namespace, "ops-review");
+    }
+    // An environment stored before the setting existed keeps Craft's classes.
+    const { workspacePriority: _unset, ...older } = await stored("pods");
+    for (const s of [await stored("pods"), settingsOf(JSON.stringify(older))]) {
+      assert.deepEqual(sessionPods(s, "pods", craft).map((p) => p.spec.priorityClassName), ["craft-session-build", "craft-session-build", "craft-session-build"]);
+    }
+    assert.throws(() => parseSettings({ workspacePriority: "none" }), /workspacePriority must be craft or cluster-default/);
+  } finally {
+    await endWorkspace(db, ops, clock);
+    await endWorkspace(db, craft, clock);
+    await pass();
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "ops"));
+  }
 });
 
 test("under cluster capacity the pool is what fits below its ceiling, and holds while one of its pods cannot be placed", async () => {

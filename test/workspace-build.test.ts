@@ -113,9 +113,13 @@ class BuildKube implements Partial<KubeApi> {
     for (const p of pods) if (p.status?.phase === "Pending" && (p.metadata.labels?.[MOVED_LABEL] || this.pendingReads-- <= 0)) this.start(p);
     return pods;
   }
+  /** Priority classes the cluster does not have: a create that names one is refused, as Kubernetes's priority admission does. */
+  missingClasses: (name: string) => boolean = () => false;
   async createPod(_ns: string, pod: object): Promise<void> {
     if (this.quotaRefusals > 0 && this.quotaRefusals--) throw new KubeError(403, "pods \"x\" is forbidden: exceeded quota: craft-builds, requested: cpu=4");
     const spec = pod as Spec;
+    const cls = spec.spec.priorityClassName as string | undefined;
+    if (cls !== undefined && this.missingClasses(cls)) throw new KubeError(403, `pods "${spec.metadata.name}" is forbidden: no PriorityClass with name ${cls} was found`);
     this.created.push(spec);
     this.builds.set(spec.metadata.name, {
       metadata: { name: spec.metadata.name, labels: spec.metadata.labels }, spec: { containers: spec.spec.containers, initContainers: spec.spec.initContainers },
@@ -350,6 +354,41 @@ test("an agent workspace's heavy command waits for an agent build slot by its pl
   assert.equal(pod.metadata.labels["craft.build/agent-build"], "alice");
   assert.equal(kube.created[0]!.metadata.labels["craft.build/agent-build"], undefined, "another workspace's build pod is not in the agent build share");
   assert.deepEqual(await db.all(db.k.selectFrom("agent_build_slots").select("id")), [], "the slot went back when the command ended");
+});
+
+test("under workspacePriority cluster-default an agent's build pod names no priority class, also where the cluster has none; under craft it falls back to the workspace's", async () => {
+  await createEnv(db, { id: "plain", label: "Plain", kind: "kubernetes", slots: 2, settings: { namespace: "ops-review", image: "autocraft:test", toolchainImages: { "rust-stable": "toolchain:test" }, workspacePriority: "cluster-default" } }, "op");
+  writeFileSync(join(root, "src/test-class.sh"), "echo classed build\n");
+  kube.pendingReads = 0;
+  const runAgent = async (envId: string, login: string, from: number) => {
+    const agent = await createWorkspace(db, { repo: "open-app", baseSha: "a".repeat(40), envId, owner: `agent:${login}` });
+    await moveWorkspace(db, agent, ["requested"], "ready", { pod: "ws-1", pvc: "ws-1", node: "node-a" });
+    await db.run(db.k.updateTable("workspaces").set({ next_call: from }).where("id", "=", agent));
+    const args = { command: "sh ./test-class.sh", timeout_sec: 60 };
+    const row = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: agent, tool: "shell", args: JSON.stringify(args), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+    const before = kube.created.length;
+    const r = await new WorkspaceSession(db, api, agent).call("shell", args, row);
+    assert.match(r.text, /^exited 0 after/, r.text);
+    assert.ok(r.text.includes("classed build"), r.text);
+    const made = kube.created.slice(before);
+    assert.equal(made.length, 1, "one build pod");
+    return made[0]!;
+  };
+  try {
+    // A cluster with no priority class at all.
+    kube.missingClasses = () => true;
+    const plain = await runAgent("plain", "heidi", 5500);
+    assert.equal(plain.spec.priorityClassName, undefined, "the cluster's default priority");
+    assert.equal(plain.metadata.labels["craft.build/agent-build"], "heidi", "still in the agent build share");
+
+    // Without the setting, a cluster that lacks only the session build class runs the agent's pod at the workspace's.
+    kube.missingClasses = (c) => c === SESSION_BUILD_CLASS;
+    const craft = await runAgent("pods", "ivan", 5600);
+    assert.equal(craft.spec.priorityClassName, "craft-workspace-v2");
+  } finally {
+    kube.missingClasses = () => false;
+  }
 });
 
 test("a background command waiting for an agent build slot survives a runner restart: the next job makes its pod again from its row, and it runs", async () => {

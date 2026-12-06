@@ -28,7 +28,7 @@ import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 export const DEFAULT_SETTINGS: KubeSettings = {
   namespace: "craft-builds", image: null, toolchainImages: {}, workerUrl: "http://autocraft-worker-api.craft.svc:8981",
   cpuRequest: "4", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", ephemeralRequest: "4Gi", ephemeralLimit: "16Gi",
-  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: null,
+  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: null, workspacePriority: "craft",
   storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, testCpuMax: 8, runtimeClassName: null, arch: "x86_64",
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
@@ -126,6 +126,10 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
       case "priorityClassName":
         if (v !== null && (typeof v !== "string" || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(v))) throw new BuildError(400, "priorityClassName must be a priority class name or null");
         out.priorityClassName = v as string | null;
+        break;
+      case "workspacePriority":
+        if (v !== "craft" && v !== "cluster-default") throw new BuildError(400, "workspacePriority must be craft or cluster-default");
+        out.workspacePriority = v;
         break;
       case "workspaceSlots":
         if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 200) throw new BuildError(400, "workspaceSlots must be 0 to 200");
@@ -336,7 +340,7 @@ export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: nu
  */
 export type RunCap = { memBytes?: number; limCpuM?: number; limMemBytes?: number; ephRequest?: number; ephLimit?: number };
 
-/** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
+/** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session pods have their own, or none, as `workspacePriority` says (workspace-pods.ts). */
 export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
 /** The value of `craft-build`, the lowest build class (the cluster defines the classes). */
 export const BUILD_CLASS_FLOOR = 1000;

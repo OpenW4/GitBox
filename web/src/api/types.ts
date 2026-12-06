@@ -1087,6 +1087,12 @@ export type KubeSettings = {
   nodeReserveCpu: string; nodeReserveMemory: string;
   /** An operator's priority class for every build pod; null: each pod's own class (src/build/pods.ts buildPriorityClass). */
   priorityClassName: string | null;
+  /**
+   * Priority of workspaces and the pods their sessions start: `craft` gives workspace pods `craft-workspace-v2` and their fetch,
+   * build and moved build pods `craft-session-build`; `cluster-default` names no priority class on any of them, so the cluster's
+   * default priority applies and those classes need not exist (src/build/workspace-pods.ts).
+   */
+  workspacePriority: "craft" | "cluster-default";
   /** Size and storage class of the task's volume. */
   storage: string; storageClass: string;
   /** Longest a task may take from its first pod to its last. */

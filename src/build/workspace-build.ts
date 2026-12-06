@@ -34,7 +34,7 @@ import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
 import { haltMove, finishMoved, moveNote, moveWait, watchBuild, watched } from "./workspace-move.ts";
-import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, WORKSPACE_CLASS, type BuildPodSize } from "./workspace-pods.ts";
+import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, workspacePriorityClass, type BuildPodSize } from "./workspace-pods.ts";
 import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WsRaw } from "./workspaces.ts";
 
@@ -300,13 +300,14 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
   }
   const agent = agentLoginOf(w);
   const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ciLayoutOf(w) ? { ci: ciLayoutOf(w)! } : {}), n: c.n, limitSec: c.limitSec, cwd: c.cwd, command: c.command, stdinFile, size, ...(agent !== null && { agent }) });
-  // A cluster without the agent build pods' priority class runs them at the workspace's.
+  // A cluster without the agent build pods' priority class runs them at the workspace's. A pod that names no class
+  // (`workspacePriority` cluster-default) is never given one.
   const create = async (): Promise<void> => {
     try {
       await io.api.createPod(ns, spec);
     } catch (e) {
-      if (agent === null || !noPriorityClass(e)) throw e;
-      await io.api.createPod(ns, { ...spec, spec: { ...spec.spec, priorityClassName: WORKSPACE_CLASS } });
+      if (agent === null || !spec.spec.priorityClassName || !noPriorityClass(e)) throw e;
+      await io.api.createPod(ns, { ...spec, spec: { ...spec.spec, ...workspacePriorityClass(s) } });
     }
   };
   const made = (): BuildStarted => ({ ns, name, ...(agent !== null && { slot: true as const }) });
