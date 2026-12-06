@@ -197,6 +197,8 @@ export interface Api {
     setRole(login: string, role: Role): Promise<AccessOverview>;
     revokeSession(id: number): Promise<AccessOverview>;
     revokeToken(id: number): Promise<AccessOverview>;
+    /** Sets an operator's limits for one login's agents; null clears one (the instance setting applies), a field left out stays. */
+    setLimits(login: string, limits: { workspaces?: number | null; builds?: number | null }): Promise<AccessOverview>;
     audit(filter: AuditFilter): Promise<AuditPage>;
   };
   /** Operator only. */

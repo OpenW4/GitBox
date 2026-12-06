@@ -59,6 +59,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["envs-repos", ["repos"]],
   // The workspace pages read only their own tables; a settled call's output never changes.
   ["workspaces", ["workspaces"]],
+  // The build share also shows the viewer's own limits, which are on the access row.
+  ["workspaces:agent-builds", ["workspaces", "access"]],
   ["workspace:", ["workspaces"]],
   ["workspace-output:", []],
   // The person's own settings: their own changes come back with the write; the repo choices follow tracked repos and access.

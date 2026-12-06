@@ -137,6 +137,47 @@ test("a workspace opens on the current head by default, never on an unrecorded c
   assert.equal((await call(envOf(w, "maintainer", "maint", false), "workspace_open", { repo: "app" })).isError, true, "a maintainer needs write access");
 });
 
+test("an operator's limit for one login caps that login's live workspaces and names itself, others keep the setting, and a maintainer cannot set one", async () => {
+  const w = await fresh(false);
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 40 } }, OPERATOR);
+  await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  await addLogin(w.db, OPERATOR, "other", "maintainer", null);
+  const maint = envOf(w, "maintainer"), other = envOf(w, "maintainer", "other"), op = envOf(w, "operator");
+  const stored = async () => (await w.db.get(w.db.k.selectFrom("access").select(["agent_workspaces_max", "agent_build_slots_max"]).where("login", "=", "maint")))!;
+  const audits = async () => (await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "access-agent-limits"))).length;
+  // A maintainer is not offered the tools and is refused writing their own limit: nothing is stored or audited.
+  assert.equal((await names(maint)).some((n) => n.endsWith("_agent_limits")), false);
+  for (const [name, args] of [["set_agent_limits", { login: "maint", workspaces: 50 }], ["list_agent_limits", {}]] as const) {
+    const r = await call(maint, name, args);
+    assert.equal(r.isError, true, name);
+    assert.match(r.text, /only operators/, name);
+  }
+  assert.equal((await stored()).agent_workspaces_max, null);
+  assert.equal(await audits(), 0);
+  // The operator sets maint's limit of live workspaces to 2.
+  assert.ok((await names(op)).includes("set_agent_limits"));
+  const set = await call(op, "set_agent_limits", { login: "maint", workspaces: 2 });
+  assert.equal(set.isError, false, set.text);
+  assert.equal(Number((await stored()).agent_workspaces_max), 2);
+  assert.equal((await stored()).agent_build_slots_max, null, "a limit left out stays as it was");
+  assert.equal(await audits(), 1);
+  assert.deepEqual((await json(op, "list_agent_limits", {})).logins, [{ login: "maint", workspaces: 2, builds: null }]);
+  assert.equal((await call(op, "set_agent_limits", { login: "maint", workspaces: 1001 })).isError, true);
+  // maint's third workspace is refused naming the limit of 2 and that it is an operator's; other opens a third.
+  for (let i = 0; i < 2; i++) assert.equal((await call(maint, "workspace_open", { repo: "app" })).isError, false);
+  const refused = await call(maint, "workspace_open", { repo: "app" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /already has 2 live workspaces .*; 2 live workspaces, the most maint may hold \(an operator's limit for maint\)/);
+  for (let i = 0; i < 3; i++) assert.equal((await call(other, "workspace_open", { repo: "app" })).isError, false, `other's workspace ${i + 1}`);
+  // maint sees its own limit in the queue; other sees the setting.
+  assert.deepEqual([(await json(maint, "workspace_queue", {})).limits.workspaces, (await json(maint, "workspace_queue", {})).limits.workspacesOverride], [2, true]);
+  assert.equal((await json(other, "workspace_queue", {})).limits.workspacesOverride, false);
+  // Cleared (0), maint has the setting again.
+  assert.equal((await call(op, "set_agent_limits", { login: "maint", workspaces: 0 })).isError, false);
+  assert.equal((await stored()).agent_workspaces_max, null);
+  assert.equal((await call(maint, "workspace_open", { repo: "app" })).isError, false);
+});
+
 test("a workspace is seen only by who opened it; an operator's use of another's is audited, and the tools reach no other workspace", async () => {
   const w = await fresh();
   const ws = (await json(envOf(w, "maintainer"), "workspace_open", { repo: "app" })).id;

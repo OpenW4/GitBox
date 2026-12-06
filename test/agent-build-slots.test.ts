@@ -2,7 +2,8 @@
 // users and per user, and the rest wait in a line that takes users in turn. The line's order and grants hold their caps under
 // generated rows and under parallel asks on a real database; a command asking again keeps its place, and one that stopped
 // asking loses it; the launcher's pass gives back the slots of pods that ended, and an ask those of workspaces no pass covers;
-// the queue view hides other users' workspaces from everyone but operators.
+// the queue view hides other users' workspaces from everyone but operators; an operator's limit for one user caps that user
+// alone, and the wait names it.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -42,20 +43,23 @@ function rng(seed: number): () => number {
   return () => ((x = (x * 1103515245 + 12345) >>> 0) / 2 ** 32);
 }
 
-test("over generated lines, grants never take the slots in use past the total or a user past the per-user cap", () => {
+test("over generated lines, grants never take the slots in use past the total or a user past their own cap", () => {
   const r = rng(631);
   for (let world = 0; world < 500; world++) {
     const logins = ["alice", "bob", "carol", "dave"].slice(0, 1 + Math.floor(r() * 4));
     const total = 1 + Math.floor(r() * 8), perLogin = 1 + Math.floor(r() * 10);
+    // Some users have an operator's limit of their own, above or below the setting, keyed by the lower-cased login.
+    const overrides = new Map(logins.filter(() => r() < 0.4).map((who) => [who, 1 + Math.floor(r() * 10)] as [string, number]));
+    const capOf = (who: string) => Math.min(overrides.get(who) ?? perLogin, total);
     const rows = Array.from({ length: Math.floor(r() * 20) }, (_, i) => row(i + 1, logins[Math.floor(r() * logins.length)]!, r() < 0.3 ? "granted" : "waiting", Math.floor(r() * 50)));
-    const l = slotLine(rows, total, perLogin);
+    const l = slotLine(rows, total, perLogin, overrides);
     const before = rows.filter((x) => x.state === "granted").length;
     const granted = new Set(l.grant);
     assert.ok(l.grant.length === 0 || before + l.grant.length <= total, `world ${world}: past the total`);
     for (const who of logins) {
       const had = rows.filter((x) => x.login === who && x.state === "granted").length;
       const got = rows.filter((x) => x.login === who && granted.has(x.id)).length;
-      assert.ok(got === 0 || had + got <= Math.min(perLogin, total), `world ${world}: ${who} past the per-user cap`);
+      assert.ok(got === 0 || had + got <= capOf(who), `world ${world}: ${who} past their cap`);
     }
     // Every waiting row is in the order once; the grants and the line split it.
     assert.deepEqual([...l.order].sort((a, b) => a - b), rows.filter((x) => x.state === "waiting").map((x) => x.id).sort((a, b) => a - b));
@@ -66,7 +70,7 @@ test("over generated lines, grants never take the slots in use past the total or
     const inUse = [...held.values()].reduce((a, b) => a + b, 0);
     for (const id of l.line) {
       const who = rows.find((x) => x.id === id)!.login;
-      assert.ok(inUse >= total || (held.get(who) ?? 0) >= Math.min(perLogin, total), `world ${world}: ${who} waits beside a free slot`);
+      assert.ok(inUse >= total || (held.get(who) ?? 0) >= capOf(who), `world ${world}: ${who} waits beside a free slot`);
     }
   }
 });
@@ -128,7 +132,28 @@ test("the wait names the place in line, the slots in use of the total and who ho
   const text = slotWaitText(t, "alice");
   assert.match(text, /^waiting for an agent build slot: 2nd in line; 4 of 4 in use \(/, text);
   for (const part of ["alice 2", "bob 1", "carol 1"]) assert.ok(text.includes(part), text);
-  assert.match(text, /alice has 2, the most one user runs at once/, "a user at the cap is told so");
+  assert.match(text, /alice has 2, at most 2 at once \(agent_build_slots_per_login\)/, "a user at the cap is told so");
+});
+
+test("an operator's limit for one user holds that user's third build while another user keeps the setting", async () => {
+  await setCaps(8, 8);
+  await db.run(db.k.deleteFrom("access").where("login", "in", ["Alice", "bob"]));
+  // The access row's login is spelled otherwise than the slot rows': logins match without case.
+  await db.run(db.k.insertInto("access").values([{ login: "Alice", role: "maintainer", agent_build_slots_max: 2 }, { login: "bob", role: "maintainer" }]));
+  try {
+    for (const ws of [1, 2]) assert.ok((await takeAgentBuildSlot(db, { workspaceId: ws, n: 1, envId: "pods", login: "alice" })).granted);
+    const third = await takeAgentBuildSlot(db, { workspaceId: 3, n: 1, envId: "pods", login: "alice" });
+    assert.ok(!third.granted, "alice's third build waits beside free slots");
+    const text = slotWaitText(third, "alice");
+    assert.match(text, /alice has 2, at most 2 at once \(an operator's limit for alice\)/, text);
+    for (const ws of [4, 5, 6]) assert.ok((await takeAgentBuildSlot(db, { workspaceId: ws, n: 1, envId: "pods", login: "bob" })).granted, `bob's build in workspace ${ws}`);
+    const [alice, bob] = await Promise.all([agentBuildQueue(db, { login: "alice", operator: false }), agentBuildQueue(db, { login: "bob", operator: false })]);
+    assert.deepEqual([alice.limits.builds, alice.limits.buildsOverride], [2, true]);
+    assert.deepEqual([bob.limits.builds, bob.limits.buildsOverride], [8, false]);
+    assert.equal(alice.slots.perLogin, 8, "the share's per-user cap stays the setting");
+  } finally {
+    await db.run(db.k.deleteFrom("access").where("login", "in", ["Alice", "bob"]));
+  }
 });
 
 const pod = (ws: number, n: number, phase: string): KPod => ({

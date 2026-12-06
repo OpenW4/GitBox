@@ -5857,6 +5857,9 @@ const N_REPO = "an operator, or a maintainer with write access to the repo, with
 const N_STEER = "an operator, or a maintainer with write access to every repo the call names (a call that names no repo: operators only), with a credential that has Agent access and may send commands";
 const N_MAINT = "a maintainer or operator, with a credential that has Agent access";
 const N_LOCAL = "a server in the user-local inference mode";
+const N_OPERATOR = "an operator, with a credential that has Agent access";
+const N_OPERATOR_COMMAND = "an operator, with a credential that has Agent access and may send commands";
+const OPERATOR_WHY = () => "only operators see and set agents' per-login limits (setting them also needs a credential that sends commands)";
 /**
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
  * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
@@ -5926,6 +5929,8 @@ export const CLI_COMMANDS = [
   { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one", example: `autocraft runners rename 3 "laptop"` },
   { path: ["runners", "settings"], tool: "set_runner_settings", args: ["runner"], usage: "<id|name> --max-calls N", summary: "set one's Max calls at once: the most calls it runs together (1 to 64)", example: `autocraft runners settings laptop --max-calls 6` },
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
+  { path: ["limits"], tool: "list_agent_limits", usage: "[--format json]", summary: "agents' per-login limits: the instance settings for live workspaces and build pods at once, and each login an operator set its own for", why: OPERATOR_WHY, needs: N_OPERATOR },
+  { path: ["limits", "set"], tool: "set_agent_limits", args: ["login"], usage: "<login> [--workspaces N] [--builds N]", summary: "set one login's own limit of live agent workspaces or agent build pods at once (0 clears it: the instance setting applies); audited", why: OPERATOR_WHY, needs: N_OPERATOR_COMMAND, example: `autocraft limits set kiri-n --workspaces 2 --builds 2` },
   { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page", example: `autocraft jobs --state failed --limit 20` },
   { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy, needs: N_REPO, example: `autocraft jobs cancel 4711` },
   { path: ["tasks"], tool: "list_tasks", usage: "[--repo R] [--state S] [--limit N] [--cursor C]", summary: "build tasks as on the Tasks page (--state active: queued or running)", example: `autocraft tasks --repo designcraft --state active` },

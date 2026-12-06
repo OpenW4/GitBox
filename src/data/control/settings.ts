@@ -137,11 +137,15 @@ export const SETTINGS = {
    * (src/build/agent-build-slots.ts); further ones wait in line. Not reserved: AutoCraft's own builds use the room agents leave.
    */
   agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
-  /** Agent build pods one login runs at once, at most agent_build_slots. */
+  /**
+   * Agent build pods one login runs at once, at most agent_build_slots. The default for every login: an operator's limit for
+   * one login replaces it (access.agent_build_slots_max), still never above agent_build_slots (capOf in src/build/agent-build-slots.ts).
+   */
   agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
    * Live agent workspaces (opened through the MCP Connector) one login may hold, parked and requested ones counted
-   * (src/build/agent-workspaces.ts). Read at each workspace_open.
+   * (src/build/agent-workspaces.ts). Read at each workspace_open. The default for every login: an operator's limit for one
+   * login replaces it (access.agent_workspaces_max).
    */
   agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**

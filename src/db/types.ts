@@ -11,6 +11,8 @@ export interface Access {
   github_id: number | null;
   workspaces: Generated<number>;
   workspaces_off: Generated<number>;
+  agent_workspaces_max: number | null;
+  agent_build_slots_max: number | null;
 }
 
 export interface AccountUsageSamples {
@@ -4035,7 +4037,7 @@ export interface DB {
 
 /** Each table's and view's columns in table order (no rowid), for selecting a whole row: `kx.cols`. */
 export const COLUMNS = {
-  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces", "workspaces_off"],
+  access: ["login", "role", "added_by", "added_at", "note", "github_id", "workspaces", "workspaces_off", "agent_workspaces_max", "agent_build_slots_max"],
   account_usage_samples: ["account_id", "t", "five_hour_pct", "weekly_pct"],
   actions: ["id", "decision_id", "repo", "number", "kind", "state", "comment_url", "reason", "created_at", "attempts"],
   activity_sync: ["repo", "number", "head", "updated_at", "read_at", "error", "retry_at"],

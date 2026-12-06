@@ -22,6 +22,7 @@ import {
 } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { loadAgentLimitOverrides } from "../data/access/index.ts";
 import { loadMainCiAt } from "../data/mirror/index.ts";
 import { mainCiRepos } from "../mainci/index.ts";
 import { patchProblem } from "../worker/patch.ts";
@@ -104,6 +105,13 @@ export function parseOpen(repo: string, raw: Record<string, unknown>, by: string
   return { repo, base: (raw.base as string | undefined) ?? null, ...(patch !== undefined && { patch }), ...(typeof raw.env === "string" && { envId: raw.env }), hours: hours as number, by };
 }
 
+/** The most live agent workspaces `login` may hold: an operator's limit for the login (`override`), else agent_workspaces_per_login. */
+export async function workspaceCap(db: Db, login: string): Promise<{ perLogin: number; override: boolean }> {
+  const [c, own] = await Promise.all([readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name]), loadAgentLimitOverrides(db, "workspaces", login)]);
+  const mine = own.get(login.toLowerCase());
+  return mine === undefined ? { perLogin: c.agentWorkspacesPerLogin, override: false } : { perLogin: mine, override: true };
+}
+
 /** Requests the workspace (the launcher starts it when its environment has a free slot) and queues the patch's setup; returns its id. */
 export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   const head = await currentBase(db, i.repo);
@@ -117,12 +125,15 @@ export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   if (!i.envId && envs.length > 1) throw new BuildError(400, `give env: ${envs.join(", ")} take workspaces`);
   const envId = i.envId ?? envs[0]!;
   const share = agentShare(slots.get(envId)!);
-  // The per-login cap is read outside the write, as the agent build share's caps are.
-  const perLogin = (await readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name])).agentWorkspacesPerLogin;
+  // The per-login cap (an operator's limit for the login, else the setting) is read outside the write, as the agent build share's caps are.
+  const { perLogin, override } = await workspaceCap(db, i.by);
   // Both counts and the insert are one write under the workspace slots' domain, so the caps hold under parallel calls.
   return await db.write(async () => {
     const mine = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(i.by), live: true });
-    if (mine.length >= perLogin) throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.toReversed().join(", ")}); ${perLogin} live workspaces, the most one user may hold (agent_workspaces_per_login); close one with workspace_close`);
+    if (mine.length >= perLogin) {
+      const which = override ? `the most ${i.by} may hold (an operator's limit for ${i.by})` : "the most one user may hold (agent_workspaces_per_login)";
+      throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.toReversed().join(", ")}); ${perLogin} live workspaces, ${which}; close one with workspace_close`);
+    }
     const all = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, envId, live: true });
     if (all.length >= share) throw new BuildError(429, `agents' workspaces on ${envId} are at their limit (${all.length} live, at most ${share} of its ${slots.get(envId)} workspace slots over all users); wait for one to close`);
     const id = await createWorkspace(db, { repo: i.repo, baseSha: base, envId, limits: { deadlineSec: i.hours * 3600 }, owner: ownerOf(i.by) });
