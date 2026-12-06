@@ -9,7 +9,7 @@ import { PR_DIFF_PATH } from "../src/task/workspace.ts";
 import { liftPostMergeTrips } from "../src/item/merge-breaker.ts";
 import { classifyPostMerge, type BlockingJudge, type Reading } from "../src/task/review/classify.ts";
 import type { BlockingRead } from "../src/task/review/blocking-ask.ts";
-import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
+import { loadFacts, reviewFacts, type FactsDeps } from "../src/item/facts.ts";
 import { postMergeEffects } from "../src/effects/followups.ts";
 import { ensureItemRow, insertEventLine } from "../src/data/item/index.ts";
 import { loadTrips, tripStage } from "../src/data/control/index.ts";
@@ -261,14 +261,51 @@ test("a review whose head moved is stopped with no try when its task was cancell
   const end = await runTask(db, running, run, reviewKind, sessionDeps("running"));
   await t.close();
   assert.ok(end.end === "infra" && end.layer === "github" && end.error.includes("head moved"), `ended ${end.end}`);
+  assert.equal(end.movedTo, HEAD, "the end names the live head the read found");
 
-  // The reducer does not retry it at the head the PR has left: the task is cancelled, with no infra failure counted and no question.
-  const ended = (live: string) => applyIntent(row(), { item, at: NOW, kind: "run-ended", taskId: review.id, runId: run.id } as ItemEvent,
-    { facts: pr({ github: { ...pr().github, head: live } }), task: running, end });
-  const moved = ended(HEAD);
-  assert.equal(moved.moves.find((m) => m.id === review.id)?.patch.state, "cancelled");
-  assert.ok(!moved.asks.length);
-  assert.equal(ended(LATER).moves.find((m) => m.id === review.id)?.patch.state, "queued", "at the head it started at, a github failure is retried as before");
+  // The reducer does not retry it at the head the PR has left, whether or not the mirror has seen the move yet: the task is
+  // cancelled, with no infra failure counted and no question. An infra end reaches it as `run-lost`.
+  const lost = (live: string, e: RunEnd) => applyIntent(row(), {
+    item, at: NOW, kind: "run-lost", taskId: review.id, runId: run.id, layer: "github", error: e.end === "infra" ? e.error : "", ...(e.end === "infra" && e.movedTo && { movedTo: e.movedTo }),
+  } as ItemEvent, { facts: pr({ github: { ...pr().github, head: live } }), task: running });
+  for (const live of [HEAD, LATER]) {
+    const moved = lost(live, end);
+    assert.equal(moved.moves.find((m) => m.id === review.id)?.patch.state, "cancelled", `cancelled with the stored head at ${live.slice(0, 3)}`);
+    assert.ok(!moved.asks.length);
+  }
+  assert.deepEqual(lost(LATER, end).row.headLeft, { from: LATER, to: HEAD, at: NOW }, "a mirror still at the start head is marked as behind the live head");
+  assert.ok(!lost(HEAD, end).row.headLeft, "a mirror that has the move needs no mark");
+  const plain: RunEnd = { end: "infra", layer: "github", error: "GitHub answered 502" };
+  const retried = lost(LATER, plain).moves.find((m) => m.id === review.id)?.patch;
+  assert.ok(retried?.state === "queued" && retried.notBefore && retried.notBefore > NOW, "at the head it started at, a github failure that found no move is retried as before");
+  const ended = applyIntent(row(), { item, at: NOW, kind: "run-ended", taskId: review.id, runId: run.id } as ItemEvent, { facts: pr({ github: { ...pr().github, head: HEAD } }), task: running, end: plain });
+  assert.equal(ended.moves.find((m) => m.id === review.id)?.patch.state, "cancelled", "a review whose stored head moved on is cancelled on any github end");
+});
+
+test("while a run's live head is not in the mirror, no new work starts at the stale head; the mirror's read or head move ends the wait", () => {
+  const left = { from: HEAD, to: LATER, at: NOW };
+  const marked = row({ goal: "review", started: MIRA, headLeft: left });
+  const idle = pr({ row: row({ goal: "review", started: MIRA }), review: { ...pr().review, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null } });
+  const starts = next(idle);
+  assert.equal(starts.type, "start-task", "without the mark the review starts");
+  if (starts.type !== "start-task") return;
+  assert.equal(starts.task.headAtStart, HEAD);
+
+  const facts = reviewFacts(marked, HEAD, [], [], null);
+  assert.equal(facts.headLeft, LATER, "no read since the run found the move");
+  assert.equal(reviewFacts(marked, HEAD, [], [], "2026-11-29T09:59:00Z").headLeft, LATER, "a read that started before the run found it proves nothing");
+  assert.equal(reviewFacts(marked, HEAD, [], [], "2026-11-29T10:01:00Z").headLeft, undefined, "a read since then shows the head GitHub has");
+  assert.equal(reviewFacts(marked, LATER, [], [], null).headLeft, undefined, "a mirror at another head is past the mark");
+
+  const waiting = next({ ...idle, row: marked, review: { ...idle.review, headLeft: facts.headLeft } });
+  assert.ok(waiting.type === "wait" && waiting.wait.kind === "github" && waiting.wait.detail.what === "mirror", `no review starts at the stale head: ${waiting.type}`);
+
+  // The head-moved event of the live head clears the mark, and the review starts there.
+  const moved = applyIntent(marked, { item: marked.item, at: NOW, kind: "head-moved", head: LATER, own: false, pusher: "lee" } as ItemEvent, { facts: { ...idle, row: marked } });
+  assert.ok(!moved.row.headLeft, "the head move clears the mark");
+  assert.equal(reviewFacts(moved.row, LATER, [], [], null).headLeft, undefined);
+  const after = next({ ...idle, row: moved.row, github: { ...idle.github, head: LATER } });
+  assert.ok(after.type === "start-task" && after.task.headAtStart === LATER, `the review starts at the live head: ${after.type}`);
 });
 
 test("changed files a review did not read keep a head off the automatic rule until a later review reads them all; a person's approval merges", () => {

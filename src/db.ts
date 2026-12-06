@@ -722,6 +722,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "dispatch_rank", "INTEGER"],
   // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
   ["job_workers", "over_since", "TEXT"],
+  // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
+  ["item_state", "head_left", "TEXT"],
 ];
 
 const STATE_INDEXES = [

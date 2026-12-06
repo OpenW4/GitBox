@@ -1,7 +1,7 @@
 // Infra retries at one head end: the same infrastructure error again and again asks a person instead of retrying for days.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { beginStage, endRun, insertRun, insertTask, loadTask, markStop, moveTask, triesAt } from "../src/data/task/index.ts";
+import { beginStage, endRun, insertRun, insertTask, loadRun, loadTask, markStop, moveTask, triesAt } from "../src/data/task/index.ts";
 import { addOwnPush, landOwnPush } from "../src/data/control/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { causeHolds } from "../src/item/next.ts";
@@ -170,6 +170,34 @@ test("a fresh run whose head moved to its own push, shown only by an open gate s
     assert.deepEqual(e.result.fixedParts, [1, 2], `${which}: with the parts its push fixed`);
     assert.ok(!e.result.reportLost);
   }
+});
+
+test("a fix task whose run found the PR's live head elsewhere is cancelled, not backed off, while the mirror still shows its start head, and the end counts toward no infra bound", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const LIVE = "ddd4444ddd4444ddd4444ddd4444ddd4444ddd44";
+  const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
+  const error = `the diff of ${REPO}#7 could not be read: the head moved to ${LIVE.slice(0, 7)} since ${HEAD.slice(0, 7)}`;
+  const moved: RunEnd = { end: "infra", layer: "github", error, movedTo: LIVE };
+  const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: NOW });
+  await endRun(db, run.id, moved, { at: NOW });
+  const kept = (await loadRun(db, run.id))?.end;
+  const tries = (await triesAt(db, item, HEAD, null)).fix!;
+  await t.close();
+  assert.ok(kept?.end === "infra" && kept.movedTo === LIVE, "the stored end keeps the live head");
+  assert.ok(tries.infra === 0 && !tries.infraBound && !tries.sameInfra && !tries.lastLayer, "the end is no infra failure of the task's");
+
+  // The stored head is still the start head (pr() has HEAD): no webhook or sync has shown the move yet.
+  const atBound: Tries = { head: HEAD, since: null, work: 0, infra: INFRA_GIVE_UP_MAX, infraBound: INFRA_GIVE_UP_MAX, sameInfra: { key: "x", n: INFRA_SAME_MAX, taskId: fix.id } };
+  for (const counts of [{ head: HEAD, since: null, work: 0, infra: 0 }, atBound]) {
+    const it = applyIntent(row(), { item, at: NOW, kind: "run-lost", taskId: fix.id, runId: run.id, layer: "github", error, movedTo: LIVE } as ItemEvent,
+      { facts: pr(counts), task: { ...fix, state: "running" } });
+    assert.equal(it.moves.find((m) => m.id === fix.id)?.patch.state, "cancelled", `infra ${counts.infra}: the task is cancelled`);
+    assert.ok(!it.asks.length, `infra ${counts.infra}: nobody is asked`);
+    assert.deepEqual(it.row.headLeft, { from: HEAD, to: LIVE, at: NOW });
+  }
+  const plain = lost(fix, run.id, error, { head: HEAD, since: null, work: 0, infra: 0 }, "github");
+  assert.equal(plain.moves.find((m) => m.id === fix.id)?.patch.state, "queued", "a github end that found no move backs off as before");
 });
 
 // Minutes after NOW, so each end has a later time than the one before it.
