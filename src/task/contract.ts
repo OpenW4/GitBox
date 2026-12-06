@@ -337,6 +337,13 @@ export type TaskResult = {
   /** `ci-fix`: the session says the failure is not the PR's. */
   notThePrs?: boolean;
   /**
+   * `ci-fix` (an end that pushed nothing): none of the failing `checks` had a failed step's log the run could read, so the
+   * session had no evidence either way. `onDefault`: the default branch's newest head whose CI ended fails each of those
+   * checks too (checksRedOnDefault), which is evidence that the failure is not the PR's. Without it a notThePrs end counts as
+   * the PR's own failure that AutoCraft cannot diagnose (src/data/task notOursEnd, undiagnosedEnd).
+   */
+  noLog?: { checks: string[]; onDefault?: true };
+  /**
    * `update` (nothing-to-do): the default branch at `base` does not merge cleanly into the head (conflicts in `files`), whatever
    * GitHub's mergeability says. That moves the item on to `conflict` (Tries.unclean), so the end is no try without progress.
    */

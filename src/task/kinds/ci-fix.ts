@@ -1,7 +1,9 @@
 // Task kind `ci-fix` (design 3.3): read the failing logs, find the cause, fix it; say so when the failure is not the PR's.
 // A failure that is not the PR's ends as nothing-to-do, which is no failed try: next() merges the default branch into the PR or
 // reruns the failed jobs, and asks a person only when a further CI fix finds the same (next.ts afterNotOurs). On a red-main PR
-// (design 4.4) the failure is the task, never someone else's.
+// (design 4.4) the failure is the task, never someone else's. When no failing check had a readable log, the end that pushed
+// nothing says so (TaskResult.noLog), with whether the default branch fails those checks too: without that, the session had no
+// evidence that the failure is not the PR's, and next() asks a person instead (ci-undiagnosed).
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
@@ -19,9 +21,9 @@ import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type K
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { checkFamily } from "../../mainci/no-new.ts";
+import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
-import { logsFirst, runTask, type SessionDeps } from "../session.ts";
+import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
 import type { Git } from "../../github/git.ts";
@@ -71,6 +73,8 @@ export type CiFixDeps = {
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
   branch?: BranchRead;
   now?: () => string;
+  /** Whether the default branch fails these checks too (`checksRedOnDefault`), for an end with no log to judge by (TaskResult.noLog). */
+  redOnDefault?: (db: Db, repo: string, checks: readonly string[]) => Promise<boolean>;
 };
 
 /** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
@@ -184,6 +188,40 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   if ("end" in first) return first.end;
   const deps: CiFixDeps = { ...depsIn, session: first.deps };
   if (task.trigger.carFix) return await runCarFix(db, task, run, deps, task.trigger.carFix);
+  // Whether the session had any failed step's log to judge by: a resumed run reads them again only for this.
+  const unread = noLogNeeded(task) ? unreadChecks(task, "logs" in first ? first.logs : await logsAgain(db, task, deps)) : null;
+  const end = await runCiFixOn(db, task, run, deps);
+  return unread ? await withNoLog(db, task, end, unread, deps) : end;
+}
+
+/** Whether a CI fix's end can count as not the PR's (notOursEnd), and so needs to say when it had no log to judge by. */
+const noLogNeeded = (task: Task): boolean => !onRedMain(task) && !task.trigger.failedBatch && task.trigger.buildTask === undefined;
+
+/** The failing checks' logs read once more for a resumed run; none when the read fails, so the end keeps no `noLog`. */
+async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<CiLogs> {
+  try {
+    return await (deps.session.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * An end that pushed nothing, of a session that had no failed step's log of any failing check: its result says so
+ * (TaskResult.noLog), with whether the default branch fails those checks too. A failed read of the default branch leaves that out.
+ */
+async function withNoLog(db: Db, task: Task, end: RunEnd, checks: string[], deps: CiFixDeps): Promise<RunEnd> {
+  if (end.end !== "outcome" || end.outcome === "failed" || end.outcome === "pushed") return end;
+  let onDefault = false;
+  try {
+    onDefault = await (deps.redOnDefault ?? checksRedOnDefault)(db, task.item.repo, checks);
+  } catch {
+    onDefault = false;
+  }
+  return { ...end, result: { ...end.result, noLog: { checks, ...(onDefault && { onDefault: true as const }) } } };
+}
+
+async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Promise<RunEnd> {
   let merged: Awaited<ReturnType<typeof mergedSeed>>;
   try {
     merged = await mergedSeed(db, task, deps);

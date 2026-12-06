@@ -435,7 +435,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
  * cause's `layer` once (next.ts causeHolds).
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "diff-unread" | "infra-repeats" | "package-sources";
+/**
+ * `ci-undiagnosed`: a check that passes on the default branch fails at the head with no failed step's log anyone could read, and
+ * a CI fix found nothing to change (Tries `undiagnosed`): AutoCraft cannot tell whose failure it is. `detail` is the sorted
+ * failing checks, the question's key: it holds across default-branch moves and AutoCraft's own updates while they still fail.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "diff-unread" | "infra-repeats" | "package-sources";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -721,12 +726,27 @@ export type Tries = {
   sameInfra?: { key: string; n: number; taskId: number; carries?: true };
   lastTaskId?: number;
   /**
-   * `ci-fix`: its ends at the head that found nothing of the PR's to fix (`notOursEnd`), oldest first, each with the failing tests
+   * `ci-fix`: its ends at the head that found the failure not the PR's (`notOursEnd`), oldest first, each with the failing tests
    * its trigger named. They are no failed tries: next() check 17 updates the branch or reruns the failed jobs after one instead.
+   * Ends at the heads AutoCraft's own updates came from (`update.ownFrom`) come first, each with the `head` it ended at.
    */
-  notOurs?: { taskId: number; tests: string[] }[];
-  /** `update`: the default-branch heads (as the mirror read them) of the updates next() started at the head after such an end (TaskTrigger.notOurs). */
+  notOurs?: { taskId: number; tests: string[]; head?: string }[];
+  /**
+   * `update`: the default-branch heads (as the mirror read them) of the updates next() started after such an end
+   * (TaskTrigger.notOurs), at the head or at the heads of `ownFrom`.
+   */
   updatedFor?: (string | null)[];
+  /**
+   * `update`: the heads AutoCraft's own updates (or conflict fixes) nobody requested came from, newest first: the head's own
+   * update pushed over the first, and so on. A failed-twice question asked at one of them still holds at the head (causeHolds).
+   */
+  ownFrom?: string[];
+  /**
+   * `ci-fix`: the newest CI fix end at the head or at the heads of `update.ownFrom` pushed nothing while none of the failing
+   * `checks` had a readable log and the default branch does not fail them (src/data/task undiagnosedEnd): next() asks a person
+   * (cannot `ci-undiagnosed`). `answered`: it ended before the item's tries were last reset (an answer).
+   */
+  undiagnosed?: { taskId: number; checks: string[]; answered?: true };
   /**
    * `update`: the newest update at the head found the default branch at `base` not merging cleanly (TaskResult.unclean), and no
    * conflict task at the head has ended without failing since. While the default branch is still at `base`, next() check 13

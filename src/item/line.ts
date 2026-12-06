@@ -464,6 +464,7 @@ function cannotWhy(rule: string | null): string {
     case "ci-silent": return t("No check ran at this head");
     case "ci-stuck": return t("A check at this head stays pending");
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
+    case "ci-undiagnosed": return t("A failing check has no readable log");
     case "diff-unread": return t("The diff at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");

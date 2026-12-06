@@ -7,7 +7,7 @@ import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Qu
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
-import { ciFixKind, mergedSeed } from "../src/task/kinds/ci-fix.ts";
+import { ciFixKind, mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
 import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
@@ -271,6 +271,36 @@ test("ci-fix: a push ends pushed; a failure that is not the PR's is no failed tr
     assert.ok(ends.every((e) => e.end === "outcome" && e.outcome === "nothing-to-do" && e.result.notThePrs === true));
     // next() goes on from such ends (an update, a rerun) and asks only after both (test/item-next.test.ts).
     assert.equal(w2.s.asked.length, 0, "no failed-twice question");
+  } finally {
+    await t.close();
+  }
+});
+
+test("ci-fix: an end with no readable log of any failing check says so, with whether the default branch fails them too", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const trigger: TaskTrigger = { failingChecks: ["Workers Builds"], failingTests: ["check:Workers Builds"] };
+    const report: SessionReport = { outcome: "nothing-to-do", summary: "Not caused by this PR", notThePrs: true };
+    const unread = async () => [{ check: "Workers Builds", text: "(no failed step's log could be read)\n", unread: true as const }];
+    const run = async (o: { logs?: () => Promise<{ check: string; text: string; unread?: true }[]>; redOnDefault?: () => Promise<boolean> } = {}) => {
+      const w = world("ci-fix", trigger);
+      const task = w.add(w.spec(), T0);
+      task.state = "running";
+      const deps = sessionDeps([structuredClone(report)], [], []);
+      if (o.logs) deps.inputs = { ...deps.inputs, ciLogs: o.logs };
+      return await runCiFix(db, task, runOf(task, 1), { session: deps, tested: async () => ({ merge: false, base: null }), ...(o.redOnDefault && { redOnDefault: o.redOnDefault }) });
+    };
+    // No log, and an empty default branch fails nothing: the end names the checks, with no evidence that they are not the PR's.
+    const none = await run({ logs: unread });
+    assert.ok(none.end === "outcome" && none.outcome === "nothing-to-do", JSON.stringify(none));
+    assert.deepEqual(none.result.noLog, { checks: ["Workers Builds"] });
+    // The default branch fails them too: that is the evidence.
+    const onMain = await run({ logs: unread, redOnDefault: async () => true });
+    assert.ok(onMain.end === "outcome" && onMain.result?.noLog?.onDefault === true, JSON.stringify(onMain));
+    // A readable log: no mark.
+    const read = await run();
+    assert.ok(read.end === "outcome" && read.outcome === "nothing-to-do" && read.result.noLog === undefined, JSON.stringify(read));
   } finally {
     await t.close();
   }

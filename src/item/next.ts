@@ -540,6 +540,8 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       // 18
       const held = reviewHold(f);
       if (held) return held;
+      const undiagnosed = afterUndiagnosed(f, ci.failingChecks.filter((c) => c !== unrunCheck));
+      if (undiagnosed) return undiagnosed;
       const notOurs = afterNotOurs(f, ownSide);
       if (notOurs) return notOurs;
       return start(f, "ci-fix", null, {
@@ -556,23 +558,68 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
 const NOT_OURS_MAX = 3;
 
 /**
- * Check 18 after a CI fix found nothing of the PR's to fix at this head (Tries.notOurs), which is no failed try. The default
- * branch may have fixed the failure since, so first the branch takes its merge (`update`, once per head and default-branch
- * head; not for a PR in a car or one whose branch cannot take it from AutoCraft); a head that holds it reruns the failed jobs
- * once after each such end. Only when a further CI fix finds the same tests not the PR's there (or NOT_OURS_MAX ends whatever
- * their tests) is a person asked (`notOursAsk`). Null: the CI fix runs again.
+ * Check 18 after a CI fix that pushed nothing while the failing checks had no readable log and the default branch does not fail
+ * them (Tries.undiagnosed), for the same failing checks: the PR's own failure that AutoCraft cannot diagnose. A person is asked
+ * once (`undiagnosedAsk`), and no update or CI fix starts while that question is open. Once it is answered, the failed jobs are
+ * rerun once where they can be, then the CI fix runs again. Null: another failing set, or the answer's steps are done.
+ */
+function afterUndiagnosed(f: PrFacts, checks: readonly string[]): Next | null {
+  const u = f.tries["ci-fix"]?.undiagnosed;
+  if (!u || !sameSet(u.checks, checks)) return null;
+  if (!u.answered) return { type: "ask", ask: undiagnosedAsk(f, u), why: `${u.checks.join(", ")} failed with no readable log, and the CI fix found nothing to change` };
+  if (!(f.ci.rerunAfter ?? []).includes(u.taskId) && f.ci.failingRunIds.length > 0) {
+    const head = f.github.head, reruns = f.ci.rerunsAtHead + 1;
+    const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: f.ci.failingRunIds, afterTask: u.taskId };
+    return wait(ciWait(f, reruns), [rerun], `The failing checks at ${short(head)} have no readable log: rerun the failed jobs once, as answered`);
+  }
+  return null;
+}
+
+/**
+ * The question after an undiagnosed CI fix end (afterUndiagnosed). Its cause has no head: it is keyed by the sorted failing
+ * checks (`detail`), so a default-branch move or AutoCraft's own update keeps it (causeHolds). A yes reruns the failed jobs
+ * once, offered only where they can be rerun, then runs the CI fix again; no merge command overrides a red check, so there is
+ * no option to merge anyway.
+ */
+function undiagnosedAsk(f: PrFacts, u: NonNullable<Tries["undiagnosed"]>): Ask {
+  const checks = [...u.checks].sort();
+  const shown = checks.slice(0, 5).join(", ") + (checks.length > 5 ? `, and ${checks.length - 5} more` : "");
+  const many = checks.length > 1;
+  const rerun = f.ci.failingRunIds.length > 0;
+  const how = rerun
+    ? "Rerun the failing checks (a yes reruns them once, then runs the CI fix again if they still fail), or hold the PR?"
+    : `AutoCraft cannot rerun ${many ? "these checks" : "this check"}: rerun ${many ? "them" : "it"} on GitHub, answer with instructions, or hold the PR?`;
+  return {
+    kind: "cannot",
+    text: `${shown} ${many ? "fail" : "fails"} on this pull request but not on the default branch, and no failed step's log of ${many ? "them" : "it"} could be read. CI fix task ${u.taskId} found nothing to change, so AutoCraft cannot tell what fails. ${how}`,
+    recommendation: [],
+    options: [...(rerun ? [{ label: "Rerun the failing checks", commands: [{ word: "yes" } as Command] }] : []), { label: "Hold", commands: [{ word: "hold" }] }],
+    cause: { kind: "cannot", head: null, rule: "ci-undiagnosed", detail: checks.join(", "), taskId: u.taskId },
+  };
+}
+
+/**
+ * Check 18 after a CI fix found the failure not the PR's (Tries.notOurs), which is no failed try. The default branch may have
+ * fixed the failure since, so first the branch takes its merge (`update`, once per head and default-branch head after an end at
+ * this head; not for a PR in a car or one whose branch cannot take it from AutoCraft); a head that holds it reruns the failed
+ * jobs once after each such end. Ends at the heads AutoCraft's own updates came from count here (Tries.update `ownFrom`): that
+ * update's CI ran the failed checks again, so neither another update nor a rerun follows them. Only when a further CI fix finds
+ * the same tests not the PR's (or NOT_OURS_MAX ends whatever their tests) is a person asked (`notOursAsk`). Null: the CI fix runs
+ * again.
  */
 function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
   const ends = f.tries["ci-fix"]?.notOurs;
   const last = ends?.at(-1);
   if (!ends || !last) return null;
   const head = f.github.head, main = f.github.defaultHead;
-  if (!ownSide && !f.merge.batch && !(f.tries.update?.updatedFor ?? []).includes(main)) {
-    return start(f, "update", null, { notOurs: { main } }, `The CI fix found the failure at ${short(head)} is not the PR's: merge the default branch${main ? ` at ${short(main)}` : ""}, which may have fixed it`);
-  }
+  // Asked before another update: once the branch took the default branch and a further CI fix found the same, a default-branch
+  // move does not start the series again.
   const ask = notOursAsk(f);
   if (ask) return { type: "ask", ask, why: "The CI fix found the same failures not the PR's after an update and a rerun" };
-  if (!(f.ci.rerunAfter ?? []).includes(last.taskId) && f.ci.failingRunIds.length > 0) {
+  if (!ownSide && !f.merge.batch && last.head === undefined && !(f.tries.update?.updatedFor ?? []).includes(main)) {
+    return start(f, "update", null, { notOurs: { main } }, `The CI fix found the failure at ${short(head)} is not the PR's: merge the default branch${main ? ` at ${short(main)}` : ""}, which may have fixed it`);
+  }
+  if (last.head === undefined && !(f.ci.rerunAfter ?? []).includes(last.taskId) && f.ci.failingRunIds.length > 0) {
     const reruns = f.ci.rerunsAtHead + 1;
     const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: f.ci.failingRunIds, afterTask: last.taskId };
     return wait(ciWait(f, reruns), [rerun], `The CI fix found the failure at ${short(head)} is not the PR's, and the branch holds the default branch: rerun the failed jobs once`);
@@ -581,23 +628,25 @@ function afterNotOurs(f: PrFacts, ownSide: boolean): Next | null {
 }
 
 /**
- * The question after CI fixes at a head that holds the default branch (an update for its current head ran there) found the
- * failure not the PR's: the newest found the same tests as the one before it, after the failed jobs ran again, or NOT_OURS_MAX
- * did. Its cause is `failed-twice` of ci-fix, so a yes (its Try again option) runs the CI fix again with the counts reset; it
- * ends when the default branch moves on (an update follows) or CI turns green. Null while the steps before it are not done.
+ * The question after CI fixes found the failure not the PR's once the branch took the default branch (an update after such an
+ * end ran, at this head or before AutoCraft's own update made it) or a merge batch tests it there: the newest found the same
+ * tests as the one before it, or NOT_OURS_MAX did. Its cause is `failed-twice` of ci-fix, so a yes (its Try again option) runs
+ * the CI fix again with the counts reset. Its text names no default-branch head, so a default-branch move rebuilds the same
+ * question; it stays while CI is red with these ends or the same checks fail (causeHolds), and ends when CI turns green, someone
+ * else pushes or a person answers. Null while the steps before it are not done.
  */
 function notOursAsk(f: PrFacts): Ask | null {
   const ends = f.tries["ci-fix"]?.notOurs ?? [];
   const last = ends.at(-1), before = ends.at(-2);
   if (!last || !before || f.ci.state !== "red") return null;
-  const main = f.github.defaultHead;
-  const updated = f.landing.to === "own-side" || !!f.merge.batch || (f.tries.update?.updatedFor ?? []).includes(main);
+  const batchTests = f.landing.to === "own-side" || !!f.merge.batch;
+  const updated = batchTests || (f.tries.update?.updatedFor ?? []).length > 0;
   const same = sameSet(last.tests, before.tests);
   if (!updated || (!same && ends.length < NOT_OURS_MAX)) return null;
   const tests = (last.tests.length ? last.tests : f.ci.failingChecks).map((t) => t.replace(/^check:/, ""));
   const shown = tests.slice(0, 5).join(", ") + (tests.length > 5 ? `, and ${tests.length - 5} more` : "");
   const head = short(f.github.head);
-  const holds = main ? `The branch holds ${f.github.defaultBranch} at ${short(main)}` : `The branch holds ${f.github.defaultBranch}`;
+  const holds = batchTests ? `A merge batch tests the PR on ${f.github.defaultBranch}` : `The branch holds ${f.github.defaultBranch}`;
   const what = shown ? `the failing tests (${shown})` : "the failing checks";
   return {
     kind: "failed-twice",
@@ -928,6 +977,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // The CI fix of an ejection on the car's base (its question names the failed batch) gives way to the one on the moved default
       // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before.
       if (c.task === "ci-fix" && !c.onMain && c.batch !== undefined && f.kind === "pr" && f.merge.ejected?.onMain) return false;
+      // The PR's own red CI: the question stays while the same checks fail at its head or at one AutoCraft's own update made from
+      // it, and while CI runs again there, so a default-branch move, that update or a rerun does not withdraw it.
+      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && sameChecksHold(f, c.head, c.trigger)) return true;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
@@ -951,6 +1003,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head moves, AutoCraft CI there reports or is run again by other means, or an answer reset the tries after it was asked.
         case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
+        // Keyed by the failing checks, not the head: while they still fail (or run again), across default-branch moves and
+        // AutoCraft's own updates, until CI is green, other checks fail, the default branch fails them too, or someone else pushes.
+        case "ci-undiagnosed": return f.review.headAccepted && sameChecksHold(f, null, c.detail ?? "");
         // While a reading at the head shows no check: until a check reports there (or AutoCraft's own build takes its place), the
         // head moves, or the reading is missing (an unread head is not one where CI never started).
         case "ci-silent": return f.github.head === c.head && noCheckReported(f.ci);
@@ -967,6 +1022,20 @@ export function causeHolds(question: Question, facts: Facts): boolean {
 }
 
 const sameSet = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && [...a].sort().join("\n") === [...b].sort().join("\n");
+
+/**
+ * Whether a question about the failing `checks` (a question cause's comma-joined names) still holds: at the head it was asked
+ * at (any head when null) or one AutoCraft's own updates made from it (Tries.update `ownFrom`), CI fails the same checks as the
+ * PR's own failures, or reads pending, unreported, unread or still running (a rerun). Green CI, other failing checks, or failures
+ * the default branch has too end it.
+ */
+function sameChecksHold(f: PrFacts, askedHead: string | null, checks: string): boolean {
+  if (askedHead !== null && f.github.head !== askedHead && !(f.tries.update?.ownFrom ?? []).includes(askedHead)) return false;
+  const ci = f.ci;
+  if (ci.state === "pending" || ci.state === "unreported" || ci.state === "unread") return true;
+  if (ci.state !== "red" || ci.noNewFailures === true || ci.onDefault || ci.fromDefault) return false;
+  return ci.running > 0 || sameSet(ci.failingChecks, checks.split(", ").filter(Boolean));
+}
 
 /**
  * How a question or wait on `f` names another item: by name, unless its repo is hidden from `f`'s viewers (LinkFacts.hidden).

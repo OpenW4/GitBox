@@ -221,15 +221,31 @@ export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;
 }
 
+/** A CI fix of the PR's own red CI: not a red-main PR's, a merge car's the PR failed alone in, or a car's triage. */
+const ownCiFix = (task: { kind: TaskKind; trigger: TaskTrigger }): boolean => task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && !task.trigger.carFix;
+
 /**
- * A CI fix that found nothing of the PR's to fix (a nothing-to-do with no progress): the failure is the default branch's, which
- * may have fixed it since, or a flake. It is no failed try (Tries.notOurs). A red-main PR's CI fix, whose failure is its task,
- * one for a merge car the PR failed alone in (its end sets the ejection aside), and a car's CI fix (the train goes on without
- * it) count as any task's.
+ * A CI fix that found the failure not the PR's (a nothing-to-do with no progress whose report says notThePrs), with evidence: a
+ * failed step's log the session read, or the default branch failing the same checks (TaskResult.noLog `onDefault`). The
+ * failure is the default branch's, which may have fixed it since, or a flake. It is no failed try (Tries.notOurs). A
+ * red-main PR's CI fix, whose failure is its task, one for a merge car the PR failed alone in (its end sets the ejection
+ * aside), and a car's CI fix (the train goes on without it) count as any task's; so does a plain nothing-to-do.
  */
 export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean; trigger: TaskTrigger }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  return task.kind === "ci-fix" && !task.trigger.redMain && !task.trigger.failedBatch && !task.trigger.carFix && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result);
+  return ownCiFix(task) && outcome === "nothing-to-do" && endsWithoutProgress(task, outcome, result) && result?.notThePrs === true && (!result.noLog || result.noLog.onDefault === true);
 }
+
+/**
+ * A CI fix that pushed nothing while none of the failing checks had a readable log and the default branch does not fail them
+ * (TaskResult.noLog without `onDefault`): the PR's own failure, which AutoCraft cannot diagnose (Tries `undiagnosed`). It counts
+ * as a failed try, as any end without progress does.
+ */
+export function undiagnosedEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean; trigger: TaskTrigger }, outcome: Task["outcome"], result: TaskResult | null): boolean {
+  return ownCiFix(task) && endsWithoutProgress(task, outcome, result) && !!result?.noLog && result.noLog.onDefault !== true;
+}
+
+/** How many of AutoCraft's own updates back from a head triesAt follows (carryOwnChain). */
+const OWN_CHAIN_MAX = 5;
 
 /**
  * Retry counts at a head (design 3.5), keyed by `triesKey`: by kind, and each do task on its own. Work tries come from the
@@ -249,7 +265,8 @@ export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes:
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
  * ended, it no longer counts, so the step is tried again under the new code, unless the newest counted try of its key was
  * the work's failure. A null head counts the tasks at every head:
- * an issue's tries are per issue, while its tasks start at the default branch's head of the time.
+ * an issue's tries are per issue, while its tasks start at the default branch's head of the time. At a head AutoCraft's own
+ * update made, the not-the-PR's CI fix ends and not-ours updates of the heads it came from count too (carryOwnChain).
  */
 export async function triesAt(db: Db, item: ItemKey, head: string | null, since: string | null, releasedAt: string | null = null): Promise<Partial<Record<TriesKey, Tries>>> {
   const q = queryDb(db);
@@ -388,7 +405,63 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     }
   }
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
+  if (head !== null) await carryOwnChain(db, item, head, since, out);
   return out;
+}
+
+/**
+ * What triesAt carries to `head` from the heads AutoCraft's own updates came from (an update or conflict task nobody requested
+ * that pushed the head, followed back up to OWN_CHAIN_MAX times): their CI fixes' not-the-PR's ends (tagged with their head)
+ * and the default-branch heads of their not-ours updates, in the window of `since` as the head's own are, so a further CI fix
+ * that finds the same is asked about instead of run again. `update.ownFrom` names those heads. `ci-fix.undiagnosed` is the
+ * newest CI fix end at the head or those heads when it is undiagnosedEnd, `answered` when it is outside the window (an answer or
+ * command reset the tries after it).
+ */
+async function carryOwnChain(db: Db, item: ItemKey, head: string, since: string | null, out: Partial<Record<TriesKey, Tries>>): Promise<void> {
+  const q = queryDb(db);
+  const own = await q.all(q.k.selectFrom("tasks as t").select(["t.head_at_start", "t.pushed_head"])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("t.state", "=", "done")
+    .where("t.kind", "in", ["update", "conflict"]).where("t.requested_by", "is", null).where("t.pushed_head", "is not", null));
+  const from = new Map<string, string>();
+  for (const r of own) if (r.head_at_start && r.pushed_head && r.head_at_start !== r.pushed_head) from.set(r.pushed_head as string, r.head_at_start as string);
+  const chain: string[] = [];
+  const seen = new Set([head]);
+  for (let cur = from.get(head); cur && !seen.has(cur) && chain.length < OWN_CHAIN_MAX; cur = from.get(cur)) {
+    chain.push(cur);
+    seen.add(cur);
+  }
+  const rows = await q.all(q.k.selectFrom("tasks as t")
+    .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
+    .where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("t.state", "=", "done")
+    .where("t.kind", "in", ["ci-fix", "update"]).where("t.head_at_start", "in", [head, ...chain]).orderBy("t.id"));
+  const inWindow = (t: { created_at: string; ended_at: string | null }) => since === null || t.created_at >= since || (t.ended_at !== null && t.ended_at >= since);
+  const ends: NonNullable<Tries["notOurs"]> = [];
+  const updatedFor: NonNullable<Tries["updatedFor"]> = [];
+  // Of the newest CI fix end so far (rows run oldest first).
+  let undiagnosed: Tries["undiagnosed"];
+  for (const t of rows) {
+    const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
+    const result = parse<TaskResult | null>(t.result as string | null, null);
+    const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
+    const window = inWindow(t as { created_at: string; ended_at: string | null });
+    if (t.kind === "ci-fix" && triesKey({ kind: "ci-fix", trigger }) === "ci-fix") {
+      const outcome = t.outcome as Task["outcome"];
+      undiagnosed = undiagnosedEnd(shape, outcome, result) ? { taskId: Number(t.id), checks: [...(result?.noLog?.checks ?? [])].sort(), ...(!window && { answered: true as const }) } : undefined;
+      if (t.head_at_start !== head && window && notOursEnd(shape, outcome, result)) ends.push({ taskId: Number(t.id), tests: trigger.failingTests ?? [], head: t.head_at_start as string });
+    }
+    if (t.kind === "update" && t.head_at_start !== head && window && trigger.notOurs) updatedFor.push(trigger.notOurs.main);
+  }
+  const entry = (key: TriesKey): Tries => (out[key] ??= { head, since, work: 0, infra: 0 });
+  if (ends.length) {
+    const e = entry("ci-fix");
+    e.notOurs = [...ends, ...(e.notOurs ?? [])];
+  }
+  if (updatedFor.length) {
+    const e = entry("update");
+    e.updatedFor = [...updatedFor, ...(e.updatedFor ?? [])];
+  }
+  if (chain.length) entry("update").ownFrom = chain;
+  if (undiagnosed) entry("ci-fix").undiagnosed = undiagnosed;
 }
 
 // ---- task_runs

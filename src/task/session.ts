@@ -139,9 +139,10 @@ export type InputDeps = {
   prDiff(db: Db, task: Task): Promise<DiffResult | null>;
   /**
    * The failing checks' logs at the task's head, one text per check. `notYet`: the check failed in an Actions run whose failed
-   * steps' log GitHub has not served yet, and a later read may find it (not gone, not a timeout or cancel).
+   * steps' log GitHub has not served yet, and a later read may find it (not gone, not a timeout or cancel). `unread`: no failed
+   * step's log of the check could be read, so its text says only that (unreadChecks).
    */
-  ciLogs(db: Db, task: Task): Promise<{ check: string; text: string; notYet?: true }[]>;
+  ciLogs(db: Db, task: Task): Promise<{ check: string; text: string; notYet?: true; unread?: true }[]>;
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
@@ -311,7 +312,7 @@ export const inputDeps: InputDeps = {
     return r.failure.checks.filter((c) => every || want.includes(c.name))
       .map((c) => c.steps.length
         ? { check: c.name, text: c.steps.map((s) => `==> ${s.job} / ${s.step}\n${s.tail}\n`).join("\n") }
-        : { check: c.name, text: "(no failed step's log could be read)\n", ...(later && c.conclusion === "failure" && c.runId !== null && { notYet: true as const }) });
+        : { check: c.name, text: "(no failed step's log could be read)\n", unread: true as const, ...(later && c.conclusion === "failure" && c.runId !== null && { notYet: true as const }) });
   },
   ownerStatements: async (db, item) => (await relatedStatements(db, item.repo, item.number)).map((s) => `${s.where} (${s.at.slice(0, 10)}): ${s.text}`),
   async defaultHead(_db, repo) {
@@ -387,8 +388,8 @@ async function placedDiff(db: Db, task: Task, d: InputDeps, movedOk: boolean): P
  * github layer, whose retries and infra wait read them again, at no merge's or pod's cost; otherwise the session deps whose
  * session reads these logs instead of reading them again.
  */
-export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<{ end: RunEnd } | { deps: SessionDeps }> {
-  let logs: Awaited<ReturnType<InputDeps["ciLogs"]>>;
+export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<{ end: RunEnd } | { deps: SessionDeps; logs: CiLogs }> {
+  let logs: CiLogs;
   try {
     logs = await (deps.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
   } catch (e) {
@@ -399,7 +400,22 @@ export async function logsFirst(db: Db, task: Task, deps: SessionDeps): Promise<
   if (logs.length && logs.every((l) => l.notYet)) {
     return { end: { end: "infra", layer: "github", error: `no failed step's log of ${logs.map((l) => l.check).join(", ")} could be read yet` } };
   }
-  return { deps: { ...deps, inputs: { ...deps.inputs, ciLogs: async () => logs } } };
+  return { deps: { ...deps, inputs: { ...deps.inputs, ciLogs: async () => logs } }, logs };
+}
+
+/** The failing checks' logs as InputDeps.ciLogs reads them. */
+export type CiLogs = Awaited<ReturnType<InputDeps["ciLogs"]>>;
+
+/**
+ * The failing checks of a task when none of them has a readable log: every entry of `logs` is `unread` and each check the
+ * trigger names has one. Null when a log was read, the list is empty (no failure found, or no check named), or the log is
+ * AutoCraft's own build and test's.
+ */
+export function unreadChecks(task: Task, logs: CiLogs): string[] | null {
+  if (task.trigger.buildTask !== undefined || !logs.length || !logs.every((l) => l.unread)) return null;
+  const names = new Set(logs.map((l) => l.check));
+  if ((task.trigger.failingChecks ?? []).some((c) => !names.has(c))) return null;
+  return [...names].sort();
 }
 
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */

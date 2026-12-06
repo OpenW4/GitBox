@@ -34,7 +34,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    */
   | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string; items?: ReplyLine[]; follow?: ReplyFollow }
   | { kind: "approve-runs"; head: string }
-  | { kind: "rerun-failed"; head: string; runIds: string[]; /** The CI fix task that found the failure not the PR's, whose rerun this is (next.ts check 17). */ afterTask?: number }
+  | { kind: "rerun-failed"; head: string; runIds: string[]; /** The CI fix task that found the failure not the PR's, or whose undiagnosed end a person answered, whose rerun this is (next.ts check 18). */ afterTask?: number }
   /**
    * CI at the head never reported a check within its bound (design 5.1): cancels the head's workflow runs still queued or in
    * progress and reruns each once. Its result (`RestartResult`) tells next() whether the head had any run at all.

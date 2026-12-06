@@ -556,11 +556,174 @@ describe("next() on a pull request", () => {
     assert.match(asked.ask.text, /not the PR's/);
     const q: Question = { id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" };
     assert.ok(causeHolds(q, at({ ends: [50, 51], updatedFor: ["fff0000"], rerunAfter: [50] })));
-    // The default branch moves on: the question's cause is gone and the branch takes the new head.
+    // The default branch moves on while the same checks fail: the question stays open and no update starts (#102 used to update
+    // here, which withdrew the question and started the loop again). Rebuilt, it is the same question: its text names no
+    // default-branch head.
     const moved = at({ ends: [50, 51], updatedFor: ["fff0000"], rerunAfter: [50], main: "eee9999" });
-    assert.ok(!causeHolds(q, moved));
-    const next2 = decide(moved);
-    assert.ok(next2.type === "start-task" && next2.task.kind === "update" && next2.task.trigger.notOurs?.main === "eee9999");
+    assert.ok(causeHolds(q, moved));
+    const next2 = decide({ ...moved, question: q });
+    assert.ok(next2.type === "done" && next2.state === "asking", JSON.stringify(next2));
+    const rebuilt = decide(moved);
+    assert.ok(rebuilt.type === "ask" && sameQuestion(q, rebuilt.ask), JSON.stringify(rebuilt));
+    // A rerun makes CI pending at the head: the question stays. Green CI ends it.
+    assert.ok(causeHolds(q, { ...moved, ci: { ...moved.ci, state: "pending" } }));
+    assert.ok(!causeHolds(q, { ...moved, ci: { ...pr().ci } }));
+  });
+
+  test("a CI fix end counts as not the PR's only with evidence, and carries across AutoCraft's own update", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { insertTask, moveTask, triesAt } = await import("../src/data/task/index.ts");
+    const H0 = "a".repeat(40), H1 = "b".repeat(40), H2 = "c".repeat(40);
+    const item = { repo: REPO, number: 7 };
+    const trigger = { failingChecks: ["Workers Builds"], failingTests: ["check:Workers Builds"] };
+    const ciFix = async (db: Awaited<ReturnType<typeof connectDb>>, head: string, result: TaskResult, at = "2026-11-29T10:01:00.000Z") => {
+      const t = await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: head }, at);
+      await moveTask(db, t.id, ["queued"], { state: "done", at, outcome: "nothing-to-do", result });
+      return t.id;
+    };
+    const update = async (db: Awaited<ReturnType<typeof connectDb>>, from: string, to: string, o: { by?: typeof MIRA; main?: string } = {}) => {
+      const t = await insertTask(db, { item, kind: "update", scope: null, pushes: true, instruction: null, trigger: o.by ? {} : { notOurs: { main: o.main ?? "fff0000" } }, requestedBy: o.by ?? null, headAtStart: from }, "2026-11-29T10:02:00.000Z");
+      await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T10:03:00.000Z", outcome: "pushed", result: { summary: "merged" }, pushedHead: to });
+    };
+    const noLog = { checks: ["Workers Builds"] };
+
+    // No readable log and the default branch does not fail the check: not the PR's in the report, yet no evidence, so it is the
+    // PR's own undiagnosed failure (a failed try). With the default branch failing it too, it counts as not the PR's.
+    let db = await connectDb(":memory:");
+    const undiagnosed = await ciFix(db, H0, { summary: "not mine", notThePrs: true, noLog });
+    let t = await triesAt(db, item, H0, null);
+    assert.equal(t["ci-fix"]?.notOurs, undefined);
+    assert.equal(t["ci-fix"]?.undiagnosed?.taskId, undiagnosed);
+    assert.deepEqual(t["ci-fix"]?.undiagnosed?.checks, ["Workers Builds"]);
+    assert.ok((t["ci-fix"]?.work ?? 0) > 0);
+    db = await connectDb(":memory:");
+    await ciFix(db, H0, { summary: "main fails it too", notThePrs: true, noLog: { ...noLog, onDefault: true } });
+    t = await triesAt(db, item, H0, null);
+    assert.equal(t["ci-fix"]?.notOurs?.length, 1);
+    assert.equal(t["ci-fix"]?.undiagnosed, undefined);
+    // A plain nothing-to-do (no notThePrs) is a failed try.
+    db = await connectDb(":memory:");
+    await ciFix(db, H0, { summary: "nothing to change" });
+    t = await triesAt(db, item, H0, null);
+    assert.equal(t["ci-fix"]?.notOurs, undefined);
+    assert.ok((t["ci-fix"]?.work ?? 0) > 0);
+
+    // An end at H0 and AutoCraft's update H0 -> H1: at H1 the end counts, tagged with H0, with the update's default-branch head.
+    db = await connectDb(":memory:");
+    const first = await ciFix(db, H0, { summary: "flaky", notThePrs: true });
+    await update(db, H0, H1);
+    t = await triesAt(db, item, H1, null);
+    assert.deepEqual(t["ci-fix"]?.notOurs, [{ taskId: first, tests: ["check:Workers Builds"], head: H0 }]);
+    assert.deepEqual(t.update?.updatedFor, ["fff0000"]);
+    assert.deepEqual(t.update?.ownFrom, [H0]);
+    // Not past an answer (the tries window starts after the end) ...
+    t = await triesAt(db, item, H1, "2026-11-29T11:00:00.000Z");
+    assert.equal(t["ci-fix"]?.notOurs, undefined);
+    // ... nor past an update a person asked for.
+    await update(db, H1, H2, { by: MIRA });
+    t = await triesAt(db, item, H2, null);
+    assert.equal(t["ci-fix"]?.notOurs, undefined);
+    assert.equal(t.update?.ownFrom, undefined);
+
+    // An undiagnosed end at H0 is still the newest CI fix end at H1 after AutoCraft's update; after an answer it is marked so.
+    db = await connectDb(":memory:");
+    const end = await ciFix(db, H0, { summary: "no log", noLog });
+    await update(db, H0, H1);
+    assert.equal((await triesAt(db, item, H1, null))["ci-fix"]?.undiagnosed?.taskId, end);
+    assert.equal((await triesAt(db, item, H1, null))["ci-fix"]?.undiagnosed?.answered, undefined);
+    assert.equal((await triesAt(db, item, H1, "2026-11-29T11:00:00.000Z"))["ci-fix"]?.undiagnosed?.answered, true);
+  });
+
+  test("a not-the-PR's question of a PR in a merge batch is the same question after the default branch moves (#947)", () => {
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+    const facts = (main: string, question: Question | null = null) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: main }, question,
+      merge: { ...pr().merge, batch: { id: 4, ref: "autocraft/car-4" } }, ci: red,
+      tries: { "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }, { taskId: 51, tests: ["suite::slow"] }] } },
+    });
+    const asked = decide(facts("fff0000"));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "failed-twice", JSON.stringify(asked));
+    const q: Question = JSON.parse(JSON.stringify({ id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" }));
+    const again = decide(facts("eee9999"));
+    assert.ok(again.type === "ask" && sameQuestion(q, again.ask), JSON.stringify(again));
+    assert.ok(causeHolds(q, facts("eee9999", q)));
+  });
+
+  test("a red check that passes on the default branch with no readable log asks once and starts no update or CI fix", () => {
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "check:Workers Builds", check: "Workers Builds" }], failingChecks: ["Workers Builds"], failingRunIds: [] as string[], noNewFailures: false as const };
+    const at = (o: { ci?: Partial<PrFacts["ci"]>; main?: string; head?: string; ownFrom?: string[]; answered?: boolean; rerunAfter?: number[]; question?: Question | null } = {}) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, question: o.question ?? null,
+      github: { ...pr().github, head: o.head ?? "aaa1111", defaultHead: o.main ?? "fff0000" },
+      ci: { ...red, head: o.head ?? "aaa1111", ...(o.rerunAfter ? { rerunAfter: o.rerunAfter } : {}), ...o.ci },
+      tries: {
+        "ci-fix": { head: o.head ?? "aaa1111", since: null, work: 1, infra: 0, nothingToDo: true, lastTaskId: 50, undiagnosed: { taskId: 50, checks: ["Workers Builds"], ...(o.answered && { answered: true as const }) } },
+        ...(o.ownFrom ? { update: { head: o.head ?? "aaa1111", since: null, work: 0, infra: 0, ownFrom: o.ownFrom } } : {}),
+      },
+    });
+    const asked = decide(at());
+    assert.ok(asked.type === "ask" && asked.ask.kind === "cannot" && asked.ask.cause.kind === "cannot" && asked.ask.cause.rule === "ci-undiagnosed", JSON.stringify(asked));
+    assert.match(asked.ask.text, /Workers Builds/);
+    // The check cannot be rerun from here: Hold is the only option.
+    assert.deepEqual(asked.ask.options?.map((o) => o.label), ["Hold"]);
+    const q: Question = JSON.parse(JSON.stringify({ id: 9, item: { repo: REPO, number: 7 }, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" }));
+    // Open: a default-branch move, AutoCraft's own update (CI pending, then red with the same check) keep the same question.
+    const kept = [at({ main: "eee9999" }), at({ head: "bbb2222", ownFrom: ["aaa1111"], ci: { state: "pending" } }), at({ head: "bbb2222", ownFrom: ["aaa1111"] }), at({ ci: { running: 1, total: 4 } })];
+    for (const f of kept) {
+      assert.ok(causeHolds(q, { ...f, question: q }), JSON.stringify(f.ci));
+      const n = decide({ ...f, question: q });
+      assert.ok(n.type === "done" && n.state === "asking", JSON.stringify(n));
+      // Where CI has settled red, the question next() would ask again is the open one.
+      if (f.ci.state !== "red" || f.ci.running > 0) continue;
+      const rebuilt = decide(f);
+      assert.ok(rebuilt.type === "ask" && sameQuestion(q, rebuilt.ask), JSON.stringify(rebuilt));
+    }
+    // Green, another failing set, the default branch failing it too, or someone else's push end it.
+    for (const f of [at({ ci: { ...pr().ci } }), at({ ci: { failing: [{ id: "lint", check: "lint" }], failingChecks: ["lint"] } }), at({ ci: { onDefault: { sha: "fff0000", checks: ["Workers Builds"] } } })]) {
+      assert.ok(!causeHolds(q, { ...f, question: q }), JSON.stringify(f.ci));
+    }
+    assert.ok(!causeHolds(q, { ...at({ head: "ccc3333" }), review: { ...pr().review, headAccepted: false } }));
+    // A different failing set is no longer the undiagnosed one: the CI fix runs.
+    const other = decide(at({ ci: { failing: [{ id: "lint", check: "lint" }], failingChecks: ["lint"] } }));
+    assert.ok(other.type === "start-task" && other.task.kind === "ci-fix", JSON.stringify(other));
+    // A check that can be rerun gets the rerun option.
+    const rerunnable = decide(at({ ci: { failingRunIds: ["r1"] } }));
+    assert.ok(rerunnable.type === "ask" && rerunnable.ask.options?.[0]?.label === "Rerun the failing checks" && rerunnable.ask.options[0].commands[0]?.word === "yes", JSON.stringify(rerunnable));
+    // Answered: the failed jobs rerun once, then the CI fix runs again.
+    const rerun = decide(at({ answered: true, ci: { failingRunIds: ["r1"] } }));
+    assert.ok(rerun.type === "wait" && rerun.effects.some((e) => e.kind === "rerun-failed" && e.afterTask === 50), JSON.stringify(rerun));
+    const fix = decide(at({ answered: true, ci: { failingRunIds: ["r1"] }, rerunAfter: [50] }));
+    assert.ok(fix.type === "start-task" && fix.task.kind === "ci-fix", JSON.stringify(fix));
+  });
+
+  test("a second not-the-PR's CI fix end on the same checks, across AutoCraft's own update, asks instead of another CI fix", () => {
+    const red = { ...pr().ci, head: "bbb2222", state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+    // The first end was at aaa1111; AutoCraft's update for fff0000 made bbb2222.
+    const at = (ends: { taskId: number; tests: string[]; head?: string }[], main = "fff0000", question: Question | null = null) => pr({
+      row: approved({ acceptedHead: "bbb2222" }), review: { ...pr().review, finalCovered: true }, question,
+      github: { ...pr().github, head: "bbb2222", defaultHead: main }, ci: red,
+      tries: {
+        "ci-fix": { head: "bbb2222", since: null, work: 0, infra: 0, notOurs: ends },
+        update: { head: "bbb2222", since: null, work: 0, infra: 0, updatedFor: ["fff0000"], ownFrom: ["aaa1111"] },
+      },
+    });
+    // Only the end at the earlier head: that update's CI ran the checks again, so neither another update (even after a
+    // default-branch move) nor a rerun follows; the CI fix runs at the new head.
+    for (const main of ["fff0000", "eee9999"]) {
+      const n = decide(at([{ taskId: 50, tests: ["suite::slow"], head: "aaa1111" }], main));
+      assert.ok(n.type === "start-task" && n.task.kind === "ci-fix", JSON.stringify(n));
+    }
+    // It found the same: a person is asked.
+    const asked = decide(at([{ taskId: 50, tests: ["suite::slow"], head: "aaa1111" }, { taskId: 51, tests: ["suite::slow"] }]));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "failed-twice", JSON.stringify(asked));
+    // A failed-twice question asked at the earlier head holds at the head AutoCraft's update made while the same checks fail.
+    const q: Question = { id: 9, item: { repo: REPO, number: 7 }, kind: "failed-twice", text: "x", recommendation: [], options: [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open",
+      cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 50, trigger: "test" } };
+    assert.ok(causeHolds(q, at([], "eee9999", q)));
+    const n = decide(at([], "eee9999", q));
+    assert.ok(n.type === "done" && n.state === "asking", JSON.stringify(n));
+    // At a head someone else pushed it does not.
+    const away = at([], "eee9999", q);
+    assert.ok(!causeHolds(q, { ...away, tries: { ...away.tries, update: { ...away.tries.update!, ownFrom: [] } } }));
   });
 
   test("an unclean merge of the default branch counts as a conflict only while the default branch stays at that head", () => {

@@ -179,6 +179,25 @@ async function checksRedAt(db: Db, repo: string, sha: string): Promise<Set<strin
 }
 
 /**
+ * Whether the default branch fails each of `checks` by job (checkFamily) at its newest head whose CI ended: the latest head the
+ * poll saw, or while its CI still runs, the newest head before it that CI tested. False for no checks or no such head.
+ */
+export async function checksRedOnDefault(db: Db, repo: string, checks: readonly string[]): Promise<boolean> {
+  if (!checks.length) return false;
+  const latest = (await loadLatestMainHeads(db, [repo])).get(repo);
+  if (!latest) return false;
+  let sha = latest.head_sha;
+  if (latest.state === "running" || latest.state === "none") {
+    const row = (await loadMainCiAt(db, [{ repo, sha }])).get(`${repo}@${sha}`);
+    const before = row ? await loadTestedMainHeadBefore(db, row) : null;
+    if (!before) return false;
+    sha = before.head_sha;
+  }
+  const red = new Set([...(await checksRedAt(db, repo, sha))].map(checkFamily));
+  return checks.every((c) => red.has(checkFamily(c)));
+}
+
+/**
  * What one default-branch head contributes: its failing set, nothing when it is green or its log is gone, `unknown` while unread.
  * A superseded head contributes the set of the newest head before it that CI tested, nothing when none is kept.
  */
