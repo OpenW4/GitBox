@@ -38,8 +38,9 @@ test("a PR rated for its current text gets a priority label; security raises it,
   const w = await (await world()).repo();
   for (const n of [1, 4, 5, 6, 12]) await w.pr(n);
   for (const n of [2, 3, 11]) await w.pr(n, { flags: ["security"] });
-  // 11's classification is not settled (Jev unsure, no second verdict); 12 carries a type label a person set that is not its verdict.
+  // 11's type is not settled (Jev unsure, Haiku gave another label) but its security flag is; 12 carries a type label a person set that is not its verdict.
   await w.db.prepare(`UPDATE classifications SET probs = '{"top":0.5}' WHERE repo = 'app' AND number = 11`).run();
+  await w.db.prepare(`INSERT INTO classifications (repo, number, classifier, run_id, at, type_label, flags, probs) VALUES ('app', 11, 'haiku', 'r1', ?, 'feature', '[]', '{}')`).run(T1);
   await w.db.prepare(`UPDATE items SET labels = '["infra"]' WHERE repo = 'app' AND number = 12`).run();
   await w.issue(7, { impact: "P2" });
   await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
@@ -64,8 +65,26 @@ test("a PR rated for its current text gets a priority label; security raises it,
   assert.deepEqual(priorityOf(6), [], "a priority label already there blocks another");
   assert.ok(addOf(6).length > 0 && addOf(6).every((l) => !names.includes(l)), "but the type label still goes on");
   assert.deepEqual(priorityOf(7), [], "an issue gets none");
-  assert.equal(rank(11), rank(1), "the security flag of an unsettled classification does not raise it");
+  assert.ok(rank(11) < rank(1), "a decided security flag raises it while the type is not settled");
   assert.ok(priorityOf(12).length === 1 && addOf(12).length === 1, "a conflicting type label blocks the type part only");
+});
+
+test("a PR's priority label waits while Haiku is due to decide its security flag", async () => {
+  const w = await (await (await world()).repo()).pr(1);
+  await w.pr(2);
+  // Jev is unsure of 2's type and of whether it is a security fix: Haiku decides the flag.
+  await w.db.prepare(`UPDATE classifications SET probs = '{"top":0.5,"security":0.5}' WHERE repo = 'app' AND number = 2`).run();
+  await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
+  for (const n of [1, 2]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  const names = PRIORITY_LABELS.map((l) => l.name);
+  const addOf = async (n: number): Promise<string[]> =>
+    ((await loadTriage(w.db, { refs: [`app#${n}`], run: "r1" }))[0]?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
+  const rank = async (n: number): Promise<number> => { const p = (await addOf(n)).filter((l) => names.includes(l)); assert.equal(p.length, 1, `#${n} gets one priority label`); return names.indexOf(p[0]!); };
+
+  assert.ok((await addOf(2)).every((l) => !names.includes(l)), "no priority label while Haiku is due");
+  // Haiku gives another type, so the type stays unsettled, and calls it a security fix.
+  await w.db.prepare(`INSERT INTO classifications (repo, number, classifier, run_id, at, type_label, flags, probs) VALUES ('app', 2, 'haiku', 'r1', ?, 'feature', '["security"]', '{}')`).run(T1);
+  assert.ok(await rank(2) < await rank(1), "once Haiku calls it a security fix, the same rating gets a more urgent label");
 });
 
 test("a label a pass added and a person removed stays off, and a write whose plan went stale is refused", async () => {

@@ -90,9 +90,11 @@ export function triageActions(f: TriageFacts): TriageAction[] {
   if (f.inCompareSet) out.push(act("dupes-compare"));
   if (f.run && live && !f.held) {
     const settled = c.status === "settled" && c.label ? { type: c.label, security: c.flags.includes("security") && !f.labels.quietFix, needsDecision: c.flags.includes("needs decision") } : null;
-    // A PR's priority label, from its rating for its current text; security raises it as it raises the flag. A quiet fix gets none.
+    // A PR's priority label, from its rating for its current text; the security flag raises it whether or not the type is settled.
+    // Labels are add-only, so it waits while Jev or Haiku, who decide that flag, are due (the referee does not touch it). A quiet fix gets none.
     const priority = f.kind === "pr" && !f.labels.quietFix && f.priority !== null && f.priorityHash !== null && f.priorityHash === f.embedHash
-      ? PRIORITY_LABEL_OF[levelWith(f.priority, settled?.security ?? false)] : null;
+      && !((jevDue && !c.jevFailed) || haikuDue)
+      ? PRIORITY_LABEL_OF[levelWith(f.priority, c.flags.includes("security"))] : null;
     const add = labelsToAdd(settled, f.labels.existing, priority) ?? [];
     // A label a pass added once is not added again (a person may have taken it off since), and once a pass added any priority
     // label no other one is added: the mirror can lag behind that write, and a person who took it off keeps it off.
