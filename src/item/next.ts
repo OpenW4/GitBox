@@ -49,9 +49,15 @@ function common(f: Facts): Next | null {
   // read backwards, a queued task or request seeded without it, green CI at the old head merging it without our fix). Only
   // running work goes on. The mirror's next read of the PR ends it: it shows our push, or a head still under it that check 8
   // reviews as the author's move.
-  const lagging = f.kind === "pr" && aheadOfMirror(f);
+  // A run found GitHub's head moved on from the mirror's (ItemRow.headLeft): work started now would start at a head the PR has
+  // left and fail the same way. The PR is read again, and that read or its head-moved event ends the wait.
+  const left = f.kind === "pr" ? f.review.headLeft ?? null : null;
+  const lagging = f.kind === "pr" && (aheadOfMirror(f) || left !== null);
   const live = lagging && !runningWork(f) ? null : liveDecision(f);
   if (live) return live;
+  if (lagging && left !== null) {
+    return githubWait(f, { what: "mirror", reason: `GitHub's head ${short(left)} is not in the mirror yet` }, `A run found the head at ${short(left)}, past the mirror's head ${short(f.github.head)}`);
+  }
   if (lagging) {
     return githubWait(f, { what: "mirror", reason: `Our push ${short(f.row.acceptedHead)} is not in the mirror yet` }, `The accepted head ${short(f.row.acceptedHead)} is ahead of the mirror's head ${short(f.github.head)}`);
   }
@@ -1034,7 +1040,10 @@ function holdNext(f: Facts): Next | null {
  * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
  * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
  * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
- * sync asks again on the infra retry series (no answer through it is held as off). Null when nothing applies.
+ * sync asks again on the infra retry series (no answer through it is held as off). Only pins the PR's own diff can have set go
+ * through these rules: a head whose complete file list touches no manifest only inherits its pins from its base (pinsInherited),
+ * which the base update the merge brings fixes, so it has no offDefault, and an open pin-off-default question on it is
+ * withdrawn. Null when nothing applies.
  */
 function linkNext(f: PrFacts): Next | null {
   // The links that hold all of the PR's work are holdNext's.

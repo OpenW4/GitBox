@@ -59,7 +59,7 @@ import { AUTOREPIN_TRIGGER, implementedCloseKey } from "./next.ts";
 import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
 import { findCycle, linkIgnored, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, type ItemLink, type WaitEdge } from "../data/deps/index.ts";
-import { depsReadState, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
+import { depsReadState, pinsInherited, readsDeps, slugsOf, touchesManifests } from "../deps/policy.ts";
 import { changedFrom, pinCheck, pinCommit } from "../deps/on-default.ts";
 import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
@@ -469,6 +469,7 @@ const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done"
  * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
+ * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
  */
 export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null): ReviewFacts {
   const since = row.started?.at ?? null;
@@ -480,6 +481,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
+    ...(row.headLeft && row.headLeft.from === head && (!readAt || Date.parse(readAt) <= Date.parse(row.headLeft.at)) && { headLeft: row.headLeft.to }),
     fullCovered: full.length > 0,
     fullHeads: full.flatMap((t) => { const h = coveredHead(t); return h ? [h] : []; }),
     finalCovered: final.length > 0,
@@ -1169,7 +1171,8 @@ const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) 
  * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
  * commit: only those the head changes compared with the default branch's own pins (`base`, changedFrom), so a pin the default
  * branch has too holds nothing, and without those a person ignored: a pin `ignore` at this head, or the ignored manifest link
- * (of this head) that names the same commit or branch.
+ * (of this head) that names the same commit or branch. The caller passes none for a head whose complete file list touches no
+ * manifest: its pins are inherited from its base, which the base update brings up to the default branch (pinsInherited).
  */
 export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: readonly Ignored[], found: readonly ItemLink[], base: readonly DepPin[] = []): OffDefaultPin[] {
   const out = new Map<string, OffDefaultPin>();
@@ -1499,7 +1502,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     }
     // Once per item and upstream: a repin that left the pin as it was is not tried again; the PR goes on with the pin it has.
     const repinRan = (on: ItemKey): boolean => tasks.some((x) => x.kind === "do" && x.trigger.preset === "autorepin" && x.requestedBy === null && x.trigger.upstream && keyOf(x.trigger.upstream) === keyOf(on) && x.state === "done");
-    const waitsOn = foundOf(k).map((l): WaitLink => {
+    // A head whose whole file list touches no manifest only inherits its pins from its base: the base update brings the default
+    // branch's pins, so none of them is the PR's to repin (pinsInherited). Its manifest links wait on nothing and start no repin.
+    const paths = (files.get(key) ?? []).map((f) => f.path);
+    const inherited = pinsInherited(paths, prs.get(key)?.item.changed_files);
+    const waitsOn = foundOf(k).filter((l) => !(inherited && l.source === "manifest")).map((l): WaitLink => {
       const ran = repinRan(l.on);
       return {
         item: l.on, source: l.source === "manifest" ? "manifest" : "body", state: linkState(upstreams.get(keyOf(l.on))), pin: l.pin, head: l.source === "manifest" ? l.head : null,
@@ -1511,11 +1518,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       waitsOn.push({ item: on, source: "after", state: linkState(upstreams.get(keyOf(on))), pin: null, head: null, atHead: true, repinRan: false, hold: true });
     }
     // The same rule as the reader's (src/deps/links.ts): a goal-merge PR that changes a manifest is read in any repo.
-    const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests((files.get(key) ?? []).map((f) => f.path));
+    const changes = !depRepos.has(k.repo) && row.goal === "merge" && touchesManifests(paths);
     const reads = itemHead !== null && row.kind === "pr" && readsDeps(k.repo, depRepos.has(k.repo), depSlugs, changes);
     const stored = prDeps.get(key);
     const readState = reads ? depsReadState(stored, itemHead!, nowMs) : "read";
-    const offDefault = (itemHead !== null && stored?.head === itemHead ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
+    const offDefault = (itemHead !== null && stored?.head === itemHead && !inherited ? offDefaultPins(stored.pins, itemHead, row.ignored, links.from.get(key) ?? [], basePins.get(k.repo) ?? []) : [])
       .map((p) => (p.merged ? { ...p, repinRan: repinRan({ repo: p.upstream, number: p.merged.number }) } : p));
     const chain = (row.kind === "pr" && row.goal === "merge" && waitsOn.length) || (row.goal !== null && waitsOn.some((l) => l.hold)) ? findCycle(waitGraph, k) : null;
     const cycle = chain ? { chain, asks: chain.every((x) => x.repo > k.repo || (x.repo === k.repo && x.number >= k.number)) } : null;

@@ -242,8 +242,9 @@ export function notOursEnd(task: { kind: TaskKind; scope: Task["scope"]; pushes:
  * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
  * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
  * is still pending does not reset it either. Not counted:
- * AutoCraft's own faults (FaultEnd), progress stops, and the newest run of a running task, whose end the reducer is applying
- * now. A progress stop the retry rule did not let go on (its task had a stop that went on already) was a failed work try.
+ * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
+ * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
+ * that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
  * ended, it no longer counts, so the step is tried again under the new code, unless the newest counted try of its key was
@@ -265,8 +266,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     .select(["t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const runs = scoped(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(["r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
-    // Only a source-size end's data is read here (its size and head), not the outcomes' results.
-    .select((eb) => eb.case().when("r.layer", "=", SOURCE_SIZE_LAYER).then(eb.ref("r.end_data")).else(null).end().as("end_data"))
+    // Only infra ends need their data here (movedEnd): an outcome end's holds its whole result.
+    .select((eb) => eb.case().when("r.end_kind", "=", "infra").then(eb.ref("r.end_data")).else(null).end().as("end_data"))
     .where("t.repo", "=", item.repo).where("t.number", "=", item.number));
   const [taskRows, runRows] = await Promise.all([q.all(tasks.orderBy("t.id")), q.all(runs.orderBy("r.id"))]);
   const endedSince = new Set(runRows.filter((r) => since !== null && r.ended_at !== null && (r.ended_at as string) >= since).map((r) => Number(r.task_id)));
@@ -338,7 +339,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const countedStop = stopped && before >= STOPS_CONTINUED_MAX;
     // A call its bound Task Runner gave back, or a report lost with its session, says nothing about the task or a layer
     // (retry.ts): it never counts, also for runs before this rule.
-    const givenBack = r.end_kind === "infra" && r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST));
+    // A head the PR had left before the run read its diff (InfraEnd.movedTo): the reducer cancelled the task, so it says nothing
+    // about a layer either.
+    const givenBack = r.end_kind === "infra" && ((r.layer === "runner" && (String(r.error ?? "").startsWith(GIVEN_BACK) || String(r.error ?? "").startsWith(REPORT_LOST))) || movedEnd(r));
     const inWindow = (since === null || ended >= since) && !applying;
     // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
     const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
@@ -415,6 +418,12 @@ type UnreadData = { head: string };
 export const SOURCE_SIZE_LAYER = "source-size";
 type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
 
+/** What `end_data` holds for an infra end that names the live head its diff read found (InfraEnd.movedTo). */
+type InfraData = { movedTo?: string };
+/** Whether a run's stored end is an infra end that names the live head its diff read found (InfraEnd.movedTo). */
+const movedEnd = (r: { end_kind: string | null; end_data: string | null }): boolean =>
+  r.end_kind === "infra" && typeof parse<InfraData>(r.end_data, {}).movedTo === "string";
+
 /** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
 type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
 
@@ -434,7 +443,11 @@ function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
   const own = ownFault(r);
-  if (r.end_kind === "infra") return own ? { end: "fault", error: r.error ?? "" } : { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "" };
+  if (r.end_kind === "infra") {
+    if (own) return { end: "fault", error: r.error ?? "" };
+    const movedTo = parse<InfraData>(r.end_data, {}).movedTo;
+    return { end: "infra", layer: r.layer as InfraLayer, error: r.error ?? "", ...(typeof movedTo === "string" && { movedTo }) };
+  }
   const d = parse<OutcomeData>(r.end_data, {});
   if (r.outcome === "failed") return { end: "outcome", outcome: "failed", why: d.why ?? r.error ?? "", ...(d.result ? { result: d.result } : {}), ...(d.cannot ? { cannot: d.cannot } : {}), ...(own ? { own: true as const } : {}) };
   return { end: "outcome", outcome: r.outcome as "pushed", result: d.result ?? { summary: "" }, ...(d.pushedHead ? { pushedHead: d.pushedHead } : {}) };
@@ -470,8 +483,10 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   // a rollback to the release before the fault column reading both as AutoCraft's own; drop it after the next deploy after
   // 2026-12-07 (with ownFault's layer test).
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
-  if (end.end === "infra" || end.end === "fault") error = end.error;
-  else if (end.end === "unread") {
+  if (end.end === "infra" || end.end === "fault") {
+    error = end.error;
+    if (end.end === "infra" && end.movedTo !== undefined) endData = json({ movedTo: end.movedTo } satisfies InfraData);
+  } else if (end.end === "unread") {
     error = end.error;
     endData = json({ head: end.head } satisfies UnreadData);
   } else if (end.end === "source-size") {

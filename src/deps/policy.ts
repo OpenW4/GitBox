@@ -28,6 +28,14 @@ export const MANIFEST_NAMES: readonly string[] = [...new Set(DEP_FILES.map((p) =
 export const touchesManifests = (paths: readonly string[]): boolean => paths.some((p) => MANIFEST_NAMES.includes(p.split("/").pop()!));
 
 /**
+ * Whether a PR head only inherits its pins: its changed files at that head (`paths`) are all known (as many as GitHub's
+ * `changedFiles` count) and touch no dependency manifest, so every pin its manifests hold comes from its base, and updating the
+ * base brings the default branch's pins; the off-default rules and the manifest links' wait and repin skip it. False while the list is unread or partial.
+ */
+export const pinsInherited = (paths: readonly string[], changedFiles: number | null | undefined): boolean =>
+  changedFiles !== null && changedFiles !== undefined && paths.length === changedFiles && !touchesManifests(paths);
+
+/**
  * The wait before the next read after `count` failed reads in a row: the infra retry series (INFRA_BACKOFF_MS), then its last
  * period for as long as the reads keep failing.
  */

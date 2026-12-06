@@ -41,6 +41,7 @@ import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneSt
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
+import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
 import { clearPassFaults, loadPassFaults, recordPassFault, type PassKind } from "./core-pass-faults.ts";
 import { itemDomain, WORKSPACE_SLOTS } from "../db/domains.ts";
@@ -277,7 +278,9 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     if (executing.has(run.id) || !run.end) continue;
     const task = await loadTask(db, run.taskId);
     if (!task) continue;
-    await emit(db, endEvent(task, run.id, run.end, run.endedAt ?? clock()));
+    const at = run.endedAt ?? clock();
+    await emit(db, endEvent(task, run.id, run.end, at));
+    await readMoved(db, task, run.end, at);
     lost++;
   }
 
@@ -403,23 +406,44 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   try {
-    return await db.write(async () => {
+    const wrote = await db.write(async () => {
       const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
       if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event);
       return true;
     }, { locks: [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])] });
+    if (wrote) await readMoved(db, task, end, at);
+    return wrote;
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endRun(db, runId, end, { at }))) return false;
-    await emit(db, event);
+    try {
+      await emit(db, event);
+    } finally {
+      await readMoved(db, task, end, at);
+    }
     return true;
+  }
+}
+
+/**
+ * A run whose diff read found the PR's live head moved on (InfraEnd.movedTo): the PR is read again, so the head-moved event of
+ * the live head comes without waiting for a webhook or the poll, and next() starts the work there. A failed queue is logged; the
+ * poll still reads the PR, and the run's end stands. The request replaces one the PR has queued (`replace`), so a CI row does not
+ * keep it behind the other events and a read the drain has started at the old head does not remove it.
+ */
+async function readMoved(db: Db, task: Task, end: RunEnd, at: string): Promise<void> {
+  if (end.end !== "infra" || end.movedTo === undefined) return;
+  try {
+    await queueSyncRequests(db, [{ repo: task.item.repo, number: task.item.number, event: "pull_request", requestedAt: at.replace(/\.\d+Z$/, "Z") }], { replace: true });
+  } catch (e) {
+    console.error(`core: re-read of ${itemId(task.item)} at its live head ${end.movedTo.slice(0, 7)} not queued: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
 function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent {
   return end.end === "infra"
-    ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error }
+    ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error, ...(end.movedTo !== undefined && { movedTo: end.movedTo }) }
     : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
 }
 
