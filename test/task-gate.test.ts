@@ -238,6 +238,21 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   assert.equal(pushes.length, 1);
 });
 
+test("a rate-limited live read before a task's push is a refusal, not an error that ends the run", async () => {
+  const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const { db, task } = await world(BASE, "fix");
+  await writeSetting(db, "core_v2", "1");
+  const pushes: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    if (args.includes("push")) pushes.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const live = async () => { throw new Error("secondary rate limit"); };
+  const r = await pushPrHead(db, input(task, clean), { exec, root: mkdtempSync(join(SCRATCH, "gate-push-")), live });
+  assert.ok(!r.ok && /live read failed/.test(r.detail), JSON.stringify(r));
+  assert.equal(pushes.length, 0);
+});
+
 test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();

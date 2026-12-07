@@ -126,15 +126,18 @@ async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity 
   return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app" };
 }
 
-/** A live read that the PR is open at `head`, or why not. */
-async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promise<Refused | null> {
+/**
+ * A live read that the PR is open at `head`, or why not. With `limits`, a read GitHub's rate limit held back throws instead of
+ * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit.
+ */
+async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false): Promise<Refused | null> {
   const name = `${ref.repo}#${ref.number}`;
   let read: LiveRead | null;
   try {
     read = await live(ref.repo, ref.number);
   } catch (e) {
-    // A read GitHub's rate limit held back says nothing about the PR: it is not a refusal, the caller's pass or write waits for the limit.
-    if (isRateLimited(e)) throw e;
+    // A read GitHub's rate limit held back says nothing about the PR: for these callers it is not a refusal, the pass or write waits for the limit.
+    if (limits && isRateLimited(e)) throw e;
     return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
@@ -158,7 +161,7 @@ export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Liv
   if ((await loadEjectionsAt(db, [{ ...ref, head }])).has(key) && !(await loadReleasedHeads(db, [ref])).has(key)) {
     return { refused: `${name}: ejected from a merge car at ${short(head)}` };
   }
-  const moved = await liveAt(ref, head, live);
+  const moved = await liveAt(ref, head, live, "head", true);
   return moved ?? make(ref, { kind: "merge" }, head, queued.as);
 }
 
@@ -168,7 +171,7 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
     const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
     if ("refused" in r) return r;
   }
-  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
+  return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "merge" }, batch.head);
 }
 
 /**
@@ -200,7 +203,7 @@ export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, memb
     const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
     if ("refused" in r) return r;
   }
-  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "approve-ci" }, batch.head);
+  return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "approve-ci" }, batch.head);
 }
 
 /**
@@ -295,7 +298,7 @@ export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, re
 export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Live, as: string | null): Promise<Guarded<"dismiss-review"> | Refused> {
   const g = await guardCoreEffect(db, ref, as);
   if ("refused" in g) return g;
-  return await liveAt(ref, head, live) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
+  return await liveAt(ref, head, live, "head", true) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
 }
 
 /** The write kind and bucket a pushing task's push goes as: a fix or a person's change is a fix-up, a CI fix a CI fix, a merge of the default branch a conflict push. */
