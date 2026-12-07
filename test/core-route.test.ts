@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, claimClass, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, claimClass, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -213,6 +213,21 @@ test("a person's do goes to shared runners first: a question to another user's f
   full.interactivePending.set("ola", 1);
   assert.deepEqual(talkOf(full, "mira", "app", { quiet: false, ahead: 2 }), { state: "busy", ahead: 2, changes: true });
   assert.equal(routeTasks(full, [ask("read-only")]).get(1), undefined);
+});
+
+test("a task job's login takes its task only with room and settings that fit, and a fallback runner gives way to a shared one with room", () => {
+  // Mira approved the review and her runner is Manual only (a fallback); Lee's takes every repo and task; Ola's takes only lib.
+  const review = { task: task(1, "review"), row: row(1) };
+  const v = (lee: Partial<RunnerRow> = {}) => view([runner("mira"), runner("lee", lee), runner("ola")], { mira: { manualOnly: true }, ola: { repos: ["lib"] } });
+  assert.equal(routeOn(v(), review, "lee")?.login, "lee");
+  assert.equal(routeOn(v(), review, "mira"), null, "the approver's runner gives way while a shared runner has room");
+  assert.equal(routeOn(v(), review, "ola"), null, "its settings leave the repo out");
+  assert.equal(routeOn(v(), review, "nobody"), null, "a login with no runner");
+  // Lee's slots are all taken: the job bound to Lee does not claim, and the approver's runner takes it.
+  assert.equal(routeOn(v({ slots: 2, leased: 1 }), review, "lee"), null, "no room");
+  assert.equal(routeOn(v({ slots: 2, leased: 1 }), review, "mira")?.login, "mira");
+  // Automatic work never falls back: Mira's Manual only runner does not take it, room or not.
+  assert.equal(routeOn(v({ slots: 2, leased: 1 }), { task: task(2, "review"), row: row(2, auto) }, "mira"), null);
 });
 
 test("one review's passes spread over the opted-in runners with room, and fall back to the review's runner on a tier it offers", () => {
@@ -434,6 +449,43 @@ test("after one routing pass no task waits for a runner while one that may take 
     const without = await passOf(callless, cands, runnable);
     if (JSON.stringify([...routes]) !== JSON.stringify([...without])) breaks.push(`seed ${seed}: runs without a call change the routes`);
     for (const b of [...routingBreaks(v0, cands, runnable, routes), ...reasonBreaks(v0, cands, runnable, routes), ...talkBreaks(v0, cands), ...lineBreaks(v0, cands, runnable)]) breaks.push(`seed ${seed}: ${b}`);
+  }
+  assert.deepEqual(breaks.slice(0, 5), []);
+});
+
+/**
+ * A task job's check of its login (routeOn) against routing the task alone (routeTasks) and each login's answer (runnerReasons):
+ * the login routing binds it to takes it; a login that takes it is one routing could bind it to (routing binds it, and the login's
+ * answer takes it); and a login that takes it only as a fallback does so only while no runner takes it as shared work.
+ */
+function routeOnBreaks(v: RouteView, cands: RouteCand[], runnable: ReadonlySet<number>): string[] {
+  const out: string[] = [];
+  const logins = [...new Set([...v.snapshot.runners.map((r) => r.login), ...ASKERS])];
+  for (const c of cands) {
+    if (!runnable.has(c.task.id)) continue;
+    const what = `task ${c.task.id} (${c.task.kind}/${c.task.scope ?? "-"})`;
+    const alone = routeTasks(copyView(v), [c]).get(c.task.id);
+    if (alone && routeOn(v, c, alone.login)?.login.toLowerCase() !== alone.login.toLowerCase()) out.push(`${what} binds to ${alone.login}, which its job's check refuses`);
+    const reasons = runnerReasons(v, c);
+    const sharedRoom = reasons.some((r) => r.takes && (r.place === "shared" || r.place === "interactive"));
+    for (const login of logins) {
+      const r = routeOn(v, c, login);
+      if (!r) continue;
+      if (r.login.toLowerCase() !== login.toLowerCase()) out.push(`${what}: the check of ${login} routes it to ${r.login}`);
+      if (!alone) out.push(`${what}: ${login} takes it, which routing it alone does not bind`);
+      const mine = reasons.filter((x) => x.takes && x.login.toLowerCase() === login.toLowerCase());
+      if (!mine.length) out.push(`${what}: ${login} takes it, whose answer does not`);
+      else if (c.task.kind !== "do" && sharedRoom && mine.every((x) => x.place !== "shared")) out.push(`${what}: ${login} takes it as a fallback while a shared runner has room`);
+    }
+  }
+  return out;
+}
+
+test("a task job's check of its login agrees with routing its task alone: refuses a login without room or that does not fit, and a fallback while a shared runner has room", () => {
+  const breaks: string[] = [];
+  for (let seed = 1; seed <= 400; seed++) {
+    const { v, cands, runnable } = randomWorld(seed);
+    for (const b of routeOnBreaks(v, cands, runnable)) breaks.push(`seed ${seed}: ${b}`);
   }
   assert.deepEqual(breaks.slice(0, 5), []);
 });

@@ -102,9 +102,9 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
  * The queued tasks with the part of their item's row the routing reads (RouteRow), oldest first, for a routing pass: the tasks carry
  * no instruction or result (both null), so a task is loaded whole (loadTask) before it runs. Tasks of an item with no row are left out.
  * `sched`: what the scheduler's score reads beside them: the item's rank score (item_rank; null: none) and whether the task's session
- * is live and holds a workspace.
+ * is live and holds a workspace. `taskId`: only that task, when it is queued.
  */
-export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
+export async function queuedRouteCands(db: Db, o: { taskId?: number } = {}): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
     .leftJoin("item_rank as r", (j) => j.onRef("r.repo", "=", "t.repo").onRef("r.number", "=", "t.number"))
@@ -113,7 +113,7 @@ export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: Route
       "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
       "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via",
       "r.score as rank", "ss.id as kept"])
-    .where("t.state", "=", "queued").orderBy("t.created_at").orderBy("t.id"));
+    .where("t.state", "=", "queued").$if(o.taskId !== undefined, (qb) => qb.where("t.id", "=", o.taskId!)).orderBy("t.created_at").orderBy("t.id"));
   const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
   return rows.map((r) => ({
     task: taskOf({ ...(r as unknown as TaskDbRow), instruction: null, result: null }),

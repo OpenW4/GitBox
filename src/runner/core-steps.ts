@@ -40,7 +40,7 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, routeOn, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -70,6 +70,11 @@ export type StepOptions = {
   job?: MergeJob;
   /** A task job's task; without it the task step claims and runs every task it may (the simulator's one lane). */
   taskId?: number;
+  /**
+   * The Task Runner login the schedule bound the task job's task to (taskWork): the job checks only that its task may still go
+   * there (claimableOn) instead of routing every queued task. Absent: a job queued without it, which routes the queue.
+   */
+  login?: string;
   log?: (line: string) => void;
   /**
    * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
@@ -214,8 +219,9 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
  * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
  * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses, and tasks the workspace pool holds
  * (poolCands), are left out before any facts are read; the other holds are read for the tasks the pass would bind, and kept
- * RUNNABLE_KEEP_MS. The schedule and every task job read the same order over all queued tasks, so a job claims only what this
- * order gives its task.
+ * RUNNABLE_KEEP_MS. The schedule reads it and passes each task's login to the task's job, which checks only its own task there
+ * (claimableOn); a job queued without a login reads the same order over all queued tasks, so it claims only what this order gives
+ * its task.
  */
 async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
   const queued = await queuedCands(db, now);
@@ -271,12 +277,30 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
 }
 
 /**
+ * The task a task job may claim on the login the schedule bound it to (taskWork), checked on its own: still queued and routable
+ * (queuedCands: no backoff, no switch pausing it, a pushing task's item working or waiting for a runner), `login` still a route
+ * for it with room (routeOn: its settings or its user's part in the item, its runners' readiness, models and free slots less the
+ * runs bound to it), and its hold the runner wait on facts read now (a pause, an infra or pod wait or an upstream holds it).
+ * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass.
+ */
+async function claimableOn(db: Db, now: string, taskId: number, login: string): Promise<{ task: Task; login: string }[]> {
+  const [cand] = await queuedCands(db, now, { taskId });
+  if (!cand) return [];
+  const route = routeOn(await loadRouteView(db, Date.parse(now)), cand, login);
+  if (!route) return [];
+  const f = (await factsOf(db, [cand.task.item], now)).get(itemId(cand.task.item));
+  const hold = f ? queuedHold(cand.task, f) : null;
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login }] : [];
+}
+
+/**
  * Claims queued tasks for Task Runners and runs them, each to its end, at once beside each other. A harness task's run,
  * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
  * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
  *
- * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
- * when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
+ * With `o.taskId` (a task job) only that task: claimed when it may be (on `o.login`, the schedule's binding, checked by
+ * claimableOn; with no login, by a routing pass over the queue), and not looked for when its run goes on or it is not queued;
+ * its harness run run; or its open run ended as lost when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
  * restart): it makes its merge again from the task's starting head, its gate finds the build task it waited for
  * (src/task/build-check.ts gateTaskOnce), and the push's head lease refuses a second push of a branch an earlier execution moved.
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
@@ -318,7 +342,12 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
 
-  for (const { task: routed, login } of await claimable(db, now, o.taskId)) {
+  const own = o.taskId;
+  const claims = own === undefined ? await claimable(db, now)
+    : work.some(({ task }) => task.id === own) ? []
+    : o.login !== undefined ? await claimableOn(db, now, own, o.login)
+    : (await loadTask(db, own))?.state === "queued" ? await claimable(db, now, own) : [];
+  for (const { task: routed, login } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
     const task = await loadTask(db, routed.id);
     if (!task) continue;
@@ -509,16 +538,17 @@ function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent
 
 /**
  * The tasks a task job is due for: the queued model tasks the routing binds now (routedTasks: those whose hold is the runner wait,
- * bound to a runner with room); harness tasks the reducer claimed; and tasks with an open run. The job itself decides (taskStep
- * with its task) on facts read then, so a job queued for a task whose hold changed meanwhile ends having done nothing.
+ * bound to a runner with room), each with the login it was bound to; harness tasks the reducer claimed; and tasks with an open run
+ * (`login` null). The job itself decides (taskStep with its task and login) on facts read then, so a job queued for a task whose
+ * hold or route changed meanwhile ends having done nothing.
  */
-export async function taskWork(db: Db, now: string): Promise<Task[]> {
-  const out = new Map<number, Task>();
-  for (const { task } of (await routedTasks(db, now)).values()) out.set(task.id, task);
+export async function taskWork(db: Db, now: string): Promise<{ task: Task; login: string | null }[]> {
+  const out = new Map<number, { task: Task; login: string | null }>();
+  for (const r of (await routedTasks(db, now)).values()) out.set(r.task.id, r);
   for (const run of [...(await liveRuns(db)), ...(await endedRunsOfRunningTasks(db))]) {
     if (out.has(run.taskId)) continue;
     const task = await loadTask(db, run.taskId);
-    if (task) out.set(task.id, task);
+    if (task) out.set(task.id, { task, login: null });
   }
   return [...out.values()];
 }

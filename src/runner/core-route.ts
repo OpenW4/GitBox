@@ -585,6 +585,43 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
   return out;
 }
 
+/**
+ * The route of a task on a runner that takes it as shared work, never a fallback: a person's change (`do`) on one whose settings
+ * take it (doPool), their question on another user's Interactive slots (asksElsewhere); any other task on an opted-in runner
+ * (optedInRoute). Null when none has room. Pure; counts the claim in `v`.
+ */
+function sharedRoute(v: RouteView, task: Task, row: RouteRow, quiet: boolean): Route | null {
+  const asked = person(task.requestedBy?.login) ? task.requestedBy!.login : null;
+  if (!asked || task.kind !== "do") return optedInRoute(v, task, row);
+  const repo = task.item.repo, tiers = tiersFor(task.kind, task.scope);
+  if (pushesOf(task.kind, task.scope)) {
+    const shared = mostRoom(v, doPool(v, asked, repo, row), repo, tiers, true);
+    return shared ? take(v, shared, lower(shared) === lower(asked)) : null;
+  }
+  const other = asksElsewhere(task.kind, task.scope, quiet) ? interactiveRoute(v, asked, repo, tiers, row) : null;
+  return other && other !== "busy" ? takeInteractive(v, other.login) : null;
+}
+
+/**
+ * Where `login` takes the task now, as routeTasks binds it with no task ahead: by the same rules with only that login's runners
+ * (a person's `do` by doRoute; a runner whose settings take it; the asker's, approver's or starter's runner for a person's
+ * task), so a login whose user has not opted in takes only what that user asked for, approved or started, and only with room.
+ * A login the task falls back to gives way while a runner that takes it as shared work (sharedRoute) has room: shared runners
+ * first. A task job checks with it the login the schedule bound its task to; the schedule already took the tasks ahead in claim
+ * order (routeRunnable). Null when `login` may not take it now. Pure.
+ */
+export function routeOn(v: RouteView, c: RouteCand, login: string): Route | null {
+  const view = (keep: (l: string) => boolean): RouteView => ({
+    ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending),
+    snapshot: { ...v.snapshot, runners: v.snapshot.runners.filter((r) => keep(r.login)) },
+  });
+  const mine = (l: string) => lower(l) === lower(login), quiet = c.quiet ?? false;
+  const route = routeTasks(view(mine), [c]).get(c.task.id);
+  if (!route) return null;
+  if (sharedRoute(view(mine), c.task, c.row, quiet)) return route;
+  return sharedRoute(view((l) => !mine(l)), c.task, c.row, quiet) ? null : route;
+}
+
 // ---- why each runner does or does not take a queued task -----------------------------------------------------------------------
 
 /**
@@ -719,10 +756,10 @@ export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's.
  * The queued model tasks a routing pass considers, heaviest item first, then the oldest task (claimOrder sorts them by score): none in its backoff,
  * none a switch pauses (automatic work nobody asked for while the pipeline or the repo is off: src/item/facts.ts pausesOf), and a
  * pushing task only on an item that works or waits for a runner. Each question on a pull request carries whether it is quiet
- * (asksElsewhere).
+ * (asksElsewhere). `taskId`: only that task, when it is queued.
  */
-export async function queuedCands(db: Db, now: string): Promise<RouteCand[]> {
-  const queued = (await queuedRouteCands(db)).filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
+export async function queuedCands(db: Db, now: string, o: { taskId?: number } = {}): Promise<RouteCand[]> {
+  const queued = (await queuedRouteCands(db, o)).filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
   if (!queued.length) return [];
   const [tracked, cfg] = await db.together(() => Promise.all([loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
   const switchedOff = (task: Task, row: RouteRow): boolean =>
