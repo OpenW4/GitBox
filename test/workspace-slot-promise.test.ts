@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { insertRun, insertSession, insertTask, moveTask, updateSession } from "../src/data/task/index.ts";
+import { endSessionRow, insertRun, insertSession, insertTask, moveTask, updateSession } from "../src/data/task/index.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
@@ -103,6 +103,16 @@ test("a parked workspace the launcher is about to resume holds its slot at the c
   await s.db.run(s.db.k.updateTable("workspaces").set({ resume_tries: RESUME_TRIES }).where("id", "=", id));
   assert.equal(await workspaceSlotFree(s.db, other, Date.now()), true, "with its resumes used up it stays parked");
   await s.db.close();
+
+  // The launcher ends a parked workspace whose item session ended instead of resuming it: it holds no slot at the claim.
+  const u = await setup();
+  const gone = await u.parked();
+  await u.bind(gone, "leased");
+  assert.equal(await workspaceSlotFree(u.db, other, Date.now()), false, "a live session's parked workspace comes back");
+  const owner = (await getWorkspace(u.db, gone))!.owner!;
+  await endSessionRow(u.db, Number(owner.slice(ITEM_SESSION_WORKSPACE_OWNER.length + 1)), new Date().toISOString());
+  assert.equal(await workspaceSlotFree(u.db, other, Date.now()), true, "the launcher ends it, so it holds no slot");
+  await u.db.close();
 
   // Two slots, one taken by a requested workspace: a session's parked workspace whose call is only queued comes back, and holds
   // the other slot, unless workspace_wait_park keeps it parked while the pool has requests waiting.

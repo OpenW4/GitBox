@@ -81,7 +81,7 @@ import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
-import { backgroundRunning, boundCall, callRunning, idleReady, lastActive, resumePending, resumesFor } from "./workspace-idle.ts";
+import { backgroundRunning, boundCall, callRunning, idleReady, jobKeepsWorkspace, lastActive, resumePending, resumesFor } from "./workspace-idle.ts";
 import { syncAgentBuildSlots } from "./agent-build-slots.ts";
 import { sourceLimit, SourceTooLargeError, type SourceLimit } from "./source-limit.ts";
 import { loadPromisedSlots, sessionEnvs } from "./slot-promises.ts";
@@ -159,6 +159,8 @@ export class WorkspaceState {
   prepareTries = new Map<number, { tries: number; next: number; env: string }>();
   /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
   seedTries = new Map<number, { tries: number; next: number; env: string }>();
+  /** The parked workspaces with resumes left whose bound call was gone when the launcher saw them, and their environment: it sent the capacity re-check for each once. */
+  parkedFree = new Map<number, { env: string }>();
   /** The idle ready workspaces being parked for a requested one that waits for their slot. */
   yielding = new Set<number>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has, and its environment. */
@@ -269,6 +271,16 @@ async function envPass(c: Ctx): Promise<void> {
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
+  // A parked workspace with resumes left and no live call: the claim counted it while a call was bound (src/item/facts.ts
+  // resumingParked), and the call was withdrawn or expired since, which no event tells. The items the claim refused check again, once per row.
+  const lapsed: WorkspaceRow[] = [];
+  for (const w of c.pass.rows) {
+    if (w.state === "parked" && w.resume_tries < RESUME_TRIES && !resumesOf(c, w)) {
+      if (!c.state.parkedFree.has(w.id)) lapsed.push(w);
+    } else c.state.parkedFree.delete(w.id);
+  }
+  for (const w of lapsed) c.state.parkedFree.set(w.id, { env: c.env.id });
+  if (lapsed.length) await workspaceFreed(c.d.db);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
 
   const back = c.state.backoff.get(c.env.id);
@@ -370,14 +382,14 @@ async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly
 function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
   const live = new Set(owned.map((w) => w.id));
   const { state } = c;
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (t.env === c.env.id && !live.has(id)) m.delete(id);
   }
 }
 
 /** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
 function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
@@ -810,7 +822,7 @@ async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | nu
   if (job === undefined) return null;
   if (job === null) return w.state === "parked" && !resumesOf(c, w) ? "idle" : null;
   const j = (await loadJobs(c.d.db, [job])).get(job);
-  return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
+  return jobKeepsWorkspace(j) ? null : "its job is gone";
 }
 
 async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Promise<void> {

@@ -47,6 +47,13 @@ export function resumePending(w: Pick<WorkspaceRow, "owner" | "resume_tries">, b
 }
 
 /**
+ * Whether the job `j` (undefined: gone) keeps its review's workspace: it runs, or is queued to resume. A review workspace whose job
+ * does not is ended by the launcher before it resumes anything (src/build/workspace-launch.ts reviewWorkspaceDone), so the claim's
+ * slot count (src/item/facts.ts resumingParked) leaves it out by this rule too.
+ */
+export const jobKeepsWorkspace = (j: { state: string; resumes: number } | undefined): boolean => !!j && (j.state === "running" || (j.state === "queued" && j.resumes > 0));
+
+/**
  * Whether a background shell command the session started in the current pod may still run, by the session's bookkeeping
  * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit.
  */

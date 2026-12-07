@@ -26,13 +26,15 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceRow, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
-import { idleReady, resumePending } from "../build/workspace-idle.ts";
-import { RESUME_TRIES } from "../build/workspaces.ts";
+import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
+import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
+import { loadJobs } from "../data/jobs/index.ts";
+import type { JobRow } from "../data/jobs/types.ts";
 import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
@@ -1073,7 +1075,8 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
- * seeding or ready and running or about to run something, below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
+ * seeding or ready and running or about to run something, and the parked ones the launcher is about to resume (resumingParked),
+ * below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
  * or the item's live pushing session already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only
  * task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
@@ -1106,20 +1109,32 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
  * The parked workspaces among `parked` that the launcher brings back by itself (src/build/workspace-idle.ts resumePending): a bound
  * call queued or leased and resumes left, less an item session's whose call is only queued while workspace_wait_park holds it
  * (the setting on, and the pool has requests waiting: a requested row among `requested`, or items waiting for a slot). Such a
- * row takes a slot at the launcher's next pass, so the claim counts it. Nothing is read when no parked row has resumes left; the
- * setting and the waiters only for a held candidate.
+ * row takes a slot at the launcher's next pass, so the claim counts it. A row the launcher ends before it gets that far is left
+ * out: an item session's whose session is not among `sessionIds` (the live ones), and a review's whose job no longer keeps it
+ * (jobKeepsWorkspace). Nothing is read when no parked row has resumes left; the bound calls (2 statements and the calls' states,
+ * for every row with resumes left), the review jobs (one), the setting and the waiters only for a held candidate.
  */
-async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested: boolean): Promise<WorkspaceRow[]> {
-  const left = parked.filter((w) => w.resume_tries < RESUME_TRIES);
-  if (!left.length) return [];
-  const live = await liveBoundCalls(db, left);
+async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested: boolean, sessionIds: ReadonlySet<number>): Promise<WorkspaceRow[]> {
+  const left = parked.filter((w) => {
+    if (w.resume_tries >= RESUME_TRIES) return false;
+    const session = itemSessionOf(w);
+    return session === null || sessionIds.has(session);
+  });
+  const jobs = new Map(left.flatMap((w) => {
+    const job = reviewWorkspaceJob(w);
+    return typeof job === "number" ? [[w.id, job] as const] : [];
+  }));
+  const loaded = jobs.size ? await loadJobs(db, [...new Set(jobs.values())]) : new Map<number, JobRow>();
+  const kept = left.filter((w) => !jobs.has(w.id) || jobKeepsWorkspace(loaded.get(jobs.get(w.id)!)));
+  if (!kept.length) return [];
+  const live = await liveBoundCalls(db, kept);
   const bound = (w: WorkspaceRow): "queued" | "leased" | null => {
     const calls = live.get(w.id);
     return !calls ? null : calls.some((c) => c.state === "leased") ? "leased" : "queued";
   };
-  const held = left.some((w) => resumePending(w, bound(w), false) && !resumePending(w, bound(w), true));
+  const held = kept.some((w) => resumePending(w, bound(w), false) && !resumePending(w, bound(w), true));
   const waitPark = held && (await readConfig(db, [SETTINGS.workspaceWaitPark.name])).workspaceWaitPark && (requested || await workspaceSlotWaiters(db) > 0);
-  return left.filter((w) => resumePending(w, bound(w), waitPark));
+  return kept.filter((w) => resumePending(w, bound(w), waitPark));
 }
 
 /**
@@ -1140,7 +1155,7 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
     loadWorkspaces(db, { env: env.id, states: [...SLOT_STATES, "parked"] }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
   ]));
   const all = [...workspaces.values()].filter((w) => w.state !== "parked");
-  const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"));
+  const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"), new Set(sessions.map((s) => s.id)));
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
   // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
@@ -1162,8 +1177,10 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
 /**
  * Whether a model task of `item` may take a workspace now (podsOf's workspace fact for a pushing task, its readOnly fact for
  * any other, read afresh). A claim calls it inside its write transaction under the workspace slots' domain (WORKSPACE_SLOTS),
- * which every claim of a slot takes, so it sees every claim before it: one round trip there. `envs`: the enabled environments
- * (sessionEnvironments), read before that transaction, since no claim changes them.
+ * which every claim of a slot takes, so it sees every claim before it. Its reads run there in a few waves, not one: the workspaces,
+ * runs and sessions together; then, each only when needed, the idle check, the review jobs and bound calls of the parked rows with
+ * resumes left, and the setting and the waiters. `envs`: the enabled environments (sessionEnvironments), read before that
+ * transaction, since no claim changes them.
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
