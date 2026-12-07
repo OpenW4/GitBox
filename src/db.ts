@@ -726,7 +726,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
-  // When a person last asked for a plain issue review after an investigation (src/item/contract.ts ItemRow.reviewAskedAt).
+  // When a person last asked for a plain issue review, investigated before or not; `investigate` clears it (src/item/contract.ts ItemRow.reviewAskedAt).
   ["item_state", "review_asked_at", "TEXT"],
 ];
 

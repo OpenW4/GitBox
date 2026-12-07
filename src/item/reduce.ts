@@ -650,8 +650,11 @@ function commandIntent(it: Intent, applied: ReturnType<typeof applyCommands>, at
   return { ...it, row, tasks: applied.tasks, effects: applied.effects, cancel: applied.cancel, line };
 }
 
-/** The row's intent a command can change, without the weight and the head the person saw. */
-const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, ...rest }: ItemRow): string => JSON.stringify(rest);
+/**
+ * The row's intent a command can change, without the weight, the head the person saw and the time of their plain issue review,
+ * which every such review writes anew (ItemRow.reviewAskedAt).
+ */
+const intentOf = ({ weight: _w, weightAuto: _a, weightGiven: _g, seenHead: _s, reviewAskedAt: _r, ...rest }: ItemRow): string => JSON.stringify(rest);
 
 /**
  * applyCommands at the head the commands work from. While our push is ahead of the mirror (next() waits for the mirror) that
@@ -666,7 +669,7 @@ function commandsAt(fns: PureFns, row: ItemRow, commands: Parameters<typeof appl
     linked: linkedOf(f), holds: holdsOf(f), offDefault: f?.links?.offDefault ?? [], ...(o.tracked ? { tracked: o.tracked } : {}),
     reviewed: reviewedOf(f), ...(o.said ? { said: o.said } : {}), asker: f?.asker ?? null,
     updateDropped: !!row.updateFirst && f?.kind === "pr" && f.afterUpdate?.[row.updateFirst.key]?.state === "dropped",
-    implementationPr: implementationPrOf(f),
+    implementationPr: implementationPrOf(f), bug: f?.kind === "issue" && f.bug === true,
   });
   if (under === null || applied.row.acceptedHead !== under) return applied;
   return { ...applied, row: { ...applied.row, acceptedHead: row.acceptedHead } };

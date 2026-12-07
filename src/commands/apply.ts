@@ -65,6 +65,8 @@ export type ApplyContext = {
    * (Part.handedTo), and the request plans them on the PR.
    */
   implementationPr?: number | null;
+  /** The issue's labels call for an investigation, whoever asked for one (IssueFacts.bug). */
+  bug?: boolean;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -419,14 +421,17 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
     });
   };
   /**
-   * A plain `review`, `review and implement` or `review and plan` on an issue: the person's latest review request is the issue
-   * review, so an investigation asked for before it no longer makes the item investigate (ItemRow.reviewAskedAt), and a live
-   * investigation, a person's or a retry, gives way to it, as a live issue review gives way to `investigate`. next() then starts
-   * the review the issue's labels call for.
+   * A plain `review`, `review and implement` or `review and plan` on an issue, or a `plan` that has the issue reviewed first (a
+   * bare one, or any on an issue with no goal): the person's latest review request is the issue review, so an investigation asked
+   * for before it no longer makes the item investigate (ItemRow.reviewAskedAt). Where the labels do not call for an investigation
+   * (ApplyContext.bug), a live one, a person's or a retry, gives way to it, as a live issue review gives way to `investigate`, and
+   * next() then starts the issue review; on a bug the live one is that review and goes on. After an issue review that has ended
+   * (reviewEnded) no new review starts, so nothing changes here and a live investigation goes on.
    */
   const issueReviewAsked = (): void => {
-    if (row.kind !== "issue") return;
+    if (row.kind !== "issue" || reviewEnded) return;
     r.reviewAskedAt = by.at;
+    if (o.bug) return;
     for (const x of o.live.readOnly) if (x.task.kind === "review" && x.task.scope === "investigate" && !replaced.includes(x.task.id)) replaced.push(x.task.id);
     for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i]!.kind === "review" && tasks[i]!.scope === "investigate") tasks.splice(i, 1);
   };

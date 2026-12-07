@@ -695,9 +695,11 @@ export type ItemRow = {
   /** A run found the PR's live head moved while the mirror still shows the old one (HeadLeft); a head-moved event clears it. */
   headLeft?: HeadLeft | null;
   /**
-   * When a person last asked for a plain issue review (`review`, `review and implement`, `review and plan`; the By.at of their
-   * command). A person's investigation asked for before it no longer makes the issue's review an investigation
-   * (src/item/facts.ts issueInvestigates); a later `investigate` clears it. Absent or null: no such request.
+   * When a person last asked for a plain issue review (`review`, `review and implement`, `review and plan`, or a `plan` that has
+   * the issue reviewed first: a bare one, or any on an issue with no goal; the By.at of their command). While it is set, a
+   * person's earlier investigation does not make the issue's review an investigation (src/item/facts.ts issueInvestigates, which
+   * reads only whether it is set); a later `investigate` clears it. Not written once an issue review since the start has ended.
+   * Absent or null: no such request.
    */
   reviewAskedAt?: string | null;
   version: number;
@@ -1286,10 +1288,16 @@ export type IssueFacts = FactsBase & {
   /** The newest issue review task (an investigation included) and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   /**
-   * The issue's review is an investigation (review scope `investigate`): it is classified as a bug (a type label on GitHub first,
-   * else the settled classification), or a person asked for an investigation since it was started (src/item/facts.ts issueInvestigates).
+   * The issue's review is an investigation (review scope `investigate`): it is classified as a bug (`bug`), or a person asked for
+   * an investigation since it was started and that is still their latest review request: no plain review was asked for after it
+   * (ItemRow.reviewAskedAt; src/item/facts.ts issueInvestigates).
    */
   investigates: boolean;
+  /**
+   * The issue is classified as a bug (a type label on GitHub first, else the settled classification; src/item/facts.ts
+   * issueIsBug), so its review is an investigation whoever asked. Absent: it is not.
+   */
+  bug?: boolean;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
   /**
    * The issue's current plan (src/task/plan.ts currentPlan): the newest plan task's, when it is newer than the newest issue review.

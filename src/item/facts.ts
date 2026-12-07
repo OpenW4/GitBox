@@ -514,19 +514,25 @@ export function issuePlan(tasks: readonly Task[]): IssueFacts["plan"] {
 export const BUG_LABEL = "bugfix";
 
 /**
- * Whether the issue's review is an investigation (IssueFacts.investigates): a type label on the GitHub issue decides first (the bug
- * label is a bug, any other type label is not), else the settled label of the current classification run; and whatever the labels
- * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice)
- * while it is their latest review request: a plain review asked for after it (ItemRow.reviewAskedAt) goes by the labels again.
+ * Whether the issue's labels call for an investigation (IssueFacts.bug): a type label on the GitHub issue decides first (the bug
+ * label is a bug, any other type label is not), else the settled label of the current classification run.
  */
-export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
-  const since = o.row.started?.at ?? null;
-  const reviewAsked = o.row.reviewAskedAt ? Date.parse(o.row.reviewAskedAt) : null;
-  const latest = (t: Task): boolean => reviewAsked === null || (t.requestedBy !== null && Date.parse(t.requestedBy.at) > reviewAsked);
-  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since) && latest(t))) return true;
+export function issueIsBug(o: { labels: readonly string[]; settled: string | null }): boolean {
   const typed = o.labels.find(isTypeLabel);
   if (typed) return sameLabel(typed, BUG_LABEL);
   return o.settled !== null && sameLabel(o.settled, BUG_LABEL);
+}
+
+/**
+ * Whether the issue's review is an investigation (IssueFacts.investigates): the labels call for one (issueIsBug), or, whatever
+ * they say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed
+ * twice) while it is their latest review request. ItemRow.reviewAskedAt is set while a plain review is the latest one: it is set
+ * and cleared in the order the commands are processed, so its presence alone decides, and no task's times are compared with it.
+ */
+export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
+  const since = o.row.started?.at ?? null;
+  if (!o.row.reviewAskedAt && o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+  return issueIsBug(o);
 }
 
 /** The label names of a mirrored item (its JSON `labels` column); none when it cannot be read. */
@@ -1597,6 +1603,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
         reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
         investigates: issueInvestigates({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null, row, tasks }),
+        bug: issueIsBug({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null }),
         plan: issuePlan(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),
