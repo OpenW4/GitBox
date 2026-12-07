@@ -10,6 +10,8 @@ import { test } from "node:test";
 import { WORKSPACE_SERVER } from "../src/build/workspace-tools.ts";
 import { pool } from "../src/classify/run.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
+import { connect } from "../src/db.ts";
+import { backfillItemSessionsSqlite } from "../src/db/item-session-flags.ts";
 import { computeChecks } from "../src/health-checks.ts";
 import { awaitCall, enqueueCall, withdrawCall } from "../src/remote/calls.ts";
 import { parseStatus, STATUS_FRESH_MS, storeStatus } from "../src/remote/helpers.ts";
@@ -381,4 +383,18 @@ test("a call with a fallback login goes to a shared runner while one has room, a
   const z = await call("interactive.command-read");
   assert.equal(await claim("dave"), z);
   await db.close();
+});
+
+test("at the upgrade, a queued turn gets its item session flag from its stored bundle, and a call that only names the key in its text or is no longer queued keeps none", () => {
+  const sync = connect(":memory:");
+  const insert = sync.prepare(`INSERT INTO main.remote_calls (step, stage, prompt_id, prompt_version, tier, effort, asked_model, bundle, state, since, seen_at, max_attempts, timeout_ms)
+    VALUES ('s', 0, 'p', '1', 'top', 'medium', 'opus', ?, ?, 0, 0, 1, 1000) RETURNING id`);
+  const bundle = (o: Record<string, unknown>) => JSON.stringify({ promptId: "p", stdin: "x", keepSession: false, ...o });
+  const turn = (insert.get(bundle({ keepSession: true, itemSession: true }), "queued") as { id: number }).id;
+  const named = (insert.get(bundle({ stdin: '"itemSession":true' }), "queued") as { id: number }).id;
+  const ended = (insert.get(bundle({ itemSession: true }), "done") as { id: number }).id;
+  backfillItemSessionsSqlite(sync);
+  backfillItemSessionsSqlite(sync); // a second run changes nothing
+  const flag = (id: number) => (sync.prepare("SELECT item_session AS f FROM main.remote_calls WHERE id = ?").get(id) as { f: number }).f;
+  assert.deepEqual([flag(turn), flag(named), flag(ended)], [1, 0, 0]);
 });

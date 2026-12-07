@@ -32,6 +32,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
+import { backfillItemSessionsSqlite } from "./db/item-session-flags.ts";
 import { builtAfterCopy, copyStateSqlite, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE, RETIRED_BATCH_SIZE_ROWS } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
@@ -791,7 +792,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 35;
+const MIGRATION_VERSION = 36;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -831,6 +832,7 @@ function backfill(db: DatabaseSync): void {
   featuresRepoOnlySqlite(db);
   backfillRefusalsSqlite(db);
   backfillRunTokensSqlite(db);
+  backfillItemSessionsSqlite(db);
   sonarOptionalSqlite(db);
   repoSwitchSqlite(db);
   switchOffUnapprovedSqlite(db);
