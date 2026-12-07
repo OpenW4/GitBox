@@ -483,6 +483,7 @@ function cannotWhy(rule: string | null): string {
     case "diff-unread": return t("The diff at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
+    case "lint-timeout": return t("Its lint keeps hitting its time limit");
     default: return t("Only a person can do the next step");
   }
 }

@@ -161,6 +161,7 @@ test("a green upper car fast-forwards the default branch to its tip and lands ev
   const train = await loadTrain(w.db, REPO);
   const plan = planLanding(train, new Set([cars[1]!.id]), m0);
   assert.deepEqual(plan, { kind: "car", car: cars[1]!.id, tip: c2, expected: m0, carried: [cars[0]!.id] });
+  assert.deepEqual(planLanding(train, new Set([cars[1]!.id]), m0, new Set([cars[0]!.id])), { kind: "none" }, "a failed car below is not carried in");
 
   const after = await land(ctxOf(w, waiting, heads, ci, events), train, plan);
   assert.equal(await w.remoteMain(), c2, "the default branch is at the upper car's tip");
