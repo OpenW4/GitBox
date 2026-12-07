@@ -719,14 +719,15 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * and it has made no call yet, or it was claimed within FIRST_CALL_WAIT_MS and has neither (so one routing pass after another does
  * not bind the same room again while its pod starts). A run in its passes (no main call, and a pass record that names calls) is
  * calling only while one of its pass calls is queued on its own login: a leased pass call is counted among the leases, a finished
- * one takes no slot, and one queued on another login is not this login's. The workspace rule applies only to a run with neither a
- * main call nor pass calls. A run whose call is leased (counted among the leases), whose pod is slow to start, or that works
- * between calls (a build, a check, a push) is not calling.
+ * one takes no slot, and one queued on another login is not this login's: it holds a slot of the login it waits on, and
+ * `elsewhere` names that login once for each such call (empty for a run with a main call or no pass calls). The workspace rule
+ * applies only to a run with neither a main call nor pass calls. A run whose call is leased (counted among the leases), whose pod
+ * is slow to start, or that works between calls (a build, a check, a push) is not calling. `taskId`: the run's task.
  */
-export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
+export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[] }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select((eb) => ["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
+    .select((eb) => ["r.task_id as task_id", "r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
       // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
       eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
@@ -745,11 +746,14 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: stri
   }
   return rows.map((r, i) => {
     const own = (r.login as string).toLowerCase(), passes = passCalls[i]!;
+    const waiting = passes.filter((c) => queued.has(c.id));
+    const ownLogin = (c: { login: string | null }) => c.login === null || c.login.toLowerCase() === own;
     return {
-      login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
+      taskId: Number(r.task_id), login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
       calling: r.call_id ? queued.has(Number(r.call_id))
-        : passes.length ? passes.some((c) => queued.has(c.id) && (c.login === null || c.login.toLowerCase() === own))
+        : passes.length ? waiting.some(ownLogin)
         : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
+      elsewhere: waiting.flatMap((c) => (ownLogin(c) ? [] : [c.login!])),
     };
   });
 }
