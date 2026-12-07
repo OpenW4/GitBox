@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { T0, world } from "./world-db.ts";
 import type { Db } from "../src/db/index.ts";
-import type { Querier } from "../src/mirror.ts";
+import { Transient, type Querier } from "../src/mirror.ts";
 import { mergeStep, taskWork } from "../src/runner/core-steps.ts";
 import { loadPassFaults, recordPassFault } from "../src/runner/core-pass-faults.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
@@ -295,5 +295,29 @@ test("a CI read cut short at time-up stores what it read, keeps the faults of th
   assert.deepEqual(asked, ["lib"], "the repo whose readings are oldest is read first");
   assert.equal(await storedIn("lib"), n);
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["ci app"], "the repo the read did not reach keeps its fault; the one it read clears");
+  w.close();
+});
+
+test("a merge pass GitHub's rate limit stops is that repo's merge fault, and the other repos' passes go on", async () => {
+  const w = await (await world()).repo();
+  const db = w.db as unknown as Db;
+  const now = new Date().toISOString();
+  await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
+  await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('lib', 'op', ?, 0)").run(now);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  await enqueue(db, [
+    { item: { repo: "app", number: 1 }, as: null, key: "rm:app#1", kind: "request-merge", head: HEAD },
+    { item: { repo: "lib", number: 1 }, as: null, key: "rm:lib#1", kind: "request-merge", head: HEAD },
+  ], now);
+  const ran: string[] = [];
+  // A pass the train's reserve error escapes from (the reads of src/merge/train/land.ts and guard.ts let it through): mergeStep records it for that repo only.
+  const merge = { run: async (_db: Db, repo: string) => {
+    ran.push(repo);
+    if (repo === "app") throw new Transient("rate limit reserve: 10 points left, reserve 1000");
+    return { events: [], batches: [] };
+  } };
+  await mergeStep(db, now, { send: async () => ({ ok: true, result: null }), merge: merge as never });
+  assert.deepEqual(ran.sort(), ["app", "lib"], "both repos' passes ran");
+  assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "only the stopped repo has a merge fault");
   w.close();
 });

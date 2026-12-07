@@ -417,6 +417,8 @@ export type TrainDeps = {
   /** Every git and gh command. */
   exec: Exec;
   querier: Querier;
+  /** The client of the reads after a landing's push, which cannot be undone: none keeps back a read for its reserve. Defaults to `querier`. */
+  afterLanding?: Querier;
   now: () => Date;
   /** Directory holding one bare cache repository per repo. */
   root: string;

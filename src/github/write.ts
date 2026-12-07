@@ -130,7 +130,7 @@ async function laneGit(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, sco
 async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteKind = "other", scope?: TokenScope): Promise<Querier> {
   if (!await inAppLane(w, g, kind)) return q;
   return {
-    query: async (query, variables) => (w.appClient ?? ((env) => new Client(0, env)))(await appEnv(w, g, scope)).query(query, variables),
+    query: async (query, variables) => (w.appClient ?? ((env) => new Client(0, env, { waits: false })))(await appEnv(w, g, scope)).query(query, variables),
     get spent() { return q.spent; },
     get remaining() { return q.remaining; },
   };

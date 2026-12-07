@@ -120,7 +120,10 @@ export class Client {
 
   /**
    * Whether a call waits out a rate limit (sleeps until the reset). A client that does not wait throws Transient instead:
-   * a job that serves other work must not sleep for up to an hour inside one read.
+   * a job that serves other work must not sleep for up to an hour inside one read. Its rate-limit errors (the reserve, a secondary
+   * limit, an exhausted limit) read as rate limits (`rateLimited`, src/github/unsent.ts), so when they propagate the outbox keeps a
+   * held write pending without counting a try; a caller that catches the error decides for itself. Its other errors (a token that
+   * could not be minted, a timeout, a query that is too heavy) are not rate limits.
    */
   private readonly waits: boolean;
 
@@ -208,8 +211,13 @@ export class Client {
     if (!/^\s*mutation\b/.test(query)) effect("github-read");
     const { env, key } = await this.childEnv(ownerOfVariables(variables)).catch((e) => { throw markUnsent(e); });
     this.useRate(key);
+    // A client that does not wait never reaches the sleep that clears the figure: one whose reset has passed is stale, so it is dropped.
+    if (!this.waits && this.remaining !== null && this.remaining < this.reserve && this.resetAt && this.resetAt.getTime() <= Date.now()) {
+      this.remaining = null;
+      this.resetAt = null;
+    }
     if (this.remaining !== null && this.remaining < this.reserve) {
-      await this.sleepUntilReset(`${this.remaining} points left, reserve ${this.reserve}`);
+      await this.sleepUntilReset(`rate limit reserve: ${this.remaining} points left, reserve ${this.reserve}`);
     }
     const r = await this.run(query, variables, env);
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {
@@ -217,7 +225,8 @@ export class Client {
         console.log("  secondary rate limit: sleeping 90s");
         await sleep(90_000);
       }
-      throw new Transient("secondary");
+      // A client that does not wait has no sleep to back off with: the write pacer pauses a key on this wording (SECONDARY_LIMIT).
+      throw new Transient(this.waits ? "secondary" : "secondary rate limit");
     }
     if (r.errors.some((e: Node) => e.type === "RATE_LIMITED") || (r.failed && r.text.includes("rate limit"))) {
       await this.sleepUntilReset("rate limit exhausted");

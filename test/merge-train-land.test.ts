@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
@@ -88,10 +89,12 @@ type LiveReview = { login: string; state: string; at: string; started?: string }
  * GitHub's live read of each PR: open at the head the test says (a function: the head at each read in turn), and the latest
  * formal review of each writer (none unless given).
  */
-const querier = (heads: Map<number, string | ((read: number) => string)>, reviews: Map<number, LiveReview[] | "fail"> = new Map()) => {
+const querier = (heads: Map<number, string | ((read: number) => string)>, reviews: Map<number, LiveReview[] | "fail"> = new Map(), limited = false) => {
   const reads = new Map<number, number>();
   return {
     query: async (q: string, vars?: { number?: number }) => {
+      // A client that does not wait fails below its reserve (src/mirror.ts).
+      if (limited) throw new Transient("rate limit reserve: 10 points left, reserve 1000");
       if (q.includes("latestOpinionatedReviews")) {
         const given = reviews.get(vars?.number ?? 0) ?? [];
         if (given === "fail") throw new Error("GitHub did not answer");
@@ -948,4 +951,55 @@ test("a failure two cars with different PRs share, or that no PR of its car expl
     { car: car(3, [1, 4]), failing: [y, z], explained: [y] },
   ]);
   assert.deepEqual(out.map((f) => f.id).sort(), ["src/lib.rs:10", "test x"]);
+});
+
+test("a landing's guard read that GitHub's rate limit holds back stops the pass: the member does not leave the train", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const events: MergeEvent[] = [];
+  const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events);
+  ctx.deps.querier = querier(heads, new Map(), true) as never;
+  const train = await loadTrain(w.db, REPO);
+  await assert.rejects(land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0)), /rate limit reserve/);
+  assert.equal(await w.remoteMain(), m0, "nothing landed");
+  assert.ok(!events.some((e) => e.kind === "left-car"), "a read the limit refused says nothing about the PR");
+  await w.db.close();
+});
+
+test("a landing's review read that GitHub's rate limit holds back counts no failed read", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const events: MergeEvent[] = [];
+  const ctx = ctxOf(w, waiting, heads, fakeCi().ci, events);
+  const open = querier(heads) as { query: (q: string, v?: { number?: number }) => Promise<unknown> };
+  // The guard's reads go through; the reviews are read once the reserve is reached.
+  ctx.deps.querier = { ...open, query: async (q: string, v?: { number?: number }) => { if (q.includes("latestOpinionatedReviews")) throw new Transient("rate limit reserve: 10 points left, reserve 1000"); return await open.query(q, v); } } as never;
+  for (let pass = 1; pass <= 4; pass++) {
+    const train = await loadTrain(w.db, REPO);
+    await assert.rejects(land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0)), /rate limit reserve/);
+  }
+  assert.ok(!events.some((e) => e.kind === "left-car"), "no PR left after several refused passes");
+  const gate = await w.db.k.selectFrom("review_gates").select("failures").where("number", "=", 1).executeTakeFirst();
+  assert.ok(!gate || Number(gate.failures) === 0, "no failed read was counted");
+  await w.db.close();
+});
+
+test("the reads after a landing's push do not use the pass's reserve, so a PR pushed to meanwhile is not recorded merged", async () => {
+  const w = await world();
+  const { m0, c2, cars, waiting, heads } = await twoCars(w);
+  const pr2 = heads.get(2)!;
+  const moved = "f".repeat(40);
+  const live = new Map<number, string | ((read: number) => string)>([[1, heads.get(1)!], [2, (n) => (n === 1 ? pr2 : moved)]]);
+  const events: MergeEvent[] = [];
+  const ctx = ctxOf(w, waiting, live, fakeCi().ci, events);
+  const open = querier(live) as { query: (q: string, v?: { number?: number }) => Promise<unknown> };
+  let reads = 0;
+  // The pass's client is below its reserve once the landing's own reads (two guards, two review reads) are done.
+  ctx.deps.afterLanding = open as never;
+  ctx.deps.querier = { ...open, query: async (q: string, v?: { number?: number }) => { if (++reads > 4) throw new Transient("rate limit reserve: 10 points left, reserve 1000"); return await open.query(q, v); } } as never;
+  const train = await loadTrain(w.db, REPO);
+  await land(ctx, train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.equal(await w.remoteMain(), c2, "the car landed");
+  assert.deepEqual(await merged(w.db), [1], "only the PR GitHub shows at its landed head is recorded merged");
+  await w.db.close();
 });

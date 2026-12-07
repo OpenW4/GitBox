@@ -22,6 +22,7 @@ import { githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, silentCar, TIP_MI
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
@@ -61,7 +62,7 @@ export const PUBLISH_FAILED_NOTE = "its CI did not start after";
 
 export async function defaultTrainDeps(): Promise<TrainDeps> {
   const { Client } = await import("../../mirror.ts");
-  return { exec, querier: new Client(1000), now: () => new Date(), root: fixupDir(), mainHead: mainHeadOf };
+  return { exec, querier: new Client(1000, undefined, { waits: false }), afterLanding: new Client(0, undefined, { waits: false }), now: () => new Date(), root: fixupDir(), mainHead: mainHeadOf };
 }
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -637,7 +638,17 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
   for (const car of opened) {
     // Held for its repin: startPending starts it once the repin commit is written.
     if (car.summary !== null && built.some((c) => c.tip === car.tip && c.held)) { cars.push(car); continue; }
-    const r = await ctx.ci.start(car);
+    let r: Awaited<ReturnType<typeof ctx.ci.start>>;
+    try {
+      r = await ctx.ci.start(car);
+    } catch (e) {
+      if (!isRateLimited(e)) throw e;
+      // GitHub's limit held back the read before the push: no start try is counted, and startPending starts the car once the limit frees.
+      // The cars are stored by now: the others start or wait the same way, and the joined-car events below still go out.
+      ctx.log(`  ${car.branch}: its CI start waits for GitHub's rate limit: ${(e as Error).message}`);
+      cars.push(car);
+      continue;
+    }
     if (r.ok) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
       cars.push({ ...car, state: "open", pr: r.pr, fork: r.fork, prAt: r.at });

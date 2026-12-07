@@ -18,6 +18,9 @@ import { sweepStep } from "../src/runner/core-steps.ts";
 import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
+import { Client, Transient } from "../src/mirror.ts";
+import { claimForWork } from "../src/github/claim.ts";
+import { pacedResultOf } from "../src/effects/paced.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
 import { onPermissionsChanged } from "../src/item/permissions.ts";
 import { insertQuestion, loadQuestion } from "../src/data/item/index.ts";
@@ -339,6 +342,38 @@ test("a write GitHub's budget holds back stays pending with no try counted, and 
   } finally {
     await t.close();
   }
+});
+
+test("a write whose client is below its reserve stays pending as rate-limited with no try counted", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by } } });
+    await enqueue(db, [{ item: key(1), as: null, key: "comment:app#1:x", kind: "comment", body: "hello" }], at(0));
+    // The effects job's client: it fails at the reserve instead of sleeping until the reset.
+    const client = new Client(1000, {}, { waits: false });
+    client.remaining = 10;
+    let requests = 0;
+    (client as unknown as { run: unknown }).run = () => { requests++; throw new Error("no request goes out below the reserve"); };
+    const paced = await runOutbox(db, at(1), { send: async () => ({ ok: true, result: await client.query("mutation { x }", {}) }) });
+    assert.equal(paced.paced, 1);
+    assert.equal(paced.failed + paced.retried, 0, "no failed try");
+    assert.equal(requests, 0);
+    const [held] = await effectsOf(db, key(1));
+    assert.equal(held?.state, "pending");
+    assert.equal(held?.tries, 0, "a write held at the reserve is no failed try");
+    assert.ok(held && held.nextAt > at(1), "sent again later");
+    assert.equal(pacedResultOf(held?.result)?.ref, "rate-limit");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an assignment GitHub's rate limit holds back is an error the outbox keeps pending, where other stages still log it and go on", async () => {
+  const q = { query: async () => { throw new Transient("rate limit reserve: 10 points left, reserve 1000"); }, spent: 0, remaining: null };
+  const w = { db: null as never, login: "core" };
+  const me = { login: "bot", id: "U1" } as never;
+  assert.equal(await claimForWork(w, {} as never, q, "app", 1, "pr", me), false, "a stage's claim never stops it");
+  await assert.rejects(claimForWork(w, {} as never, q, "app", 1, "pr", me, {}, () => {}, true), /rate limit reserve/);
 });
 
 test("the pipeline's account is assigned when AutoCraft takes up work and unassigned when the item stops for a person", () => {
