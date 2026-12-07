@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { connectDb } from "./helpers/raw-db.ts";
 import { batchAgain } from "../src/operator-actions.ts";
-import { loadEjectionsAt, loadReleasedHeads, recordEjections } from "../src/data/merge/index.ts";
+import { ejectionReleased, loadEjectionsAt, loadReleasedHeads, recordEjections } from "../src/data/merge/index.ts";
 import { optionalChecks, optionalChecksOf, seenChecks, setOptionalCheck } from "../src/optional-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 
@@ -49,12 +49,28 @@ test("an optional check may be a workflow prefix ending in *, never a bare *, an
 test("a PR held by a merge-car ejection at its current head is released by setting that ejection aside", async () => {
   const db = await world();
   await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 7, at: t, source: "split", reason: "it failed alone" }]);
-  const held = async () => {
-    const at = await loadEjectionsAt(db, [{ repo: "app", number: 1, head: "h1" }]);
-    const released = await loadReleasedHeads(db, [{ repo: "app", number: 1 }]);
-    return at.has("app#1@h1") && !released.has("app#1@h1");
-  };
-  assert.equal(await held(), true);
+  assert.equal(await held(db), true);
   await batchAgain(db, "op", "app", 1);
-  assert.equal(await held(), false);
+  assert.equal(await held(db), false);
 });
+
+test("a PR ejected again at the same head after a set-aside is held again", async () => {
+  const db = await world();
+  await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 7, at: t, source: "split", reason: "it failed alone" }]);
+  await batchAgain(db, "op", "app", 1);
+  assert.equal(await held(db), false);
+  // A second set-aside would be stamped after the start of a train pass that is still running, and so cover what it ejects.
+  await assert.rejects(batchAgain(db, "op", "app", 1), /not held by a merge-car ejection/);
+  // batchAgain stamps the wall clock: the second ejection comes after it.
+  const later = new Date(Date.now() + 60_000).toISOString();
+  await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 9, at: later, source: "split", reason: "it failed alone again" }]);
+  assert.equal(await held(db), true, "the earlier set-aside does not cover the new ejection");
+  assert.equal((await loadEjectionsAt(db, [{ repo: "app", number: 1, head: "h1" }])).get("app#1@h1")?.car, 9);
+});
+
+/** Whether app#1 is held at h1 by an ejection that no set-aside at or after it covers. */
+async function held(db: Awaited<ReturnType<typeof world>>): Promise<boolean> {
+  const e = (await loadEjectionsAt(db, [{ repo: "app", number: 1, head: "h1" }])).get("app#1@h1");
+  const released = await loadReleasedHeads(db, [{ repo: "app", number: 1 }]);
+  return !!e && !ejectionReleased(released, "app#1@h1", e);
+}

@@ -1,6 +1,6 @@
 // How a run's candidate groups update the stored causes, and which causes the run investigates. Pure.
 import type { EvalCause, EvalEvidence } from "../data/eval/index.ts";
-import { HOUR, MIN, type Group } from "./detect.ts";
+import { HOUR, MIN, withDetail, type Group } from "./detect.ts";
 
 /** Evidence entries a cause keeps (the newest). */
 export const EVIDENCE_KEPT = 50;
@@ -16,12 +16,13 @@ export const INVESTIGATIONS_PER_RUN = 10;
 /**
  * Adds the group's evidence to the cause (a new cause when there is none). An entry counts as new when its id is not kept
  * and it is newer than the oldest kept entry of a full list, so evidence that fell off the kept list is not counted twice.
+ * A new entry's detail is joined to its note, so the stored causes, and all the eval reads from them, keep the whole line.
  */
 export function mergeGroup(was: EvalCause | undefined, g: Group, nowIso: string): { cause: EvalCause; added: number } {
   const kept = was?.evidence ?? [];
   const ids = new Set(kept.map((e) => e.id));
   const oldest = kept.length >= EVIDENCE_KEPT ? kept.reduce((a, b) => (a.at <= b.at ? a : b)).at : "";
-  const fresh = g.evidence.filter((e) => !ids.has(e.id) && e.at > oldest);
+  const fresh = g.evidence.filter((e) => !ids.has(e.id) && e.at > oldest).map(withDetail);
   const evidence: EvalEvidence[] = [...kept, ...fresh].sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id)).slice(0, EVIDENCE_KEPT);
   const base: EvalCause = was ?? {
     key: g.key, detector: g.detector, summary: g.summary, state: "new", firstSeen: nowIso, lastSeen: nowIso, evidence: [], seen: 0,

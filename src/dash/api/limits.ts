@@ -18,5 +18,5 @@ export async function zeroLimits(db: Db): Promise<{ step: string; title: string 
   const limits = await loadStageLimits(db, DEFAULT_PER_DAY);
   return LIMIT_STEPS
     .filter((step) => (limits.get(step)?.perDay ?? null) === 0)
-    .map((step) => ({ step, title: steps.get(step)?.title ?? CORE_LIMITS.find((l) => l.step === step)?.label ?? step }));
+    .map((step) => ({ step, title: CORE_LIMITS.find((l) => l.step === step)?.label ?? steps.get(step)?.title ?? step }));
 }

@@ -103,7 +103,7 @@ export async function refuseLease(db: Db, lease: LiveLease, to: RefusalRetry, a:
     if (to) {
       const bundle = "tier" in to ? JSON.stringify({ ...JSON.parse((await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("id", "=", lease.id)))!.bundle), tier: to.tier }) : null;
       const up = await q.run(leaseWhere(q.k.updateTable("main.remote_calls").set((eb) => ({
-        state: "queued", refusals: eb("refusals", "+", 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, error: a.error, progress: null,
+        state: "queued", refusals: eb("refusals", "+", 1), lease_secret_hash: null, token_id: null, claim_id: null, lease_timeout_ms: null, started_at: null, queued_since: now, room_seen_at: null, error: a.error, progress: null,
         picked_by: null, picked_at: null, pick_until: null,
         // The bundle hash stays: a resumed job adopts the call as it was asked.
         ...("token" in to ? { refused_token: to.token } : { tier: to.tier, asked_model: to.model, bundle: bundle! }),
