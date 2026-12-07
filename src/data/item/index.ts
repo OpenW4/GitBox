@@ -15,7 +15,7 @@ import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
-export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type PartRead } from "./facts-context.ts";
+export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type ExtraRead, type PartRead } from "./facts-context.ts";
 export { FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";

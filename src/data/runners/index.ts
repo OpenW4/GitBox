@@ -11,6 +11,7 @@ export * from "./cross.ts";
 export * from "./helpers.ts";
 export * from "./passages.ts";
 export * from "./picks.ts";
+export * from "./route-rows.ts";
 export * from "./runner-snapshot.ts";
 export * from "./steers.ts";
 export { cachedSnapshot, dropSnapshotCache } from "./snapshot-cache.ts";

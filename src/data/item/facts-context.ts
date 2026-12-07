@@ -15,11 +15,16 @@ export type ContextPart = (typeof CONTEXT_PARTS)[number];
 /** A part to read: always, or with `unless`, only when a counter of its topics differs from it. `since` is the merged part's day start. */
 export type PartRead = { part: ContextPart; topics: readonly string[]; unless?: Readonly<Record<string, number>>; since?: string };
 
+/** A column of another read in the statement (`kx.ColumnRead`), read always or, with `unless`, only when a counter of its topics differs from it. */
+export type ExtraRead = { name: string; col: kx.ColumnRead; topics: readonly string[]; unless?: Readonly<Record<string, number>> };
+
 export type ContextRows = {
   /** The counters of the topics asked for; a topic with no row counts 0. */
   seqs: Record<string, number>;
   /** The rows of each part read; a part left out was not read (its counters had not moved). */
   rows: Partial<Record<ContextPart, Record<string, unknown>[]>>;
+  /** The rows of each extra column by name; null where it was not read. */
+  extra: Record<string, Record<string, unknown>[] | null>;
 };
 
 /** A part's rows. Settings are the ones whose writes move the settings topic: a bookkeeping key's (BOOKKEEPING_SETTINGS) do not. */
@@ -43,22 +48,29 @@ function rowsOf(v: unknown): Record<string, unknown>[] {
   return rows;
 }
 
-/** Reads `parts` and the counters of `topics` (which hold every part's topics) in one statement. */
-export async function readFactsContext(db: Db, parts: readonly PartRead[], topics: readonly string[]): Promise<ContextRows> {
+/** Reads `parts`, the `extra` columns and the counters of `topics` (which hold every part's and extra column's topics) in one statement. */
+export async function readFactsContext(db: Db, parts: readonly PartRead[], topics: readonly string[], extra: readonly ExtraRead[] = []): Promise<ContextRows> {
   const q = queryDb(db);
-  const row = await q.get(q.k.selectNoFrom((eb) => [
-    kx.jsonRows(db, eb.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", [...topics])).as("seqs"),
-    ...parts.map((p) => {
-      const rows = kx.jsonRows(db, partQuery(db, p));
-      if (!p.unless) return rows.as(p.part);
-      const same = eb.and(p.topics.map((t) => eb(eb.fn.coalesce(eb.selectFrom("change_seq").select("seq").where("topic", "=", t), eb.lit(0)), "=", p.unless![t] ?? 0)));
-      return eb.case().when(same).then(eb.lit(null)).else(rows).end().as(p.part);
-    }),
-  ]), { alone: true, label: "item.readFactsContext" });
+  const row = await q.get(q.k.selectNoFrom((eb) => {
+    const same = (topics: readonly string[], unless: Readonly<Record<string, number>>) =>
+      eb.and(topics.map((t) => eb(eb.fn.coalesce(eb.selectFrom("change_seq").select("seq").where("topic", "=", t), eb.lit(0)), "=", unless[t] ?? 0)));
+    return [
+      kx.jsonRows(db, eb.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", [...topics])).as("seqs"),
+      ...parts.map((p) => {
+        const rows = kx.jsonRows(db, partQuery(db, p));
+        if (!p.unless) return rows.as(p.part);
+        return eb.case().when(same(p.topics, p.unless)).then(eb.lit(null)).else(rows).end().as(p.part);
+      }),
+      ...extra.map((x) => {
+        const rows = kx.columnOf(db, eb, x.col);
+        return x.unless ? eb.case().when(same(x.topics, x.unless)).then(eb.lit(null)).else(rows).end().as(`x_${x.name}`) : rows.as(`x_${x.name}`);
+      }),
+    ];
+  }), { alone: true, label: "item.readFactsContext" });
   const r = (row ?? {}) as Record<string, unknown>;
   const seqs: Record<string, number> = Object.fromEntries(topics.map((t) => [t, 0]));
   for (const s of rowsOf(r.seqs)) seqs[String(s.topic)] = Number(s.seq);
   const rows: ContextRows["rows"] = {};
   for (const p of parts) if (r[p.part] !== null && r[p.part] !== undefined) rows[p.part] = rowsOf(r[p.part]);
-  return { seqs, rows };
+  return { seqs, rows, extra: Object.fromEntries(extra.map((x) => [x.name, kx.columnRows(r[`x_${x.name}`])])) };
 }

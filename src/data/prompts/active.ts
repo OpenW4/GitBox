@@ -4,7 +4,7 @@
 // ensurePrompts before it renders a prompt, so a save reaches the next call in any of them.
 import type { Db, Subscription } from "../../db/index.ts";
 import { BASE_SCOPE, GUIDANCE_PROMPT_ID, setPromptSource } from "../../prompts/index.ts";
-import { loadActive } from "./revisions.ts";
+import { activeOf, loadActive } from "./revisions.ts";
 import type { PromptRevision } from "./types.ts";
 
 const SAFETY_MS = 10_000;
@@ -125,6 +125,23 @@ export async function ensurePrompts(db: Db): Promise<void> {
   const c = cacheFor(db);
   if (fresh(c)) return;
   await (c.inflight ??= refresh(c).finally(() => { c.inflight = null; }));
+}
+
+/**
+ * What a statement that also brings the cache up to date reads for it (SQLite): the `prompts` counter, and the active rows
+ * (activeQuery) unless the counter is `held`, the one the rows held were read at (null: none held). Undefined where
+ * ensurePrompts reads by itself: on Postgres, which reads on notifications, and while a read of its own is under way.
+ */
+export function promptsRead(db: Db): { held: number | null } | undefined {
+  if (db.dialect === "postgres") return undefined;
+  const c = cacheFor(db);
+  return c.inflight ? undefined : { held: c.held?.seq ?? null };
+}
+
+/** Keeps what a statement read for promptsRead: the counter and the active rows, or null rows when the counter had not moved. */
+export function holdPrompts(db: Db, seq: number, rows: readonly Record<string, unknown>[] | null): void {
+  const c = cacheFor(db);
+  if (rows !== null && c.held?.seq !== seq) hold(c, activeOf(rows), seq, 0);
 }
 
 /**

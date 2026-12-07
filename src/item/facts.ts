@@ -17,7 +17,7 @@ import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { ciTimesMsOf, effectsOf, effectsOfMany, emptyRound, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf } from "../data/item/index.ts";
-import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAt, triesAtMany, triesOfMany, unplacedRunTasks } from "../data/task/index.ts";
+import { liveTasksMany, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesAt, triesAtMany, triesOfMany } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -28,7 +28,7 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, type EnvRecord, type TaskRecord } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
@@ -74,7 +74,7 @@ import { isFork } from "../github/pushable.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { GITHUB_IDENTITY_KEY, identityOf, plainLogin } from "../github/identity.ts";
 import { reposKey, sharedRead } from "./pass-reads.ts";
-import { keptRead, loadFactsContext } from "./facts-context.ts";
+import { keptRead, loadFactsContext, SLOT_STATES, type SlotUseRows } from "./facts-context.ts";
 import { landingFrom, loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -1296,7 +1296,7 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
  * one holds it only while it runs or is about to run something (src/build/workspace-idle.ts): the launcher parks an idle one when
  * another waits for its slot.
  */
-const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
+
 
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
@@ -1306,15 +1306,13 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
+export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number, read?: SlotUseRows): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
   const slots = workspaceSlotsOf(env);
-  // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
-  const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
-    loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
-  ]));
+  // One statement (or the rows `read` in another): a claim reads it under the workspace slots' domain, which every other claim waits for.
+  const { workspaces, runs, sessions, runTasks } = read ? slotUseOf(read, env.id) : await loadSlotUse(db, env.id, SLOT_STATES);
   const all = [...workspaces.values()];
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
@@ -1799,9 +1797,12 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const mergedSince = (l: Map<string, LimitRow>): string | null => ((l.get("merge")?.perDay ?? null) === null ? null : maxIso(dayStartOf(now), l.get("merge")?.resetAt) ?? dayStartOf(now));
   // With `oneQuery` the per-item rows come from one statement (loadFactsRows), each map narrowed to the keys its loader takes.
   const unless = <T>(read: () => Promise<T>): Promise<T | null> => (oneQuery ? Promise.resolve(null) : read());
+  // The runner routing view, the environments and the workspace slot use, where waves 2 and 3 read them as kept reads, come in
+  // the context statement.
+  const fold = { nowMs, route: !given.ahead && !given.view && !cachedAhead(db, nowMs), envs: !given.envs, pool: !given.pool };
   const [one, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
     oneQuery ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
-    unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince }), unless(() => loadLatestMainHeads(db, repoNames)),
+    unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, fold }), unless(() => loadLatestMainHeads(db, repoNames)),
     unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
   ]));
   const rows = one?.rows ?? rows0!, latestMain = one?.latestMain ?? latestMain0!, live = one?.live ?? live0!, links = one?.links ?? links0!;
@@ -1925,7 +1926,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     })).then((xs) => new Map(xs)),
     tries1 ?? triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
-    given.pool ?? keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs)),
+    given.pool ?? keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs, ctx.slotUse ?? undefined)),
     one ? landingFrom(one.landing.refusals as never, one.landing.resolutions as never, prHeads) : loadLanding(db, prHeads),
     Promise.resolve(prKeys.length ? identityOf(ctx.settings.get(GITHUB_IDENTITY_KEY)) : null),
     one ? pickBy(one.ejections, prHeads.map((h) => headOf(h.repo, h.number, h.head))) : loadEjectionsAt(db, prHeads),
