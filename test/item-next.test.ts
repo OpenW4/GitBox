@@ -761,6 +761,28 @@ describe("next() on a pull request", () => {
     assert.ok(moved.type !== "ask" && !(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
   });
 
+  test("an unclean update a not-ours CI fix started counts as a conflict while the stored default head lags the one it fetched", () => {
+    // next() updated the branch for main at m1 after a CI fix found the failure not the PR's; the update fetched main at m2 and
+    // could not merge it cleanly, while GitHub does not call the PR conflicting and the poll still stores m1.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "suite::slow", check: "test" }], failingChecks: ["test"], failingRunIds: ["r1"], noNewFailures: false as const };
+    const facts = (defaultHead: string) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead }, ci: red,
+      tries: {
+        "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: [{ taskId: 50, tests: ["suite::slow"] }] },
+        update: { head: "aaa1111", since: null, work: 0, infra: 0, updatedFor: ["m1"], unclean: { taskId: 60, base: "m2", from: "m1" } },
+      },
+    });
+    const conflict = (n: Next) => n.type === "start-task" && n.task.kind === "conflict";
+    const rerun = (n: Next) => n.type === "wait" && n.effects.some((e) => e.kind === "rerun-failed");
+    for (const head of ["m1", "m2"]) {
+      const n = decide(facts(head));
+      assert.ok(conflict(n) && !rerun(n), `${head}: ${JSON.stringify(n)}`);
+    }
+    // The stored head moved past both: the unclean end no longer counts.
+    const moved = decide(facts("m3"));
+    assert.ok(!conflict(moved), JSON.stringify(moved));
+  });
+
   test("the failed-twice question on the update a not-ours CI fix asked for is asked unchanged while it holds, and ends once next() moves on", () => {
     // A CI fix found the failure not the PR's; both updates to the default branch failed (the second could not merge it
     // cleanly) while GitHub does not call the PR conflicting. next() asks failed-twice on every pass, so the ask must stay the

@@ -791,6 +791,7 @@ test("an update that finds the default branch not merging cleanly starts a confl
     assert.equal(await openQuestion(db, pr), null, "no failed-twice question");
     const conflict = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running"));
     assert.ok(conflict, "a conflict task starts");
+    assert.equal((await triesAt(db, pr, "h1", null)).update?.unclean?.from, "m1", "the unclean end keeps the default head the update was started for");
 
     // The default branch moved on and the conflict task finds the branch holding it: the item goes on, with no second conflict task.
     await moveTask(db, conflict.id, ["queued"], { state: "running", at: at(4) });
