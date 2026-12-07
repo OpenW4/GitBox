@@ -910,10 +910,11 @@ function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean
  * with every point proven at `commit`, each review it took over is dismissed with a message that names the points, where they
  * were made and the commit, and mentions the reviewer; the merge approval stays, and the hold ends once GitHub no longer lists the
  * review. Any point unproven dismisses nothing and asks the maintainers (rule `takeover-unproven`), until the reviews no longer hold.
+ * A proof a layer's failure stopped (TakeoverResult.infra) dismisses nothing and asks nothing: next() runs the proof again.
  */
 function takeoverEnds(it: Intent, task: Task, result: TaskResult, head: string | null): void {
   const tk = result.takeover;
-  if (task.trigger.preset !== "takeover" || !tk || tk.classification !== "changes") return;
+  if (task.trigger.preset !== "takeover" || !tk || tk.classification !== "changes" || tk.infra) return;
   const item = it.row.item;
   const commit = tk.commit ?? head;
   if (commit && tk.points.length && tk.points.every((p) => p.proven)) {

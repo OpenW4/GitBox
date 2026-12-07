@@ -844,7 +844,7 @@ Reply with ONLY one JSON object, no Markdown: {"points": [{"n": 1, "proven": tru
   output: `One JSON object: {"points": [{"n", "proven", "evidence": [{"path", "line"}], "why"}]}.`,
   validation: `${CLAUDE_RESULT} The reply must be exactly one JSON object with one entry per point (src/task/takeover-text.ts readProof); a point counts as proven only with proven true and at least one place, and the harness then checks every place exists at the head (the file is there and has that line). Anything else is no answer, and every point stays unproven. All points proven dismisses the review with a message that lists them, where each was made and the commit, and mentions the reviewer; any point unproven dismisses nothing and asks the maintainers. ${TAKEOVER_EFFECT}`,
   limits: { perCall: 1, attempts: 2, timeoutSeconds: 900 },
-  extra: [{ label: "Run", value: "Once per review takeover whose session pushed or found the changes made, on the takeover task's Task Runner; no tools" }],
+  extra: [{ label: "Run", value: "Once per review takeover whose session pushed or found the changes made, and again in a proof-only run after an infrastructure failure stopped it, on the takeover task's Task Runner; no tools" }],
 };
 
 const MERGE_CULPRIT: ClaudePrompt = {

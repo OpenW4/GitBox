@@ -6,6 +6,7 @@ import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { sameTakeover } from "../../task/takeover-text.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -404,11 +405,23 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   const stalledTasks = new Set<number>();
   // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak.
   const atBound = new Set<number>();
+  // A proof-only retry of a review takeover (trigger.takeover.proof) is a new `do` task with a key of its own, but it goes on from
+  // the takeover task that ended at the infra bound: per retry task, that task, whose streaks it carries (seedProofRetry).
+  const proofFrom = new Map<number, number>();
+  const takeovers: { id: number; trigger: TaskTrigger }[] = [];
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
+    if (t.kind === "do" && trigger.preset === "takeover" && trigger.takeover) {
+      const tk = trigger.takeover;
+      if (tk.proof) {
+        const before = takeovers.filter((x) => x.trigger.takeover && sameTakeover(trigger, x.trigger.takeover.reviews, x.trigger.takeover.clock) && atBound.has(x.id)).pop();
+        if (before) proofFrom.set(Number(t.id), before.id);
+      }
+      if (t.state === "done") takeovers.push({ id: Number(t.id), trigger });
+    }
     if (t.state === "running") running.add(Number(t.id));
     if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
@@ -444,9 +457,23 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   const tried = (key: TriesKey, at: string, own: boolean) => { if (at >= (lastTry.get(key)?.at ?? "")) lastTry.set(key, { at, own }); };
   // Per task: its stops that a later run went on from, before the run read now (stopsOfRuns).
   const wentOn = new Map<number, number>();
+  // A proof-only retry starts with the same-error streak and infra count of the takeover task that ended at the infra bound, as
+  // a later task of the same key does (atBound): the cleared question gives one more try, not a new set. Once per retry task,
+  // before its first run is counted; its predecessor's runs are all counted by then.
+  const seeded = new Set<number>();
+  const seedProofRetry = (taskId: number) => {
+    const from = proofFrom.get(taskId);
+    if (from === undefined || seeded.has(taskId)) return;
+    seeded.add(taskId);
+    const e = out[keyOfTask.get(taskId) as TriesKey], p = out[keyOfTask.get(from) as TriesKey];
+    if (!e || !p) return;
+    if (p.sameInfra) e.sameInfra = { ...p.sameInfra, taskId, carries: true };
+    if (p.infraBound !== undefined) e.infraBound = p.infraBound;
+  };
   for (const r of runRows) {
     if (r.ended_at === null) continue;
     const taskId = Number(r.task_id);
+    seedProofRetry(taskId);
     const e = out[keyOfTask.get(taskId) as TriesKey];
     if (!e) continue;
     const ended = r.ended_at as string;
@@ -524,6 +551,7 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
   }
+  for (const taskId of proofFrom.keys()) seedProofRetry(taskId);
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
   return out;
 }
