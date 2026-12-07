@@ -130,3 +130,27 @@ test("a call given back after an infra failure leaves that failure the newest en
   const after = (await triesAt(db, item, "h1", null))[key];
   assert.deepEqual([after?.lastLayer, after?.lastEndedAt, after?.infra], [failed?.lastLayer, failed?.lastEndedAt, failed?.infra]);
 });
+
+test("runs whose task was cancelled while they ran count toward no infra failure, also old runner-layer ends of such a stop", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const run = async (min: number, end: RunEnd) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+    await endRun(db, r.id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  await run(1, { end: "infra", layer: "pod", error: "pod lost" });
+  const failed = (await triesAt(db, item, "h1", null)).review;
+  await run(2, { end: "cancelled", error: `the job was stopped: task ${task.id} is cancelled` });
+  await run(3, { end: "infra", layer: "runner", error: `the job was stopped: task ${task.id} is cancelled` });
+  await run(4, { end: "infra", layer: "runner", error: `the job was stopped: task ${task.id} is gone` });
+  const after = (await triesAt(db, item, "h1", null)).review;
+  assert.deepEqual([after?.infra, after?.infraBound, after?.sameInfra, after?.lastLayer, after?.lastEndedAt],
+    [failed?.infra, failed?.infraBound, failed?.sameInfra, failed?.lastLayer, failed?.lastEndedAt]);
+  // A stop of the job itself still counts.
+  await run(5, { end: "infra", layer: "runner", error: "the job was stopped: the pipeline was switched off" });
+  const off = (await triesAt(db, item, "h1", null)).review;
+  assert.ok((off?.infra ?? 0) > (after?.infra ?? 0) && (off?.infraBound ?? 0) > (after?.infraBound ?? 0));
+  assert.equal(off?.lastLayer, "runner");
+});

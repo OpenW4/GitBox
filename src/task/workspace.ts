@@ -11,7 +11,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
+import { latestSeedFetch, recordNoFetch, recordNoMirror, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
 import { CloneIncompleteError, isCloneIncompleteText, missingObjects, type RepairFetch } from "../build/clone-repair.ts";
@@ -99,7 +99,8 @@ export async function sessionEnv(db: Db): Promise<string> {
  * exited, which it fails when it can release it (seedFetchSettled); otherwise it waits for that row too. A lost
  * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
- * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet. A source over the repo's
+ * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet; a run woken before its
+ * first call keeps the seed that workspace was requested at (requestedBase), which is what makes it this seed. A source over the repo's
  * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
  * refused it: no other workspace is made for it. So is a commit AutoCraft's clone lacks objects of that a repair of the clone did
  * not bring (CloneIncompleteError, src/build/clone-repair.ts): thrown by the size measure before a workspace is made, by the
@@ -152,11 +153,11 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   };
 
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
-  // A workspace made in another toolchain than the repo's now (its image, its dependencies) is not taken again.
-  const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
-  const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  const { usable, toolchain } = await takenAgain(db, repo, cur);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
-  // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's.
+  // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's. A run woken before its
+  // first call asks for it at the commit it was requested at (src/task/session.ts pinnedSeed), so a default branch that moved
+  // meanwhile does not reseed its unused tree.
   let own = usable && run.own != null && run.own === String(cur!.id) && cur!.base_sha === at;
   if (own) {
     e.log(`item session ${session.id}: workspace ${cur!.id} goes on for the run that requested it (${cur!.state})`);
@@ -215,6 +216,28 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     break;
   }
   return { id: String(id), repo, head: at, dependencies: seeded.dependencies, ...(seeded.upstreams && { upstreams: seeded.upstreams }) };
+}
+
+/**
+ * Whether workspace row `cur` is taken again for a session of `repo`: the same repo, made in the toolchain the repo builds in now
+ * (its image, its dependencies), live, and not parked past its resume tries. `toolchain`: the repo's now, null with no row.
+ */
+async function takenAgain(db: Db, repo: string, cur: WorkspaceRow | undefined): Promise<{ usable: boolean; toolchain: string | null }> {
+  if (!cur) return { usable: false, toolchain: null };
+  const toolchain = (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain;
+  const usable = cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  return { usable, toolchain };
+}
+
+/**
+ * The commit workspace `id` was requested at, when it is the session's workspace and workspaceFor would take it again: the base a
+ * run woken before its first call keeps (src/task/session.ts pinnedSeed). Null when it is another, lost, or holds no commit.
+ */
+export async function requestedBase(db: Db, session: ItemSession, id: string): Promise<string | null> {
+  if (session.workspaceId !== id) return null;
+  const cur = await getWorkspace(db, Number(id));
+  if (!cur || !(await takenAgain(db, session.item.repo, cur)).usable) return null;
+  return cur.base_sha && SHA.test(cur.base_sha) ? cur.base_sha : null;
 }
 
 /** Throws CloneIncompleteError while AutoCraft's clone of `repo` lacks objects of the tree of `sha`; nothing when it cannot tell. */
@@ -293,7 +316,9 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
  * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
  * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
  * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
- * pod, which can fetch, stay the check.
+ * pod, which can fetch, stay the check. A tree that needs no fetch, or that cannot be fetched for want of a crate mirror, records a
+ * done or a failed no-mirror seed row (recordNoFetch, recordNoMirror), so the workspace's latest seed fetch row always follows the
+ * current tree: the tools' missing-crates note and a later `asSeeded` call read this tree's state, not an earlier one's.
  */
 export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string, o: { asSeeded?: boolean } = {}): Promise<DependencyFetch> {
   const db = env.db;
@@ -305,7 +330,11 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
     return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
   }
   const need = await seedFetchNeed(db, w, at);
-  if (need !== "fetch") return { state: need };
+  if (need !== "fetch") {
+    // The row says what this tree's crates are, so a row an earlier tree left (a no-mirror one) no longer speaks for it.
+    await (need === "no-mirror" ? recordNoMirror : recordNoFetch)(db, w.id, SRC, { ...(env.now && { now: env.now }) });
+    return { state: need };
+  }
   await env.stop?.();
   const row = await startSeedFetch(db, env.api, w, SRC, { ...(env.now && { now: env.now }), log: (line) => env.log(`${line} at ${short(at)}`) });
   return { state: "started", row, ...(node && { node: true }) };

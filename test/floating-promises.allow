@@ -1,4 +1,5 @@
 # Deliberate fire-and-forget promises: file :: function :: statement (first 100 characters). One line per site; the test fails on new and stale entries.
+src/build/workspace-move.ts :: endNote :: note.catch(() => notes.delete(k));
 src/discord/gateway.ts :: Gateway.#connectOnce.<anonymous>.onMessage :: this.#identify(send, signal).catch((err: Error) => { this.#d.log(`discord: identify failed: ${err.me
 src/github/identity.ts :: botUserId :: p.catch(() => botIds.delete(k));
 src/github/pipeline-account.ts :: pipelineAccount :: p.catch(() => { if (cached === p) cached = undefined; });

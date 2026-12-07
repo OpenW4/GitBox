@@ -3,6 +3,8 @@
  * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own reservations there (each
  * build run's, and each workspace pod's request on its node: the row's, the warm node it is pinned to, or the one its pod was placed on), minus a per-node reserve. Build pods are
  * excluded because each run reserves its largest stage's request for its whole life, so the pod itself would count twice.
+ * The quota counts the pods that live; a run whose current pod is smaller than its reservation, or that has none, holds the
+ * rest (heldByRuns), so the run's larger pod later finds that share of the quota free.
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";
 import { APP_LABEL, quantity } from "./pods.ts";
@@ -47,7 +49,13 @@ export type CapacitySettings = {
   buildPriority: number;
 };
 
-export type NodeFree = { name: string; labels: Record<string, string>; free: Res };
+export type NodeFree = {
+  name: string;
+  labels: Record<string, string>;
+  free: Res;
+  /** Allocatable minus the node reserve: the room the node has with none of our pods or others on it. */
+  total: Res;
+};
 
 export type Capacity = {
   /** Eligible nodes, most free CPU first. */
@@ -62,12 +70,18 @@ export type Capacity = {
   take(request: Res, prefer?: readonly string[]): string | null;
   /** Gives back a request taken earlier (on `node`, when it had one) and its share of the quota. */
   release(request: Res, node: string | null): void;
+  /**
+   * Deducts a pod another view placed: from `node` when this view has it, and from the quota when `inQuota` (the pod counts
+   * there). Both may go below none.
+   */
+  book(request: Res, node: string | null, inQuota: boolean): void;
   /** How many more pods of this size fit, node by node and within quota. */
   countFit(request: Res): number;
   /**
    * Holds room for a request that does not fit now (the head of the build queue): deducts it from the node closest to fitting
-   * it (a worker before a control-plane node) and from the quota; both may go below none, so later calls fit only beside it,
-   * also after a release. Returns that node, or null with none.
+   * it (a worker before a control-plane node) among those whose whole room (`total`) covers it, and from the quota; both may
+   * go below none, so later calls fit only beside it, also after a release. Returns that node, or null, taking nothing from
+   * any node or the quota, when no node could ever take the request.
    */
   hold(request: Res): string | null;
 };
@@ -113,11 +127,24 @@ export function podRequest(spec: KPod["spec"]): Res {
   return { cpu: Math.max(sum.cpu, initMax.cpu) + o.cpu, mem: Math.max(sum.mem, initMax.mem) + o.mem };
 }
 
+/** Effective limits of CPU and memory of a pod, counted as a quota on limits counts them: as podRequest does requests. */
+export function podLimits(spec: KPod["spec"]): { limCpu: number; limMem: number } {
+  const lim = (c: KContainerSpec) => resOf(c.resources?.limits);
+  const sum: Res = { cpu: 0, mem: 0 }, initMax: Res = { cpu: 0, mem: 0 };
+  for (const c of spec?.containers ?? []) { const r = lim(c); sum.cpu += r.cpu; sum.mem += r.mem; }
+  for (const c of spec?.initContainers ?? []) {
+    const r = lim(c);
+    if (c.restartPolicy === "Always") { sum.cpu += r.cpu; sum.mem += r.mem; } else { initMax.cpu = Math.max(initMax.cpu, r.cpu); initMax.mem = Math.max(initMax.mem, r.mem); }
+  }
+  const o = resOf(spec?.overhead);
+  return { limCpu: Math.max(sum.cpu, initMax.cpu) + o.cpu, limMem: Math.max(sum.mem, initMax.mem) + o.mem };
+}
+
 export function toCapPod(p: KPod): CapPod {
   const sched = p.status?.conditions?.find((c) => c.type === "PodScheduled");
   return {
     name: p.metadata.name, node: p.spec?.nodeName || null, phase: p.status?.phase ?? "Unknown", priority: p.spec?.priority ?? 0,
-    request: podRequest(p.spec), ours: p.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"],
+    request: { ...podRequest(p.spec), ...podLimits(p.spec) }, ours: p.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"],
     unschedulable: sched?.status === "False" && sched.reason === "Unschedulable",
     workspace: p.metadata.labels?.["app.kubernetes.io/name"] === WORKSPACE_APP || p.metadata.labels?.[BUILD_LABEL] !== undefined || p.metadata.labels?.[FETCH_LABEL] !== undefined,
   };
@@ -152,6 +179,27 @@ export function quotaHard(quotas: readonly KResourceQuota[]): Res | null {
   return acrossQuotas(quotas, (q, name, parse) => parse(q.status?.hard?.[name]));
 }
 
+/** A build run as the quota sees it: its current pod (null between pods) and what it reserved; limits null when not stored. */
+export type HeldRun = { pod: string | null; cpuM: number; memBytes: number; limCpuM: number | null; limMemBytes: number | null };
+
+/**
+ * The quota share build runs hold beyond their current pods: per run and key, its reservation less its live pod's request or
+ * limit (`pods`, the namespace's), never below none. A run with no pod, or whose pod is not listed or has ended, holds all of
+ * its reservation: the quota no longer counts that pod. A limit the run did not store holds nothing.
+ */
+export function heldByRuns(runs: readonly HeldRun[], pods: readonly CapPod[]): Required<Pick<Res, "cpu" | "mem" | "limCpu" | "limMem">> {
+  const live = new Map(pods.filter((p) => p.phase !== "Succeeded" && p.phase !== "Failed").map((p) => [p.name, p.request]));
+  const out = { cpu: 0, mem: 0, limCpu: 0, limMem: 0 };
+  for (const r of runs) {
+    const p = r.pod ? live.get(r.pod) : undefined;
+    out.cpu += Math.max(0, r.cpuM - (p?.cpu ?? 0));
+    out.mem += Math.max(0, r.memBytes - (p?.mem ?? 0));
+    if (r.limCpuM !== null) out.limCpu += Math.max(0, r.limCpuM - (p?.limCpu ?? 0));
+    if (r.limMemBytes !== null) out.limMem += Math.max(0, r.limMemBytes - (p?.limMem ?? 0));
+  }
+  return out;
+}
+
 /** The quota keys of `room` that `r` exceeds. */
 export function overQuota(room: Res, r: Res): QuotaKey[] {
   return QUOTA_KEYS.map(([k]) => k).filter((k) => room[k] !== undefined && (r[k] ?? 0) > room[k]!);
@@ -169,9 +217,10 @@ export type CapacityInput = {
 };
 
 /**
- * `want`, the summed request of a plan's parallel run, lowered to what one node (of `rooms`) and the quota's hard total `hard`
- * can hold, so the run's steps share it (pods.ts runCpu, RunCap) instead of the task never fitting. Never below `least`, what
- * the plan needs with its steps one at a time: a task that does not fit even so is still too large.
+ * `want`, a run's request (its largest step's, or the summed request of a plan's parallel run), lowered to what one node (of
+ * `rooms`) and the quota's hard total `hard` can hold, so its step containers request at most it and a parallel run's steps
+ * share it (pods.ts cpuCap, runCpu, RunCap) instead of the task never fitting. Never below `least`, what the plan needs with
+ * its steps one at a time at the environment's cpuRequest: a task that does not fit even so is still too large.
  */
 export function capRequest(want: Res, least: Res, rooms: readonly Res[], hard: Res | null): Res {
   const out: Res = { ...want };
@@ -217,6 +266,10 @@ export function computeCapacity(input: CapacityInput): Capacity {
           cpu: Math.max(0, n.allocatable.cpu - u.cpu - settings.nodeReserve.cpu),
           mem: Math.max(0, n.allocatable.mem - u.mem - settings.nodeReserve.mem),
         },
+        total: {
+          cpu: Math.max(0, n.allocatable.cpu - settings.nodeReserve.cpu),
+          mem: Math.max(0, n.allocatable.mem - settings.nodeReserve.mem),
+        },
       };
     })
     .sort((a, b) => b.free.cpu - a.free.cpu || b.free.mem - a.free.mem || a.name.localeCompare(b.name));
@@ -255,12 +308,22 @@ export function computeCapacity(input: CapacityInput): Capacity {
       takeQuota(r, -1);
     },
     hold(r) {
-      // The first of the closest, in the order a pod is placed in; a worker before any control-plane node.
+      // The first of the closest, in the order a pod is placed in; a worker before any control-plane node. A node whose whole
+      // room is too small never takes the request: holding there would only block smaller tasks.
       let best: NodeFree | null = null;
-      for (const n of ordered()) if (!best || (cp(n) === cp(best) && share(n, r) > share(best, r))) best = n;
-      if (best) { best.free.cpu -= r.cpu; best.free.mem -= r.mem; }
+      for (const n of ordered()) {
+        if (n.total.cpu < r.cpu || n.total.mem < r.mem) continue;
+        if (!best || (cp(n) === cp(best) && share(n, r) > share(best, r))) best = n;
+      }
+      if (!best) return null;
+      best.free.cpu -= r.cpu; best.free.mem -= r.mem;
       takeQuota(r, 1);
-      return best?.name ?? null;
+      return best.name;
+    },
+    book(r, node, inQuota) {
+      const n = nodes.find((x) => x.name === node);
+      if (n) { n.free.cpu -= r.cpu; n.free.mem -= r.mem; }
+      if (inQuota) takeQuota(r, 1);
     },
     countFit(r) {
       if (r.cpu <= 0 && r.mem <= 0) return 0;

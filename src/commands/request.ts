@@ -172,8 +172,8 @@ const STORE: RequestStore = {
   // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
   // a stopped gate's build cancel, the step's late reads and the re-step of this item they start): that runs after the step
   // returns. So the view request() reads right after the reduce may show the item before that re-step; do not rely on the
-  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after
-  // (the read job) must await db.settled() first.
+  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after must
+  // await db.settled() first: the read job's own process (execJob), or a pool worker at its stop (src/runner/worker-main.ts).
   reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
@@ -511,8 +511,15 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
     : two
     ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: send the one you mean.", { command: proposed, also: reading.also! })
     : t("I read this as `{command}`. Nothing runs: send `{command}` to run it.", { command: proposed });
-  // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now.
-  const commands = planCommands(reading.plan, { repo });
+  // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now. Its
+  // `after` is resolved and checked for that item now, as a typed one is before it is stored; one refused proposes nothing, and
+  // the reply says why instead of asking for the command.
+  const planned = planCommands(reading.plan, { repo });
+  const after = targets.length === 1 && planned.some((c) => c.word === "after")
+    ? await checkAfter(db, s, o, targets[0]!, planned, req.actor.login, o.now?.() ?? new Date().toISOString())
+    : { commands: planned };
+  if ("line" in after) return { kind: "ambiguous", understood: proposed, rest: req.text, reply: t("I read this as `{command}`. Nothing runs. {why}", { command: proposed, why: after.line }), read: record };
+  const commands = after.commands;
   const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo }) === null;
   if (reading.plan.kind === "answer-yes") return { kind: "ambiguous", understood: proposed, rest: req.text, reply, yes: true, read: record };
   if (targets.length !== 1 || reading.fit !== "own" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply, read: record };
@@ -770,7 +777,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), implementationPr: implementationPrOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
@@ -857,6 +864,15 @@ export async function afterRefusal(item: ItemKey, row: ItemRow, on: readonly Ite
   return t("{ref} cannot wait for {other}: the waits would come back to it ({chain}).", { ref: refOf(item), other: on.map(refOf).join(", "), chain: (await Promise.all([...chain, item].map(shown))).join(" → ") });
 }
 
+/** The commands with each `after` resolved for the item (resolveAfter), or the line refusing one that cannot hold its work (afterRefusal). */
+async function checkAfter(db: Db, s: RequestStore, o: RequestOptions, x: Target, commands: readonly Command[], login: string, at: string): Promise<{ commands: Command[] } | { line: string }> {
+  const resolved = resolveAfter(commands, x.key, await s.tracked(db));
+  if ("line" in resolved) return resolved;
+  const on = resolved.commands.flatMap((c) => (c.word === "after" ? c.on : []));
+  const why = await afterRefusal(x.key, x.facts.row, on, await s.afterGraph(db, on), async (repo) => (await s.refusal(db, login, repo, at, o.canWrite)) === null);
+  return why ? { line: why } : resolved;
+}
+
 /** How the message was read, for its item event: the model reading's record, else the reader that read it (the parser for text nobody read closer). */
 const readOf = (r: Reading): ReadRecord => r.read ?? { reader: r.kind === "commands" ? r.reader : "parser" };
 
@@ -886,21 +902,24 @@ type ItemCheck =
 async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, x: Target, asked: Command[], quietOf: () => Promise<ReadonlySet<string>>): Promise<ItemCheck> {
   const { key, facts } = x;
   const row = facts.row;
-  // `after`: resolved for this item, and refused when it cannot hold the work (afterRefusal).
+  // `after`: resolved for this item, and refused when it cannot hold the work (checkAfter).
+  const afterCheck = (list: readonly Command[]) => checkAfter(db, s, o, x, list, by.login, by.at);
   let commands = asked;
   if (asked.some((c) => c.word === "after")) {
-    const resolved = resolveAfter(commands, key, await s.tracked(db));
-    if ("line" in resolved) return { ok: false, code: "not-applicable", line: resolved.line };
-    commands = resolved.commands;
-    const on = commands.flatMap((c) => (c.word === "after" ? c.on : []));
-    const why = await afterRefusal(key, row, on, await s.afterGraph(db, on), async (repo) => (await s.refusal(db, by.login, repo, by.at, o.canWrite)) === null);
-    if (why) return { ok: false, code: "not-applicable", line: why };
+    const checked = await afterCheck(commands);
+    if ("line" in checked) return { ok: false, code: "not-applicable", line: checked.line };
+    commands = checked.commands;
   }
   const no = await questionRefusal(db, s, req, facts, commands);
   if (no) return { ok: false, ...no };
-  // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs.
+  // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs: an `after` it takes from
+  // the proposal is refused as a typed one is.
   const open = facts.question?.state === "open" ? facts.question : null;
   const runs = proposalOf(open) && answersQuestion(commands) ? expandAnswer(commands, open) : commands;
+  if (runs !== commands && runs.some((c) => c.word === "after")) {
+    const checked = await afterCheck(runs);
+    if ("line" in checked) return { ok: false, code: "not-applicable", line: checked.line };
+  }
   const asks = runs.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
   if (asks.length > 0 && o.refuseWithoutRunner === true) {
     const quiet = await quietOf();

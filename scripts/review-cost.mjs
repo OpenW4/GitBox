@@ -32,9 +32,10 @@
 // - rest: the task's time not in the above, up to its end (tasks.ended_at): report handling, retries, gaps between steps; "-" when
 //   no call of the review is left to account for the rest;
 // - cost per step and model: the review's record on the task's result (result.passes.totals), and the runs' summed cost
-//   (task_runs.cost). A task whose last run ended stopped or infra keeps that try's partial state in task_runs.pass_record (the
-//   writer clears it only for other ends, src/data/task/index.ts); when the result has no record, the script reads the passes'
-//   calls from it (the merged calls, else the finished passes'), without the integrator, and the variant and tier from its plan.
+//   (task_runs.cost). A done task whose last run ended stopped or infra keeps that try's partial state in task_runs.pass_record
+//   (the writer clears it for other ends, and at the task's end on its earlier runs, src/data/task/index.ts endRun and moveTask);
+//   when the result has no record, the script reads the passes' calls from it (the merged calls, else the finished passes'),
+//   without the integrator, and the variant and tier from its plan.
 //   A review with no cost record shows "-" for its cost and is left out of the cost average. Cancelled tasks are not read.
 // - floored and checked: from the record, the passes' candidates the minor floor dropped before the merge, and the candidates the
 //   integrator was given to check; "-" for a review whose record has none (a small change, or one recorded before they were).
@@ -97,7 +98,8 @@ try {
   } else tq = tq.where("repo", "=", repoArg).where("number", "in", numbers);
   const tasks = await q.all(tq.orderBy("id"));
   for (const t of tasks) {
-    const runs = await q.all(q.k.selectFrom("task_runs").select(["id", "try", "claimed_at", "ended_at", "workspace_id", "cost", "pass_record"]).where("task_id", "=", t.id).orderBy("try"));
+    // A retry after an infra end has its try's number again; the id orders the runs of one try, so the last is the one with the record.
+    const runs = await q.all(q.k.selectFrom("task_runs").select(["id", "try", "claimed_at", "ended_at", "workspace_id", "cost", "pass_record"]).where("task_id", "=", t.id).orderBy("try").orderBy("id"));
     const created = ms(t.created_at), ended = ms(t.ended_at);
     const claimed = runs.length ? ms(runs[0].claimed_at) : NaN;
     const number = Number(t.number);

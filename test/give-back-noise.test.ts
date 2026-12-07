@@ -62,6 +62,8 @@ test("step-failing: runs of cancelled tasks are no step failure", () => {
   for (let t = 1; t <= 6; t++) {
     const end = NOW - 3 * H + t * M;
     cancelled.run(t, 1, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: `the job was stopped: task ${t} is cancelled` });
+    // A cancelled end (CANCELLED_LAYER), also one whose job was gone when the task was cancelled.
+    cancelled.run(10 + t, 1, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "cancelled", error: "the job that ran it ended" });
   }
   assert.deepEqual(stepFailing(cancelled.runs), [], "a stopped job of a cancelled task is no failure of its step");
 });

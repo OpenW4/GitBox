@@ -78,6 +78,12 @@ export async function loadSyncRuns(db: Db, limit: number): Promise<SyncRunRow[]>
   return await q.all(q.k.selectFrom("sync_runs").select(["started_at", "ended_at", "mode", "items", "error"]).orderBy("started_at", "desc").limit(Math.floor(limit)));
 }
 
+/** Start of the oldest run still kept (rows older than two days are deleted), null before any run. */
+export async function loadFirstSyncRunAt(db: Db): Promise<string | null> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("sync_runs").select((eb) => eb.fn.min<string | null>("started_at").as("t"))))?.t ?? null;
+}
+
 /** End time of the last run without an error. */
 export async function loadLastSyncEnd(db: Db): Promise<string | null> {
   const q = queryDb(db);

@@ -91,17 +91,20 @@ export const STOPPED_STREAK = 3;
  * row). Returns the last failure's text and the layer that failed, null when the workspace did not stop. The layer is always
  * `workspace`, also when every one of the calls' execs into the pod never started (rows marked `layer: "cluster"`): that layer's
  * check runs a command in the pod, so it sees an exec outage that the cluster's check (listing pods, an access review) passes.
+ * fetch_dependencies calls that failed in AutoCraft's infrastructure are left out (they are dependencyFetchDown's), so they
+ * neither make nor break a streak; a fetch that worked still breaks one.
  */
-export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" } | null {
-  if (rows.length < STOPPED_STREAK) return null;
-  const tail = rows.slice(-STOPPED_STREAK).map((r) => {
+export function workspaceStopped(rows: readonly { tool?: string; result: string | null }[]): { text: string; layer: "workspace" } | null {
+  const parsed = rows.map((r) => {
     try {
       const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
-      return o.infra === true && typeof o.text === "string" ? o.text : null;
+      return { tool: r.tool, infra: o.infra === true && typeof o.text === "string" ? o.text : null };
     } catch {
-      return null;
+      return { tool: r.tool, infra: null };
     }
-  });
+  }).filter((r) => !(r.tool === "fetch_dependencies" && r.infra !== null));
+  if (parsed.length < STOPPED_STREAK) return null;
+  const tail = parsed.slice(-STOPPED_STREAK).map((r) => r.infra);
   if (!tail.every((t) => t !== null)) return null;
   return { text: tail.at(-1)!, layer: "workspace" };
 }
@@ -347,7 +350,8 @@ export class WorkspaceRows {
   /**
    * Claims with `claim` (in one transaction: a call claimed by a pass that then fails would stay running with nothing that runs
    * it) and starts the rows; `callOf` names the model call of a run. `siblingOf` says whether a model call is a read-only
-   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). The claim writes `deadlineAt` on the
+   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call); a check that throws counts as not a
+   * sibling, since every claimed row must be started. The claim writes `deadlineAt` on the
    * rows it claims: the call's wait limit (WAIT_LIMIT) and CALL_GRACE_MS, which the session moves on once the call's exec starts.
    * Each row waits for the kill of an earlier run's shells within its own wait limit, so nothing here waits for an exec.
    */
@@ -375,7 +379,12 @@ export class WorkspaceRows {
     const before = this.#stopping ?? undefined;
     for (const r of parsed) {
       const call = r.runId === null ? undefined : callOf(r.runId);
-      const sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      let sibling = false;
+      try {
+        sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      } catch {
+        // A claimed row must start: one whose check failed runs as the workspace's own call's, waiting for the seed's fetch.
+      }
       this.#run(r.id, r.tool, r.parsed, { waitUntil, before, sibling });
     }
   }

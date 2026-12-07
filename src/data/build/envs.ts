@@ -5,7 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import type { NewAudit } from "../control/types.ts";
-import { ENV_COLUMNS, toEnv, toEnvTask, type EnvDbRow, type RunningRow } from "./rows.ts";
+import { ENV_COLUMNS, lastLogStepsQuery, toEnv, toEnvTask, type EnvDbRow, type RunningRow } from "./rows.ts";
 import { StatusError } from "./types.ts";
 import type { EnvPatch, EnvRecord, EnvTask } from "./types.ts";
 
@@ -15,31 +15,35 @@ const json = (v: unknown): string | null => (v === undefined || v === null ? nul
 
 type EnvsOpt = { ids?: string[]; kind?: string; enabled?: boolean; nowMs?: number };
 
-/** Environments in registration order with their claimed and running tasks. 1 statement. */
+/** Environments in registration order with their claimed and running tasks and the steps those run (read from the logs of the selected environments' tasks only). 1 statement. */
 export async function loadEnvs(db: Db, opt?: EnvsOpt): Promise<EnvRecord[]> {
   if (opt?.ids && opt.ids.length === 0) return [];
   const r = await kx.readColumns(db, envsColumns(db, opt), "build.loadEnvs");
-  return envsOf(r.envs!, r.running!, opt?.nowMs);
+  return envsOf(r.envs!, r.running!, r.logSteps!, opt?.nowMs);
 }
 
 /** The queries of loadEnvs, for a statement that reads them beside its own (`kx.readColumns`); envsOf maps their rows. */
 export function envsColumns(db: Db, opt?: EnvsOpt) {
   const k = queryDb(db).k;
+  const selectedEnvs = () => k.selectFrom("build_envs as e")
+    .$if(!!opt?.ids, (s) => s.where(kx.inList(db, "e.id", opt!.ids!)))
+    .$if(!!opt?.kind, (s) => s.where("e.kind", "=", opt!.kind!))
+    .$if(opt?.enabled !== undefined, (s) => s.where("e.enabled", "=", opt!.enabled ? 1 : 0));
+  // The tasks of the selected environments only, so a filter narrows the log read too.
+  const open = () => k.selectFrom("build_tasks").where("state", "in", ["claimed", "running"]).where("env_id", "in", selectedEnvs().select("e.id") as never);
   return {
-    envs: k.selectFrom("build_envs as e").select(ENV_COLUMNS)
-      .$if(!!opt?.ids, (s) => s.where(kx.inList(db, "e.id", opt!.ids!)))
-      .$if(!!opt?.kind, (s) => s.where("e.kind", "=", opt!.kind!))
-      .$if(opt?.enabled !== undefined, (s) => s.where("e.enabled", "=", opt!.enabled ? 1 : 0))
-      .orderBy("e.created_at").orderBy("e.id"),
-    running: k.selectFrom("build_tasks").select(["id", "env_id", "step", "repo", "number", "plan", "results", "started_at", "claimed_at"]).where("state", "in", ["claimed", "running"])
-      .$if(!!opt?.ids, (s) => s.where(kx.inList(db, "env_id", opt!.ids!))).orderBy("id"),
+    envs: selectedEnvs().select(ENV_COLUMNS).orderBy("e.created_at").orderBy("e.id"),
+    running: open().select(["id", "env_id", "step", "repo", "number", "plan", "results", "started_at", "claimed_at"]).orderBy("id"),
+    logSteps: lastLogStepsQuery(db, open().select("id")),
   };
 }
 
 /** The environments of envsColumns' rows at `nowMs` (now by default). Pure. */
-export function envsOf(envs: readonly Record<string, unknown>[], running: readonly Record<string, unknown>[], nowMs = Date.now()): EnvRecord[] {
+export function envsOf(envs: readonly Record<string, unknown>[], running: readonly Record<string, unknown>[], logSteps: readonly Record<string, unknown>[], nowMs = Date.now()): EnvRecord[] {
+  const steps = new Map((logSteps as unknown as { task_id: number; step: string }[]).map((r) => [Number(r.task_id), r.step] as const));
   const by = new Map<string, EnvTask[]>();
-  for (const t of running as unknown as RunningRow[]) if (t.env_id) (by.get(t.env_id) ?? by.set(t.env_id, []).get(t.env_id)!).push(toEnvTask(t));
+  const pods = new Set((envs as unknown as EnvDbRow[]).filter((e) => e.kind === "kubernetes").map((e) => e.id));
+  for (const t of running as unknown as RunningRow[]) if (t.env_id) (by.get(t.env_id) ?? by.set(t.env_id, []).get(t.env_id)!).push(toEnvTask(t, steps.get(Number(t.id)) ?? null, pods.has(t.env_id)));
   return (envs as unknown as EnvDbRow[]).map((r) => toEnv(r, by.get(r.id) ?? [], nowMs));
 }
 

@@ -90,7 +90,7 @@ test("the one-statement routing, environment and slot-use reads give what their 
 
   for (const opt of [{ enabled: true, nowMs }, { nowMs }]) {
     const p = await plain(envsColumns(db, opt));
-    assert.deepEqual(await loadEnvs(db, opt), envsOf(p.envs!, p.running!, nowMs), "the environments");
+    assert.deepEqual(await loadEnvs(db, opt), envsOf(p.envs!, p.running!, p.logSteps!, nowMs), "the environments");
   }
   const envs = await loadEnvs(db, { nowMs });
   assert.deepEqual({ ...view.score!.units, inference: 0 }, { ...envUnitsOf(envs), inference: 0 }, "the score's environment units");

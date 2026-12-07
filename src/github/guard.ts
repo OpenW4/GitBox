@@ -3,6 +3,7 @@
 // switch, and merges read GitHub live so the head has not moved.
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "./pr-checks.ts";
+import { isRateLimited } from "./unsent.ts";
 import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
@@ -33,8 +34,9 @@ export type ActionKind = "approve-ci" | "merge" | "fixup" | "conflict" | "cifix"
 export type Want<K extends ActionKind = ActionKind> = { kind: K; bucket?: string; source?: string };
 
 /**
- * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended)
- * and cancelling that batch's open CI runs, which is cleanup, so no switch holds it; src/github/write.ts lets such a grant make only those.
+ * The kinds of GitHub write of a repo grant. `close-own`: closing one of AutoCraft's own pull requests (a batch's that ended),
+ * cancelling that batch's open CI runs, and putting a merge check success of AutoCraft's own back in progress, which is cleanup,
+ * so no switch holds it; src/github/write.ts lets such a grant make only those.
  */
 export type RepoWrite = "merge" | "push" | "comment" | "ci" | "labels" | "fix-issue" | "main-fix" | "status" | "close-own";
 
@@ -77,7 +79,7 @@ const make = <K extends ActionKind>(ref: Ref, a: Want<K>, head: string, as: Iden
 /**
  * Why a repo-level write of kind `need` is refused, or null: the pipeline's own writes need the global switch, and those of a kind
  * (automatic work) the repo's switch. A write a person asked for, one with no kind, a security fix's and Fix red main's in a repo that
- * has its approval need no repo switch. Closing AutoCraft's own pull request (`close-own`) needs neither.
+ * has its approval need no repo switch. Cleaning up AutoCraft's own work (`close-own`) needs neither.
  */
 export function gateRepo(a: RepoGate, need: RepoNeed, by: By, repo: string): string | null {
   if (need === "close-own") return null;
@@ -125,13 +127,18 @@ async function queuedAt(db: Db, ref: Ref): Promise<{ head: string; as: Identity 
   return { head: row.mergeQueued.head, as: login ? `user:${login}` : "app" };
 }
 
-/** A live read that the PR is open at `head`, or why not. */
-async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promise<Refused | null> {
+/**
+ * A live read that the PR is open at `head`, or why not. With `limits`, a read GitHub's rate limit held back throws instead of
+ * becoming a refusal: for a caller that keeps its write pending or ends its pass at the limit.
+ */
+async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits = false): Promise<Refused | null> {
   const name = `${ref.repo}#${ref.number}`;
   let read: LiveRead | null;
   try {
     read = await live(ref.repo, ref.number);
   } catch (e) {
+    // A read GitHub's rate limit held back says nothing about the PR: for these callers it is not a refusal, the pass or write waits for the limit.
+    if (limits && isRateLimited(e)) throw e;
     return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };
@@ -157,7 +164,7 @@ export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Liv
   if (ejection && !ejectionReleased(await loadReleasedHeads(db, [ref]), key, ejection)) {
     return { refused: `${name}: ejected from a merge car at ${short(head)}` };
   }
-  const moved = await liveAt(ref, head, live);
+  const moved = await liveAt(ref, head, live, "head", true);
   return moved ?? make(ref, { kind: "merge" }, head, queued.as);
 }
 
@@ -167,7 +174,7 @@ export async function guardQueuedBatch(db: Db, batch: Ref & { head: string }, me
     const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
     if ("refused" in r) return r;
   }
-  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "merge" }, batch.head);
+  return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "merge" }, batch.head);
 }
 
 /**
@@ -199,7 +206,7 @@ export async function guardBatchRuns(db: Db, batch: Ref & { head: string }, memb
     const r = await guardQueuedMerge(db, { repo: batch.repo, number: m.number }, m.head, live);
     if ("refused" in r) return r;
   }
-  return await liveAt(batch, batch.head, live, "the batch branch") ?? make(batch, { kind: "approve-ci" }, batch.head);
+  return await liveAt(batch, batch.head, live, "the batch branch", true) ?? make(batch, { kind: "approve-ci" }, batch.head);
 }
 
 /**
@@ -319,7 +326,7 @@ export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, re
 export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Live, as: string | null, reads?: GuardReads): Promise<Guarded<"dismiss-review"> | Refused> {
   const g = await guardCoreEffect(db, ref, as, reads);
   if ("refused" in g) return g;
-  return await liveAt(ref, head, live) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
+  return await liveAt(ref, head, live, "head", true) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
 }
 
 /** The write kind and bucket a pushing task's push goes as: a fix or a person's change is a fix-up, a CI fix a CI fix, a merge of the default branch a conflict push. */

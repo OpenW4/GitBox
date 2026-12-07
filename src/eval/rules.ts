@@ -25,7 +25,7 @@ export const DETECTOR_RULES: Record<Detector, string> = {
   "stalled-task": "An item task's run stays claimed past the 24-hour p95 run time of its kind (at least 90 minutes).",
   "stalled-job": "A pipeline job stays running past the 24-hour p95 run time of its step (at least 2 hours); for a step with fewer than 5 ended jobs in 24 hours, past 6 hours.",
   "stalled-call": "A model call stays leased past its time limit and the 24-hour p95 run time of its prompt (at least 30 minutes).",
-  "car-stalled": "An open merge train car with nothing running on it or below it: its first failure is older than twice the repo's car CI p95 (at least 30 minutes) with no CI run, build or fix started after it, or it has not changed for twice that p95 (at least 45 minutes).",
+  "car-stalled": "An open landing queue car with nothing running on it or below it: its first failure is older than twice the repo's car CI p95 (at least 30 minutes) with no CI run, build or fix started after it, or it has not changed for twice that p95 (at least 45 minutes).",
   "rate-drop": "Model calls of one step and harness, item tasks of one kind or jobs of one step finish far fewer per hour than their 24-hour rate while they fail, or succeed far less often, over the last 15 or 60 minutes.",
   "repeated-asks": "Questions of one kind with the same cause (the error of the task that asked) are asked 3 or more times on 2 or more items in 24 hours.",
   "stale-ci-wait": "A PR waits on CI at a head whose stored checks are complete or that conflicts, read 10 minutes or more after the item last changed; or waits on CI longer than three times the repo's car CI p95 (at least 2 hours) with no check running.",

@@ -44,9 +44,18 @@ export const ASK: Omit<CommandDef, "word" | "entry"> & { word: "ask"; entry: nul
   word: "ask", usage: ask.usage, aliases: ask.aliases, entry: null, short: ask.summary, does: ask.does, back: ask.back, example: ask.example,
 };
 
-export type HelpCommand = CommandDef | typeof ASK;
-/** Every command as Help lists it: the workflow commands, then ask. */
-export const HELP_COMMANDS: readonly HelpCommand[] = [...COMMANDS, ASK];
+const after = SKILLS.find((s) => s.id === "after")!;
+/**
+ * `after <item>`: the goal work of the same command waits until the items have landed. The parser reads it at the end of goal work
+ * (parse.ts afterClause), never as a command word of its own, so it is not in COMMANDS. Help lists it under More commands.
+ */
+export const AFTER: Omit<CommandDef, "word" | "entry"> & { word: "after"; entry: null } = {
+  word: "after", usage: after.usage, aliases: after.aliases, entry: null, short: after.summary, does: after.does, back: after.back, example: after.example, more: true,
+};
+
+export type HelpCommand = CommandDef | typeof ASK | typeof AFTER;
+/** Every command as Help lists it: the workflow commands, after, then ask. */
+export const HELP_COMMANDS: readonly HelpCommand[] = [...COMMANDS, AFTER, ASK];
 
 /** The words that mean a hold, lower case. */
 export const HOLD_WORDS: readonly string[] = COMMANDS.filter((c) => c.word === "hold").flatMap((c) => [c.word, ...c.aliases]);

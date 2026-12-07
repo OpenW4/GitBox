@@ -17,13 +17,15 @@ export async function loadReleaseState(db: Db, repos: string[]): Promise<Release
   if (!repos.length) return state;
   const q = queryDb(db);
   const [assets, reads, stars] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("main.release_assets").select(["asset_id", "downloads", "repo", "updated_at"]).where(kx.inList(db, "repo", repos))),
+    q.all(q.k.selectFrom("main.release_assets").select(["asset_id", "downloads", "repo", "updated_at", "name", "release_id", "prerelease"]).where(kx.inList(db, "repo", repos))),
     q.all(q.k.selectFrom("main.release_assets").select(["repo", (eb) => eb.fn.max<string | null>("updated_at").as("t")]).where(kx.inList(db, "repo", repos)).groupBy("repo")),
     q.all(q.k.selectFrom(q.k.selectFrom("main.star_samples as s")
       .select((eb) => ["s.repo", "s.stars", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("s.repo").orderBy("s.t", "desc")).as("rn")])
       .where(kx.inList(db, "s.repo", repos)).as("t")).select(["t.repo", "t.stars"]).where("t.rn", "=", 1)),
   ]));
-  for (const a of assets) state.assets.set(Number(a.asset_id), { downloads: Number(a.downloads), repo: a.repo, updatedAt: a.updated_at });
+  for (const a of assets) state.assets.set(Number(a.asset_id), {
+    downloads: Number(a.downloads), repo: a.repo, updatedAt: a.updated_at, name: a.name, releaseId: Number(a.release_id), prerelease: Number(a.prerelease),
+  });
   for (const r of reads) if (r.t !== null) state.lastRead.set(r.repo, r.t);
   for (const s of stars) state.lastStars.set(s.repo, Number(s.stars));
   return state;

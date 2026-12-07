@@ -45,8 +45,12 @@ import type { PassCtx } from "./types.ts";
 
 /** The build task step name of a repin's lockfile rebuild. */
 export const REPIN_STEP = "merge-repin";
-/** The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed). */
-export const REPIN_ASK = "the merge train could not repin";
+/**
+ * The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed, which the refusal's
+ * `repin` picks, not this text). Reasons stored before the rename say "the merge train could not repin"; src/item/next.ts
+ * (REPIN_ASK_BEFORE) reads those with these words.
+ */
+export const REPIN_ASK = "the landing queue could not repin";
 
 const short = (sha: string): string => sha.slice(0, 8);
 const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);
@@ -235,7 +239,7 @@ async function pinnedTree(git: BatchGit, tip: string, targets: readonly RepinTar
 async function repinCommit(git: BatchGit, tip: string, plan: RepinPlan, locks: ReadonlyMap<string, string>, who: { name: string; email: string }): Promise<string> {
   const tree = await pinnedTree(git, tip, plan.targets, [...locks].map(([path, content]) => ({ path, content })));
   const lines = plan.targets.map((t) => `- ${t.slug} at ${t.commit}`);
-  const message = `Repin ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")}\n\nThe merge train pins each upstream that this car's pull requests pin at different commits once, at the oldest default-branch commit that holds all of them:\n\n${lines.join("\n")}\n`;
+  const message = `Repin ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")}\n\nThe landing queue pins each upstream that this car's pull requests pin at different commits once, at the oldest default-branch commit that holds all of them:\n\n${lines.join("\n")}\n`;
   return await git.mergeCommit(tree, [tip], message, who, await git.fixedDate([tip]));
 }
 

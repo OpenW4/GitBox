@@ -9,6 +9,7 @@ import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStat
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { liveSessionsQuery, sessionRowsOf } from "./sessions.ts";
+import { sameTakeover } from "../../task/takeover-text.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -111,9 +112,9 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
  * The queued tasks with the part of their item's row the routing reads (RouteRow), oldest first, for a routing pass: the tasks carry
  * no instruction or result (both null), so a task is loaded whole (loadTask) before it runs. Tasks of an item with no row are left out.
  * `sched`: what the scheduler's score reads beside them: the item's rank score (item_rank; null: none) and whether the task's session
- * is live and holds a workspace.
+ * is live and holds a workspace. `taskId`: only that task, when it is queued.
  */
-export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
+export async function queuedRouteCands(db: Db, o: { taskId?: number } = {}): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
     .leftJoin("item_rank as r", (j) => j.onRef("r.repo", "=", "t.repo").onRef("r.number", "=", "t.number"))
@@ -122,7 +123,7 @@ export async function queuedRouteCands(db: Db): Promise<{ task: Task; row: Route
       "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
       "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via",
       "r.score as rank", "ss.id as kept"])
-    .where("t.state", "=", "queued").orderBy("t.created_at").orderBy("t.id"));
+    .where("t.state", "=", "queued").$if(o.taskId !== undefined, (qb) => qb.where("t.id", "=", o.taskId!)).orderBy("t.created_at").orderBy("t.id"));
   const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
   return rows.map((r) => ({
     task: taskOf({ ...(r as unknown as TaskDbRow), instruction: null, result: null }),
@@ -234,7 +235,10 @@ export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<
 
 /**
  * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
- * the patch is not changed.
+ * the patch is not changed. A move to done or cancelled also drops the passes record (pass_record) of the task's ended runs, which
+ * no later try reads. A done task's last run keeps its record: when it ended stopped or infra, that record is the review's only cost
+ * record (scripts/review-cost.mjs reads it when the result has none). A run not yet ended keeps its record, from which its end
+ * (src/runner/core-steps.ts lose) withdraws its calls.
  */
 export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null }): Promise<boolean> {
   if (!from.length) return false;
@@ -249,6 +253,11 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
   if (patch.sessionId !== undefined) set.session_id = patch.sessionId;
   return db.write(async () => {
     if ((await q.run(q.k.updateTable("main.tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes !== 1) return false;
+    if (patch.state === "done" || patch.state === "cancelled") {
+      const ended = q.k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("ended_at", "is not", null).where("pass_record", "is not", null);
+      await q.run(patch.state === "cancelled" ? ended : ended.where((eb) => eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
+        .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))));
+    }
     // A task that stops running wakes the job parked on one of its waits (src/runner/park.ts), which then sees the stop.
     if (from.includes("running") && patch.state !== "running") await wakeJobs(db, [wakeKey.task(id)]);
     return true;
@@ -318,14 +327,17 @@ const OWN_CHAIN_MAX = 5;
  * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
- * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
- * bound counts those ends since the newest outcome, stop that went on, or stop counted as a failed work try (`infraBound`) and
- * the newest same-error streak of one task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or
+ * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. An end of a task
+ * that ended at the bound sets them back to zero, so the next task of its key starts its own series. The retry rule's
+ * bound counts those ends since the newest outcome, stop that went on, stop counted as a failed work try, or end of a task
+ * that ended at the bound (`infraBound`: the next task starts its own count) and the newest same-error streak of one task
+ * (`sameInfra`, which such a task carries to the next), without the ends that found no room (NO_ROOM); for a queued or
  * running task it counts its ends before `since` too, so a new head or command does not reset the bound of a task that stays
  * live, and a stop that was dropped or is still pending does not reset it either, unless a run had gone on from it before it
  * was dropped (StoppedData.wentOnBefore). Not counted:
- * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
- * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
+ * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), runs whose task was
+ * cancelled while they ran (CancelledEnd, cancelledRun), and the newest run of a running task, whose end the reducer is
+ * applying now. A progress stop the retry rule did not let go on (its task had a stop
  * that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
@@ -464,13 +476,28 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
-  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak.
+  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak, while its backoff
+  // series and overall bound count afresh. Their own ends clear `infra` and `infraBound` instead of raising them: such a task is
+  // done, so every later end is another task's, and the first of them, which the reducer applies without it in the counts, finds
+  // both at zero.
   const atBound = new Set<number>();
+  // A proof-only retry of a review takeover (trigger.takeover.proof) is a new `do` task with a key of its own, but it goes on from
+  // the takeover task that ended at the infra bound: per retry task, that task, whose same-error streak it carries (seedProofRetry).
+  const proofFrom = new Map<number, number>();
+  const takeovers: { id: number; trigger: TaskTrigger }[] = [];
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
     const key = triesKey({ kind: t.kind as TaskKind, id: Number(t.id), trigger }) as TriesKey;
     keyOfTask.set(Number(t.id), key);
     if (t.state === "done" && parse<TaskResult | null>(t.result as string | null, null)?.cannot?.rule === "infra-repeats") atBound.add(Number(t.id));
+    if (t.kind === "do" && trigger.preset === "takeover" && trigger.takeover) {
+      const tk = trigger.takeover;
+      if (tk.proof) {
+        const before = takeovers.filter((x) => x.trigger.takeover && sameTakeover(trigger, x.trigger.takeover.reviews, x.trigger.takeover.clock) && atBound.has(x.id)).pop();
+        if (before) proofFrom.set(Number(t.id), before.id);
+      }
+      if (t.state === "done") takeovers.push({ id: Number(t.id), trigger });
+    }
     if (t.state === "running") running.add(Number(t.id));
     if (t.state === "queued" || t.state === "running") live.add(Number(t.id));
     const e = (out[key] ??= { head, since, work: 0, infra: 0 });
@@ -486,10 +513,16 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
         e.unclean = { taskId: Number(t.id), base: result.unclean.base };
         // The default head the poll had stored when the update started: the mirror may not have read `base` yet.
         if (trigger.notOurs?.main) e.unclean.from = trigger.notOurs.main;
+        if (result.unclean.problems?.length) e.unclean.problems = result.unclean.problems;
       }
       else delete e.unclean;
     }
-    if (t.kind === "conflict" && t.state === "done" && t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
+    // A conflict that did not fail ends the unclean update's hold. One started for a lint refusal ends it only once it pushed,
+    // found the default branch merged, or found the branch cannot take the merge (a landing refusal: the merge batch merges on
+    // AutoCraft's side): a session that changed nothing leaves the problems in place, so it counts toward the conflict's tries
+    // instead of sending the PR back to an update that fails at lint again.
+    const conflictEnded = t.outcome !== "failed" && (!trigger.lintRefused || t.outcome === "pushed" || !!result?.mergedDefault || !!result?.landing);
+    if (t.kind === "conflict" && t.state === "done" && conflictEnded && out.update?.unclean) delete out.update.unclean;
     const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);
     if (notOurs) (e.notOurs ??= []).push({ taskId: Number(t.id), tests: trigger.failingTests ?? [] });
     const stalled = t.state === "done" && !notOurs && endsWithoutProgress(shape, t.outcome as Task["outcome"], result);
@@ -506,9 +539,22 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   const tried = (key: TriesKey, at: string, own: boolean) => { if (at >= (lastTry.get(key)?.at ?? "")) lastTry.set(key, { at, own }); };
   // Per task: its stops that a later run went on from, before the run read now (stopsOfRuns).
   const wentOn = new Map<number, number>();
+  // A proof-only retry starts with the same-error streak of the takeover task that ended at the infra bound, as a later task of
+  // the same key does (atBound): its backoff series and overall bound count afresh. Once per retry task, before its first run is
+  // counted; its predecessor's runs are all counted by then.
+  const seeded = new Set<number>();
+  const seedProofRetry = (taskId: number) => {
+    const from = proofFrom.get(taskId);
+    if (from === undefined || seeded.has(taskId)) return;
+    seeded.add(taskId);
+    const e = out[keyOfTask.get(taskId) as TriesKey], p = out[keyOfTask.get(from) as TriesKey];
+    if (!e || !p) return;
+    if (p.sameInfra) e.sameInfra = { ...p.sameInfra, taskId, carries: true };
+  };
   for (const r of runRows) {
     if (r.ended_at === null) continue;
     const taskId = Number(r.task_id);
+    seedProofRetry(taskId);
     const e = out[keyOfTask.get(taskId) as TriesKey];
     if (!e) continue;
     const ended = r.ended_at as string;
@@ -520,7 +566,10 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     // A source over its size limit is no try and no infra failure; only the newest end's reading holds the item (lastSource).
     // So is a commit AutoCraft's clone lacks objects of after a repair, which holds it as lastClone; both count as `sourceSize` here.
     const sourceSize = r.end_kind === "infra" && (r.layer === SOURCE_SIZE_LAYER || r.layer === CLONE_INCOMPLETE_LAYER);
-    const own = !stopped && !unread && !sourceSize && ownFault(r);
+    // A run whose task stopped running while it ran (CancelledEnd, and old runner-layer ends of such a stop) is no try, no infra
+    // failure and no end of the task's that decides a hold: it counts toward nothing, as a call given back does not.
+    const cancelled = cancelledRun(r.end_kind as string | null, r.layer as string | null, r.error as string | null);
+    const own = !stopped && !unread && !sourceSize && !cancelled && ownFault(r);
     const before = wentOn.get(taskId) ?? 0;
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
@@ -533,10 +582,13 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     const inWindow = (since === null || ended >= since) && !applying;
     // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
     const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
-    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize) {
-      if (inWindow) e.infra += 1;
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize && !cancelled) {
+      if (inWindow) e.infra = atBound.has(taskId) ? 0 : e.infra + 1;
       if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
-        e.infraBound = (e.infraBound ?? 0) + 1;
+        // The next task's bound starts again from its own first end. A task that ended at the bound need not have asked a person
+        // (a car's CI fix asks nobody): a later car's fix at the head gets its own count too.
+        if (atBound.has(taskId)) delete e.infraBound;
+        else e.infraBound = (e.infraBound ?? 0) + 1;
         const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
         const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
@@ -562,8 +614,8 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       if (own && releasedAt !== null && ended < releasedAt) releasable.set(key, (releasable.get(key) ?? 0) + 1);
       else if (own) e.own = (e.own ?? 0) + 1;
     } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
-    // A call given back or a lost report is no end of the task's: the newest end before it still decides the infra hold.
-    if (!givenBack && (e.lastEndedAt === undefined || ended >= e.lastEndedAt)) {
+    // A call given back, a lost report or a cancelled run is no end of the task's: the newest end before it still decides the infra hold.
+    if (!givenBack && !cancelled && (e.lastEndedAt === undefined || ended >= e.lastEndedAt)) {
       e.lastEndedAt = ended;
       delete e.lastLayer;
       delete e.lastFault;
@@ -581,11 +633,12 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       }
       else if (sourceSize) {
         const d = parse<Partial<SourceSizeData>>(r.end_data as string | null, {});
-        if (d.head && (d.on === "pr" || d.on === "default") && typeof d.bytes === "number") e.lastSource = { head: d.head, on: d.on, bytes: d.bytes, setting: d.setting ?? "" };
+        if (d.head && (d.on === "pr" || d.on === "default") && typeof d.bytes === "number") e.lastSource = { head: d.head, on: d.on, bytes: d.bytes, setting: d.setting ?? "", ...(d.atLeast && { atLeast: d.atLeast }), ...(d.seen !== undefined && { seen: d.seen }) };
       }
       else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
   }
+  for (const taskId of proofFrom.keys()) seedProofRetry(taskId);
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
   return out;
 }
@@ -697,6 +750,19 @@ type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
  */
 export const CLONE_INCOMPLETE_LAYER = "clone-incomplete";
 type CloneIncompleteData = Omit<CloneIncompleteEnd, "end" | "error">;
+/**
+ * A run whose task stopped running while it ran (CancelledEnd) is stored as end_kind `infra` with this layer, which no InfraLayer
+ * takes, as an unread diff is: no try and no infra failure.
+ */
+export const CANCELLED_LAYER = "cancelled";
+/** How the error of an old run starts that a cancelled task's stop ended as a runner-layer infra end, before CANCELLED_LAYER. */
+const OLD_CANCELLED = /^the job was stopped: task \d+ is (cancelled|gone)\b/;
+/**
+ * Whether a stored run end is a cancelled end (CancelledEnd): layer CANCELLED_LAYER, or a runner-layer end of an older release
+ * whose error says its task was cancelled or gone while it ran (src/task/session.ts TaskStoppedError).
+ */
+export const cancelledRun = (endKind: string | null, layer: string | null, error: string | null): boolean =>
+  endKind === "infra" && (layer === CANCELLED_LAYER || (layer === "runner" && OLD_CANCELLED.test(error ?? "")));
 
 /** What `end_data` holds for an infra end that names the live head its diff read found (InfraEnd.movedTo). */
 type InfraData = { movedTo?: string };
@@ -727,6 +793,7 @@ function endOf(r: RunDbRow): RunEnd | null {
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === CLONE_INCOMPLETE_LAYER) return { end: "clone-incomplete", ...parse<CloneIncompleteData>(r.end_data, { head: "", on: "pr", missing: [], lacks: 0 }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === CANCELLED_LAYER) return { end: "cancelled", error: r.error ?? "" };
   const own = ownFault(r);
   if (r.end_kind === "infra") {
     if (own) return { end: "fault", error: r.error ?? "" };
@@ -770,7 +837,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   // a rollback to the release before the fault column reading both as AutoCraft's own; drop it after the next deploy after
   // 2026-12-07 (with ownFault's layer test).
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
-  if (end.end === "infra" || end.end === "fault") {
+  if (end.end === "infra" || end.end === "fault" || end.end === "cancelled") {
     error = end.error;
     if (end.end === "infra" && end.movedTo !== undefined) endData = json({ movedTo: end.movedTo } satisfies InfraData);
   } else if (end.end === "unread") {
@@ -778,7 +845,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ head: end.head } satisfies UnreadData);
   } else if (end.end === "source-size") {
     error = end.error;
-    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting } satisfies SourceSizeData);
+    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting, ...(end.atLeast && { atLeast: end.atLeast }), ...(end.seen !== undefined && { seen: end.seen }) } satisfies SourceSizeData);
   } else if (end.end === "clone-incomplete") {
     error = end.error;
     endData = json({ head: end.head, on: end.on, missing: end.missing, lacks: end.lacks } satisfies CloneIncompleteData);
@@ -792,12 +859,22 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => {
     const ended = (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
-    // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
+    // A stop keeps its passes record while its task is live: the next try goes on from it (src/task/session.ts continuation). An
+    // infra end keeps its record too, though no try reads it: if it is a done task's last run, the record is its only cost record
+    // (moveTask). Any other end drops it. The task's end drops what such runs kept (moveTask), and a stop or infra end of a task
+    // that had already ended drops its own just below, unless it is the last run of a done task.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
     }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
+    if (ended && (end.end === "stopped" || end.end === "infra")) {
+      await q.run(q.k.updateTable("main.task_runs").set({ pass_record: null }).where("id", "=", id).where("pass_record", "is not", null).where((eb) => eb.or([
+        eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "cancelled")),
+        eb.and([eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "done")),
+          eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one")).whereRef("l.task_id", "=", "main.task_runs.task_id").where("l.id", ">", id))]),
+      ])));
+    }
     // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
     // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
     // (src/task/session.ts headMovedEnd).
@@ -1099,26 +1176,30 @@ export async function newestRunOf(db: Db, taskId: number): Promise<{ id: number;
 }
 
 /**
- * Running tasks with no open run whose newest run ended before `endedBefore`, or that never had one: no executor ends them, and
- * no end the reducer applied moved them (the sweep corrects them, src/item/sweep.ts). Each with its item and its newest run.
+ * `stranded`: running tasks with no open run whose newest run ended before `endedBefore`, or that never had one: no executor ends
+ * them, and no end the reducer applied moved them (the sweep corrects them, src/item/sweep.ts). Each with its item and its newest
+ * run. `pendingEnd`: the ids of the running tasks whose newest run ended at or after `endedBefore`, whose own end may still apply
+ * (a later sweep corrects them once it has not); never one with an open run or with no run.
  */
-export async function strandedTasks(db: Db, endedBefore: string): Promise<{ taskId: number; item: ItemKey; runId: number | null }[]> {
+export async function strandedTasks(db: Db, endedBefore: string): Promise<{ stranded: { taskId: number; item: ItemKey; runId: number | null }[]; pendingEnd: Set<number> }> {
   const q = queryDb(db);
+  const pendingEnd = new Set<number>();
   const running = await q.all(q.k.selectFrom("main.tasks").select(["id", "repo", "number"]).where("state", "=", "running").orderBy("id"));
-  if (!running.length) return [];
+  if (!running.length) return { stranded: [], pendingEnd };
   const runs = await q.all(q.k.selectFrom("task_runs").select(["id", "task_id", "ended_at"]).where(kx.inList(db, "task_id", running.map((r) => Number(r.id)), "bigint")));
   const newest = new Map<number, { id: number; endedAt: string | null }>();
   for (const r of runs) {
     const id = Number(r.id), taskId = Number(r.task_id);
     if ((newest.get(taskId)?.id ?? -1) < id) newest.set(taskId, { id, endedAt: r.ended_at === null ? null : String(r.ended_at) });
   }
-  const out: { taskId: number; item: ItemKey; runId: number | null }[] = [];
+  const stranded: { taskId: number; item: ItemKey; runId: number | null }[] = [];
   for (const t of running) {
     const n = newest.get(Number(t.id));
-    if (n && (n.endedAt === null || n.endedAt >= endedBefore)) continue;
-    out.push({ taskId: Number(t.id), item: { repo: t.repo, number: Number(t.number) }, runId: n?.id ?? null });
+    if (n && n.endedAt === null) continue;
+    if (n && n.endedAt !== null && n.endedAt >= endedBefore) { pendingEnd.add(Number(t.id)); continue; }
+    stranded.push({ taskId: Number(t.id), item: { repo: t.repo, number: Number(t.number) }, runId: n?.id ?? null });
   }
-  return out;
+  return { stranded, pendingEnd };
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";

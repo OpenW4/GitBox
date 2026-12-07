@@ -10,6 +10,7 @@
 import { MERGE_PER_DAY } from "../merge/day-limit.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "../prstatus/limit.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import type { PipelineState, StageLimit } from "../../web/src/api/types.ts";
 import { TOPICS } from "../db/live.ts";
 import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
@@ -55,6 +56,11 @@ export type Candidate = {
   step: string; params: Params;
   /** Polls an external system: it may run again on unchanged inputs. */
   poll?: boolean;
+  /**
+   * The candidate's own input, for a lane whose topics cannot tell its repos apart: it goes in the fingerprint (fingerprintOf), so a job
+   * that handled nothing is not queued again for this candidate until it changes.
+   */
+  input?: string;
 };
 /** A lane of support work. `detect` lists the jobs that have work, best first. */
 export type Lane = {
@@ -157,17 +163,30 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   { name: "dupes-compare", detect: oneJob("dupes-compare") },
   {
     name: "labels",
+    // Global topic counters move with any change on any repo, so they cannot be this lane's idle test: a repo whose due item a job
+    // could not label (no node id, a failed mutation) would get a new idle job after every unrelated change. Each repo's candidate
+    // carries its own input instead, its due items and the classification run; the clock reading retries such items now and then.
+    topics: [],
+    extra: async () => String(Math.floor(Date.now() / (4 * 3_600_000))),
     detect: async (db, ctx) => {
-      // Only repos with an item due for labels: the lane's idle hold compares global topic counters, which move with any change on
-      // any repo, so it cannot keep a repo with nothing to label from being queued again.
+      // Only repos with an item due for labels.
       if (!ctx.tracked.length) return [];
-      // The set of repos only: loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
-      const due = new Set<string>();
+      // loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
+      const due = new Map<string, { run: string | null; items: [number, string[], string | null][] }>();
       for (const { facts, actions } of await loadTriage(db)) {
-        if (actions.some((a) => a.kind === "label" && triageRefusal(facts, a, "pipeline") === null)) due.add(facts.repo);
+        for (const a of actions) {
+          if (a.kind !== "label" || triageRefusal(facts, a, "pipeline") !== null) continue;
+          const add = Array.isArray(a.params?.add) ? (a.params.add as unknown[]).map(String) : [];
+          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [] }).get(facts.repo)!;
+          d.items.push([facts.number, add, facts.updatedAt]);
+        }
       }
       const repos = ctx.tracked.filter((repo) => due.has(repo));
-      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => ({ step: "labels-apply", params: { repo } }));
+      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => {
+        const d = due.get(repo)!;
+        const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]) });
+        return { step: "labels-apply", params: { repo }, input };
+      });
     },
   },
   {
@@ -286,12 +305,16 @@ const wasIdle = (j: { items: number | null; acted: number | null }): boolean => 
 
 // ---- fingerprints ----------------------------------------------------------------
 
-/** What the lane's input looked like: the step, its repo, the counters of the topics it reads, its extra reading and the Task Runners. */
-export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra">, step: string, params: Params, seqs?: Record<string, number>): Promise<string> {
+/**
+ * What the lane's input looked like: the step, its repo, the counters of the topics it reads, its extra reading, a digest of the
+ * candidate's own input (Candidate.input; only when it has one, so other lanes' fingerprints stay as they were) and the Task Runners.
+ */
+export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra">, step: string, params: Params, seqs?: Record<string, number>, input?: string): Promise<string> {
   const repo = typeof params.repo === "string" ? params.repo : "";
   if (seqs === undefined) seqs = await db.seqs();
   const topics = lane.topics ?? INPUT_TOPICS;
-  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extraOf(db, lane.extra), await takersOf(db)].join("|");
+  const own = input === undefined ? [] : [createHash("sha256").update(input).digest("hex").slice(0, 16)];
+  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extraOf(db, lane.extra), ...own, await takersOf(db)].join("|");
 }
 
 async function fpRecord(db: Db, step: string, repo: string | null): Promise<{ job: number | null; fp: string } | null> {
@@ -327,7 +350,7 @@ function unitsRan(keys: string | null): boolean {
   try { return (JSON.parse(keys ?? "[]") as string[]).some((k) => k.startsWith(UNITS_RAN)); } catch { return true; }
 }
 
-/** The part of a fingerprint (fingerprintOf) that decides whether work left for want of a taker can run now: step, repo, extra reading and takers. */
+/** The part of a fingerprint (fingerprintOf) that decides whether work left for want of a taker can run now: step, repo, extra reading, the candidate's own input and takers. */
 function takerPartOf(fp: string, topics: readonly string[]): string | null {
   const parts = fp.split("|");
   if (parts.length < topics.length + 4) return null;
@@ -611,7 +634,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   const note = (stepName: string, why: string) => { status[stepName] ??= why; };
 
   /** The job's `limit` (undefined when the step has none), or null when it cannot start now. With `lane`, the input checks apply too. */
-  const gate = async (stepName: string, params: Params, lane?: Lane, poll = false, precheck = false): Promise<{ limit?: number } | null> => {
+  const gate = async (stepName: string, params: Params, lane?: Lane, poll = false, precheck = false, input?: string): Promise<{ limit?: number } | null> => {
     const step = steps.get(stepName);
     if (!step) return null;
     const pending: Active[] = proposals.filter((p) => p.step === stepName).map((p) => ({ ...wantOf(p.step, p.params), id: 0, state: "proposed", number: null }));
@@ -622,7 +645,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     const waits = repo === null ? null : await untaken({ step: stepName, repo, params });
     if (waits !== null) { note(stepName, waits); return null; }
     if (lane) {
-      const fp = await fingerprintOf(db, lane, stepName, params, seqs);
+      const fp = await fingerprintOf(db, lane, stepName, params, seqs, input);
       const b = await failureBackoff(db, stepName, ms, { repo, fp });
       if (b) {
         ctx.wake.push(b.until);
@@ -662,10 +685,10 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
       for (const c of candidates) {
         const repo = repoOf(c);
         if (repo !== null && !scope.has(repo)) { note(c.step, "outside the pipeline scope"); continue; }
-        const g = await gate(c.step, c.params, lane, c.poll);
+        const g = await gate(c.step, c.params, lane, c.poll, false, c.input);
         if (!g) continue;
         const params: Params = { ...c.params, ...(g.limit === undefined ? {} : { limit: g.limit }) };
-        proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs) });
+        proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, c.input) });
         if (++taken >= Math.max(PROPOSALS_PER_LANE, Math.min(cap, 16))) break;
       }
     } catch (e) {

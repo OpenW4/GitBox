@@ -16,24 +16,27 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, effectsOfMany, emptyRound, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, emptyRound, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesAt, triesAtMany, triesOfMany } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
-import { loadMadePushes, OUTSIDE_SURGE_KEY, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
+import { loadMadePushes, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, type EnvRecord, type TaskRecord } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
-import { idleReady } from "../build/workspace-idle.ts";
+import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
+import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
+import { loadJobs } from "../data/jobs/index.ts";
+import type { JobRow } from "../data/jobs/types.ts";
 import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksFrom, optionalChecksOf } from "../optional-checks.ts";
@@ -74,7 +77,7 @@ import { isFork } from "../github/pushable.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { GITHUB_IDENTITY_KEY, identityOf, plainLogin } from "../github/identity.ts";
 import { reposKey, sharedRead } from "./pass-reads.ts";
-import { keptRead, loadFactsContext, SLOT_STATES, type SlotUseRows } from "./facts-context.ts";
+import { keptRead, loadFactsContext, POOL_STATES, type SlotUseRows } from "./facts-context.ts";
 import { landingFrom, loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -669,16 +672,25 @@ export function issuePlan(tasks: readonly Task[]): IssueFacts["plan"] {
 export const BUG_LABEL = "bugfix";
 
 /**
- * Whether the issue's review is an investigation (IssueFacts.investigates): a type label on the GitHub issue decides first (the bug
- * label is a bug, any other type label is not), else the settled label of the current classification run; and whatever the labels
- * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice).
+ * Whether the issue's labels call for an investigation (IssueFacts.bug): a type label on the GitHub issue decides first (the bug
+ * label is a bug, any other type label is not), else the settled label of the current classification run.
  */
-export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
-  const since = o.row.started?.at ?? null;
-  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+export function issueIsBug(o: { labels: readonly string[]; settled: string | null }): boolean {
   const typed = o.labels.find(isTypeLabel);
   if (typed) return sameLabel(typed, BUG_LABEL);
   return o.settled !== null && sameLabel(o.settled, BUG_LABEL);
+}
+
+/**
+ * Whether the issue's review is an investigation (IssueFacts.investigates): the labels call for one (issueIsBug), or, whatever
+ * they say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed
+ * twice) while it is their latest review request. ItemRow.reviewAskedAt is set while a plain review is the latest one: it is set
+ * and cleared in the order the commands are processed, so its presence alone decides, and no task's times are compared with it.
+ */
+export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
+  const since = o.row.started?.at ?? null;
+  if (!o.row.reviewAskedAt && o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+  return issueIsBug(o);
 }
 
 /** The label names of a mirrored item (its JSON `labels` column); none when it cannot be read. */
@@ -970,10 +982,11 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
 }
 
 /**
- * The repo-wide reads of the facts that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): the
- * repo rows, the optional checks, the repo pins, and the no-CI signal while it names no repo (a repo's first stored checks end
- * it, and the pass stores checks itself). The switches, trips and limits, the core's health, the own logins and the GitHub
- * identity are read at every event, as outside a pass.
+ * The repo-wide reads that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): for the facts,
+ * the repo pins and the no-CI signal while it names no repo (a repo's first stored checks end it, and the pass stores checks
+ * itself); the repo rows for prefetchReads and the optional checks for ciFacts. The facts take their repo rows, optional
+ * checks, switches, trips and limits, the core's health, the own logins and the GitHub identity from the facts context
+ * (src/item/facts-context.ts), which checks them for writes at every event, as outside a pass.
  */
 const shared = {
   repoRows: (db: Db, repos: string[]) => sharedRead(db, `repos|${reposKey(repos)}`, () => loadRepos(db, { names: repos })),
@@ -1269,8 +1282,9 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
- * seeding or ready and running or about to run something, below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
- * or the item's live pushing session already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only
+ * seeding or ready and running or about to run something, and the parked ones the launcher is about to resume (resumingParked),
+ * below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
+ * or the item's live pushing session already holds a ready workspace that is counted (`pool.holds`), which its next task reuses. A read-only
  * task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
@@ -1292,16 +1306,43 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
 }
 
 /**
- * The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. A ready
- * one holds it only while it runs or is about to run something (src/build/workspace-idle.ts): the launcher parks an idle one when
- * another waits for its slot.
+ * The parked workspaces among `parked` that the launcher brings back by itself (src/build/workspace-idle.ts resumePending): a bound
+ * call queued or leased and resumes left, less an item session's whose call is only queued while workspace_wait_park holds it
+ * (the setting on, and the pool has requests waiting: a requested row among `requested`, or items waiting for a slot). Such a
+ * row takes a slot at the launcher's next pass, so the claim counts it. A row the launcher ends before it gets that far is left
+ * out: an item session's whose session is not among `sessionIds` (the live ones), and a review's whose job no longer keeps it
+ * (jobKeepsWorkspace). Nothing is read when no parked row has resumes left; the bound calls (2 statements and the calls' states,
+ * for every row with resumes left), the review jobs (one), the setting and the waiters only for a held candidate.
  */
-
+async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested: boolean, sessionIds: ReadonlySet<number>): Promise<WorkspaceRow[]> {
+  const left = parked.filter((w) => {
+    if (w.resume_tries >= RESUME_TRIES) return false;
+    const session = itemSessionOf(w);
+    return session === null || sessionIds.has(session);
+  });
+  const jobs = new Map(left.flatMap((w) => {
+    const job = reviewWorkspaceJob(w);
+    return typeof job === "number" ? [[w.id, job] as const] : [];
+  }));
+  const loaded = jobs.size ? await loadJobs(db, [...new Set(jobs.values())]) : new Map<number, JobRow>();
+  const kept = left.filter((w) => !jobs.has(w.id) || jobKeepsWorkspace(loaded.get(jobs.get(w.id)!)));
+  if (!kept.length) return [];
+  const live = await liveBoundCalls(db, kept);
+  const bound = (w: WorkspaceRow): "queued" | "leased" | null => {
+    const calls = live.get(w.id);
+    return !calls ? null : calls.some((c) => c.state === "leased") ? "leased" : "queued";
+  };
+  const held = kept.some((w) => resumePending(w, bound(w), false) && !resumePending(w, bound(w), true));
+  const waitPark = held && (await readConfig(db, [SETTINGS.workspaceWaitPark.name])).workspaceWaitPark && (requested || await workspaceSlotWaiters(db) > 0);
+  return kept.filter((w) => resumePending(w, bound(w), waitPark));
+}
 
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
- * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * ones, and the parked ones the launcher is about to resume: resumingParked), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and the items whose live pushing session holds a
+ * counted (not idle) ready one (by `<repo>#<n>`), whose next pushing task takes no further slot (podsOf reads them only when no
+ * slot is free) and none of a routing pass's slot budget (src/runner/core-steps.ts routedTasks). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
@@ -1311,32 +1352,37 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
   const env = session[0]!;
   const slots = workspaceSlotsOf(env);
-  // One statement (or the rows `read` in another): a claim reads it under the workspace slots' domain, which every other claim waits for.
-  const { workspaces, runs, sessions, runTasks } = read ? slotUseOf(read, env.id) : await loadSlotUse(db, env.id, SLOT_STATES);
-  const all = [...workspaces.values()];
+  // One statement (or the rows `read` in another), the parked rows too: a claim reads it under the workspace slots' domain, which every
+  // other claim waits for.
+  const { workspaces, runs, sessions, runTasks } = read ? slotUseOf(read, env.id) : await loadSlotUse(db, env.id, POOL_STATES);
+  const all = [...workspaces.values()].filter((w) => w.state !== "parked");
+  const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"), new Set(sessions.map((s) => s.id)));
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
-  const holders = (): Set<string> => {
-    const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
-    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
-  };
   const unplaced = unplacedRuns(runs);
   // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
-  const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
-  const rows = all.filter((w) => !idle.has(w.id));
+  const idle = all.some((w) => w.state === "ready") && all.length + resuming.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
+  const rows = [...all.filter((w) => !idle.has(w.id)), ...resuming];
+  // The items whose live pushing session holds a ready workspace among the counted rows: their next task reuses it. An idle one
+  // is not counted, so it gave its slot up: its item claims only while a slot is free, like any other.
+  const holders = (): Set<string> => {
+    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  };
   const active = rows.length;
-  if (active >= slots) return { active, holders: holders(), readyAt };
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
-  const used = active + promisedSlots(rows, unplaced, sessions, runTasks);
-  return { active: used, holders: used >= slots ? holders() : new Set(), readyAt };
+  const held = { holders: holders(), readyAt };
+  if (active >= slots) return { active, ...held };
+  if (active + unplaced.length < slots) return { active: active + unplaced.length, ...held };
+  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), ...held };
 }
 
 /**
  * Whether a model task of `item` may take a workspace now (podsOf's workspace fact for a pushing task, its readOnly fact for
  * any other, read afresh). A claim calls it inside its write transaction under the workspace slots' domain (WORKSPACE_SLOTS),
- * which every claim of a slot takes, so it sees every claim before it: one round trip there. `envs`: the enabled environments
- * (sessionEnvironments), read before that transaction, since no claim changes them.
+ * which every claim of a slot takes, so it sees every claim before it. Its reads run there in a few waves, not one: the workspaces,
+ * runs and sessions together; then, each only when needed, the idle check, the review jobs and bound calls of the parked rows with
+ * resumes left, and the setting and the waiters. `envs`: the enabled environments (sessionEnvironments), read before that
+ * transaction, since no claim changes them.
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
@@ -1372,6 +1418,14 @@ const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduc
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 /** The entries of `m` under `keys`. */
 const only = <V>(m: ReadonlyMap<string, V>, keys: readonly string[]): Map<string, V> => new Map(keys.flatMap((k) => (m.has(k) ? [[k, m.get(k)!] as const] : [])));
+/** The settings the facts of items in `repos` read: the only ones their facts context holds. */
+const factSettings = (repos: readonly string[]): string[] => [
+  SETTINGS.pipelineEnabled.name, SETTINGS.pipelineLogin.name, SETTINGS.appSlugs.name, SETTINGS.sourceMaxMib.name, SETTINGS.coreHealth.name, GITHUB_IDENTITY_KEY,
+  // The flake rules of the triage of `oneQuery` loads (triageAt).
+  SETTINGS.flakeReruns.name, SETTINGS.flakeForgetDays.name,
+  // REPO_SETTINGS.ci: the no-CI signal of `oneQuery` loads.
+  ...repos.flatMap((r) => [REPO_SETTINGS.mergeDryRun, REPO_SETTINGS.reviewTakeoverHours, REPO_SETTINGS.sourceMaxMib, REPO_SETTINGS.optionalChecks, REPO_SETTINGS.ci].map((d) => settingKey(d.name, r))),
+];
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
 /**
  * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
@@ -1812,7 +1866,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const fold = { nowMs, route: !given.ahead && !given.view && !cachedAhead(db, nowMs), envs: !given.envs, pool: !given.pool };
   const [one, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
     oneQuery ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
-    unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, fold }), unless(() => loadLatestMainHeads(db, repoNames)),
+    unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) }, fold }), unless(() => loadLatestMainHeads(db, repoNames)),
     unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
   ]));
   const rows = one?.rows ?? rows0!, latestMain = one?.latestMain ?? latestMain0!, live = one?.live ?? live0!, links = one?.links ?? links0!;
@@ -1821,6 +1875,9 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const repoDeps = repoDeps0 ?? one!.repoDeps;
   const tracked = only(ctx.tracked, repoNames), repoRows = only(ctx.repos, repoNames.filter((r) => tracked.has(r)));
   const optionalOf = optionalChecksFrom(ctx.settings), trips = ctx.trips, limits = ctx.limits, cfg = ctx.config;
+  // Inside a write the context holds the items' repos only: a link or pin that names another one reads it.
+  const reposNamed = (names: string[]): Promise<ReadonlyMap<string, { visibility: string | null }>> =>
+    ctx.inWrite && names.some((n) => !repoNames.includes(n)) ? loadRepos(db, { names, all: true }) : Promise.resolve(only(ctx.repos, names));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
   const basePins = new Map<string, DepPin[]>();
   for (const d of repoDeps) basePins.set(d.repo, [...(basePins.get(d.repo) ?? []), ...d.pins]);
@@ -1879,7 +1936,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     manifestDependentKeys.length && !asks ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
     one ? pick(one.prDeps, prKeys) : loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
-    Promise.resolve(only(ctx.repos, linkRepos)),
+    reposNamed(linkRepos),
     one ? pick(one.gates, prKeys) : loadGates(db, prKeys),
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
@@ -1892,7 +1949,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
   const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
-  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...only(ctx.repos, pinRepos)]) : linkRepoRows;
+  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await reposNamed(pinRepos))]) : linkRepoRows;
 
   // Wave 3: comments by each item's own author, the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
@@ -2285,6 +2342,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
         reviewEnded: issueReviewEnded(row, tasks),
         review: issueReview(tasks),
         investigates: issueInvestigates({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null, row, tasks }),
+        bug: issueIsBug({ labels: labelNames(it.labels), settled: settled.get(key)?.label ?? null }),
         plan: issuePlan(tasks),
         implementationPr: row.prNumber === null || !impl ? null : { number: row.prNumber, state: prState(impl.state) },
         closeRefused: closeRefused(effects, k, row.prNumber),

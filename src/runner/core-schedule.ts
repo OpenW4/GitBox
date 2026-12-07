@@ -6,7 +6,7 @@
 // job once a merge or effects job that acted, failed, was cancelled or was resumed has ended since the last one, or a row changed
 // since (at most once a minute for those alone), or the last one failed (after a minute); a `sweep` job every SWEEP_EVERY_MS, and at once
 // when new code runs; an `estimates` job every ESTIMATES_EVERY_MS (src/sched/estimates.ts); and one `task` job per task a
-// Task Runner may take now or whose run is open.
+// Task Runner may take now, with the login the routing bound it to, or whose run is open.
 import type { Db } from "../db/index.ts";
 import { enqueueJobs, loadLastJobPerStep, loadLiveJobs, loadSweepVersion, saveSweepVersion, type NewJob } from "../data/jobs/index.ts";
 import { SWEEP_EVERY_MS } from "../item/sweep.ts";
@@ -54,9 +54,9 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
   }
   if (!has("estimates") && ago("estimates") >= ESTIMATES_EVERY_MS) job("estimates");
   const taken = new Set(live.filter((j) => j.step === "task").map((j) => taskOfParams(j.params)));
-  for (const t of await taskWork(db, now)) {
+  for (const { task: t, login } of await taskWork(db, now)) {
     if (taken.has(t.id)) continue;
-    job("task", { repo: t.item.repo, number: t.item.number, task: t.id, lane: APPROVED_LANE }, t.item.repo);
+    job("task", { repo: t.item.repo, number: t.item.number, task: t.id, lane: APPROVED_LANE, ...(login !== null && { login }) }, t.item.repo);
   }
   if (!jobs.length) return 0;
   const queued = (await enqueueJobs(db, jobs)).queued.size;

@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { insertTask } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
+import { savePassRecord } from "../src/data/task/sessions.ts";
 import { dbEnv } from "../src/db/open.ts";
 import { sqliteOnly, testDatabase } from "./test-db.ts";
 
@@ -49,6 +50,31 @@ test("review-cost finds reviews by owner/name and lists the tasks of a pull requ
     const text = (await script(t.target, "storytold/designcraft", "12")).stdout;
     assert.match(text, /no ended full reviews match/);
     assert.ok(text.includes("designcraft#12") && text.includes("running") && text.includes("delta"), `the text names the pull request and its tasks:\n${text}`);
+  } finally {
+    await t.close();
+  }
+});
+
+test("review-cost reads the cost of a review that ended after an infra end from its last run's kept record", { skip: sqliteOnly("the script reads the test's SQLite file") }, async () => {
+  const t = await testDatabase();
+  try {
+    const db = await t.open({ app: true });
+    const task = await insertTask(db, { item: { repo: "designcraft", number: 13 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, AT);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: AT }));
+    const saved = { run: { name: "auto", plan: { tier: "normal" } }, merged: { calls: [{ step: "specialist", model: "haiku", ms: 6000, cost: 0.75 }], floored: 4, listed: [{}, {}] } };
+    for (const n of [1, 2]) {
+      const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "runner", helper: null }, callId: null, workspaceId: null, claimedAt: AT });
+      await savePassRecord(db, r.id, { plan: saved, calls: {} });
+      assert.ok(await endRun(db, r.id, { end: "infra", layer: "runner", error: `the runner went away ${n}` }, { at: END }));
+    }
+    // The retry rule's `cannot` ends the task after its infra ends (src/item/reduce.ts retry).
+    assert.ok(await moveTask(db, task.id, ["running"], { state: "done", at: END, outcome: "failed", result: { summary: "cannot" } }));
+    await db.close();
+    const out = JSON.parse((await script(t.target, "designcraft", "13", "--json")).stdout) as { reviews: { task: number; variant: string | null; costTotal: number | null; floored: number | null }[] };
+    assert.deepEqual(out.reviews.map((r) => r.task), [task.id]);
+    assert.equal(out.reviews[0]!.variant, "auto", "the variant comes from the kept record's plan");
+    assert.ok((out.reviews[0]!.costTotal ?? 0) > 0, "the cost comes from the kept record's calls");
+    assert.ok((out.reviews[0]!.floored ?? 0) > 0, "the floored count comes from the kept record");
   } finally {
     await t.close();
   }

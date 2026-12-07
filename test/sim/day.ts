@@ -250,9 +250,9 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
     let taskDid = 0;
     let taskError: unknown = null;
     const startTasks = async (): Promise<void> => {
-      for (const t of await taskWork(db, clock.now())) {
+      for (const { task: t, login } of await taskWork(db, clock.now())) {
         if (flights.has(t.id)) continue;
-        const p = taskStep(db, clock.now(), deps, { taskId: t.id, job: { id: ++jobSeq, resumes: 0 } }).then(
+        const p = taskStep(db, clock.now(), deps, { taskId: t.id, ...(login !== null && { login }), job: { id: ++jobSeq, resumes: 0 } }).then(
           (r) => { taskDid += r.did; },
           (e: unknown) => { taskError ??= e; },
         ).finally(() => { flights.delete(t.id); });

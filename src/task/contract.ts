@@ -158,6 +158,12 @@ export type TaskTrigger = {
    */
   base?: string;
   /**
+   * `conflict` next() started for an update whose clean merge of the default branch at `base` the gate refused at lint
+   * (TaskResult.unclean `problems`): the lint problems of that merged tree, which the session fixes. They are untrusted output of
+   * the merged tree, so they travel here and never in the instruction, which the gate reads as a person's words.
+   */
+  lintRefused?: { base: string; problems: string[] };
+  /**
    * `update` next() started after a CI fix found the failure not the PR's (check 17): the default branch's head the mirror read
    * then. One such update runs per PR head and default-branch head.
    */
@@ -172,9 +178,11 @@ export type TaskTrigger = {
   afterUpdate?: string;
   /**
    * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
-   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it.
+   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it. `proof`:
+   * a proof-only retry of task `taskId`'s proof, which a layer's failure stopped (TakeoverResult.infra): the run reads the reviews
+   * live and proves `points` at `commit`, with no reading of the reviews and no session.
    */
-  takeover?: { reviews: StandingReview[]; clock: string };
+  takeover?: { reviews: StandingReview[]; clock: string; proof?: { taskId: number; commit: string; points: string[] } };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -381,8 +389,11 @@ export type TaskResult = {
   /**
    * `update` (nothing-to-do): the default branch at `base` does not merge cleanly into the head (conflicts in `files`), whatever
    * GitHub's mergeability says. That moves the item on to `conflict` (Tries.unclean), so the end is no try without progress.
+   * `problems`: the merge is clean (`files` is empty), but the gate refused the merged tree at lint (a semantic conflict: the
+   * PR's change and the default branch's do not fit together); each is `path[:line]: detail`, or the detail alone when the
+   * problem names no path, each detail cut to LINT_DETAIL_MAX; the first LINT_PROBLEMS_MAX, then one entry that counts the rest.
    */
-  unclean?: { base: string; files: string[] };
+  unclean?: { base: string; files: string[]; problems?: string[] };
   /**
    * `update`, `conflict` (nothing-to-do), `ci-fix`: this try found that the PR's branch cannot take the default branch's merge from
    * AutoCraft, and recorded it as the head's landing refusal (src/data/landing): the PR goes on through a merge batch. That moves
@@ -446,6 +457,8 @@ export type TaskResult = {
  * What a review takeover found (src/task/takeover.ts). `classification`: the reviews asked for concrete code changes, or object to
  * the scope or design (`why`). For changes: the points they asked for, each proven or not with path:line evidence at `commit`, the
  * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
+ * `infra`: the proof was stopped by a layer's failure (a Task Runner with no room, a failed call, a commit GitHub did not give):
+ * the reducer asks nothing about it, and next() runs the proof again at the PR's head after the infra backoff (TaskTrigger.takeover.proof).
  */
 export type TakeoverResult = {
   reviews: StandingReview[];
@@ -454,6 +467,7 @@ export type TakeoverResult = {
   points: TakeoverPoint[];
   commit: string | null;
   error?: string;
+  infra?: { layer: InfraLayer; error: string };
 };
 /** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
 export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };
@@ -576,13 +590,17 @@ export type FaultEnd = { end: "fault"; error: string };
  */
 export type UnreadEnd = { end: "unread"; head: string; error: string };
 /**
- * The source the run was to be seeded with is over the repo's source size limit (src/build/source-limit.ts SourceTooLargeError):
- * `bytes` against `limitBytes`, which setting `setting` gives. `head` is the item's head the seed came from: the PR's head (`on:
- * "pr"`), or the default branch's for a seed at its head (`on: "default"`, an issue's task). No work try and no layer's failure,
- * and no backoff: the task stays queued and the item waits on `paused` `source-size:<repo>` while that head is still the item's
- * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
+ * A source the run needs is over the repo's source size limit: `bytes` against `limitBytes`, which setting `setting` gives. Either
+ * the source the run was to be seeded with (src/build/source-limit.ts SourceTooLargeError), where `bytes` is its measured size, or
+ * the source of a gate's build task (src/task/session.ts gateInfraEnd), where the unpack stopped at the limit and `bytes` is only a
+ * lower bound (`atLeast`). `on: "pr"`: `head` is the task's own head, which the source came from. `on: "default"`: `head` is the
+ * refused commit on the default branch's side: its head for a seed there (an issue's task), or the default-branch parent a merge's
+ * build starts from (build-check.ts podBaseOf); `seen`: the default branch's head when that build was queued, which the mirror may
+ * still show. No work try and no layer's failure, and no backoff: the task stays queued and the item waits on `paused`
+ * `source-size:<repo>` while that head stands and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting
+ * re-checks it. `error` says all of it.
  */
-export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
+export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string; atLeast?: true; seen?: string };
 /**
  * AutoCraft's clone of the repo lacks objects of the commit the run was to be seeded with (`missing`), and a repair of the clone
  * (src/build/clone-repair.ts, a fresh fetch of the commit) did not bring them (CloneIncompleteError). `head` and `on` as for
@@ -591,12 +609,18 @@ export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "defa
  * the same commit. `lacks` is how many objects are missing; `missing` holds only the first few ids. `error` says all of it.
  */
 export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; lacks: number; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd;
+/**
+ * The task stopped being `running` while its try ran (src/task/session.ts TaskStoppedError: most often cancelled), or the job that
+ * ran a cancelled task's run is gone: no try, no layer's failure and no retry. The task is no longer live, so the reducer ignores
+ * the end; it counts toward no infra backoff or bound (triesAt) and is no step failure in the self-evaluation.
+ */
+export type CancelledEnd = { end: "cancelled"; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | CancelledEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
- * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a runner-layer end that the
- * reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
+ * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a cancelled end (CancelledEnd) that
+ * the reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
  * a github-layer infra end that names the live head (InfraEnd.movedTo): the reducer cancels any PR task on that end instead
  * of retrying it at the stale head, has the PR read again, and the work of the live head follows once the mirror has it.
  */
@@ -666,8 +690,9 @@ export const INFRA_FAILURES_MAX = INFRA_BACKOFF_MS.length + 1;
 /**
  * Where a task's infra retries end: the INFRA_SAME_MAX-th infra end of one task in a row with the same error (infraErrorKey),
  * or the INFRA_GIVE_UP_MAX-th infra end of any kind since the newest outcome, stop that went on, or stop counted as a
- * failed work try, ends the task and asks a person `cannot` (rule `infra-repeats`). A dropped or pending first stop does not reset the count, nor does a new head or command (a new
- * `triesSince`) while the task stays queued or running. Past the backoff series a task on a layer with a health check runs again
+ * failed work try, ends the task and asks a person `cannot` (rule `infra-repeats`). A dropped or pending first stop does not
+ * reset the count, nor does a new head or command (a new `triesSince`) while the task stays queued or running. The ends of a
+ * task that ended so do not count for the next task of its key, which goes on only with its same-error streak. Past the backoff series a task on a layer with a health check runs again
  * only once that check passes after its last failure; a layer with none (runner, call, lint, network) runs it again after the backoff alone (next.ts
  * queuedHold). So the same error again and again is most often the commit's or AutoCraft's, which another retry does not
  * change. An end that found no room (NO_ROOM) says nothing about the task and counts toward neither.
@@ -713,8 +738,12 @@ export type GateResult =
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
 
-/** A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError). */
-export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean } };
+/**
+ * A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError);
+ * `source.size`: its tree was over the unpack limit, more than `bytes`, against `limitBytes`, which `setting` gives.
+ * `source.main`: the default branch's head when that task was queued.
+ */
+export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean; size?: { bytes: number; limitBytes: number; setting: string }; main?: string } };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app

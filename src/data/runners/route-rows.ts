@@ -36,6 +36,7 @@ export function routeColumns(db: Db, nowMs: number, n: RouteNeeds): Record<strin
     const e = envsColumns(db);
     cols.envs = e.envs;
     cols.envTasks = e.running;
+    cols.envLogSteps = e.logSteps;
   }
   return cols;
 }

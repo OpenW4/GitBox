@@ -4,6 +4,7 @@ import type { Querier } from "../mirror.ts";
 import type { Grant } from "./guard.ts";
 import { assignTo, unassignFrom, type Writer } from "./write.ts";
 import { ownerOf } from "../owners.ts";
+import { isRateLimited } from "./unsent.ts";
 import type { Db } from "../db/index.ts";
 import { loadAssignments } from "../data/control/index.ts";
 
@@ -34,8 +35,8 @@ export async function weAssigned(db: Db, repo: string, number: number, login: st
   return run.startsWith(runPrefix) && (!runPrefix || !!run);
 }
 
-/** Called by a stage when its work on an item starts: reads the item live and assigns `me` when it is open, nobody is assigned and the audit does not show that we assigned it (a person who removed us is final; our own unassign is not). A failure is logged and never stops the stage. Returns true when it assigned. */
-export async function claimForWork(w: Writer, g: Grant, q: Querier, repo: string, number: number, kind: "pr" | "issue", who: Me | (() => Promise<Me | null>), details: Record<string, unknown> = {}, log: (line: string) => void = () => {}): Promise<boolean> {
+/** Called by a stage when its work on an item starts: reads the item live and assigns `me` when it is open, nobody is assigned and the audit does not show that we assigned it (a person who removed us is final; our own unassign is not). A failure is logged and never stops the stage, except an error that reads as a rate limit when `throwLimits` (a caller that sends again later, the outbox). Returns true when it assigned. */
+export async function claimForWork(w: Writer, g: Grant, q: Querier, repo: string, number: number, kind: "pr" | "issue", who: Me | (() => Promise<Me | null>), details: Record<string, unknown> = {}, log: (line: string) => void = () => {}, throwLimits = false): Promise<boolean> {
   try {
     const me = typeof who === "function" ? await who() : who;
     if (!me) return false;
@@ -44,6 +45,7 @@ export async function claimForWork(w: Writer, g: Grant, q: Querier, repo: string
     log(`  ${repo}#${number}: assigned to ${me.login}`);
     return true;
   } catch (e) {
+    if (throwLimits && isRateLimited(e)) throw e;
     log(`  ${repo}#${number}: could not assign: ${String((e as Error).message ?? e).replace(/\s+/g, " ").trim().slice(0, 200)}`);
     return false;
   }

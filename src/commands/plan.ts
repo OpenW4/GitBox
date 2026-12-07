@@ -1,15 +1,19 @@
 // The run plan: what the chat router (read.ts) reads a message into, over the skills registry (src/skills/registry.ts). Skills to
 // run in order with the person's instructions and plan parts, a question for the item's model, free-form work, a yes to the open
 // recommendation, or unclear. A plan is validated against the items before anything runs (validatePlan), its risk sets the bar
-// the reading must clear (planRisk), and planCommands turns it into the commands apply.ts runs. Pure; no Node imports.
+// the reading must clear (planRisk), and planCommands turns it into the commands apply.ts runs. `after` is a step too: the goal work
+// beside it waits until the items it names have landed, as the typed `implement and merge after #443` does. Pure; no Node imports.
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { REGISTRY, SKILLS, entryNamed, type Risk, type SkillDef, type SkillId } from "../skills/registry.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { Command } from "./contract.ts";
 import { WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type ItemRef } from "./parsed.ts";
 
-/** One skill of a plan. `instructions`: the person's own words for it, a span of the message. `target`: autorepin's or ignore's pull request. */
-export type PlanStep = { skill: SkillId; instructions?: string | null; parts?: number[] | null; reason?: CloseReason; target?: string };
+/**
+ * One skill of a plan. `instructions`: the person's own words for it, a span of the message. `target`: autorepin's pull request or the
+ * item ignore stops waiting for. `targets`: the items `after` waits for, as written (`#443`, `repo#12`, `owner/repo#12`).
+ */
+export type PlanStep = { skill: SkillId; instructions?: string | null; parts?: number[] | null; reason?: CloseReason; target?: string; targets?: string[] };
 
 export type RunPlan =
   | { kind: "skills"; skills: PlanStep[]; weight: number | null; /** The plan answers the item's open question. */ answersQuestion?: boolean }
@@ -114,8 +118,8 @@ export function dropsWords(p: RunPlan, message: string): boolean {
 
 /**
  * Why a plan cannot run on these items, or null when it can (design 7): every skill is runnable and applies to every item in its
- * state, part numbers exist, instructions are a span of the message, and no item outside the message is named. A plan that fails
- * counts as unclear at its tier.
+ * state, part numbers exist, instructions are a span of the message, and no item outside the message is named. An `after` names its
+ * items and stands beside goal work (AFTER_WORK). A plan that fails counts as unclear at its tier.
  */
 export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
   const one = c.items.length === 1 ? c.items[0]! : null;
@@ -130,6 +134,7 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
   const seen = new Set<SkillId>();
   const order = sequenceProblem(p.skills);
   if (order) return order;
+  if (p.skills.some((s) => s.skill === "after") && !p.skills.some((s) => AFTER_WORK.has(s.skill))) return "after needs goal work beside it";
   for (const s of p.skills) {
     const def = skillDef(s.skill);
     if (!def || !def.available) return `${s.skill} is not available`;
@@ -147,8 +152,14 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
       if (!def.takes.includes("instructions") && !def.takes.includes("words")) return `${def.name} takes no instructions`;
       if (!spanOf(s.instructions, c.message)) return "instructions are not the message's words";
     }
-    const named = [...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? c.repo, number: s.reason.of.number }] : []), ...(s.target ? refsOf(s.target) : [])];
+    // An ignore's item may also be named as an after's is ("issue 450").
+    const target = s.target && !(s.skill === "ignore" && itemNamed(s.target, c)) ? s.target : null;
+    const named = [...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? c.repo, number: s.reason.of.number }] : []), ...(target ? refsOf(target, c.repo) : [])];
     if (!named.every((r) => c.named.some((n) => sameRef(n, r)))) return "names an item the message does not";
+    if (s.skill === "after") {
+      if (!s.targets?.length) return "after needs the items it waits for";
+      if (!s.targets.every((x) => itemNamed(x, c))) return "names an item the message does not";
+    }
   }
   return null;
 }
@@ -159,6 +170,30 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
  * anywhere.
  */
 const STAGE: Partial<Record<SkillId, number>> = { review: 0, investigate: 0, plan: 1, implement: 2, "fix-up": 3, fix: 3, merge: 5 };
+/** Goal work, the steps `after` may stand beside: as the exact match reads `after` (parse.ts AFTER_WORK). */
+const AFTER_WORK: ReadonlySet<SkillId> = new Set<SkillId>(["review", "plan", "implement", "fix-up", "fix", "merge"]);
+
+/** An item `after` waits for, as written: `#n` (the item's own repo), `repo#n` or `owner/repo#n`. */
+const AFTER_TARGET = /^(?:((?:[A-Za-z0-9][A-Za-z0-9-]{0,38}\/)?[A-Za-z0-9][\w.-]{0,99}))?#(\d{1,9})$/;
+/** An `after` target as an item reference; `repo` is "" for a bare #n. Null when it is no such reference. */
+export function afterRef(target: string): { repo: string; number: number } | null {
+  const m = AFTER_TARGET.exec(target.trim());
+  const number = m ? Number(m[2]) : 0;
+  return m && number > 0 ? { repo: m[1] ?? "", number } : null;
+}
+
+/**
+ * Whether the message names an `after` or `ignore` target: an item the message or chat names (a bare #n under the item's repo), or
+ * for an item of that repo the number written as `#N` (no repo before it), `issue N`, `PR N` or `pull request N`.
+ */
+function itemNamed(target: string, c: PlanCheck): boolean {
+  const r = afterRef(target);
+  if (!r) return false;
+  const item = { repo: r.repo || c.repo, number: r.number };
+  if (c.named.some((n) => sameRef(n, item))) return true;
+  return sameRef(item, { repo: c.repo, number: r.number }) && new RegExp(String.raw`(?:(?<![\w./-])#|(?<![\w-])(?:issue|pr|pull\s+request)\s+#?)${r.number}(?!\d)`, "i").test(c.message);
+}
+
 /** A bare fix-up after an implementation: the review and fix-up the implementation's pull request gets anyway. */
 const implementsFix = (steps: readonly PlanStep[], s: PlanStep): boolean =>
   s.skill === "fix-up" && !s.instructions && !s.parts?.length && steps.findIndex((x) => x.skill === "implement") >= 0 && steps.indexOf(s) > steps.findIndex((x) => x.skill === "implement");
@@ -180,11 +215,12 @@ function sequenceProblem(steps: readonly PlanStep[]): string | null {
   return null;
 }
 
-/** Items in a written target (`photocraft#12`, a link). */
-function refsOf(s: string): ItemRef[] {
+/** Items in a written target (`photocraft#12`, a link, or `#12` in `repo`). */
+function refsOf(s: string, repo: string): ItemRef[] {
   const out: ItemRef[] = [];
   for (const m of s.matchAll(/github\.com\/[\w.-]+\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) out.push({ repo: m[1]!, number: Number(m[2]) });
   for (const m of s.matchAll(/((?:[\w.-]+\/)?[\w.-]+)#(\d+)/g)) out.push({ repo: m[1]!, number: Number(m[2]) });
+  for (const m of s.matchAll(/(?<![\w./-])#(\d+)/g)) out.push({ repo, number: Number(m[1]) });
   return out;
 }
 
@@ -194,7 +230,8 @@ function refsOf(s: string): ItemRef[] {
  * beside merge it carries the approval; plan before implement is implement, which plans first. Review before a fix-up is the
  * fix-up, which has a full review find what to fix when nothing is listed, and a bare fix-up after an implementation is the review
  * and fix-up of its pull request. A fix-up's instructions are free-form work beside the fix-up; a fix's (or a merge's) are free-form
- * work alone; an implementation's are its instructions. `repo`: the item's, for a duplicate written as a bare #n.
+ * work alone; an implementation's are its instructions. `after` waits for its items, with a bare #n left to the item's repo.
+ * `repo`: the item's, for a duplicate or an ignore written as a bare #n.
  */
 export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Command[] {
   if (p.kind === "answer-yes") return [{ word: "yes" }, ...(p.weight == null ? [] : [{ word: "weight", weight: p.weight } as const])];
@@ -237,7 +274,13 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
       case "close": out.push(s.reason ? { word: "close", reason: s.reason.as === "duplicate" ? { as: "duplicate", of: { repo: s.reason.of.repo?.split("/").pop() ?? o.repo, number: s.reason.of.number } } : s.reason } : { word: "close" }); break;
       case "autorepin": out.push(s.target ? { word: "autorepin", target: s.target } : { word: "autorepin" }); break;
       case "update": out.push({ word: "update" }); doWork(s.instructions); break;
-      case "ignore": if (s.target) out.push({ word: "ignore", target: s.target }); break;
+      case "ignore": if (s.target) out.push({ word: "ignore", target: ignoreTarget(s.target, o.repo) }); break;
+      // A bare #n keeps an empty repo, which resolveAfter (request.ts) makes the item's own.
+      case "after": {
+        const on = (s.targets ?? []).flatMap((x) => { const r = afterRef(x); return r ? [r] : []; });
+        if (on.length) out.push({ word: "after", on });
+        break;
+      }
       case "hold": case "resume": case "backlog": case "take": case "release": out.push({ word: s.skill }); break;
       case "weight": break;
     }
@@ -246,14 +289,19 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
   return out;
 }
 
+/** A bare #n is the item's own repo: ignore finds the link by the repo's name, and the exact match reads none without it. */
+const ignoreTarget = (target: string, repo: string): string => (/^#\d+$/.test(target.trim()) ? `${repo}${target.trim()}` : target);
+
 const WORD_OF: Record<number, string> = Object.fromEntries(Object.entries(WEIGHT_WORDS).map(([w, n]) => [n, w]));
 const closeText = (r: CloseReason): string => (r.as === "duplicate" ? `close as duplicate of ${r.of.repo ? `${r.of.repo}#` : "#"}${r.of.number}` : `close as ${r.as === "not-planned" ? "not planned" : "completed"}`);
 
 /**
- * The plan as a person would type it, which the exact match reads back as the same plan: commands joined by commas, and the
- * instructions after a colon at the end ("fix-up and merge: <words>"). Instructions longer than `max` are shown as their usage.
+ * The plan as a person would type it, which the exact match reads back as the same plan: commands joined by commas, an `after`
+ * and its items at the end of them, and the instructions after a colon ("implement and merge after #443: <words>"). Instructions
+ * longer than `max` are shown as their usage. `o.repo`: the item's, for an ignore written as a bare #n; `o.slug`: `owner/name` of
+ * a repo's name, for an `after` that writes the name alone, which the exact match does not read.
  */
-export function describePlan(p: RunPlan, max = 200): string {
+export function describePlan(p: RunPlan, max = 200, o: { repo?: string; slug?: (name: string) => string | null } = {}): string {
   const cut = (s: string): string => (s.replace(/\s+/g, " ").trim().length <= max ? s.replace(/\s+/g, " ").trim() : "<instructions>");
   if (p.kind === "answer-yes") return p.weight == null ? "yes" : `yes, ${WORD_OF[p.weight] ?? `weight ${p.weight}`}`;
   if (p.kind === "question") return `ask ${cut(p.text)}`;
@@ -262,18 +310,24 @@ export function describePlan(p: RunPlan, max = 200): string {
   if (p.kind === "unclear") return "";
   const heads: string[] = [];
   let words: string | null = null;
+  const owned = (target: string): string => {
+    const r = afterRef(target);
+    const slug = r?.repo && !r.repo.includes("/") ? o.slug?.(r.repo) : null;
+    return slug ? `${slug}#${r!.number}` : target;
+  };
+  const after = p.skills.flatMap((s) => (s.skill === "after" ? (s.targets ?? []).map(owned) : []));
   for (const s of p.skills) {
     const def = skillDef(s.skill)!;
-    if (s.skill === "weight") continue;
+    if (s.skill === "weight" || s.skill === "after") continue;
     if (s.skill === "close") heads.push(s.reason ? closeText(s.reason) : "close");
     else if (s.parts?.length) heads.push(`${s.skill === "drop" ? "drop" : "fix"} ${s.parts.join(", ")}`);
-    else if ((s.skill === "autorepin" || s.skill === "ignore") && s.target) heads.push(`${def.name} ${s.target}`);
+    else if ((s.skill === "autorepin" || s.skill === "ignore") && s.target) heads.push(`${def.name} ${s.skill === "ignore" && o.repo ? ignoreTarget(s.target, o.repo) : s.target}`);
     else if (s.skill === "ask-author" && s.instructions) heads.push(`ask author ${cut(s.instructions)}`);
     else heads.push(def.name);
     if (s.instructions && s.skill !== "ask-author") words ??= s.instructions;
   }
   if (p.weight !== null) heads.push(WORD_OF[p.weight] ?? `weight ${p.weight}`);
-  const head = heads.join(words !== null ? " and " : ", ");
+  const head = `${heads.join(words !== null ? " and " : ", ")}${after.length ? ` after ${after.join(", ")}` : ""}`;
   return words !== null ? `${head}: ${cut(words)}` : head;
 }
 
@@ -316,6 +370,11 @@ export function planOf(v: Record<string, unknown>): RunPlan | null {
           step.reason = r;
         }
         if ((id === "autorepin" || id === "ignore") && str(s.target)) step.target = s.target.trim();
+        if (id === "after") {
+          // Each item as written, once; a plan whose after names none, or something that is no item, is no plan.
+          if (!Array.isArray(s.targets) || !s.targets.length || !s.targets.every((x) => str(x) && afterRef(x) !== null)) return null;
+          step.targets = [...new Set((s.targets as string[]).map((x) => x.trim()))];
+        }
         skills.push(step);
       }
       if (!skills.length) return weight === null ? null : { kind: "skills", skills: [{ skill: "weight" }], weight };

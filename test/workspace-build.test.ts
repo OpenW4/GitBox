@@ -2,12 +2,12 @@
 // real helper locally (deploy/container/ws, /work mapped to a scratch directory) for the workspace pod's execs, and runs the
 // build pod's own command the same way once the pod "starts". The pod mounts the workspace's volume with the workspace's
 // isolation and the repository's build size; while the node has no room the command waits and says so; its output and exit
-// status come back as the tool result; the workspace pod is never resized. A command that only reads the tree moves to
+// status come back as the tool result; the workspace pod is never resized. A cargo check, clippy or test moves to
 // another warm node when the workspace's node has no room for its pod (workspace-move.ts): the fake runs that pod on a volume
 // of its own, which gets the working tree through the job.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -88,6 +88,8 @@ class BuildKube implements Partial<KubeApi> {
   /** The read of a moved call's files (READ_SH) that fails, counting from 1; 0 for none. */
   failRead = 0;
   reads = 0;
+  /** Writes of a moved call's end (WRITE_SH with an exit) cut after the append, before the exit. */
+  cutEnds = 0;
   /** `ws status` reads in the workspace pod, by call number. */
   statusReads = new Map<string, number>();
   /** Files a moved pod's warm copy leaves on its volume, by path below /work. */
@@ -164,6 +166,10 @@ class BuildKube implements Partial<KubeApi> {
       const parts: Buffer[] = [];
       for await (const b of o.stdin) parts.push(b);
       stdin = Buffer.concat(parts);
+    }
+    if (argv[3] === "write" && argv[9] !== "-" && this.cutEnds > 0 && this.cutEnds--) {
+      await run(["sh", "-c", argv[2]!, ...argv.slice(3).map((a, i) => (i === 6 ? "-" : localIn(at)(a)))], stdin, at);
+      throw new KubeError(500, "the exec stream closed");
     }
     const r = argv[0] === "sh" ? await run(["sh", "-c", argv[2]!, ...argv.slice(3).map(localIn(at))], stdin, at) : await run(["sh", helper, ...argv.slice(1).map(localIn(at))], stdin, at);
     if (o.onStdout) await o.onStdout(r.stdout);
@@ -543,7 +549,7 @@ test("a workspace's build pod that ended is forgotten at the next look at its ca
   assert.equal(seenBuildPods(other), 0);
 });
 
-test("a command that only reads the tree moves to a warm node once its pod waits a minute for room, with the crates its warm version lacks; one that writes into the tree keeps waiting", async () => {
+test("a cargo check moves to a warm node once its pod waits a minute for room, with the crates its warm version lacks, and brings back Cargo.lock; a clippy --fix keeps waiting", async () => {
   Object.assign(moveTiming, { unschedulableMs: 300, pollMs: 50, relayMs: 50, planEveryMs: 0 });
   // A git working tree with an uncommitted edit, and a cargo that shows where it runs and what tree it sees.
   const src = join(root, "src");
@@ -563,7 +569,8 @@ test("a command that only reads the tree moves to a warm node once its pod waits
   writeFileSync(join(src, "edit.txt"), "uncommitted edit\n");
   const bin = join(dir, "bin");
   mkdirSync(bin, { recursive: true });
-  writeFileSync(join(bin, "cargo"), '#!/bin/sh\necho "cargo $* in $(pwd): $(cat edit.txt)"\nsleep 0.5\necho done\nexit 2\n');
+  // It also rewrites Cargo.lock and leaves a pending snapshot in the tree, as cargo and insta do.
+  writeFileSync(join(bin, "cargo"), '#!/bin/sh\necho "cargo $* in $(pwd): $(cat edit.txt)"\nsleep 0.5\necho done\necho "# updated by cargo" >>Cargo.lock\necho pending >out.snap.new\nexit 2\n');
   chmodSync(join(bin, "cargo"), 0o755);
   const path = process.env.PATH;
   process.env.PATH = `${bin}:${path}`;
@@ -582,6 +589,8 @@ test("a command that only reads the tree moves to a warm node once its pod waits
   kube.pendingReads = 1e9;
   // A failed read of the moved pod's call files while it runs is read again.
   kube.failRead = 3;
+  // So is a last write that appended the log and its note and was cut before the exit.
+  kube.cutEnds = 1;
 
   const r = await shellCall({ command: "cargo check --workspace 2>&1", timeout_sec: 60 });
   assert.match(r.text, /^exited 2 after/, r.text);
@@ -595,6 +604,13 @@ test("a command that only reads the tree moves to a warm node once its pod waits
   assert.equal(readFileSync(join(at, "cache/cargo/registry/index/index.crates.io-0123/.cache/se/rd/serde"), "utf8"), "serde index", "with its index entry");
   assert.equal(readFileSync(join(at, idx, "log-0.4.0.crate"), "utf8"), "warm log", "a crate the warm version has is not sent");
   assert.match(r.text, /waited .* for the build pod/, r.text);
+  // What it wrote into the tree there: Cargo.lock came back, the pending snapshot is named, as staying on node-b.
+  assert.equal(readFileSync(join(src, "Cargo.lock"), "utf8"), `${lockText}# updated by cargo\n`, "cargo's Cargo.lock came back");
+  assert.ok(!existsSync(join(src, "out.snap.new")), "the snapshot file stays on the other node");
+  assert.match(r.text, /node-b.*out\.snap\.new.*Cargo\.lock: .*copied back/s, r.text);
+  assert.ok(r.text.indexOf("out.snap.new") > r.text.indexOf("\ndone"), "the note follows the command's output");
+  assert.equal(kube.cutEnds, 0, "the last write was cut once");
+  assert.equal(r.text.split("[autocraft]").length, 2, "the note is in the log once");
   assert.ok(![...kube.builds.values()].some((p) => p.metadata.labels?.["craft.build/build-call"] === moved[0]!.metadata.labels["craft.build/build-call"] && !p.metadata.labels?.[MOVED_LABEL]), "the on-node pod is gone");
 
   // The moved pod ends once the call's end is copied back; the next build command waits for that.

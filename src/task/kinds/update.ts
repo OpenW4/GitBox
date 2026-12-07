@@ -1,6 +1,7 @@
 // Task kind `update` (design 3.3): no model. The harness merges the default branch into the PR in AutoCraft's clone and pushes
-// the merge commit through the gate; a clean merge adds nothing of ours, so it needs no push check. A conflict ends the try as
-// a work failure that names the files, and next() starts `conflict` (2.7 check 13). The merge machinery here is shared with
+// the merge commit through the gate; a clean merge adds nothing of ours, so it needs no push check. A conflict ends the try with
+// nothing to do, naming the files, and so does a clean merge the gate refuses at lint, naming the lint problems; next() starts
+// `conflict` on either (2.7 check 13). The merge machinery here is shared with
 // the conflict kind, which pushes a clean merge the same way when the default branch moved on and now merges cleanly. Where
 // the merge's push goes is chosen before the gate (`pushTarget`): a branch that cannot take it from AutoCraft records why
 // (src/data/landing), and the PR goes on through a merge batch.
@@ -9,16 +10,16 @@ import { addGateRecord, pinMergedDefault } from "../../data/task/index.ts";
 import { recordRefusal, type RefusalWhy } from "../../data/landing/index.ts";
 import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
-import { exec, fixupDir, Git } from "../../github/git.ts";
+import { exec, failReason, fixupDir, Git, GitKilledError } from "../../github/git.ts";
 import { commitIdentity, githubIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { isFork } from "../../github/pushable.ts";
 import { FORK_WORKFLOWS_REASON } from "../../github/push-error.ts";
 import { ownerOf } from "../../owners.ts";
-import { deniedPush, type GateInput, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
+import { deniedPush, type GateInput, type GateProblem, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
-import { HarnessFault, superseded } from "../session.ts";
+import { gateInfraEnd, HarnessFault, superseded } from "../session.ts";
 import { StoppedError } from "../../agents/call.ts";
 import { ParkedError } from "../../runner/park.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../takeover-text.ts";
@@ -155,7 +156,11 @@ export const defaultIdentity = (db: Db, repo: string) => commitIdentity(db, repo
 /** Merges the default branch head into the PR head in memory (`git merge-tree`, no working tree). */
 export async function mergeDefault(side: MergeSide): Promise<Merge> {
   const { git, head, defaultHead } = side;
-  if ((await git.git(["merge-base", "--is-ancestor", defaultHead, head])).code === 0) return { state: "up-to-date" };
+  const anc = await git.git(["merge-base", "--is-ancestor", defaultHead, head]);
+  // A kill also exits 1, which would read as "not an ancestor" and start a second long merge-base.
+  if (anc.signal) throw new GitKilledError(`git merge-base failed: ${failReason(anc)}`);
+  if (anc.code === 0) return { state: "up-to-date" };
+  if (anc.code !== 1) throw new Error(`git merge-base --is-ancestor failed: ${failReason(anc)}`);
   const base = (await git.must(["merge-base", head, defaultHead])).trim();
   const m = await git.mergeTreeOf(head, defaultHead);
   return m.clean ? { state: "clean", tree: m.tree, base } : { state: "conflict", tree: m.tree, base, files: m.conflicted };
@@ -167,7 +172,8 @@ export const mergeTitle = (side: MergeSide): string => `Merge ${side.defaultBran
 /**
  * Pushes the clean merge `tree` as a commit with parents head and default head. Through the gate: lease, mechanical and
  * dependencies on an empty diff (the merge adds nothing of ours), judged against both parents, lint, and the push; the push
- * check needs no model. A push a fork's branch refuses for good is recorded as its landing refusal (`landsOwnSide`).
+ * check needs no model. A push a fork's branch refuses for good is recorded as its landing refusal (`landsOwnSide`). A lint
+ * refusal ends with nothing to do and the lint problems (TaskResult.unclean with no files), which a conflict fix takes on.
  */
 export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: MergeSide, tree: string, deps: MergeDeps): Promise<RunEnd> {
   const now = deps.now ?? (() => new Date().toISOString());
@@ -178,17 +184,77 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   const g = await gate(db, input, { ...(deps.gate ?? gateDeps), pushCheck: async () => [] });
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.`, mergedDefault: side.defaultHead }, pushedHead: g.head };
-  if (g.infra) return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+  // The gate's lint build task starts from the default-branch parent: a source the repo's setting refused as too large ends on its
+  // size, keyed on that commit.
+  if (g.infra) return gateInfraEnd(task, false, g.infra);
   // A fork's branch refuses the push for good: the PR merges through a batch instead, which merges the default branch on
   // AutoCraft's side.
   const refused = forkRefusal(g, await (deps.branch ?? branchOf)(db, task));
   if (refused) return await landsOwnSide(db, task, { ...refused, detail: `GitHub refused the merge on the pull request's branch (${refused.detail})` }, now);
   // A moved head or GitHub's refusal of the push ends the try as a session's push does.
   if (g.step === "lease" || g.step === "push") return superseded(g);
+  // What only a person can change (the default branch's own package sources): the try ends asking, as a session's does.
+  if (g.cannot) {
+    const why = `Nothing was pushed: ${g.cannot.detail}`;
+    return { end: "outcome", outcome: "failed", why, result: { summary: why }, cannot: g.cannot };
+  }
+  // A lint refusal is the merged tree failing its checks: the two sides' changes do not fit together, a conflict with the default
+  // branch that git does not see. next() starts `conflict` on it (TaskResult.unclean `problems`), as on an unclean merge. A
+  // problem of the PR's own change (too large for a build task, a package source it names) is no such conflict.
+  if (g.step === "lint" && g.problems.length && g.problems.every((p) => !OWN_LINT_CODES.includes(p.code))) {
+    const problems = lintProblems(g.problems);
+    const summary = `${side.defaultBranch} at ${short(side.defaultHead)} merges cleanly, but the merged tree fails the lint checks (${g.problems.length === 1 ? "1 problem" : `${g.problems.length} problems`}). A conflict fix adapts the merge to it.`;
+    return { end: "outcome", outcome: "nothing-to-do", result: { summary, unclean: { base: side.defaultHead, files: [], problems } } };
+  }
   const why = `the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`;
   // The merge adds nothing beyond its two parents, so a mechanical or dependency refusal judged what they already hold: the
-  // gate's own fault. A lint refusal is the merged tree failing its checks.
+  // gate's own fault.
   return g.step === "mechanical" || g.step === "dependencies" ? ownFailed(why) : failed(why);
+}
+
+/**
+ * Lint problems that are the PR's own change, not a conflict with the default branch: a change too large for a build task
+ * (measured as the PR's own change on its default-branch parent), and a package source or setting the change names.
+ */
+const OWN_LINT_CODES: readonly GateProblem["code"][] = ["too-large", "package-source"];
+
+/** The most lint problems of a refused clean merge an end keeps, and the most characters of each one's detail. */
+export const LINT_PROBLEMS_MAX = 50;
+export const LINT_DETAIL_MAX = 2_000;
+
+/**
+ * A detail cut to LINT_DETAIL_MAX characters: its first line (what failed) and the end of the rest, where a log tail has its
+ * error, never splitting a surrogate pair.
+ */
+export function cutDetail(detail: string): string {
+  if (detail.length <= LINT_DETAIL_MAX) return detail;
+  const nl = detail.indexOf("\n");
+  const head = nl >= 0 && nl <= LINT_DETAIL_MAX / 4 ? detail.slice(0, nl) : "";
+  const mark = "\n(cut)\n";
+  let tail = detail.slice(-(LINT_DETAIL_MAX - head.length - mark.length));
+  if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1);
+  return `${head}${mark}${tail}`;
+}
+
+/**
+ * The lint problems of a refused merge: each `path[:line]: detail`, or the detail alone when the problem names no path (a
+ * lint script's or a build's log tail), with the detail cut (cutDetail). The first LINT_PROBLEMS_MAX are kept, and one more
+ * entry counts the rest.
+ */
+function lintProblems(problems: readonly GateProblem[]): string[] {
+  const out = problems.slice(0, LINT_PROBLEMS_MAX).map((p) => {
+    const detail = cutDetail(p.detail);
+    return p.path ? `${p.path}${p.line !== undefined ? `:${p.line}` : ""}: ${detail}` : detail;
+  });
+  if (problems.length > LINT_PROBLEMS_MAX) out.push(`and ${problems.length - LINT_PROBLEMS_MAX} more problems`);
+  return out;
+}
+
+/** The lint problems of a clean merge the gate refused at lint (`pushCleanMerge`'s end with TaskResult.unclean `problems`); null for any other end. */
+export function lintUnclean(end: RunEnd): string[] | null {
+  if (end.end !== "outcome" || end.outcome !== "nothing-to-do") return null;
+  const u = end.result.unclean;
+  return u && !u.files.length && u.problems?.length ? u.problems : null;
 }
 
 /** The end of a merge whose branch holds the default branch's head already. */
@@ -243,7 +309,8 @@ async function behindBy(side: MergeSide): Promise<number> {
 /**
  * The harness merge of the default branch: a clean merge is pushed through the gate; a branch that already holds the default
  * branch head has nothing to do; a conflict ends it with nothing to do, naming the files (TaskResult.unclean), and next() starts
- * `conflict` on that whatever GitHub's mergeability says; a branch that cannot
+ * `conflict` on that whatever GitHub's mergeability says; so does a clean merge the gate refuses at lint, naming the problems
+ * instead of files; a branch that cannot
  * take the merge from AutoCraft (`pushTarget`) takes nothing, and the PR goes on through a merge batch. No model runs.
  *
  * The update a review takeover starts first (TaskTrigger.takeover) merges only a branch at least TAKEOVER_BEHIND_COMMITS behind

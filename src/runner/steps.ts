@@ -3,8 +3,10 @@
 // it. Adding a step means adding one entry to STEPS (and the module its `run`
 // imports); the dashboard, the API, the autopilot and the runner pick it up from here.
 //
-// Params are only enums, tracked repo names, bounded integers and run ids:
-// nothing a person types can reach a model's prompt or a shell.
+// Params are only enums, tracked repo names, bounded integers, run ids, commit
+// ids and GitHub logins (a commit id or login that fails its pattern is left
+// out; a login only routes a job): nothing a person types can reach a model's
+// prompt or a shell.
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { envVar } from "../env.ts";
@@ -21,12 +23,14 @@ export type ParamDef =
   | (Base & { kind: "repo" })                                        // a tracked repo
   | (Base & { kind: "int"; min: number; max: number; default?: number })
   | (Base & { kind: "run-id"; default?: string })                    // RUN_ID below
-  | (Base & { kind: "sha" });                                         // a commit id, HEAD_SHA below
+  | (Base & { kind: "sha" })                                          // a commit id, HEAD_SHA below
+  | (Base & { kind: "login" });                                       // a GitHub login, LOGIN below
 
 export type Params = Record<string, string | number>;
 
 export const RUN_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const HEAD_SHA = /^[0-9a-f]{7,64}$/;
+const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 /** Whether `v` is a commit id a `sha` param takes. */
 export const isHeadSha = (v: unknown): v is string => typeof v === "string" && HEAD_SHA.test(v);
 
@@ -413,11 +417,12 @@ export const STEPS: StepDef[] = [
     name: "dupes-compare",
     // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
     isolate: true,
+    // No `exclusive: "dupes"` on purpose: its writes (comparisons, drops, dupe_groups) are apart from those of dupes (scans, pairs, verdicts),
+    // and it reads the duplicate state again before saving groups, so a dupes job may run beside it instead of waiting hours in the queue.
     title: "Compare duplicate groups",
     description: "Compares each group of duplicates in one pass: Opus, with read-only tools on the base checkout, for the pull requests of a group (diffs, titles, bodies and linked issues; CI and review state as background), Sonnet for its issues. It picks the best item to keep, and lists what the others do better or add. A closed or merged member wins without a call; a failed call falls back to the older-wins rule. A group is compared again only when a member's state, head or text changes. Writes nothing to GitHub.",
     stage: runStage("dupes-compare"),
     requires: "operator",
-    exclusive: "dupes",
     models: ["opus", "sonnet"],
     params: [{ name: "limit", label: "At most", kind: "int", min: 1, max: 200, default: 20, help: "groups (per kind) to compare in this job" }],
     run: async (ctx) => {
@@ -550,10 +555,12 @@ export const STEPS: StepDef[] = [
       { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the item the task works" },
       { name: "task", label: "Task", kind: "int", min: 1, max: 1_000_000_000_000, required: true, help: "the task's id" },
       { name: LANE_PARAM_NAME, label: "Lane", kind: "enum", options: [APPROVED_LANE], default: APPROVED_LANE, help: "approved: one job per item, beside the repo's other items" },
+      { name: "login", label: "Task Runner", kind: "login", help: "the login the schedule bound the task to" },
     ],
     run: async (ctx) => {
       const { taskStep } = await import("./core-steps.ts");
-      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const login = typeof ctx.params.login === "string" ? ctx.params.login : undefined;
+      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
       ctx.acted(r.did);
       return r.note ?? (r.did ? `task ${ctx.params.task} ran` : `task ${ctx.params.task} had nothing to run`);
     },
@@ -724,6 +731,10 @@ export function validateParams(step: StepDef, raw: unknown, trackedRepos: string
       case "sha":
         // Only a note for counting the job's failures: one that is no commit id is left out, and the job runs without it.
         if (isHeadSha(v)) out[p.name] = v;
+        break;
+      case "login":
+        // Set by the planner: one that is no login is left out, and the step does without it.
+        if (typeof v === "string" && LOGIN.test(v)) out[p.name] = v;
         break;
     }
   }

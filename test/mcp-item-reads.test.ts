@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
+import { readAfter } from "../src/github/read-after.ts";
 import { trackRepo } from "../src/repos.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -70,6 +71,31 @@ test("search_items lists the tracked items the Items page lists, the author as a
   assert.ok(first.next);
   const second = await search({ limit: 2, cursor: first.next });
   assert.equal(second.items.some((x) => first.items.some((y) => y.item === x.item)), false);
+});
+
+test("search_items with since pages through the recent items only, newest GitHub update first", async () => {
+  // Every state row changed at T, so the state-change order would mix the older photocraft#3 and #5 in.
+  const first = await search({ since: "2026-11-02", limit: 2 });
+  assert.deepEqual(first.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1"]);
+  assert.ok(first.next);
+  assert.match(first.q, /updated:>=2026-11-02/);
+  const second = await search({ since: "2026-11-02", limit: 2, cursor: first.next });
+  assert.deepEqual(second.items.map((x) => x.item), ["photocraft#2"]);
+  assert.equal(second.next, null, "no pages are left once the recent items run out");
+  // A sort the query gives stays.
+  const created = await search({ since: "2026-11-02", query: "sort:created" });
+  assert.match(created.q, /sort:created/);
+  assert.doesNotMatch(created.q, /sort:activity/);
+  assert.deepEqual(refs(created.items), ["photocraft#1", "photocraft#2", "vaultcraft#6"]);
+  assert.equal((await call("search_items", { since: "2026-02-30" })).isError, true);
+  // What the grammar rejects is still listed as not applied.
+  const bad = await search({ since: "2026-11-02", query: "sort:bogus updated:2026-02-30" });
+  assert.deepEqual(bad.notApplied, ["sort:bogus", "updated:2026-02-30"]);
+  assert.deepEqual(bad.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1", "photocraft#2"]);
+  // A query with no room left for since's two terms is refused, not searched without them.
+  const words = (n: number) => Array<string>(n).fill("a").join(" ");
+  assert.equal((await call("search_items", { since: "2026-11-02", query: words(39) })).isError, true);
+  assert.match((await search({ since: "2026-11-02", query: words(38) })).q, /updated:>=2026-11-02 sort:activity$/);
 });
 
 test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {
@@ -169,6 +195,52 @@ test("read_item queues no second read when the one it queued ends without a copy
   assert.equal(r.isError, true);
   assert.match(r.text, /finished without a copy/);
   assert.deepEqual(await requests(), []);
+});
+
+test("read_item stops waiting for its refresh when the client goes away, and says the read is still queued", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // No runner drains the request; the client hangs up a moment into the wait.
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 300);
+  const started = Date.now();
+  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 10 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
+  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  assert.equal(r.isError, false, r.text);
+  assert.equal(data(r.text).fresh, false);
+  assert.equal(data(r.text).refreshQueued, true);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+});
+
+test("get_item on an item the mirror lacks stops waiting when the client goes away, and says the read is still pending", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  const gone = new AbortController();
+  gone.abort();
+  const env = { ...as("mia", "maintainer"), wait: { signal: gone.signal, tick: () => {} } };
+  // No read was made: the wait for it ends at once, and the request stays queued for the drain.
+  let started = Date.now();
+  const unread = await call("get_item", { item: "photocraft#8" }, env);
+  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  assert.equal(unread.isError, true);
+  assert.match(unread.text, /did not finish in time/);
+  assert.deepEqual(await requests(), ["photocraft#8"]);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // The read finished, but the item core's row has not shown up: the look for it ends at once too, as pending, not as "no copy".
+  await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 9, synced_at: new Date().toISOString().replace(/\.\d+Z$/, "Z") }));
+  started = Date.now();
+  const settling = await call("get_item", { item: "photocraft#9" }, env);
+  assert.ok(Date.now() - started < 1_500, `waited ${Date.now() - started} ms`);
+  assert.equal(settling.isError, true);
+  assert.match(settling.text, /did not finish in time/);
+  await db.run(db.k.deleteFrom("main.item_reads").where("number", "=", 9));
+});
+
+test("readAfter calls tick while it waits longer than the tick interval", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  let ticks = 0;
+  const read = await readAfter(db, { repo: "photocraft", number: 1 }, new Date(), 1_200, { tick: () => ticks++, tickMs: 300 });
+  assert.ok(ticks >= 1, `ticked ${ticks} times`);
+  assert.equal(read.queued, true);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
 });
 
 test("get_item gives a maintainer the running task's tries with their transcript links, the running one's in the header; a viewer neither", async () => {

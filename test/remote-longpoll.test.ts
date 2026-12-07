@@ -150,6 +150,18 @@ describe("long-polling claims", async () => {
     await other.prepare("DELETE FROM remote_calls WHERE id = ?").run(id);
   });
 
+  test("a claim of a login whose permission nothing can read is passed over as a no: no lease and no reason", async () => {
+    await addLogin(db, "cli", "gina", "maintainer", null);
+    const t = await createToken(db, "gina", "runner", { kind: "runner" });
+    tokens.gina = { token: t.token, id: t.row.id };
+    const id = await enqueue();
+    const { reply } = await claim("gina", { protocol: 3 });
+    assert.equal(reply.lease, null);
+    assert.equal(reply.reason, undefined);
+    assert.equal(await state(id), "queued");
+    await other.prepare("DELETE FROM remote_calls WHERE id = ?").run(id);
+  });
+
   test("a try in flight when shutdown answers its claim leases nothing", async () => {
     const waits = new ClaimWaits(remoteDb, { tickMs: 10, retryMs: 60_000 });
     let release!: () => void, started!: () => void;
