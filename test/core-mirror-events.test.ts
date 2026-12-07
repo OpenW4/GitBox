@@ -2,6 +2,7 @@
 // commit and survives a lost application; the sweep applies an end or reopening the mirror shows for a row in any state;
 // a write GitHub's budget holds back counts no try; the pipeline's account follows whether AutoCraft works the item.
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
@@ -203,15 +204,19 @@ test("the sweep record keeps the faults an earlier part found until the part cov
   try {
     const working = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
     /**
-     * Items 1–3 working; item 1's review runs with no open run, its run ended within the grace: it stays working with no claimed
-     * run (I2). Item 4 is closed on GitHub with an idle row, which the first sweep corrects.
+     * Items 1–3 working; item 1's review runs with no open run, its run ended past the grace, and the database refuses the sweep's
+     * correction: it stays working with no claimed run (I2). Item 4 is closed on GitHub with an idle row, which the first sweep
+     * corrects.
      */
     const setup = async (tdb: typeof t) => {
       const db = await world(tdb, { 1: working, 2: working, 3: working, 4: { github: "CLOSED", row: {} } });
-      const task = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(0));
-      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(0) }));
-      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
-      assert.ok(await endRun(db, run.id, { end: "infra", layer: "runner", error: "lost" }, { at: at(9) }));
+      const task = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(-60));
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(-60) }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(-60) });
+      assert.ok(await endRun(db, run.id, { end: "infra", layer: "runner", error: "lost" }, { at: at(-STRANDED_GRACE_MS / 60_000) }));
+      const raw = new DatabaseSync(tdb.file!, { timeout: 5000 });
+      raw.exec("CREATE TRIGGER refuse_stranded BEFORE INSERT ON item_events WHEN NEW.kind = 'task-stranded' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+      raw.close();
       return { db, task };
     };
     const faultOn1 = async (db: Db) => ((await loadSweepMark(db))?.violations ?? []).some((v) => v.ref === "app#1" && v.invariant === "I2");
