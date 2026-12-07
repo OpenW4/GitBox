@@ -608,7 +608,7 @@ test("under cluster capacity the pool is what fits below its ceiling, and holds 
   let room = { cpu: 1500, mem: 8 * GI };
   state.capacity = async () => ({
     cap: computeCapacity({ nodes: [{ name: "node-a", ready: true, unschedulable: false, arch: "amd64", labels: {}, allocatable: room }], pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } }),
-    tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-a", room, usable: true }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set(),
+    tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-a", room, usable: true }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Map(),
   });
   const stored = async (id: string) => (await loadEnvs(db, { ids: [id] }))[0]!;
   await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
@@ -652,7 +652,7 @@ test("under cluster capacity the pool counts no room on a node whose taint keeps
   // Room for one workspace on the node that takes them, for several on the one whose taint refuses them.
   const open = toCapNode(knode("node-open", "1500m")), refusing = toCapNode(knode("node-tainted", "8", [{ key: "dedicated", effect: "NoSchedule" }]));
   const view = (nodes: CapNode[]) => computeCapacity({ nodes, pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } });
-  state.capacity = async () => ({ cap: view([open, refusing]), tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-open", room: { cpu: 1500, mem: 8 * 1024 ** 3 }, usable: true }, { node: "node-tainted", room: { cpu: 8000, mem: 8 * 1024 ** 3 }, usable: false }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set() });
+  state.capacity = async () => ({ cap: view([open, refusing]), tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-open", room: { cpu: 1500, mem: 8 * 1024 ** 3 }, usable: true }, { node: "node-tainted", room: { cpu: 8000, mem: 8 * 1024 ** 3 }, usable: false }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Map() });
   await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
   try {
     const ids = [];
