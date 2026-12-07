@@ -19,6 +19,11 @@ test("several tasks with no taker say no runner takes it", () => {
   assert.equal(runnerLabel(runnerTasks([reason(1, "mira", false), reason(2, "octo", false)])), t("No Task Runner takes it now"));
 });
 
+test("several tasks that all have a taker count the tasks, not the first task's takers", () => {
+  const tasks = runnerTasks([reason(1, "mira", true), reason(2, "mira", true), reason(2, "octo", false)]);
+  assert.equal(runnerLabel(tasks), t("All {n} tasks have a Task Runner now", { n: 2 }));
+});
+
 test("a login listed in two places of a task's route counts once", () => {
   const tasks = runnerTasks([reason(1, "mira", true, "shared"), reason(1, "mira", true, "approver"), reason(1, "octo", true)]);
   assert.equal(runnerLabel(tasks), t("{n} Task Runners take it now", { n: 2 }));
