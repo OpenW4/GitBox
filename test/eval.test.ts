@@ -158,7 +158,7 @@ test("a task's start gap leaves out the queue wait for a busy Task Runner", () =
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
   // A conflict task run whose workspace was seeded at `ready`, and its first call.
   const run = (id: number, ready: number, call: Omit<EvalFacts["firstCalls"][number], "id">) => {
-    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id });
+    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running" });
     facts.firstCalls.push({ id: 100 + id, ...call });
     facts.podPhases.push(
       { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "created", startedAt: iso(ready - 2 * M), endedAt: null },
