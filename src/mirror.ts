@@ -1072,6 +1072,7 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
   if (after !== null) console.log(`resuming the full re-sync after ${after}: ${todo.length} of ${names.length} repos left`);
   let total = 0;
   let failed = 0;
+  let tried = 0;
   let lastError: unknown;
   let transientRun = 0;
   let stopped = false;
@@ -1081,6 +1082,7 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
       stopped = true;
       break;
     }
+    tried++;
     const before = client.spent;
     let count: number;
     try {
@@ -1103,8 +1105,8 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
     console.log(`${name}: ${count} items, ${client.spent - before} points used, ${client.remaining} left`);
   }
   if (resumable && !failed && !stopped) await saveSyncState(db, { full_sync_cursor: null });
-  // One broken repo does not fail the run; all of them failing does.
-  if (failed > 0 && failed === todo.length) throw lastError;
+  // One broken repo does not fail the run; every repo it tried failing does, in a pass stopped at the budget too.
+  if (failed > 0 && failed === tried) throw lastError;
   // A repo whose read in the refresh failed counts as a failure of the pass too: the org high water waits for it.
   syncFailures = failed + (trackedOnly ? refreshFailed.filter((f) => !BROKEN_KINDS.includes(f.kind)).length : 0);
   return { total, stopped };
