@@ -136,6 +136,31 @@ both("giveBackCheck: a runner that stops taking calls during a hold, or a hold t
   assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
 });
 
+both("giveBackCheck: a hold's end reported by a runner of the login that would not take the turn (another harness, or without its tier) does not keep it", async ({ db }) => {
+  const q = queryDb(db);
+  const HOLD = 30 * 60_000, MIN = 60_000, at = NOW, iso = (ms: number) => new Date(ms).toISOString();
+  // u0 and u1 each have a claude runner offering the top tier, held for its reserve with no known end.
+  const held = await seedRunners(db, 2);
+  await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: "quota-held", until: null }).where("token_id", "in", held));
+  // Each login's second runner reports a login refresh that ends in 10 minutes: u0's runs codex, u1's is claude without the top tier.
+  const others = [{ login: "u0", harness: "codex", models: { top: "gpt-6-astra", small: "gpt-6-mini" } }, { login: "u1", harness: "claude", models: { small: "claude-haiku-4" } }];
+  for (const o of others) {
+    const id = Number((await q.get(q.k.insertInto("main.mcp_tokens").values({ login: o.login, token_hash: `h2-${o.login}`, kind: "runner", created_at: "2026-05-01T00:00:00.000Z", expires_at: "2099-01-01T00:00:00.000Z" }).returning("id")))!.id);
+    await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: id, login: o.login, readiness: "login-refresh", until: iso(at + 10 * MIN), harness: o.harness, models: JSON.stringify(o.models),
+      reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0 }));
+  }
+  await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: at }).where("token_id", "in", held));
+  dropSnapshotCache(db);
+
+  for (const login of ["u0", "u1"]) {
+    const check = giveBackCheck(db, login, "org/b", "top", "slots", HOLD);
+    assert.equal(await check(at, 0), null, `${login}: the hold has just begun`);
+    assert.equal(check.holding(), false, `${login}: no runner that takes the turn named an end`);
+    assert.match((await check(at + GIVE_BACK_AFTER_MS, GIVE_BACK_AFTER_MS)) ?? "", /quota-held/, `${login}: given back by the 2-minute rule`);
+    assert.equal(check.holding(), false);
+  }
+});
+
 both("a bound call whose runner holds for its usage limit until a known time within the turn's queue limit names that wait", async ({ db }) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.access").values({ login: "olga", role: "operator" }));
