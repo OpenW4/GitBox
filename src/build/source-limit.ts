@@ -43,9 +43,10 @@ export const isSourceTooLargeText = (text: string): boolean => /, over the [\d.]
 
 /**
  * Whether a build task's source refusal (SourceRefusal.detail) is a size refusal against the repo's limit (the worker's archive and
- * tarball caps), which clears once the limit covers the source, not a refusal of the tree for good.
+ * tarball caps, and an unpack over the limit worded with its size, limit and setting: sourceOverLimitText in src/worker/tarball.ts),
+ * which clears once the limit covers the source, not a refusal of the tree for good.
  */
-export const isSourceSizeRefusal = (detail: string): boolean => /\btoo large\b/i.test(detail);
+export const isSourceSizeRefusal = (detail: string): boolean => /\btoo large\b|, over the [\d.]+ MiB source size limit \(setting /i.test(detail);
 
 /** The repo's source size limit: its own `source_max_mib:<repo>`, else the instance's `source_max_mib`. */
 export async function sourceLimit(db: Db, repo: string): Promise<SourceLimit> {
