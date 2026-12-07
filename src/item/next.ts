@@ -984,10 +984,11 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // released AutoCraft's own faults after it was asked (Facts.released): that withdraws it, as the count below does at its head.
       const released = f.released !== undefined && f.released > question.askedAt;
       if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && !released && sameChecksHold(f, c.head, c.trigger)) return true;
-      // A question stored before failedTwiceAsk wrote `batch` has none even when it was the ejection's. With the PR's own CI green
-      // it can only be the ejection's (the line above keeps one of the PR's own red CI), so it gives way to the CI fix on the moved
-      // default branch as one with `batch` does; otherwise the ejection would keep it holding below until a person answers.
-      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && f.kind === "pr" && f.merge.ejected?.onMain && f.ci.state === "green") return false;
+      // A question stored before failedTwiceAsk wrote `batch` has none even when it was the ejection's. With no failures of the PR's
+      // own (CI green, or red only where the train still takes it: no new failures, or the default branch's) it can only be the
+      // ejection's (the line above keeps one of the PR's own red CI), so it gives way to the CI fix on the moved default branch as
+      // one with `batch` does; otherwise the ejection would keep it holding below until a person answers.
+      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && f.kind === "pr" && f.merge.ejected?.onMain && noOwnFailures(f.ci)) return false;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
@@ -1047,6 +1048,14 @@ function sameChecksHold(f: PrFacts, askedHead: string | null, checks: string): b
   // The question names the checks without AutoCraft CI when that ended without a verdict (afterUndiagnosed, the CI fix's trigger).
   const failing = ci.ownCiUnrun ? ci.failingChecks.filter((c) => c !== CI_CHECK_NAME) : ci.failingChecks;
   return ci.running > 0 || joinsTo(failing, checks);
+}
+
+/**
+ * Whether CI at the head shows no failure of the PR's own: green, or red only with failures that are not new (optional checks,
+ * noNewFailures) or are the default branch's (onDefault, fromDefault), as sameChecksHold reads them.
+ */
+function noOwnFailures(ci: PrFacts["ci"]): boolean {
+  return ci.state === "green" || (ci.state === "red" && (ci.noNewFailures === true || !!ci.onDefault || !!ci.fromDefault));
 }
 
 /**
