@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { createEnv, envSettings } from "../src/build/envs.ts";
 import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
-import { onNodeBuildPod } from "../src/build/workspace-build.ts";
+import { awaitBuildStart, onNodeBuildPod, stopBuildCall } from "../src/build/workspace-build.ts";
 import { haltMove, movableWhy, moveTiming, moveWait, moveWarmUse, watchBuild } from "../src/build/workspace-move.ts";
 import { buildCallOf, buildPodName, MOVED_LABEL } from "../src/build/workspace-pods.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
@@ -113,6 +113,10 @@ class MoveKube implements Partial<KubeApi> {
   conflicts = 0;
   /** Called with the pod a refused create met. */
   onConflict: ((existing: KPod) => void) | null = null;
+  /** The namespace's quota refuses every create. */
+  quotaUsedUp = false;
+  /** Calls marked killed in the workspace. */
+  markedKilled: string[] = [];
   async getNode(): Promise<null> {
     return null;
   }
@@ -131,6 +135,7 @@ class MoveKube implements Partial<KubeApi> {
       if (old.metadata.deletionTimestamp) this.pods.delete(p.metadata.name);
       throw new KubeError(409, `pods "${p.metadata.name}" already exists`);
     }
+    if (this.quotaUsedUp) throw new KubeError(403, `pods "${p.metadata.name}" is forbidden: exceeded quota: builds`);
     this.pods.set(p.metadata.name, { metadata: { name: p.metadata.name, labels: p.metadata.labels }, spec: p.spec, status: unschedulable() });
   }
   async deletePod(_ns: string, name: string): Promise<void> {
@@ -142,6 +147,7 @@ class MoveKube implements Partial<KubeApi> {
   }
   async exec(_ns: string, pod: string, _container: string, argv: string[], _o: ExecOptions): Promise<ExecResult> {
     const script = argv[0] === "sh" ? argv[3] : argv[1];
+    if (script === "mark-killed") this.markedKilled.push(argv[2]!);
     if (pod === "ws-1") return script === "started" ? answer("no\n") : answer("");
     if (script === "has") return answer("no\n");
     if (script === "mark") return answer(JSON.stringify({ state: "done" }));
@@ -223,5 +229,23 @@ test("a moved pod that ends after the on-node pod was deleted makes the on-node 
     assert.ok(!kube.pods.has(moved), "the ended moved pod is gone");
   } finally {
     await haltMove(io, 2);
+  }
+});
+
+test("while the quota holds back the on-node pod and the moved pod is freed, the command with no pod still waits, and a kill marks it", async () => {
+  const kube = new MoveKube();
+  kube.quotaUsedUp = true;
+  const io = { db, api: kube as unknown as KubeApi, workspaceId: ws };
+  const { name, moved } = await seedMove(kube, 3);
+  watchBuild(io, 3);
+  try {
+    await until(() => !kube.pods.has(moved));
+    assert.ok(!kube.pods.has(moved) && !remade(kube, name), "the call has no pod");
+    const waiting = await awaitBuildStart(io, 3, async () => {}, Date.now());
+    assert.ok("bound" in waiting, `a wait, not ${JSON.stringify(waiting)}`);
+    assert.notEqual(await stopBuildCall(io, 3), "none");
+    assert.deepEqual(kube.markedKilled, ["3"]);
+  } finally {
+    await haltMove(io, 3);
   }
 });

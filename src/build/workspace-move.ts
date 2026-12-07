@@ -12,10 +12,11 @@
 //    for build room in the cluster"). A version the warm copy refuses (it started cold), and a moved pod that ends or cannot
 //    pull its images before the tree arrives, count as tried too: the command goes on waiting, never fails for the move itself.
 //    When the on-node pod is already gone (step 3), it is made again (onNodeBuildPod, as startBuildPod made it) before the moved
-//    pod is deleted, so the call has a pod. The call fails only when that pod cannot be made again: the workspace is gone, not
-//    ready, on a new pod or set to a new commit, the moved pod names no command, or the create is refused or still fails
-//    after REMAKE_LIMIT_MS (a conflict with the deleted pod, a quota refusal or a transient error is tried again until then).
-//    A move that is stopped (the call killed) leaves the pods to the kill.
+//    pod is deleted, so the call has a pod. Only a quota refusal deletes the moved pod first, to free its share: until the
+//    on-node pod is made, the call has no pod and still reads as waiting (remakeWait). The call fails only when that pod cannot
+//    be made again: the workspace is gone, not ready, on a new pod or set to a new commit, the moved pod names no command, or
+//    the create is refused or still fails after REMAKE_LIMIT_MS (a conflict with the deleted pod, a quota refusal or a
+//    transient error is tried again until then). A move that is stopped (the call killed) leaves the pods to the kill.
 // 2. Pod: movedBuildPodSpec (workspace-pods.ts) on a volume of its own, its target and CARGO_HOME filled from that node's warm
 //    version by the workspace pod's init containers, with the on-node pod's image, env and resources. The on-node pod stays
 //    while the moved one starts: if it gets its node first, the moved one is deleted and the command runs where it was.
@@ -597,6 +598,8 @@ type Move = {
   stopped: boolean;
   /** This mover deleted the call's on-node pod for the tree's copy, and has not made it again. */
   originalGone: boolean;
+  /** What the call waits for from remakeOriginal's delete of the moved pod (quota) until a look lists the on-node pod; else null. */
+  podless: string | null;
   /** The workspace's reseed count (buildReseeds) when this mover started: a pod it makes later is never made after the count moves. */
   reseed: number;
   relay: Relay;
@@ -631,7 +634,7 @@ function unschedulableSince(p: KPod, seen: number): number | null {
 export function watchBuild(io: MoveIo, n: number): void {
   const k = keyOf(io.workspaceId, n);
   if (moves.has(k) || Date.now() - (failedAt.get(k) ?? -Infinity) < 30_000) return;
-  const m: Move = { why: null, note: null, ready: false, stopped: false, originalGone: false, reseed: buildReseeds.get(io.workspaceId) ?? 0, relay: { off: null, tree: null, treeFailures: 0 }, done: Promise.resolve() };
+  const m: Move = { why: null, note: null, ready: false, stopped: false, originalGone: false, podless: null, reseed: buildReseeds.get(io.workspaceId) ?? 0, relay: { off: null, tree: null, treeFailures: 0 }, done: Promise.resolve() };
   moves.set(k, m);
   m.done = runMove(io, n, m).catch((e: unknown) => {
     failedAt.set(k, Date.now());
@@ -657,18 +660,31 @@ export function moveWait(io: MoveIo, n: number, pod: KPod): string | null | unde
   return m?.ready ? null : m?.why ?? `moving the build to ${pod.metadata.labels![MOVED_LABEL]}`;
 }
 
+/**
+ * What call `n` waits for while it may have no pod listed, because its mover deleted the moved pod to free quota for the
+ * on-node pod it makes again; null otherwise. A call with no pod and such a wait has not ended.
+ */
+export function remakeWait(io: MoveIo, n: number): string | null {
+  const m = moves.get(keyOf(io.workspaceId, n));
+  return m && !m.stopped ? m.podless : null;
+}
+
 /** Whether a mover in this process follows call `n`. */
 export const watched = (io: MoveIo, n: number): boolean => moves.has(keyOf(io.workspaceId, n));
 
 /** Why call `n` waits for its workspace's node instead of moving, or null. */
 export const moveNote = (io: MoveIo, n: number): string | null => moves.get(keyOf(io.workspaceId, n))?.note ?? null;
 
-/** Stops the mover of call `n` (no new pod, no copy); waits for it at most `ms`. */
-export async function haltMove(io: MoveIo, n: number, ms = 20_000): Promise<void> {
+/**
+ * Stops the mover of call `n` (no new pod, no copy); waits for it at most `ms`. True when the mover had deleted the moved pod
+ * to free quota (remakeWait), so the call may be left with no pod.
+ */
+export async function haltMove(io: MoveIo, n: number, ms = 20_000): Promise<boolean> {
   const m = moves.get(keyOf(io.workspaceId, n));
-  if (!m) return;
+  if (!m) return false;
   m.stopped = true;
   await Promise.race([m.done, pause(ms)]);
+  return m.podless !== null;
 }
 
 async function placeOf(io: MoveIo) {
@@ -720,6 +736,7 @@ async function runMove(io: MoveIo, n: number, m: Move): Promise<void> {
     const pods = (await io.api.listPods(ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp);
     const onNode = pods.find((p) => !isMoved(p));
     const moved = pods.find(isMoved);
+    if (onNode) m.podless = null;
     if (moved) {
       const r = await followMoved(io, at!, n, m, moved, onNode, tried, candidates.length > 0);
       return r === "done" ? "done" : r === "copied" ? moveTiming.relayMs : r === "current" ? moveTiming.relayMs * 3 : moveTiming.pollMs;
@@ -993,7 +1010,7 @@ async function followMoved(io: MoveIo, at: Place, n: number, m: Move, moved: KPo
     const err = await sendTree(io, at.ns, name, stdinFile, await cargoWanted(io, at.ns, moved));
     if (err) {
       // The pod waits for the tree; three failed copies give it up, and the call waits for the workspace's node in its on-node
-      // pod, made again before the moved one goes (the call always has a pod). It fails only when that pod cannot be made.
+      // pod, made again before the moved one goes (a quota refusal aside: remakeOriginal). It fails only when that pod cannot be made.
       if (++st.treeFailures >= 3) {
         const why = `the working tree could not be copied to ${node}: ${err}`;
         const no = await remakeOriginal(io, n, m, moved);
@@ -1037,7 +1054,7 @@ const REMAKE_LIMIT_MS = 60_000;
  * the deleted pod still terminating, that the namespace's quota refuses, or that fails with no answer of the API server's (a
  * timeout, a dropped connection, a server error) is tried again for REMAKE_LIMIT_MS; the workspace and the mover are looked at
  * again before each try. A quota refusal frees the moved pod's share first (the moved pod is not needed once the remake is
- * wanted), so the retries wait for room that no pod of this call holds.
+ * wanted), so the retries wait for room that no pod of this call holds; the call's readers take that wait from remakeWait.
  */
 async function remakeOriginal(io: MoveIo, n: number, m: Move, moved: KPod): Promise<string | null> {
   const at = await placeOf(io);
@@ -1083,8 +1100,10 @@ async function remakeOriginal(io: MoveIo, n: number, m: Move, moved: KPod): Prom
           return null;
         }
       }
-      if (quota && !freed) {
+      if (quota && !freed && !m.stopped) {
         freed = true;
+        // Set before the delete: a look at the call must never find neither a pod nor this wait.
+        m.podless = `waiting for build quota to make its pod on ${w.node ?? "the workspace's node"} again`;
         await io.api.deletePod(ns, moved.metadata.name, { graceSec: 1 }).catch(() => {});
       }
       if (Date.now() >= until) return `its pod on ${w.node ?? "the workspace's node"} could not be made again: ${errText(e)}`;

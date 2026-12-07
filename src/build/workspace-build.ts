@@ -33,7 +33,7 @@ import { repoSizing } from "./sizing.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { haltMove, finishMoved, moveNote, moveWait, watchBuild, watched } from "./workspace-move.ts";
+import { haltMove, finishMoved, moveNote, moveWait, remakeWait, watchBuild, watched } from "./workspace-move.ts";
 import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, WORKSPACE_CLASS, type BuildPodSize } from "./workspace-pods.ts";
 import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WorkspaceRow, type WsRaw } from "./workspaces.ts";
@@ -426,9 +426,10 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
 
 /**
  * Waits until build pod `name` runs its command (or ended), naming each wait through `onWait`. No limit of its own: a pod the
- * node has no room for waits until the scheduler places it. Fails when the pod is gone, its image cannot be pulled, or the
- * workspace left the pod the build pod was made for. `waitedMs`: how long it waited, 0 when it was already running. At `until`
- * (ms) a pod still waiting is left to start on its own and the wait is handed back (Bounded).
+ * node has no room for waits until the scheduler places it. Fails when the pod is gone (other than while a move makes it
+ * again, remakeWait), its image cannot be pulled, or the workspace left the pod the build pod was made for. `waitedMs`: how
+ * long it waited, 0 when it was already running. At `until` (ms) a pod still waiting is left to start on its own and the wait
+ * is handed back (Bounded).
  */
 export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, until = Infinity, now: () => number = Date.now): Promise<{ waitedMs: number; lastWait: string | null } | BuildFailure | Bounded> {
   const from = now();
@@ -448,7 +449,15 @@ export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, un
       await pause(POLL_MS);
       continue;
     }
-    if (!found) return failed("the build pod is gone before the command started (the workspace was parked or ended, or the pod was deleted)");
+    if (!found) {
+      const remaking = remakeWait(io, n);
+      if (remaking === null) return failed("the build pod is gone before the command started (the workspace was parked or ended, or the pod was deleted)");
+      lastWait = remaking;
+      if (now() >= until) return { bound: remaking };
+      await onWait(remaking);
+      await pause(POLL_MS);
+      continue;
+    }
     const why = buildCallWait(io, n, found);
     if (why === null) return { waitedMs: lastWait === null ? 0 : now() - from, lastWait };
     const pull = [...(found.pod.status?.initContainerStatuses ?? []), ...(found.pod.status?.containerStatuses ?? [])].find((x) => PULL_REASONS.has(x.state?.waiting?.reason ?? ""));
@@ -491,14 +500,15 @@ export async function markKilled(io: BuildIo, n: number): Promise<WsRaw> {
  * Stops the command of call `n` in its build pod: `ws kill` there while the pod runs (a moved pod's call end is then copied
  * back to the workspace, and any other pod of the call deleted). When the pod still waits, or its helper gives no status (the
  * call not started yet, a lost exec), every pod of the call is deleted at once and the call marked killed on the volume, so it
- * never runs on and its status says so. "none": the call has no live build pod. A move under way stops first.
+ * never runs on and its status says so. "none": the call has no live build pod. A move under way stops first; a call it left
+ * with no pod (haltMove) is marked killed too.
  */
 export async function stopBuildCall(io: BuildIo, n: number): Promise<WsRaw | "none"> {
-  await haltMove(io, n);
+  const podless = await haltMove(io, n);
   const at = await where(io);
   if (!at) return "none";
   const pods = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp && live(p));
-  if (!pods.length) return "none";
+  if (!pods.length) return podless ? await markKilled(io, n) : "none";
   const running = pods.find((p) => p.metadata.labels?.[MOVED_LABEL] && p.status?.phase === "Running") ?? pods.find((p) => p.status?.phase === "Running");
   if (running) {
     try {

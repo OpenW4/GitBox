@@ -20,6 +20,7 @@ import { READY_LIMIT_MS } from "./workspace-launch.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
 import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, buildTreeChange, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { remakeWait } from "./workspace-move.ts";
 import { releaseAgentBuildSlot } from "./agent-build-slots.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, EXEC_START, ExecStartError, isWorkspaceInfra, resumeWorkspace, startedHelper, takeCallNumber, type StartedRaw, type WsHeader, type WsRaw } from "./workspaces.ts";
@@ -618,7 +619,7 @@ export class WorkspaceSession {
     const n = Number(prior.n);
     const st = await this.exec(["status", String(n), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
     // Run again only when the pod never saw the command and no build pod of it waits to run it; an unclear answer must not run it twice.
-    const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? await buildPodOf(this.io(), n) : null;
+    const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? (await buildPodOf(this.io(), n)) ?? remakeWait(this.io(), n) : null;
     if (st.header?.kind === "error" && st.header.code === "nocall" && !waiting) return null;
     if (st.header?.kind !== "status" && !waiting) return helperFailure(st, "the command's state in the workspace is unknown, so it was not run again");
     // A moved build pod's call keeps being copied back after the restart.
@@ -731,9 +732,11 @@ export class WorkspaceSession {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
-      // An ended moved pod whose mover makes the on-node pod again is not the call's end: the call waits for that pod.
-      const remaking = !!found && (found.pod.status?.phase === "Succeeded" || found.pod.status?.phase === "Failed") && buildCallWait(io, cmd.n, found) !== null;
-      if (!found || (found.pod.status?.phase !== "Running" && !remaking) || Date.now() - firstRead > BUILD_CALL_START_MS) {
+      // An ended moved pod, or no pod, while the mover makes the on-node pod again is not the call's end: the call waits for that pod.
+      const remaking = found
+        ? (found.pod.status?.phase === "Succeeded" || found.pod.status?.phase === "Failed") && buildCallWait(io, cmd.n, found) !== null
+        : remakeWait(io, cmd.n) !== null;
+      if ((found?.pod.status?.phase !== "Running" && !remaking) || Date.now() - firstRead > BUILD_CALL_START_MS) {
         // The pod may have run the call between the status read and the pod read.
         const again = await this.exec(["status", n, "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
         if (again.header?.kind !== "error" || again.header.code !== "nocall") {
@@ -772,7 +775,7 @@ export class WorkspaceSession {
     if (later) return later.why;
     const found = await buildPodOf(this.io(), n).catch(() => null);
     const phase = found?.pod.status?.phase;
-    if (!found) return null;
+    if (!found) return remakeWait(this.io(), n);
     // An ended moved pod whose mover makes the on-node pod again is still a wait; any other ended pod is not.
     if (phase === "Succeeded" || phase === "Failed") return buildCallWait(this.io(), n, found);
     return buildCallWait(this.io(), n, found) ?? "the build pod is starting the command";
@@ -874,7 +877,7 @@ export class WorkspaceSession {
       this.notRun(id, n, c, later.notRun);
       return false;
     }
-    if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null) return false;
+    if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null || remakeWait(this.io(), n) !== null) return false;
     const changed = later.pod === undefined ? null : await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
     // An unread workspace: the next look tries again.
     if (changed === undefined) return false;
