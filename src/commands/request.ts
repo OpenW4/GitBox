@@ -172,8 +172,8 @@ const STORE: RequestStore = {
   // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
   // a stopped gate's build cancel, the step's late reads and the re-step of this item they start): that runs after the step
   // returns. So the view request() reads right after the reduce may show the item before that re-step; do not rely on the
-  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after
-  // (the read job) must await db.settled() first.
+  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after must
+  // await db.settled() first: the read job's own process (execJob), or a pool worker at its stop (src/runner/worker-main.ts).
   reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
