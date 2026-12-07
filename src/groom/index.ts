@@ -156,11 +156,13 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
   const x: ActCtx = { db, w: { db, login: GROOM_ACTOR }, g: g!, q: d.querier, exec: d.exec, repo, branch, log };
   const refOf = (r: GroomRef): ShownRef => ({ key: r.key, at: r.refAt, title: titles.get(r.key) || r.title, ...(r.key.startsWith("pr:") ? { pr: Number(r.key.slice(3)) } : { sha: r.key.slice("commit:".length) }) });
 
-  // A verdict an earlier run could not write in full (a failed write, a stop between comment and close) is written first.
+  // A verdict an earlier run could not write in full (a failed write, a stop between comment and close) is written first. Its
+  // comment names what the confirm path's did (every reference for done, those of its own check for partly), so the write layer
+  // knows a comment that was posted though its record was lost.
   for (const [n, list] of byIssue) {
     if (list.some(due)) continue;
     const last = latestCheck(list);
-    if (last.length && (last[0]!.verdict === "done" || last[0]!.verdict === "partly")) count(s, await actOnVerdict(x, n, last, list.map((r) => r.key)));
+    if (last.length && (last[0]!.verdict === "done" || last[0]!.verdict === "partly")) count(s, await actOnVerdict(x, n, last, (last[0]!.verdict === "done" ? list : last).map((r) => r.key)));
   }
 
   // 2. Confirm, then 3. act, one issue at a time per Task Runner slot.
