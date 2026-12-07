@@ -164,7 +164,8 @@ export async function pollMainCiIfDue(db: Db, client: Querier, now = Date.now())
 
 /**
  * `state`: what the branch counts as (derive()); `headState`: the newest head's own state, which differs while that head's checks
- * run, or its run was superseded, after a red head. `failing` are the checks that failed at the head `state` comes from.
+ * run, or its run was superseded, after a red head. `failing` are the checks that failed at the head `state` comes from;
+ * empty while `state` is superseded, since that run tested nothing and its failed non-gate checks are not shown.
  */
 export type MainCiRepoRow = {
   repo: string; state: MainCiState; headState: MainCiState; branch: string; headSha: string; headline: string | null; committedAt: string | null;
@@ -184,7 +185,10 @@ export async function mainCiRepos(db: Db, hidden: HiddenRepos = [], nowMs: numbe
     if (!at) continue;
     const { cur, settled, d } = at;
     let failing: { name: string; url: string | null }[] = [];
-    try { failing = JSON.parse(settled.failing) as typeof failing; } catch { /* malformed: none shown */ }
+    // A superseded run tested nothing: its failed non-gate checks are not shown (classify() hides them from the state too).
+    if (d.state !== "superseded") {
+      try { failing = JSON.parse(settled.failing) as typeof failing; } catch { /* malformed: none shown */ }
+    }
     from.set(repo, settled);
     out.push({ repo, state: d.state, headState: cur.state as MainCiState, branch: cur.branch, headSha: cur.head_sha, headline: cur.headline, committedAt: cur.committed_at, failing, redSince: d.redSince, lastGreenSha: d.lastGreenSha, culprit: d.culprit, updatedAt: cur.updated_at, autocraft: null });
   }
