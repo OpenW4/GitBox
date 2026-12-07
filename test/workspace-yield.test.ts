@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { insertSession, insertTask, moveTask, updateSession } from "../src/data/task/index.ts";
+import { insertRun, insertSession, insertTask, moveTask, updateSession } from "../src/data/task/index.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { IDLE_PARK_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
@@ -165,6 +165,18 @@ test("the slot count leaves out an idle ready workspace and counts it once its s
   assert.equal(await workspaceSlotFree(s.db, other, s.clock.now), true, "the idle workspace's slot is free for another item");
   assert.ok(await moveTask(s.db, task.id, ["queued"], { state: "running", at: iso(s.clock.now) }));
   assert.equal(await workspaceSlotFree(s.db, other, s.clock.now), false, "the workspace is about to run its session's task");
+  await s.db.close();
+});
+
+test("an idle ready workspace's item does not claim through it once its slot went to another claim", async () => {
+  const s = await setup({ session: true });
+  await insertTask(s.db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, iso(s.clock.now));
+  assert.equal(await workspaceSlotFree(s.db, item, s.clock.now), true, "no other claim: the item reuses its idle workspace");
+  // Another item's task claims the idle workspace's slot: its run has no workspace yet.
+  const other = await insertTask(s.db, { item: { repo: "open-app", number: 8 }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, iso(s.clock.now));
+  assert.ok(await moveTask(s.db, other.id, ["queued"], { state: "running", at: iso(s.clock.now) }));
+  await insertRun(s.db, { taskId: other.id, try: 1, runner: { login: "r", helper: null }, callId: null, workspaceId: null, claimedAt: iso(s.clock.now) });
+  assert.equal(await workspaceSlotFree(s.db, item, s.clock.now), false, "the idle workspace's slot went to another claim");
   await s.db.close();
 });
 
