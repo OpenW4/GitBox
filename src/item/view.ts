@@ -184,13 +184,18 @@ export type Description = { title: string | null; body: string | null };
 
 /**
  * Whether the PR's description already says suggestion `s`: each edit is made in `d.body` (editedBody leaves the body as it is
- * and skips none) and the suggested title, if any, is the PR's title.
+ * and skips none) and the suggested title, if any, is the PR's title. An edit whose new text a later edit replaces also counts
+ * as made once its own `old` is gone: a body with both edits made holds neither of its texts.
  */
 export function appliedSuggestion(s: NonNullable<Part["suggested"]>, d: Description): boolean {
   if (s.title && s.title !== d.title) return false;
   const body = d.body ?? "";
-  const edited = editedBody(body, s.edits);
-  return edited.body === body && !edited.skipped.length;
+  const made = (edits: readonly { old: string; new: string }[]): boolean => {
+    const edited = editedBody(body, edits);
+    return edited.body === body && !edited.skipped.length;
+  };
+  // Deleting `old` is already made only when `old` is not in the body.
+  return made(s.edits.filter((e, i) => !(s.edits.slice(i + 1).some((later) => later.old === e.new) && made([{ old: e.old, new: "" }]))));
 }
 
 /**

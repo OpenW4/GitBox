@@ -8,6 +8,7 @@ import { saveSettings, SETTINGS, writeSetting } from "../src/data/control/index.
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { editedBody } from "../src/github/edited-body.ts";
+import { appliedSuggestion } from "../src/item/view.ts";
 import { descriptionOf, plainText } from "../src/task/kinds/report.ts";
 import type { SessionReport } from "../src/task/contract.ts";
 import type { Exec } from "../src/github/git.ts";
@@ -106,6 +107,17 @@ test("an edit sent twice is made once, whether its new text holds the old one or
   const gone = editedBody(body, drop);
   assert.equal(gone.body, "intro\n\nend");
   assert.deepEqual(editedBody(gone.body, drop), { body: gone.body, skipped: [] });
+});
+
+test("a suggestion whose second edit rewrites the first's new text counts as applied only once both are made", () => {
+  const edits = [{ old: "Fixes 8-bit images.", new: "Decodes 16-bit images." }, { old: "Decodes 16-bit images.", new: "Decodes 16-bit PNGs." }];
+  const says = (body: string) => appliedSuggestion({ edits }, { title: null, body });
+  assert.ok(says("Decodes 16-bit PNGs."));
+  assert.ok(!says("Fixes 8-bit images."));
+  assert.ok(!says("Decodes 16-bit images."), "only the first edit is made");
+  // A chain that ends in a deletion: the text the first edit replaces must be gone too.
+  const drop = [edits[0]!, { old: "Decodes 16-bit images.", new: "" }];
+  assert.ok(!appliedSuggestion({ edits: drop }, { title: null, body: "Fixes 8-bit images." }));
 });
 
 test("edits splice into the body as it is: its line ends stay, an edit that does not fit is named and the others are made", () => {
