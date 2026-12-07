@@ -19,8 +19,9 @@ import type { CarCi, TrainDeps } from "../src/merge/train/types.ts";
 import type { Querier } from "../src/mirror.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
+import { dueEffects } from "../src/data/effects/index.ts";
 import { coreWriters } from "../src/effects/writers.ts";
-import type { Effect } from "../src/effects/contract.ts";
+import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/write.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
@@ -69,7 +70,7 @@ function install(exec: Exec): void {
   const mint = async () => "installation-token";
   installEffectWriters({
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec, mint }),
-    "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec, mint, ...(batch && { batch }) }),
+    "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec, mint }),
   });
 }
 
@@ -114,6 +115,42 @@ test("a merge check costs a fixed number of statements, however many one run sen
     return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
   }, 3, 8, { perEffect: PER_CHECK });
 });
+
+/**
+ * Statements one write sent alone may cost: the read of what was posted, the guard, the audit around the call and the save. A
+ * comment's audit also reads its earlier tries and the write pace (src/github/write.ts); neither reads the item's state or view.
+ */
+const ONE_WRITE = { "merge-check": 8, "status-comment": 12 } as const;
+
+/** Item #1's pending row of `kind`, as the outbox reads it. */
+async function rowOf(w: World, kind: "merge-check" | "status-comment"): Promise<EffectRow> {
+  const rows = await dueEffects(w.db, new Date(Date.parse(AT) + 60_000).toISOString(), 50);
+  return rows.find((r) => r.effect.kind === kind && r.effect.item.number === 1)!;
+}
+
+/** The statements of item #1's write of `kind` sent alone, with `n` PRs queued beside it. */
+async function oneWrite(n: number, kind: "merge-check" | "status-comment"): Promise<number> {
+  const w = await setup(n);
+  const { exec, seen } = fakeGitHub();
+  const mint = async () => "installation-token";
+  assert.equal(kind === "merge-check" ? await queueMergeCheckEffects(w.db, AT) : await queueStatusEffects(w.db, AT), n);
+  const row = await rowOf(w, kind);
+  const e = row.effect;
+  const { stats } = await w.db.meter(async (): Promise<unknown> => e.kind === "merge-check"
+    ? await writeMergeCheck(w.db, e, row, { exec, mint })
+    : e.kind === "status-comment" ? await writeStatusComment(w.db, e, row, { exec, mint }) : null);
+  assert.equal(seen.length, 1, "the write went out");
+  return stats.statements;
+}
+
+for (const kind of ["merge-check", "status-comment"] as const) {
+  test(`a ${kind} write costs a few statements, no more with more items queued`, async () => {
+    const one = await oneWrite(1, kind);
+    const many = await oneWrite(8, kind);
+    assert.ok(many <= one, `${many} statements with 8 items queued against ${one} with 1`);
+    assert.ok(one <= ONE_WRITE[kind], `${one} statements for one write`);
+  });
+}
 
 test("the status pass reads the views of queued PRs once per chunk of up to a hundred, not once per PR", async () => {
   await expectFlat(async (size) => {

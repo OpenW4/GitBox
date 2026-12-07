@@ -8,17 +8,18 @@ import type { ExecResult } from "../src/github/exec.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
-import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
+import { postMergeSuccess, queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
-import { dueEffects } from "../src/data/effects/index.ts";
-import { outboxBatch } from "../src/effects/outbox.ts";
+import { claimEffects, dueEffects } from "../src/data/effects/index.ts";
+import { loadMergeCheck } from "../src/data/merge/index.ts";
+import { guardRepo } from "../src/github/guard.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
 afterEach(() => { current?.close(); current = null; installFactsDeps({}); });
 
 const HEAD = "c0ffee".padEnd(40, "1");
-type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; head_sha?: string; status?: string; conclusion?: string } };
+type Call = { what: "check" | "merge"; args: string[]; body?: { name?: string; head_sha?: string; status?: string; conclusion?: string; external_id?: string } };
 
 /** Tracked repo "app" with its merge check on and PR #1 queued for a direct merge at HEAD, the item core on. */
 async function setup(): Promise<World> {
@@ -42,9 +43,9 @@ test("a queued item's check is in progress at its head, and an item put on hold 
   const calls: Call[] = [];
   const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80); };
   const sendDue = async () => {
-    const rows = await w.db.prepare("SELECT id, payload FROM effects WHERE kind = 'merge-check' AND state = 'pending' ORDER BY id").all() as { id: number; payload: string }[];
+    const rows = await w.db.prepare("SELECT id, payload, created_at FROM effects WHERE kind = 'merge-check' AND state = 'pending' ORDER BY id").all() as { id: number; payload: string; created_at: string }[];
     for (const r of rows) {
-      await writeMergeCheck(w.db, JSON.parse(r.payload), { id: r.id } as EffectRow, { exec, mint: async () => "installation-token" });
+      await writeMergeCheck(w.db, JSON.parse(r.payload), { id: r.id, createdAt: r.created_at } as EffectRow, { exec, mint: async () => "installation-token" });
       await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(r.id);
     }
     return rows.length;
@@ -104,34 +105,130 @@ test("a merge check pass does no work per queued PR where no repo has the check 
 });
 
 
-test("a check sent in an outbox run's batch is the check sent alone, also for an item that left the queue after it was queued", async () => {
-  const posted = async (inBatch: boolean): Promise<Call["body"][]> => {
-    const w = await setup();
-    await queueMore(w, 3);
-    const calls: Call[] = [];
-    const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80 + calls.length); };
-    const sendDue = async (): Promise<void> => {
-      const rows = await dueEffects(w.db, T1, 50);
-      const batch = outboxBatch(rows);
-      for (const r of rows) {
-        if (r.effect.kind !== "merge-check") continue;
-        await writeMergeCheck(w.db, r.effect, r, { exec, mint: async () => "installation-token", ...(inBatch && { batch }) });
-        await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(r.id);
-      }
-    };
-    assert.equal(await queueMergeCheckEffects(w.db, T1), 3);
-    await sendDue();
-    // #2 moves into a car, then goes on hold before its write is sent: the write completes its check neutral.
-    await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 2").run(JSON.stringify({ head: "2".padEnd(40, "a"), running: 1, total: 2, batch: 5, car: { index: 1, of: 2, minutesLeft: 15 } }));
+/** Sends the due merge-check writes as the outbox reads them, each settled after. */
+async function sendDue(w: World, exec: Exec, at = T1): Promise<{ posted: boolean; skipped?: string }[]> {
+  const out: { posted: boolean; skipped?: string }[] = [];
+  for (const r of await dueEffects(w.db, at, 50)) {
+    if (r.effect.kind !== "merge-check") continue;
+    out.push(await writeMergeCheck(w.db, r.effect, r, { exec, mint: async () => "installation-token" }));
+    await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(r.id);
+  }
+  return out;
+}
+
+const inCar = (head: string): string => JSON.stringify({ head, running: 1, total: 2, batch: 5, car: { index: 1, of: 2, minutesLeft: 15 } });
+
+test("a write sent as queued after its item went on hold, and the queue pass after it, end with the check neutral", async () => {
+  const w = await setup();
+  await queueMore(w, 3);
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80 + calls.length); };
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 3);
+  await sendDue(w, exec);
+  const head2 = "2".padEnd(40, "a");
+  // #2 moves into a car, then goes on hold before its write is sent: the write sends what was queued.
+  await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 2").run(inCar(head2));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
+    merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 2`).run(T1);
+  await sendDue(w, exec);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3]?.body?.status, "in_progress");
+  // The next queue pass completes it (and moves #3 up a place in the line).
+  const run2 = (await loadMergeCheck(w.db, "app", 2))?.checkId;
+  assert.ok(run2);
+  assert.ok(await queueMergeCheckEffects(w.db, T1) >= 1);
+  await sendDue(w, exec);
+  const done = calls.slice(4).filter((c) => c.body?.external_id === "app#2");
+  assert.equal(done.length, 1);
+  assert.equal(done[0]?.body?.conclusion, "neutral");
+  assert.ok(done[0]!.args.some((a) => a.endsWith(`/check-runs/${run2}`)), "the run in progress is completed, not left beside a new one");
+  assert.equal((await loadMergeCheck(w.db, "app", 2))?.status, "neutral");
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "nothing left to write");
+});
+
+test("a queue pass replaces a pending write, and a stale in-progress write does not take back the success of a merge", async () => {
+  const w = await setup();
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80 + calls.length); };
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  const [first] = await dueEffects(w.db, T1, 50);
+  // In a car before its write was sent: the pass queues the new line in its place.
+  await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 1").run(inCar(HEAD));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  const pending = await dueEffects(w.db, T1, 50);
+  assert.equal(pending.length, 1, "one pending write per item");
+  assert.notEqual(pending[0]!.id, first!.id);
+  assert.match(pending[0]!.effect.kind === "merge-check" ? pending[0]!.effect.text : "", /Car 1 in the merge train/);
+  assert.deepEqual(await w.rows("SELECT state, result FROM effects WHERE id = ?", first!.id), [{ state: "done", result: JSON.stringify({ superseded: pending[0]!.id }) }]);
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "a pending write that holds the line is not queued again");
+
+  // The merge posts success at HEAD after the write was queued, then the write is sent.
+  const g = await guardRepo(w.db, "app", "merge", "pipeline", undefined, { members: [{ ok: true }] });
+  assert.ok(!("refused" in g));
+  const later = Date.parse("2026-01-03T00:00:00Z");
+  assert.deepEqual(await postMergeSuccess(w.db, { db: w.db, login: "merge", mint: async () => "installation-token", now: () => later }, g, exec, { repo: "app", number: 1, head: HEAD, text: "Merging" }), { ok: true });
+  const sent = calls.length;
+  const [r] = await sendDue(w, exec);
+  assert.equal(r?.posted, false);
+  assert.ok(r?.skipped);
+  assert.equal(calls.length, sent, "GitHub gets no call for the stale write");
+  const shown = await loadMergeCheck(w.db, "app", 1);
+  assert.deepEqual([shown?.status, shown?.head], ["success", HEAD]);
+
+  // The merge did not go through and the check was not put back in progress: a pass after it does, so the gate does not stay open.
+  const after = "2026-01-04T00:00:00.000Z";
+  assert.equal(await queueMergeCheckEffects(w.db, after), 1);
+  assert.deepEqual(await sendDue(w, exec, after), [{ posted: true }]);
+  assert.equal(calls.at(-1)?.body?.status, "in_progress");
+  assert.equal((await loadMergeCheck(w.db, "app", 1))?.status, "in_progress");
+});
+
+test("a queued in-progress write is sent in no repo whose queue runs dry or whose check went off, and not for an item that left the queue or moved to another head", async () => {
+  const w = await setup();
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80 + calls.length); };
+  const queued = async (): Promise<EffectRow> => {
     assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
-    await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
-      merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 2`).run(T1);
-    await sendDue();
-    current?.close(); current = null;
-    return calls.map((c) => c.body);
+    return (await dueEffects(w.db, T1, 50))[0]!;
   };
-  const alone = await posted(false);
-  assert.equal(alone.length, 4);
-  assert.equal(alone[3]?.conclusion, "neutral");
-  assert.deepEqual(await posted(true), alone);
+  const send = async (row: EffectRow) => writeMergeCheck(w.db, row.effect as never, row, { exec, mint: async () => "installation-token" });
+  const row = await queued();
+
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_dry_run:app', 'on')").run();
+  assert.equal((await send(row)).posted, false, "dry run");
+  await w.db.prepare("DELETE FROM settings WHERE key = 'merge_dry_run:app'").run();
+  await w.db.prepare("DELETE FROM settings WHERE key = 'merge_check:app'").run();
+  assert.equal((await send(row)).posted, false, "check off");
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_check:app', 'on')").run();
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run("9".padEnd(40, "9"));
+  assert.equal((await send(row)).posted, false, "another head");
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run(HEAD);
+  await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
+    merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T1);
+  assert.equal((await send(row)).posted, false, "on hold with no check posted");
+  assert.equal(calls.length, 0, "GitHub gets no call");
+});
+
+test("a queue pass queues the new state behind a write an outbox run has claimed, and gives one that is backing off its tries and wait", async () => {
+  const w = await setup();
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  const [first] = await dueEffects(w.db, T1, 50);
+  assert.equal((await claimEffects(w.db, [first!.id], T1, "2026-01-02T00:10:00.000Z")).size, 1);
+  await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 1").run(inCar(HEAD));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1, "the new state is queued");
+  assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "pending" }], "the claimed row is not settled");
+  const newer = (await w.rows("SELECT id FROM effects WHERE state = 'pending' AND id > ?", first!.id)) as { id: number }[];
+  assert.equal(newer.length, 1);
+  assert.ok(!(await dueEffects(w.db, T1, 50)).some((r) => r.id === newer[0]!.id), "the newer write waits for the claimed one");
+
+  // The claimed write failed and backs off: the next change replaces it, and the new row backs off as long and counts its tries.
+  const later = "2026-01-02T01:00:00.000Z";
+  await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(newer[0]!.id);
+  await w.db.prepare("UPDATE effects SET leased_until = NULL, tries = 2, next_at = ? WHERE id = ?").run(later, first!.id);
+  await w.db.prepare("UPDATE item_state SET wait_detail = ? WHERE repo = 'app' AND number = 1").run(inCar(HEAD).replace("15", "5"));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "done" }]);
+  const [fresh] = (await w.rows("SELECT tries, next_at FROM effects WHERE state = 'pending'")) as { tries: number; next_at: string }[];
+  assert.deepEqual(fresh, { tries: 2, next_at: later });
 });
