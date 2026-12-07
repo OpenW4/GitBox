@@ -54,9 +54,9 @@ export type ReadItem = {
 export type ReadAsk = { ref?: string; message: string; items: ReadItem[] };
 /**
  * What Jev scores: the message and the plan read from it, as a person would type it, with the meanings of its command words and
- * `workflow`, what the plan's workflow does anyway (workflowOf).
+ * `workflow`, what the plan's workflow does anyway (workflowOf). `after`: the plan holds an after step.
  */
-export type ScoreAsk = { message: string; command: string; workflow?: readonly string[] };
+export type ScoreAsk = { message: string; command: string; workflow?: readonly string[]; after?: boolean };
 
 /** The skills and the run-plan shape as the prompt lists them, from the registry. */
 export const READ_VOCABULARY = [
@@ -81,8 +81,9 @@ const YES_MEANING = "Do what AutoCraft recommends for the item, as it stands.";
 const ANSWER_MEANING = "Answer the open question a task of AutoCraft asked with the words after the colon: that task runs again following them.";
 
 /**
- * What a plan's workflow does anyway, which a condition in the message may name without doubting the plan (doubt.ts withoutAccepted
- * strips the same ones): a merge waits for green CI and the pre-merge check, and a merge after a review waits for a clean review.
+ * What a plan's workflow does anyway, which a condition in the message may name without doubting the plan: a merge waits for green
+ * CI and the pre-merge check, and a merge after a review waits for a clean review. doubt.ts withoutAccepted strips these conditions,
+ * and also the plan's own after waits and ignore clauses, which its command states and this list leaves out.
  */
 export function workflowOf(o: { merges: boolean; reviews: boolean }): string[] {
   if (!o.merges) return [];
@@ -109,8 +110,7 @@ export const readState = (a: ReadAsk): string => safe({
   items: a.items.slice(0, READ_ITEMS_MAX).map((i) => ({ ...i, ...(i.parts && { parts: i.parts.slice(0, READ_PARTS_MAX).map((p) => ({ n: p.n, title: cut(p.title, READ_TITLE_CHARS) })) }) })),
 });
 
-/** `after <item>` in a command as describePlan writes it, and its meaning for Jev. */
-const AFTER_IN = /(?<![\w-])after\s+(?:[\w.\/-]*)#\d/i;
+/** The meaning of `after` for Jev. */
 const AFTER_MEANING = SKILLS.find((s) => s.id === "after")!.summary;
 
 /** Jev's request state: the message, the plan as a person would type it, the meanings of the command words it uses, and its workflow. */
@@ -118,8 +118,8 @@ export function scoreState(a: ScoreAsk): string {
   const words = COMMANDS.filter((c) => [c.word, ...c.aliases].some((w) => new RegExp(`(?<![\\w-])${w.replace(/[- ]/g, "[-\\s]?")}(?![\\w-])`, "i").test(a.command)));
   const meanings = Object.fromEntries([
     ...(/^yes(?![\w-])/i.test(a.command) ? [["yes", YES_MEANING]] : []), ...(/^answer:/i.test(a.command) ? [["answer", ANSWER_MEANING]] : []), ...words.map((c) => [c.word, c.short]),
-    // `after` has no command word of its own (COMMANDS), so its meaning is named when the command waits for an item.
-    ...(AFTER_IN.test(a.command.split(":")[0]!) ? [["after", AFTER_MEANING]] : []),
+    // `after` has no command word of its own (COMMANDS), so its meaning is named when the plan waits for an item.
+    ...(a.after ? [["after", AFTER_MEANING]] : []),
   ]);
   return safe({ message: cut(a.message, READ_TEXT_CHARS), command: a.command, meanings, ...(a.workflow?.length ? { workflow: a.workflow } : {}) });
 }

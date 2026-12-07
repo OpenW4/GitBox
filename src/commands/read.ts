@@ -28,7 +28,7 @@
 import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
 import type { Db } from "../db/index.ts";
-import { homeOwner, knownOwner } from "../owners.ts";
+import { homeOwner, knownOwner, knownOwners } from "../owners.ts";
 import { CLAUDE_PROMPTS, jevRequestOf } from "../prompts/index.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import { interactiveTaker, ownTaker } from "../remote/takers.ts";
@@ -250,10 +250,10 @@ export async function routeMessage(db: Db, login: string, read: ReadText, ctx: R
   const stated = statedWeight(read.text, read.repo ? { repo: read.repo } : {});
   // Jev choosing none of the choices is Jev unsure too: Haiku writes the plan, and only when neither reads it does nothing run.
   const { reading: chose, odds } = await chosen(db, read, ctx);
-  const jev = chose && weighted(chose, stated);
+  const jev = chose && weighted(chose, stated, read);
   if (jev && readingRuns(jev, read)) return { reading: jev, noRunner: false };
   const plan = await planned(db, login, read, ctx, odds);
-  const haiku = plan && plan !== "no-runner" ? weighted(plan, stated) : plan;
+  const haiku = plan && plan !== "no-runner" ? weighted(plan, stated, read) : plan;
   if (haiku === "no-runner") return { reading: jev ?? null, noRunner: true };
   // Haiku writing the plan Jev chose: Haiku's plan (its instructions and reason are the message's) on Jev's choice score.
   const both: Reading | null = jev && haiku && sameSteps(jev.plan, haiku.plan) ? { ...haiku, score: jev.score, source: "jev", lead: jev.lead!, agreed: true } : null;
@@ -266,15 +266,23 @@ export async function routeMessage(db: Db, login: string, read: ReadText, ctx: R
  * sets no weight of its own: Jev's choices carry none, so "please review and implement this, low" would start the work at the
  * normal weight. A plan that only sets a weight, and a weight the plan has, stay as they are.
  */
-function weighted(r: Reading, stated: number | null): Reading {
+function weighted(r: Reading, stated: number | null, read: ReadText): Reading {
   if (stated === null) return r;
   const p = r.plan;
   const plan: RunPlan | null =
     p.kind === "skills" && p.weight === null && !p.skills.every((s) => s.skill === "weight") ? { ...p, weight: stated }
       : p.kind === "answer-yes" && p.weight == null ? { ...p, weight: stated }
       : null;
-  return plan ? { ...r, plan, command: describePlan(plan) } : r;
+  return plan ? { ...r, plan, command: typed(plan, read) } : r;
 }
+
+/** `owner/name` of the repo AutoCraft knows by `name` (any case), or null. */
+const ownerSlug = (name: string): string | null => {
+  const found = Object.entries(knownOwners()).find(([n]) => lower(n) === lower(name));
+  return found ? `${found[1]}/${found[0]}` : null;
+};
+/** The plan as the person would type it on the message's item (describePlan). */
+const typed = (p: RunPlan, read: ReadText, max?: number): string => describePlan(p, max, { repo: read.repo ?? read.own[0]?.repo ?? "", slug: ownerSlug });
 
 /** Haiku's plan of the text, validated and scored by Jev; null when there is none, `no-runner` when no Task Runner could take it. */
 async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, odds: Odds): Promise<Reading | "no-runner" | null> {
@@ -283,11 +291,11 @@ async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, 
   if (!tr || tr.plan.kind === "unclear") return null;
   const plan: RunPlan = tr.plan.kind === "question" || tr.plan.kind === "request" || tr.plan.kind === "answer" ? { ...tr.plan, text: read.text.trim() } : tr.plan;
   if (validatePlan(plan, { message: read.text, items: ctx.choice, named: [...read.own, ...refsIn(read.text, read.repo)], repo: read.repo ?? read.own[0]?.repo ?? "" }) !== null) return null;
-  const command = describePlan(plan, READ_TEXT_CHARS);
+  const command = typed(plan, read, READ_TEXT_CHARS);
   const field = plan.kind === "question" ? "question" : "exact";
-  const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, workflow: workflowOfPlan(plan), field });
+  const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, workflow: workflowOfPlan(plan), after: waitsOf(plan).after.length > 0, field });
   const o = odds(plan);
-  const base = { plan, command: describePlan(plan), fit: fitOf(read, plan), risk: planRisk(plan, recOf(ctx), read.approved === true), translated: true as const, haikuConfidence: tr.confidence };
+  const base = { plan, command: typed(plan, read), fit: fitOf(read, plan), risk: planRisk(plan, recOf(ctx), read.approved === true), translated: true as const, haikuConfidence: tr.confidence };
   return p === null ? { ...base, score: tr.confidence, source: "haiku" } : { ...base, score: p, source: "jev", ...(o === undefined ? {} : { lead: o.mine - o.rival }) };
 }
 
@@ -330,7 +338,7 @@ const workflowOfPlan = (p: RunPlan): string[] => workflowOf({ merges: approvesMe
  * those the plan meets anyway, unless it is a question or the message read as instructions (asInstructions). A plan that only holds
  * runs at the low bar whatever the text says, on Haiku's own confidence too when Jev gave no score: stopping is the safe direction.
  */
-export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved">): boolean => {
+export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved" | "repo">): boolean => {
   if (r.fit !== "own" || (r.lead !== undefined && r.lead < READ_MARGIN)) return false;
   if (dropsWords(r.plan, read.text)) return false;
   if (onlyHolds(r.plan)) return r.score >= READ_BARS.low;
@@ -339,7 +347,7 @@ export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved"
   // request ("merge main", "merge conflicts") is no word about the merge (namesTheMerge).
   if (read.approved && r.plan.kind !== "question" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
   return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
-    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan), ...waitsOf(r.plan) })));
+    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan), ...waitsOf(r.plan), ...(read.repo ? { repo: read.repo } : {}) })));
 };
 
 /** The score a reading must reach to run (readingRuns): the bar of the plan's risk, or the low bar for a plan that only holds. */

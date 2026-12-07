@@ -16,8 +16,8 @@ export type SkillCommands = { ok: true; entry: RegistryEntry; commands: Command[
 /** The entries that take a merge approval on top of what they do: the approval turns them into their `and merge` sequence. */
 const MERGEABLE = new Set(["review", "fix-up", "fix", "implement", "review and implement", "investigate and implement", "plan", "review and plan"]);
 
-/** The names run_skill accepts: the runnable entries, in registry order. */
-export const runnableSkillNames = (): string[] => availableEntries().map((e) => e.name);
+/** The names run_skill accepts: the runnable entries, in registry order, without `after`, which never runs alone. */
+export const runnableSkillNames = (): string[] => availableEntries().filter((e) => e.id !== "after").map((e) => e.name);
 
 /** The commands `name` runs with `a` on an item of `repo`, or why it cannot run. */
 export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCommands {

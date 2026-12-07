@@ -119,9 +119,22 @@ test("a wait for named items in other words is an after step beside the goal wor
   // Without the after step the wait is still a condition the plan does not meet, and a wait for other items or a time still doubts it.
   assert.equal((await route(text, { ...after, skills: after.skills.slice(0, 3) }, 0.99, null, issueCtx)).ran, false);
   assert.equal((await route(`${text} and Friday`, after, 0.99, null, issueCtx)).ran, false);
+  for (const more of ["is merged and I approve", "is merged on Friday", "is reverted", "fails"]) assert.equal((await route(`${text} ${more}`, after, 0.99, null, issueCtx)).ran, false, more);
+  assert.equal((await route(`${text} is merged, please.`, after, 0.99, null, issueCtx)).ran, true);
+  // Another repo's #443 is not the item's own.
+  assert.equal((await route("review, implement and merge after lib#443", after, 0.99, null, issueCtx)).scored, false);
   // The plan as a person would type it reads back as the same wait, and the reply JSON carries its items.
   const typed = parse(describePlan(after));
   assert.ok(typed.kind === "commands" && typed.parts.some((p) => p.word === "after" && p.on.length === 1 && p.on[0]!.number === 443 && p.on[0]!.repo === null), describePlan(after));
+  // A repo written by name alone is typed with its owner, and a bare ignore target with the item's repo.
+  const other: RunPlan = { kind: "skills", skills: [{ skill: "implement" }, { skill: "ignore", target: "#450" }, { skill: "after", targets: ["lib#12"] }], weight: null };
+  const written = describePlan(other, 200, { repo: "photocraft", slug: (name) => `acme/${name}` });
+  const back = parse(written);
+  assert.ok(back.kind === "commands" && back.parts.some((p) => p.word === "after" && p.on[0]!.repo === "acme/lib") && back.parts.some((p) => p.word === "ignore"), written);
+  // A fix in the person's words reads back as that fix alone, held: no fix-up beside it.
+  const fix = describePlan({ kind: "skills", skills: [{ skill: "fix", instructions: "rename x" }, { skill: "after", targets: ["#443"] }], weight: null });
+  const read = parse(fix);
+  assert.ok(read.kind === "commands" && read.parts.some((p) => p.word === "after") && !read.parts.some((p) => p.word === "fix-up"), fix);
   const reply = planFromReply(JSON.stringify({ kind: "skills", skills: [{ skill: "implement" }, { skill: "after", targets: ["#443", "lib#12", "#443"] }], weight: null, confidence: 0.9 }));
   assert.deepEqual(reply?.plan.kind === "skills" && reply.plan.skills[1], { skill: "after", targets: ["#443", "lib#12"] });
 });
@@ -132,6 +145,8 @@ test("on an issue, going on without an item it waits for is ignore of that item"
   assert.equal(r.ran, true);
   assert.deepEqual(planCommands(r.reading!.plan, { repo: "photocraft" }), [{ word: "ignore", target: "photocraft#450" }]);
   assert.equal((await route("go on without #450", ignore("#451"), 0.99, null, issueCtx)).scored, false);
+  for (const target of ["#450", "photocraft#450"]) assert.equal((await route("go on without issue 450", ignore(target), 0.97, null, issueCtx)).ran, true, target);
+  assert.equal((await route("go on without #450 on Friday", ignore("#450"), 0.99, null, issueCtx)).ran, false);
 });
 
 test("drops alone answer the open question with the rest of its recommendation, so they carry its merge's risk", () => {

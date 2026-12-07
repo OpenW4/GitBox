@@ -574,6 +574,7 @@ test("a router reading with after waits as the typed after does, and a proposal'
 
   // Below the bar the reading is proposed, with its after resolved for the item; a yes to it is checked as sending the after is.
   const asked = world(rowOf({ kind: "issue" }), null);
+  asked.store.afterGraph = known(["photocraft#30"]);
   assert.equal((await send(text, asked, {}, { readers: readers(0.5) })).kind, "ambiguous");
   const proposal = asked.events.find((x) => x.kind === "proposal");
   assert.ok(proposal?.kind === "proposal" && proposal.recommendation.some((c) => c.word === "after" && c.on[0]?.repo === "photocraft"), "the proposal waits for the item's own #30");
@@ -581,6 +582,12 @@ test("a router reading with after waits as the typed after does, and a proposal'
     id: 9, item: ITEM, kind: "recommendation", text: proposal.line, recommendation: proposal.recommendation, options: [],
     cause: { kind: "recommendation", head: "h1", taskId: null, proposal: { from: "mira", via: "github" } }, taskId: null, askedAt: AT, inbox: ["mira"], state: "open",
   });
+  // An after that would be refused is not proposed: the reply says why, and asks for no yes.
+  const never = world(rowOf({ kind: "issue" }), null);
+  never.store.afterGraph = known([]);
+  const refused = await send(text, never, {}, { readers: readers(0.5) });
+  assert.ok(refused.kind === "ambiguous" && refused.line.includes("photocraft#30") && !/reply yes|to run it/.test(refused.line), JSON.stringify(refused));
+  assert.equal(never.events.length, 0, "no proposal is stored");
   const unread = world(rowOf({ kind: "issue" }), question());
   unread.store.afterGraph = known([]);
   const no = await send("yes", unread);

@@ -270,10 +270,10 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "after", name: "after", usage: "after <item>[, <item> …]", aliases: [], entry: null, more: true,
     summary: tk("Hold the work a command starts until the named issues or pull requests have landed."),
-    does: tk("Written at the end of goal work (review, plan, implement, fix-up or merge), never alone: the work the same message starts waits until each named issue or pull request has landed (a pull request merged, an issue closed as completed), then runs. Items are #n for this repository, or [owner/]repo#n. A later command without after ends the wait; ignore <item> stops waiting for one of them."),
+    does: tk("Written at the end of goal work (review, plan, implement, fix-up, fix or merge), never alone: the work the same message starts waits until each named issue or pull request has landed (a pull request merged, an issue closed as completed), then runs. Items are #n for this repository, or owner/repo#n. A later command with goal or pushing work and no after ends the wait; ignore <item> stops waiting for one of them."),
     back: tk("As the work it holds says, once the items have landed."),
     example: "review, implement and merge after #443",
-    routerHint: "Holds the goal work asked for in the same message until the named issues or pull requests have landed. People say: implement and merge after issue 443, merge once lib#12 lands, review it after #20 and #21 are merged. Only beside review, plan, implement, fix-up or merge, never alone. Not hold (which stops all work until someone resumes it), and not a wait for a time, for CI or for a person.",
+    routerHint: "Holds the goal work asked for in the same message until the named issues or pull requests have landed. People say: implement and merge after issue 443, merge once lib#12 lands, review it after #20 and #21 are merged. Only beside review, plan, implement, fix-up, fix or merge, never alone. Not hold (which stops all work until someone resumes it), and not a wait for a time, for CI or for a person.",
     applies: { kinds: ANY }, takes: ["items"], steps: [], approvesMerge: false, risk: "low", who: STAFF, available: true,
   },
 ];

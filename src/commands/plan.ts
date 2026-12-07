@@ -152,11 +152,13 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
       if (!def.takes.includes("instructions") && !def.takes.includes("words")) return `${def.name} takes no instructions`;
       if (!spanOf(s.instructions, c.message)) return "instructions are not the message's words";
     }
-    const named = [...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? c.repo, number: s.reason.of.number }] : []), ...(s.target ? refsOf(s.target, c.repo) : [])];
+    // An ignore's item may also be named as an after's is ("issue 450").
+    const target = s.target && !(s.skill === "ignore" && itemNamed(s.target, c)) ? s.target : null;
+    const named = [...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? c.repo, number: s.reason.of.number }] : []), ...(target ? refsOf(target, c.repo) : [])];
     if (!named.every((r) => c.named.some((n) => sameRef(n, r)))) return "names an item the message does not";
     if (s.skill === "after") {
       if (!s.targets?.length) return "after needs the items it waits for";
-      if (!s.targets.every((x) => afterNamed(x, c))) return "names an item the message does not";
+      if (!s.targets.every((x) => itemNamed(x, c))) return "names an item the message does not";
     }
   }
   return null;
@@ -181,14 +183,15 @@ export function afterRef(target: string): { repo: string; number: number } | nul
 }
 
 /**
- * Whether the message names an `after` target: an item the message or chat names (a bare #n under the item's repo), or for a bare #n
- * the number written as `#N`, `issue N`, `PR N` or `pull request N`.
+ * Whether the message names an `after` or `ignore` target: an item the message or chat names (a bare #n under the item's repo), or
+ * for an item of that repo the number written as `#N` (no repo before it), `issue N`, `PR N` or `pull request N`.
  */
-function afterNamed(target: string, c: PlanCheck): boolean {
+function itemNamed(target: string, c: PlanCheck): boolean {
   const r = afterRef(target);
   if (!r) return false;
-  if (c.named.some((n) => sameRef(n, { repo: r.repo || c.repo, number: r.number }))) return true;
-  return !r.repo && new RegExp(String.raw`(?:#|(?<![\w-])(?:issue|pr|pull\s+request)\s+#?)${r.number}(?!\d)`, "i").test(c.message);
+  const item = { repo: r.repo || c.repo, number: r.number };
+  if (c.named.some((n) => sameRef(n, item))) return true;
+  return sameRef(item, { repo: c.repo, number: r.number }) && new RegExp(String.raw`(?:(?<![\w./-])#|(?<![\w-])(?:issue|pr|pull\s+request)\s+#?)${r.number}(?!\d)`, "i").test(c.message);
 }
 
 /** A bare fix-up after an implementation: the review and fix-up the implementation's pull request gets anyway. */
@@ -271,8 +274,7 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
       case "close": out.push(s.reason ? { word: "close", reason: s.reason.as === "duplicate" ? { as: "duplicate", of: { repo: s.reason.of.repo?.split("/").pop() ?? o.repo, number: s.reason.of.number } } : s.reason } : { word: "close" }); break;
       case "autorepin": out.push(s.target ? { word: "autorepin", target: s.target } : { word: "autorepin" }); break;
       case "update": out.push({ word: "update" }); doWork(s.instructions); break;
-      // A bare #n is the item's own repo: ignore finds the link by the repo's name.
-      case "ignore": if (s.target) out.push({ word: "ignore", target: /^#\d+$/.test(s.target.trim()) ? `${o.repo}${s.target.trim()}` : s.target }); break;
+      case "ignore": if (s.target) out.push({ word: "ignore", target: ignoreTarget(s.target, o.repo) }); break;
       // A bare #n keeps an empty repo, which resolveAfter (request.ts) makes the item's own.
       case "after": {
         const on = (s.targets ?? []).flatMap((x) => { const r = afterRef(x); return r ? [r] : []; });
@@ -287,15 +289,19 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
   return out;
 }
 
+/** A bare #n is the item's own repo: ignore finds the link by the repo's name, and the exact match reads none without it. */
+const ignoreTarget = (target: string, repo: string): string => (/^#\d+$/.test(target.trim()) ? `${repo}${target.trim()}` : target);
+
 const WORD_OF: Record<number, string> = Object.fromEntries(Object.entries(WEIGHT_WORDS).map(([w, n]) => [n, w]));
 const closeText = (r: CloseReason): string => (r.as === "duplicate" ? `close as duplicate of ${r.of.repo ? `${r.of.repo}#` : "#"}${r.of.number}` : `close as ${r.as === "not-planned" ? "not planned" : "completed"}`);
 
 /**
  * The plan as a person would type it, which the exact match reads back as the same plan: commands joined by commas, an `after`
  * and its items at the end of them, and the instructions after a colon ("implement and merge after #443: <words>"). Instructions
- * longer than `max` are shown as their usage.
+ * longer than `max` are shown as their usage. `o.repo`: the item's, for an ignore written as a bare #n; `o.slug`: `owner/name` of
+ * a repo's name, for an `after` that writes the name alone, which the exact match does not read.
  */
-export function describePlan(p: RunPlan, max = 200): string {
+export function describePlan(p: RunPlan, max = 200, o: { repo?: string; slug?: (name: string) => string | null } = {}): string {
   const cut = (s: string): string => (s.replace(/\s+/g, " ").trim().length <= max ? s.replace(/\s+/g, " ").trim() : "<instructions>");
   if (p.kind === "answer-yes") return p.weight == null ? "yes" : `yes, ${WORD_OF[p.weight] ?? `weight ${p.weight}`}`;
   if (p.kind === "question") return `ask ${cut(p.text)}`;
@@ -304,13 +310,18 @@ export function describePlan(p: RunPlan, max = 200): string {
   if (p.kind === "unclear") return "";
   const heads: string[] = [];
   let words: string | null = null;
-  const after = p.skills.flatMap((s) => (s.skill === "after" ? s.targets ?? [] : []));
+  const owned = (target: string): string => {
+    const r = afterRef(target);
+    const slug = r?.repo && !r.repo.includes("/") ? o.slug?.(r.repo) : null;
+    return slug ? `${slug}#${r!.number}` : target;
+  };
+  const after = p.skills.flatMap((s) => (s.skill === "after" ? (s.targets ?? []).map(owned) : []));
   for (const s of p.skills) {
     const def = skillDef(s.skill)!;
     if (s.skill === "weight" || s.skill === "after") continue;
     if (s.skill === "close") heads.push(s.reason ? closeText(s.reason) : "close");
     else if (s.parts?.length) heads.push(`${s.skill === "drop" ? "drop" : "fix"} ${s.parts.join(", ")}`);
-    else if ((s.skill === "autorepin" || s.skill === "ignore") && s.target) heads.push(`${def.name} ${s.target}`);
+    else if ((s.skill === "autorepin" || s.skill === "ignore") && s.target) heads.push(`${def.name} ${s.skill === "ignore" && o.repo ? ignoreTarget(s.target, o.repo) : s.target}`);
     else if (s.skill === "ask-author" && s.instructions) heads.push(`ask author ${cut(s.instructions)}`);
     else heads.push(def.name);
     if (s.instructions && s.skill !== "ask-author") words ??= s.instructions;
