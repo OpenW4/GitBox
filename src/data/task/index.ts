@@ -722,9 +722,10 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * one takes no slot, and one queued on another login is not this login's: it holds a slot of the login it waits on, and
  * `elsewhere` names that login once for each such call (empty for a run with a main call or no pass calls). The workspace rule
  * applies only to a run with neither a main call nor pass calls. A run whose call is leased (counted among the leases), whose pod
- * is slow to start, or that works between calls (a build, a check, a push) is not calling. `taskId`: the run's task.
+ * is slow to start, or that works between calls (a build, a check, a push) is not calling. `taskId`: the run's task. `ownQueued`:
+ * how many of its pass calls are queued on its own login (0 for a run with a main call or no pass calls).
  */
-export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[] }[]> {
+export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[]; ownQueued: number }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
     .select((eb) => ["r.task_id as task_id", "r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
@@ -754,6 +755,7 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: num
         : passes.length ? waiting.some(ownLogin)
         : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
       elsewhere: waiting.flatMap((c) => (ownLogin(c) ? [] : [c.login!])),
+      ownQueued: waiting.filter(ownLogin).length,
     };
   });
 }

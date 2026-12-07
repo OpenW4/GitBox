@@ -55,8 +55,8 @@ export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, strin
  * queued on another login (a sibling pass routed elsewhere) holds a slot of that login until it is leased. Max calls at once bounds
  * model calls: a leased call, main or pass, counts among the leases, and a run that waits for its workspace, works between calls
  * (a build, a check, a push) or whose pass calls are all leased or finished takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
- * and takes no slot. `placed`: the queued pass calls of task `taskId`'s run by login (loadPassRouter), of which only the part its
- * run does not already hold in the view is added, so no call counts twice.
+ * and takes no slot. `placed`: the queued pass calls of task `taskId`'s run by login (loadPassRouter); that run's pass calls queued
+ * on its own login count one each, and of `placed` only the part the run does not already hold is added, so no call counts twice.
  */
 export async function loadRouteView(db: Db, nowMs: number, o: { placed?: { taskId: number; calls: ReadonlyMap<string, number> } } = {}): Promise<RouteView> {
   const [snapshot, accepted, runs, , score] = await db.together(() => Promise.all([
@@ -73,9 +73,9 @@ export async function loadRouteView(db: Db, nowMs: number, o: { placed?: { taskI
 
 /**
  * A live run as the routing counts it (liveRunLanes): `elsewhere` the logins of its pass calls queued on another login, one per
- * call; `taskId` its task.
+ * call; `taskId` its task; `ownQueued` how many of its pass calls are queued on its own login.
  */
-export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean; elsewhere?: readonly string[]; taskId?: number };
+export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean; elsewhere?: readonly string[]; taskId?: number; ownQueued?: number };
 
 /**
  * The runs of each login about to make a call, in its slots and on its Interactive slots (loadRouteView), and in the slots of each
@@ -94,11 +94,18 @@ export function pendingOf(runs: readonly LiveRunLane[]): Pick<RouteView, "pendin
 }
 
 /**
- * Adds to `pending` the queued calls `placed` (by login) that `own`, the runs that placed them, do not already hold there
- * (pendingOf): a login gets the calls beyond the run's count. Pure.
+ * Counts in `pending` each pass call that `own`, the runs that placed `placed`, have queued on their own login (pendingOf counts
+ * such a run once there), then adds the queued calls `placed` (by login) that those runs do not already hold: a login gets the
+ * calls beyond the runs' count. Pure.
  */
 function addPlaced(pending: Map<string, number>, own: readonly LiveRunLane[], placed: ReadonlyMap<string, number>): void {
   const held = pendingOf(own).pending, more = new Map<string, number>();
+  for (const r of own) {
+    if (runLane(r, r.login) !== "slots" || !r.calling || (r.ownQueued ?? 0) <= 1) continue;
+    const k = lower(r.login), uncounted = r.ownQueued! - 1;
+    held.set(k, (held.get(k) ?? 0) + uncounted);
+    pending.set(k, (pending.get(k) ?? 0) + uncounted);
+  }
   for (const [login, n] of placed) more.set(lower(login), (more.get(lower(login)) ?? 0) + n);
   for (const [k, n] of more) {
     const extra = n - (held.get(k) ?? 0);
@@ -893,8 +900,8 @@ export function passRouter(v: RouteView, task: Task, row: ItemRow | null, own: s
 
 /**
  * The route view a review's passes are routed over (loadPassRouter): `placed`, the review's pass calls still queued by login,
- * counted as taken, less those its run already holds in the view (its own-login `calling` and its calls queued elsewhere, which
- * its pass record names), so each queued pass call counts once.
+ * counted as taken, less those its run already holds (each of its calls queued on its own login and elsewhere, which its pass
+ * record names), so each queued pass call counts once.
  */
 export async function loadPassView(db: Db, task: Task, placed: ReadonlyMap<string, number>, nowMs = Date.now()): Promise<RouteView> {
   return await loadRouteView(db, nowMs, { placed: { taskId: task.id, calls: placed } });

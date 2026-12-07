@@ -631,6 +631,12 @@ test("a run in its passes holds a slot of its runner only while one of its pass 
   assert.deepEqual({ bob: routed.pending.get("bob") ?? 0, eve: routed.pending.get("eve") ?? 0 }, { bob: 0, eve: 1 });
   // A call the session placed that its pass record does not name yet is counted on top.
   assert.equal((await loadPassView(s.db, task, new Map([["eve", 2]]))).pending.get("eve"), 2);
+  // Two pass calls its record names queued on bob, of which the session has placed only one (after a restart): both count.
+  calls.d = { call: await call("queued") };
+  calls.e = { call: await call("queued"), login: "bob" };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  const both = await loadPassView(s.db, task, new Map([["bob", 1], ["eve", 1]]));
+  assert.deepEqual({ bob: both.pending.get("bob") ?? 0, eve: both.pending.get("eve") ?? 0 }, { bob: 2, eve: 1 });
   await s.t.close();
 });
 
