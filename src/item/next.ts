@@ -928,8 +928,10 @@ function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: str
 
 /**
  * Whether a lint-timeout question ends without holding any more: an answer reset the tries after it was asked, or new code was
- * released after it, which may carry a new cap (the cap is AutoCraft's). A default-branch move alone does not: the same lint
- * runs on the same tree. The lint then gets one more try, and a time-out on it at the same base asks again at once.
+ * released after it, which may carry a new cap (the cap is AutoCraft's). A default-branch move alone does not end it, though
+ * for a merge (its pod base is the default-branch parent) and for an issue (its base is the default head) it changes the lint's
+ * base and tree: the question holds, and a time-out there after the question ended gets its own backoff before it asks again.
+ * Where the lint's base stays, the lint gets one more try, and a time-out on it at the same base and head asks again at once.
  */
 function lintTimeoutCleared(askedAt: string, f: Facts): boolean {
   return (f.row.triesSince !== null && f.row.triesSince > askedAt) || (f.released !== undefined && f.released > askedAt);

@@ -11,6 +11,7 @@ import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, MAX_PATCH_BYTES, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
 import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
+import { tasksOf } from "../data/task/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
 import { scoped } from "../runner/job-scope.ts";
 import { currentStage } from "./journal.ts";
@@ -394,8 +395,8 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
  * is the lint layer's failure; a step stopped at its time cap is too the first time, so a busy node gets one backoff, but when an
- * earlier lint task of the item at the same pod base was stopped for time as well (earlierLintTimeout), another try stops the
- * same way, and the gate ends with GateCannot rule `lint-timeout` for a person to raise the cap or split the lint. A Node repo
+ * earlier lint task of the item at the same pod base and PR head was stopped for time as well (earlierLintTimeout), another try stops the
+ * same way, and the gate ends with GateCannot rule `lint-timeout` for a person. A Node repo
  * runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build task is a `too-large` problem.
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
@@ -419,7 +420,7 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
   if (r.kind === "infra-failed" && r.timedOut) {
     const earlier = await earlierLintTimeout(db, input, id);
     if (earlier !== null) {
-      const at = podBaseOf(input).slice(0, 8);
+      const at = (input.task.headAtStart ?? podBaseOf(input)).slice(0, 8);
       throw new GateCannot({ rule: "lint-timeout", detail: `the ${r.timedOut.step} step of lint task ${id} hit its ${capText(r.timedOut.timeoutSec)} at ${at}, as lint task ${earlier} did before`.slice(0, 1000) });
     }
   }
@@ -433,14 +434,20 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
 }
 
 /**
- * The newest gate lint task of the item other than `id`, at the same pod base (podBaseOf), that was stopped for time
- * (lintTimeoutOf); null when there is none.
+ * The newest gate lint task of the item other than `id`, at the same pod base (podBaseOf) and, when the task knows its start
+ * head, queued by a task of the item that started at that head too (a merge's pod base is the default-branch commit, which two
+ * heads can share), that was stopped for time (lintTimeoutOf); null when there is none.
  */
 async function earlierLintTimeout(db: Db, input: GateInput, id: number): Promise<number | null> {
-  const base = podBaseOf(input);
-  const tasks = [...(await loadStepTasks(db, LINT_STEP, [input.task.item])).values()].flat();
-  return tasks.find((t) => t.id !== id && t.headSha === base && TERMINAL.includes(t.state) && lintTimeoutOf(t) !== null)?.id ?? null;
+  const head = input.task.headAtStart;
+  const sameHead = head === null ? [] : [input.task, ...(await tasksOf(db, input.task.item)).filter((t) => t.id !== input.task.id && t.headAtStart === head)];
+  const atHead = (queuedAt: string): boolean => head === null || sameHead.some((t) => t.createdAt <= queuedAt && (t.endedAt === null || queuedAt <= t.endedAt));
+  const tasks = [...(await loadStepTasks(db, LINT_STEP, [input.task.item], LINT_TIMEOUT_LOOK, podBaseOf(input))).values()].flat();
+  return tasks.find((t) => t.id !== id && TERMINAL.includes(t.state) && lintTimeoutOf(t) !== null && atHead(t.queuedAt))?.id ?? null;
 }
+
+/** How many of the item's gate lint tasks at one pod base earlierLintTimeout looks through, newest first. */
+const LINT_TIMEOUT_LOOK = 50;
 
 /**
  * Step 4 in a Node repo: the `check` and `lint` scripts of the default branch's package.json (NODE_LINT_SCRIPTS, those it
