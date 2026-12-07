@@ -1261,7 +1261,8 @@ async function seed(c: Ctx, id: number): Promise<void> {
     const commit = untarCommit(r);
     if (!commit) throw wsFailure(r, `ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
     // Before the checkpoint: the files it changes get newer mtimes when it applies.
-    const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
+    // The untar's clone repair is not the checkouts' time either: their limit moves by it too.
+    const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline + repairedMs) : {};
     const checkpoint = w.base_commit ? await applyCheckpoint(c, id) : null;
     const applied = checkpoint !== null;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
@@ -1352,15 +1353,20 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
 async function seedCi(c: Ctx, w: WorkspaceRow, deadline: number): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const prepared = preparedOf(w);
   if (!prepared) throw new Error("the workspace's CI layout is missing its gate");
-  for (const x of prepared.checkouts) if (x.ref) await putExt(c, w.id, x.repo, x.ref, deadline);
+  // Each checkout's clone repair moves the limit of the checkouts after it as well.
+  let repairedMs = 0;
+  for (const x of prepared.checkouts) if (x.ref) repairedMs += await putExt(c, w.id, x.repo, x.ref, deadline + repairedMs);
   const warm = warmOf(w);
   return warm ? await warmDone(c, w, warm, true) : {};
 }
 
 const EXT_SH = 'set -e; d=/work/ext/$1; find "$d" -mindepth 1 -delete; tar -x -f "/work/.ws/$1.tar" -C "$d" --no-same-owner --no-same-permissions; rm -f "/work/.ws/$1.tar"';
 
-/** Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
-async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<void> {
+/**
+ * Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. Returns the time its
+ * clone repair took (0 without one).
+ */
+async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<number> {
   const { db } = c.d;
   // The clone repair between the sends (withArchive) is not the put's time: its limit moves by the time the repair took.
   let sentAt: number | null = null, repairedMs = 0;
@@ -1376,6 +1382,7 @@ async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: n
   if (put.header?.kind !== "ok") throw new Error(`${name} could not be copied in: ${put.error ?? describeHeader(put.header)}`);
   const r = await execWs(db, c.api, id, ["run", "300", "--", "sh", "-c", EXT_SH, "ext", name], { tool: "seed", args: { ext: name, unpack: true }, timeoutMs: 310_000 }, c.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) throw new Error(`${name} could not be unpacked (${r.error ?? describeHeader(r.header)})`);
+  return repairedMs;
 }
 
 /** The row's `warm` with seeding's note (and `more`), and its `warm_commit`. */
