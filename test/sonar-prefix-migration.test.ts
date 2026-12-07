@@ -1,5 +1,6 @@
 // Opening a database from before `sonarcloud / *` was a default optional check gives each stored list that names a job of the
-// SonarCloud workflow the prefix, once; lists that already have it, that name no such job, or that cannot be read stay as they are.
+// SonarCloud workflow the prefix, once; lists that already have it, that name no such job, that an operator removed it from, or
+// that cannot be read stay as they are.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { sqliteOnly } from "./test-db.ts";
 import { SONAR_PREFIX_DONE } from "../src/db/sonar-prefix.ts";
+import { addAudit } from "../src/data/control/audit.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "sonar-prefix-"));
@@ -24,9 +26,12 @@ test("stored lists naming a sonarcloud / job gain sonarcloud / * once; others st
     "optional_checks:lint": JSON.stringify(["lint"]),
     "optional_checks:broken": "not json",
     "optional_checks:object": JSON.stringify({ x: 1 }),
+    "optional_checks:removed": JSON.stringify(old),
   };
   await db.run(db.k.deleteFrom("settings").where("key", "in", Object.keys(stored)));
   await db.run(db.k.insertInto("settings").values(Object.entries(stored).map(([key, value]) => ({ key, value }))));
+  // An operator removed the prefix from this repo's list before the upgrade.
+  await addAudit(db, [{ login: "operator", action: "optional-check-remove", target: "removed", details: { check: "sonarcloud / *" } }]);
   // A database from before this release: no marker, an older schema stamp.
   await db.run(db.k.deleteFrom("settings").where("key", "in", [SONAR_PREFIX_DONE, "schema_stamp"]));
   await db.close();
