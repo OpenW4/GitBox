@@ -1402,7 +1402,8 @@ async function sync(args: string[]): Promise<void> {
     else throw new Error(`unknown argument ${args[i]}\nusage: sync [--repo NAME ...] [--all] [--full] [--per-repo] [--poll] [--reserve N] [--keep N] [--restart]`);
   }
   // A run that also runs the chores gives its poll a time budget from its start, so the chores run within the process limit,
-  // and its chores one deadline for all of them, so the process limit never stops one halfway.
+  // and its chores one deadline for all of them, so the run ends on its own before the process limit: a chore still running
+  // at the deadline is left behind and stops with the run, as one past its limit always did.
   let choreDeadline: number | undefined;
   if (!opts.full && !opts.only.length) {
     const started = Date.now();
@@ -1435,9 +1436,9 @@ async function sync(args: string[]): Promise<void> {
     const mainCiTimer = pollsMainCi ? setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS) : undefined;
     mainCiTimer?.unref();
     const asked = poll || opts.full || opts.all || opts.perRepo || opts.only.length > 0;
-    // The chores run only after a poll of the whole set (neither --full nor --repo), the same runs that poll the default
-    // branches (`pollsMainCi`), so main-ci sits in the one list with the others.
-    const chores = !opts.full && !opts.only.length ? syncChores(db, querier, client, () => mainCi.run()) : [];
+    // The chores run in every run that is neither --full nor --repo, whether a poll is due or not: the same runs that poll the
+    // default branches (`pollsMainCi`), so main-ci sits in the one list with the others.
+    const chores = !opts.full && !opts.only.length ? syncChores(db, querier, client, mainCi) : [];
     await syncPass(db, querier, opts, { reason: async () => asked ? "asked" : await whyPoll(db), chores, afterPoll: () => clearInterval(mainCiTimer), stuck, deadline: choreDeadline });
   } finally {
     release();
@@ -1445,14 +1446,20 @@ async function sync(args: string[]): Promise<void> {
   await endRun(stuck.length ? 1 : 0);
 }
 
-/** A chore after the poll: its name in the log, and its work. */
-export type Chore = { name: string; run: () => Promise<void> };
+/**
+ * A chore after the poll: its name in the log, and its work. `skipped`, when given, is what the run still waits for when the
+ * chore is skipped for lack of time: a run of its work already in progress, whose writes the end of the run must not cut.
+ */
+export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Promise<void> };
 
 /**
- * The chores of a run that polls, in the order they run. Building the list runs nothing. `client` is the one whose rate
- * the log lines report; `mainCi` runs the default-branch poll when it is due.
+ * The chores of a sync run that is neither --full nor --repo, whether it polls or not, in the order they run. Building the
+ * list runs nothing. `client` is the one whose rate the log lines report; `mainCi.run()` runs the default-branch poll when it
+ * is due, and `mainCi.idle()` waits for one its timer started.
  */
-export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: () => Promise<void>): Chore[] {
+export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: { run(): Promise<void>; idle(): Promise<void> }): Chore[] {
+  // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads (readsHeads).
+  let activityRead = 0;
   return [
     // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts). First,
     // because these reads hold up merges, while the activity reads only fill in history.
@@ -1463,9 +1470,17 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     // Files, commits and label events of the items that changed; a failed read leaves them for the next run.
     { name: "activity", run: async () => {
       const n = await syncActivity(db, querier);
+      activityRead = n;
       if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
     } },
-    { name: "main-ci", run: mainCi },
+    // The heads the deps chore could not pick before the activity read stored their file lists (a goal-merge PR that changes a
+    // manifest in a repo whose default branch depends on no tracked repo), read in the same run rather than the next.
+    { name: "deps: new heads", run: async () => {
+      if (!activityRead) return;
+      const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
+      if (n) console.log(`deps: ${n} PR heads read after activity, ${client.remaining} points left`);
+    } },
+    { name: "main-ci", run: () => mainCi.run(), skipped: () => mainCi.idle() },
     // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
     { name: "releases", run: async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)) },
     // GitHub App installations on accounts that are not allowed owners.
@@ -1479,18 +1494,29 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
  */
 export const CHORE_DEADLINE_MS = 14 * 60_000;
 
-/** The least time a chore gets: one with less left before the run's deadline is skipped and logged. */
+/**
+ * The least time a chore gets: one with less left before the run's deadline is skipped and logged, and each chore keeps this
+ * much for every chore after it.
+ */
 export const CHORE_FLOOR_MS = 10_000;
+
+/**
+ * The time a chore keeps, beside the floors, for the chores after it: one cut at its limit hands the run back a little late
+ * (its timer, its log line), and that must not take the floor of the next.
+ */
+const CHORE_LATE_MS = 1_000;
 
 /**
  * One sync run: its row for the Pipeline page (rows older than two days go), the poll when `reason()` gives one, then the
  * chores, each on its own (chore). `afterPoll` runs when the poll ends, whichever way. A poll stopped at its time budget is
- * no error: its row says so in the mode, and the chores still run. `deadline` (epoch ms) is one deadline for the whole run:
- * each chore waits at most until then (and at most CHORE_MS), and a chore with less than `floorMs` (CHORE_FLOOR_MS) left is
- * skipped and logged by name, so the process limit does not stop one halfway. Without a deadline each chore gets CHORE_MS.
- * Chores still running past their limit go to `stuck`; skipped ones do not.
+ * no error: its row says so in the mode, and the chores still run. `deadline` (epoch ms, on the clock `now`) is one deadline
+ * for the whole run: each chore waits at most until then less `floorMs` (CHORE_FLOOR_MS) for each chore after it (and at
+ * least the floor, at most CHORE_MS), so a slow chore leaves the ones after it time to start; a chore with less than the floor
+ * left is skipped and logged by name, and its `skipped` work still waited for until the deadline. A chore still running at
+ * its limit is left behind and stops when the run ends, before the process limit would stop it. Without a deadline each chore
+ * gets CHORE_MS. Chores still running past their limit go to `stuck`; skipped ones do not, unless their `skipped` work is.
  */
-export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { reason: () => Promise<string | null>; chores: readonly Chore[]; afterPoll?: () => void; stuck: string[]; deadline?: number; floorMs?: number }): Promise<void> {
+export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { reason: () => Promise<string | null>; chores: readonly Chore[]; afterPoll?: () => void; stuck: string[]; deadline?: number; floorMs?: number; now?: () => number }): Promise<void> {
   const row = await startSyncRun(db, iso(new Date()));
   try {
     const reason = await o.reason();
@@ -1507,17 +1533,22 @@ export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { rea
       console.log("sync: mode=webhooks, no poll due");
     }
     const floor = o.floorMs ?? CHORE_FLOOR_MS;
-    for (const c of o.chores) {
+    const now = o.now ?? Date.now;
+    for (const [i, c] of o.chores.entries()) {
       if (o.deadline === undefined) {
         await chore(c.name, c.run, o.stuck);
         continue;
       }
-      const left = o.deadline - Date.now();
+      const left = o.deadline - now();
       if (left < floor) {
-        console.log(`${c.name}: skipped, ${Math.max(0, Math.round(left / 1000))} s left before the run's deadline`);
+        console.log(`${c.name}: skipped, ${Math.max(0, Math.floor(left / 1000))} s left before the run's deadline`);
+        // A run of its work already in progress (main-ci's timer) is still waited for, until the deadline.
+        if (c.skipped) await chore(c.name, c.skipped, o.stuck, undefined, Math.max(0, left));
         continue;
       }
-      await chore(c.name, c.run, o.stuck, undefined, Math.min(CHORE_MS, left));
+      const after = o.chores.length - i - 1;
+      const kept = after ? after * floor + CHORE_LATE_MS : 0;
+      await chore(c.name, c.run, o.stuck, undefined, Math.min(CHORE_MS, Math.max(floor, left - kept)));
     }
   } catch (e) {
     await finishSyncRun(db, row, { endedAt: iso(new Date()), error: String((e as Error)?.message ?? e).slice(0, 300) });
@@ -1549,7 +1580,7 @@ const CHORE_MS = 15 * 60_000;
 
 /**
  * Runs one chore after the mirror run. Its failure is logged under `name` and does not fail the run; one still running after
- * `ms` (syncPass passes the smaller of CHORE_MS and the time left before the run's deadline) is logged with `where` it is and
+ * `ms` (syncPass passes at most CHORE_MS and the time left before the run's deadline) is logged with `where` it is and
  * the process's open resources, added to `stuck` and left behind.
  */
 async function chore(name: string, fn: () => Promise<void>, stuck: string[], where?: () => Promise<string>, ms = CHORE_MS): Promise<void> {
