@@ -151,6 +151,8 @@ export type Part = {
   /**
    * A change to the PR's title or description a fix gave for this part (TaskResult.description) on a PR AutoCraft did not open:
    * the status comment shows it as a suggestion to the author. AutoCraft's own PR is edited instead (effect `pr-description`).
+   * It stays on the row, but the view, and so the status comment, leaves it out once the PR's mirrored title and body already
+   * say it, and on a merged or closed PR (src/item/view.ts shownParts).
    */
   suggested?: { title?: string; edits: DescriptionEdit[] };
   /**
