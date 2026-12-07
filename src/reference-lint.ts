@@ -217,7 +217,8 @@ export async function refersToDocumentation(text: string, deps: SemanticDeps): P
   return (await guard(() => deps.haiku(text))) === true;
 }
 
-export type PublicText = { field: string; text: string };
+/** A text that is posted, with its place in the reply; `code` marks a command, an output or a test, posted fenced. */
+export type PublicText = { field: string; text: string; code?: boolean };
 
 /**
  * Public texts that repeat the owner statements the prompt showed: those are operators' words for the model's judgement
@@ -232,7 +233,8 @@ export function statementProblems(texts: PublicText[], statements: readonly { te
 /**
  * Problems of public-facing texts: a mention of the reference folder or a page file, a verbatim quote of the reference
  * pages, and (when `semantic` is given) a reference to outside documentation. Only for a repo with a reference folder `dir`.
- * While the pages' stored shingle hashes are missing or stale (see referenceHashes), the quote check is skipped and said so
+ * A text marked `code` gets the first two checks only: code names libraries and tools, which the model checks would take for
+ * outside documentation. While the pages' stored shingle hashes are missing or stale (see referenceHashes), the quote check is skipped and said so
  * in the log; the other checks run.
  */
 export async function referenceProblems(texts: PublicText[], dir: string | undefined, semantic?: SemanticDeps, opts: { stage?: "first" | "fix"; otherProblems?: number } = {}): Promise<LintProblem[]> {
@@ -248,7 +250,7 @@ export async function referenceProblems(texts: PublicText[], dir: string | undef
   texts.forEach((t, k) => {
     if (REFERENCE_LEAK.test(t.text)) out.push({ field: t.field, message: "mentions the reference folder or one of its pages; state the behaviour in your own words", text: t.text });
     else if (quoted.has(k)) out.push({ field: t.field, message: "quotes the reference documentation; state the behaviour in your own words", text: t.text });
-    else clean.push(t);
+    else if (!t.code) clean.push(t);
   });
   // The model checks are the slow part: when other problems already force a fix turn, they wait for the fix reply.
   if (!dir || !semantic || (opts.stage === "first" && out.length + (opts.otherProblems ?? 0) > 0)) return out;
