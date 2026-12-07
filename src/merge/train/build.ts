@@ -143,13 +143,14 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
     let step: RepinStep = { kind: "none" };
     if (repin && built.merged.length) {
       step = await repin.after({ base, tip: cur, members: built.merged, carSide: built.carSide });
-      if (step.kind === "uncovered") {
-        // Car-side pins the repin cannot move would be lost: those PRs merge as any conflicting PR does.
-        noPinOnly = new Set(step.numbers);
+      // Car-side pins the repin cannot move would be lost: those PRs merge as any conflicting PR does. A rebuild merges another set
+      // of PRs, so one put aside before may now go car-side and be uncovered in turn: the layer is rebuilt until none is. This ends:
+      // `uncovered` names only car-side PRs, and a PR in `noPinOnly` never goes car-side, so the set grows on every pass.
+      while (step.kind === "uncovered") {
+        noPinOnly = new Set([...noPinOnly, ...step.numbers]);
         cur = base;
         built = await layerOnto(layer, noPinOnly, skip);
         step = built.merged.length ? await repin.after({ base, tip: cur, members: built.merged, carSide: built.carSide }) : { kind: "none" };
-        if (step.kind === "uncovered") throw new Error(`the repin of the car on ${short(base)} cannot cover the pins of ${step.numbers.map((n) => `#${n}`).join(", ")}`);
       }
     }
     const { merged } = built;
