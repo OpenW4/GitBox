@@ -41,17 +41,21 @@ export interface MergeAdapter {
    * Hands the repo's queue to the train, in the runner job `job`; returns what it did in this pass. The queue is read under the repo's
    * lease, so every entry (head, approver, rank, red main) is the one next() last wrote. With `apply` each event is applied through it
    * as it happens, and awaited before the train goes on (a landing's `merge-started` before its push), and `events` comes back empty;
-   * without it the events come back in `events`.
+   * without it the events come back in `events`. With `o.timeUp` (the job's time slice) the pass stops at its next clean point
+   * once it is true (runQueue), and the rest of the queue waits for the next pass.
    */
-  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent): Promise<MergePass>;
+  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent, o?: { timeUp?: () => Promise<boolean> }): Promise<MergePass>;
 }
 
-/** The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, and `apply`. */
-export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent };
+/**
+ * The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, `apply`, and `timeUp`,
+ * true once the job's time is up.
+ */
+export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent; timeUp?: () => Promise<boolean> };
 
 /** The adapter over the train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, repo, job, apply) => runQueue(db, repo, job, apply ? { apply } : {}),
+  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -71,6 +75,8 @@ const MAX_ROUNDS = 20;
  *
  * Only one pass runs per repo (a lease, and a lock in this process). A pass that finds the repo's pass running returns at once: the
  * running pass reads the queue again once it is done and runs another round for any row queued meanwhile, so no request is lost.
+ * Once `deps.timeUp` is true no further round starts, and the train pass itself stops at its next clean point (PassOptions.timeUp):
+ * the queue stays, so the repo's next pass takes it up.
  */
 export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDeps = {}): Promise<MergePass> {
   const log = deps.log ?? console.log;
@@ -84,6 +90,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
   passing.add(repo);
   try {
     for (let round = 1; ; round++) {
+      if (round > 1 && deps.timeUp && (await deps.timeUp())) { log(`merge ${repo}: the job's time is up; what was queued meanwhile waits for the next pass`); break; }
       if (!await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
       let seen: Set<string>;
       try {
@@ -93,7 +100,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         const { rows, paused } = await db.read(async () => ({ rows: await mergeQueueRows(db, repo), paused: await mergePausedRows(db, repo) }));
         seen = new Set(rows.map(markOf));
         const queue = await rankedQueue(db, repo, rows);
-        const o: PassOptions = { emit: apply, log, dryRun: await mergeDryRun(db, repo), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}) };
+        const o: PassOptions = { emit: apply, log, dryRun: await mergeDryRun(db, repo), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
         const pass = await trainPass(db, repo, queue.entries, o, deps.train);
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
       } finally {

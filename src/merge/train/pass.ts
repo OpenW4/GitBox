@@ -45,6 +45,12 @@ export type PassOptions = {
    * cars keep them (PassCtx.paused).
    */
   paused?: ReadonlyMap<number, string>;
+  /**
+   * True once the job's time is up (StepContext.timeUp). Asked after the landing: a true answer builds no car and tells no place
+   * (steps 5 and 6), and in step 6 before each place: once true, the places not told wait for the next pass, which tells them.
+   * Steps 1–4 always finish once started, as they write car rows together with their events.
+   */
+  timeUp?: () => Promise<boolean>;
 };
 
 /** The closing comment of the cars the code before the train built: the first pass supersedes them. */
@@ -150,6 +156,13 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
     }
   }
+  // The job's time is up: no car is built and no place told; the queue stays for the next pass, which does both.
+  if (o.timeUp && (await o.timeUp())) {
+    log(`merge ${repo}: the job's time is up; the queue's next car and places wait for the next pass`);
+    if (dryRun) return { events, cars: [] };
+    await sweepQuietly(ctx, train);
+    return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+  }
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed.
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
@@ -175,20 +188,30 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       : after.close ? { kind: "pace", until: new Date(now.getTime() + params.paceMs).toISOString() } : after.wait;
   }
   if (dryRun) return { events, cars: [] };
-  // Cleanup only: a failure here never undoes or hides what the pass did.
-  try {
-    await sweep(ctx, train);
-  } catch (e) {
-    log(`merge ${repo}: the sweep of ended cars failed: ${errorOf(e)}; tried again next pass`);
-  }
-  // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait.
+  await sweepQuietly(ctx, train);
+  // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait. Once the job's time is up the places
+  // not told yet wait for the next pass (placeNew marks only those told).
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
   for (const w of queue) {
     if (gone.has(`${w.item.number}@${w.head}`)) continue;
     const place = places.get(w.item.number);
-    if (place) await emit({ kind: "car-place", item: w.item, head: w.head, place });
+    if (!place) continue;
+    if (o.timeUp && (await o.timeUp())) {
+      log(`merge ${repo}: the job's time is up; the places not told yet wait for the next pass`);
+      break;
+    }
+    await emit({ kind: "car-place", item: w.item, head: w.head, place });
   }
   return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+}
+
+/** The sweep of ended cars. Cleanup only: a failure here never undoes or hides what the pass did. */
+async function sweepQuietly(ctx: PassCtx, train: Train): Promise<void> {
+  try {
+    await sweep(ctx, train);
+  } catch (e) {
+    ctx.log(`merge ${ctx.repo}: the sweep of ended cars failed: ${errorOf(e)}; tried again next pass`);
+  }
 }
 
 /**

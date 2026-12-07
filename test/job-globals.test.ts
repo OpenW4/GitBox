@@ -251,6 +251,8 @@ const ALLOWED: Record<string, string> = {
   "dupes/index.ts:commands": TABLE,
   "embed/index.ts:commands": TABLE,
   "item/contract.ts:refs": TABLE,
+  "item/facts.ts:shared": TABLE,
+  "item/pass-reads.ts:scope": ALS,
   "item/step-stats.ts:current": ALS,
   "itemtools/index.ts:commands": TABLE,
   "mainci/index.ts:commands": TABLE,

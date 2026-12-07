@@ -105,7 +105,8 @@ export async function ciReadWork(db: Db, now: string): Promise<boolean> {
   return (await ciReadRows(db)).some((r) => ciReadIsDue(r, nowMs));
 }
 
-export type CiReadPass = { repo: string; read: number; error?: string };
+/** One repo's CI read: the PRs read, its error, and `left` when the job's time ran out before part of it was read. */
+export type CiReadPass = { repo: string; read: number; error?: string; left?: true };
 
 /** The checks of PRs `numbers` of `repo` as one aliased field (prChecksFields in src/github/pr-checks.ts) under the repo. */
 export function checksField(repo: string, numbers: number[], owner: string = ownerOf(repo)): Field {
@@ -153,14 +154,24 @@ function addError(failed: Map<string, string>, repo: string, error: string): voi
  * `querier` is called only when a PR is due. A PR whose mergeable state stayed unknown for READS_BEFORE_REQUEST reads is
  * requested once per head through `rest` (src/merge/mergeable.ts; null: never): an answer is read back with its checks, and no
  * answer marks it stuck and emits `mergeable-changed` (unknown), so next() takes it up.
+ * `o.timeUp` is asked before each query after the first: once true no further query is sent, what was read is stored and followed
+ * up as above, and each repo with a part not read comes back with `left` (and no error of its own); its PRs stay due.
  */
-export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}, rest: RestRead | null = restMergeable): Promise<CiReadPass[]> {
+export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}, rest: RestRead | null = restMergeable, o: { timeUp?: () => Promise<boolean> } = {}): Promise<CiReadPass[]> {
   const due = await ciReadDue(db, now);
   if (!due.size) return [];
   const q = querier();
   const { queries, failed } = readPlan(due);
   const read = new Map<string, PrChecks[]>();
-  for (const parts of queries) {
+  const left = new Set<string>();
+  let sent = queries.length;
+  for (const [i, parts] of queries.entries()) {
+    if (i > 0 && o.timeUp && (await o.timeUp())) {
+      sent = i;
+      for (const p of queries.slice(i).flat()) left.add(p.repo);
+      log(`CI read: ${queries.length - i} of ${queries.length} queries left for the next job (time is up)`);
+      break;
+    }
     let answers: Answer[];
     try {
       answers = await perAlias(q, parts.map((p) => p.field));
@@ -196,10 +207,12 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
     }
   }
   const out: CiReadPass[] = [];
+  const leftOf = (repo: string): { left?: true } => (left.has(repo) ? { left: true } : {});
   for (const [repo, error] of failed) {
     log(`CI read: ${repo}: ${error}`);
-    if (!saved.has(repo)) out.push({ repo, read: 0, error });
+    if (!saved.has(repo)) out.push({ repo, read: 0, error, ...leftOf(repo) });
   }
+  for (const repo of left) if (!saved.has(repo) && !failed.has(repo)) out.push({ repo, read: 0, left: true });
   const marks = saved.size ? await loadUnknownMarks(db) : new Map();
   for (const [repo, checks] of saved) {
     // A repo with a failed part keeps its error in the pass, beside the count of the PRs it did read.
@@ -218,15 +231,15 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
         const at = new Date().toISOString();
         if (asked.stuck.length) await emit(db, ...asked.stuck.map((s): ItemEvent => ({ item: { repo, number: s.number }, at, key: `mergeable-stuck:${s.head}`, kind: "mergeable-changed", mergeable: "unknown" })));
       }
-      out.push({ repo, read: checks.length, ...(partError !== undefined ? { error: partError } : {}) });
+      out.push({ repo, read: checks.length, ...(partError !== undefined ? { error: partError } : {}), ...leftOf(repo) });
     } catch (e) {
       const error = e instanceof Error ? e.message : String(e);
       log(`CI read: ${repo}: ${error}`);
-      out.push({ repo, read: checks.length, error: partError !== undefined ? `${partError}; ${error}` : error });
+      out.push({ repo, read: checks.length, error: partError !== undefined ? `${partError}; ${error}` : error, ...leftOf(repo) });
     }
   }
   const stored = [...saved.values()].reduce((n, c) => n + c.length, 0);
-  log(`CI read: ${stored} PRs of ${saved.size} repos in ${queries.length} queries${failed.size ? `, ${failed.size} repos failed (in whole or in part)` : ""}`);
+  log(`CI read: ${stored} PRs of ${saved.size} repos in ${sent} queries${failed.size ? `, ${failed.size} repos failed (in whole or in part)` : ""}`);
   return out;
 }
 
