@@ -253,9 +253,13 @@ test("a lint step the change made fail, or cargo stopping before it built, is a 
   const MANIFEST_ERROR = "error: failed to parse manifest at `/src/Cargo.toml`\n\nCaused by:\n  duplicate key `serde` in table `dependencies`\n";
   const broken = await onlyStderr(MANIFEST_ERROR);
   assert.equal(broken.kind, "result", "cargo's own error goes to the model");
-  assert.ok(broken.kind === "result" && broken.findings.length === 1 && broken.findings[0]!.message === "cargo clippy failed" && broken.findings[0]!.rendered.includes("failed to parse manifest"), "one finding carries cargo's stderr");
+  assert.ok(broken.kind === "result" && broken.findings.length === 1 && broken.findings[0]!.file === "" && broken.findings[0]!.rendered === MANIFEST_ERROR.trim() && !broken.findings[0]!.message.includes("step"), "one finding carries cargo's stderr as it is, not a failed step's log");
   const dropped = await onlyStderr("    Checking demo v0.1.0 (/src)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.10s\n");
   assert.equal(dropped.kind, "infra-failed", "a clippy output lost after cargo finished is not the change's failure");
+  const coloured = await onlyStderr("\u001b[1m\u001b[32m    Finished\u001b[0m `dev` profile [unoptimized + debuginfo] target(s) in 3.10s\n");
+  assert.equal(coloured.kind, "infra-failed", "cargo's coloured Finished line counts too");
+  const failedBuild = await onlyStderr("    Checking demo v0.1.0 (/src)\nerror: could not compile `demo` (lib) due to 3 previous errors\n");
+  assert.equal(failedBuild.kind, "infra-failed", "a clippy output lost after a failed build has no diagnostics to report");
   const nothing = await lintTask(source);
   await finishTask(db, env, nothing, { results: allPassed, summary: "done" });
   assert.equal((await readLint(db, nothing)).kind, "infra-failed", "a task that returned neither clippy artifact is infra");

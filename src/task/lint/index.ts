@@ -139,8 +139,13 @@ export const FETCH_STEP = rustPlan({ test: false })[0]!.name;
 /** Cargo's refusal under `--locked`, or pnpm's under `--frozen-lockfile`, to rewrite a lock file that no longer matches the manifests. */
 export const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file|ERR_PNPM_OUTDATED_LOCKFILE/i;
 
-/** Cargo's line on stderr for a build that ran to its end. */
-const CARGO_FINISHED = /^\s*Finished\b/m;
+/**
+ * Cargo's output once it got as far as compiling: its `Finished` line for a build that ran to its end, or `could not compile`
+ * for one that failed. Cargo stops before either on a manifest or lock file error.
+ */
+const CARGO_BUILT = /^\s*Finished\b|^error: could not compile\b/m;
+/** ANSI colour codes, which cargo writes before its status words when CARGO_TERM_COLOR is `always`. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 
 /** Whether the patch adds, changes or deletes a `Cargo.toml` or `Cargo.lock`. */
 export function touchesCargoFiles(patch: string): boolean {
@@ -182,9 +187,10 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   const clippy = await artifactText(db, taskId, CLIPPY_ARTIFACT);
   const clippyErr = await artifactText(db, taskId, CLIPPY_ERR_ARTIFACT);
   // An empty clippy.txt is not stored: cargo stopped before it built anything and said why on stderr, which findingsOf turns
-  // into a finding. A missing clippy.txt after cargo finished was dropped (over the size cap), which is no fault of the change.
+  // into a finding. A missing clippy.txt after cargo got as far as compiling (it finished, or its build failed) was dropped
+  // (over the size cap, or the task's artifact budget was used up), so its diagnostics are lost and the stderr has none to report.
   if (clippy === null && clippyErr === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
-  if (clippy === null && CARGO_FINISHED.test(clippyErr ?? "")) return { kind: "infra-failed", reason: "the lint task's clippy output was not returned although cargo finished" };
+  if (clippy === null && CARGO_BUILT.test((clippyErr ?? "").replace(ANSI, ""))) return { kind: "infra-failed", reason: "the lint task's clippy output was not returned although cargo got as far as building" };
   const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy ?? "", clippyErr ?? "", o.against ?? patch)];
   return { kind: "result", formatDiff: fmt && fmt.trim() ? gitFormatDiff(fmt) : null, findings };
 }
