@@ -251,7 +251,8 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   if (r.parts.some((p) => WORK.has(p.word))) {
     if (r.items.length || r.yes) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
     const text = tail.slice(0, COMMAND_TEXT_MAX);
-    const heads = norm(head) === "fix" ? [] : r.parts;
+    // `fix after #n:` is that bare `fix:` held back.
+    const heads = norm(afterClause(head)?.text ?? head) === "fix" ? r.parts.filter((p) => p.word === "after") : r.parts;
     return { kind: "commands", items: [], parts: withWeight([...heads, { word: "fix", part: text, text, colon: true }], r.weight) };
   }
   // A close with no work, items or yes beside it. `close: duplicate of #12` names the reason after the colon, as

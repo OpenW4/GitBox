@@ -385,14 +385,14 @@ export const WORKFLOW_COMMAND_TOOLS = [
   },
   {
     name: "run_skill",
-    description: `Starts one skill on an item, as your user and with their permissions, without free text: the same reply as the command tool. Skills: ${listed().filter((e) => e.kind !== "outcome").map((e) => `${e.name} (${t(e.summary)})`).join("; ")}. Also ask (a question for the model; instructions is the question) and do (a change in your user's words). Without skill it runs nothing and lists the skills that fit the item now, with their arguments and an example each; with dry_run it shows what the skill would run and changes nothing. Send only what your user chose.`,
+    description: `Starts one skill on an item, as your user and with their permissions, without free text: the same reply as the command tool. Skills: ${listed().filter((e) => e.kind !== "outcome" && e.id !== "after").map((e) => `${e.name} (${t(e.summary)})`).join("; ")}. Also ask (a question for the model; instructions is the question) and do (a change in your user's words). Without skill it runs nothing and lists the skills that fit the item now, with their arguments and an example each; with dry_run it shows what the skill would run and changes nothing. Send only what your user chose.`,
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         item: { type: "string", description: ITEM_HELP },
         items: { type: "array", minItems: 1, maxItems: ITEMS_MAX, items: { type: "string" }, description: ITEMS_HELP },
         skill: { type: "string", enum: runnableSkillNames(), description: "The skill's name. Leave it out to list the skills that fit the item now (with item only)." },
-        instructions: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "Your user's words, passed on as written: instructions for fix-up, fix, implement, merge or do; the question for ask; words for the author for ask author; the reason for close (completed, not planned, duplicate of <item>); the weight for weight (urgent, high, low or 1-10); the pull request for autorepin and ignore." },
+        instructions: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "Your user's words, passed on as written: instructions for fix-up, fix, implement, merge or do; the question for ask; words for the author for ask author; the reason for close (completed, not planned, duplicate of <item>); the weight for weight (urgent, high, low or 1-10); the pull request for autorepin; for ignore, the item to stop waiting for or, on a pull request, a pinned [owner/]repo@commit." },
         parts: { type: "array", items: { type: "integer", minimum: 1 }, description: "Part numbers of the item's plan, for fix-up, fix and drop." },
         approveMerge: { type: "boolean", description: "Also approve the merge: review becomes review and merge, fix-up fix-up and merge, implement implement and merge." },
         head: { type: "string", pattern: "^[0-9a-f]{40}([0-9a-f]{24})?$", description: HEAD_HELP },
