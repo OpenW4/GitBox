@@ -269,8 +269,9 @@ const OWN_CHAIN_MAX = 5;
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
- * bound counts those ends since the newest outcome or stop that went on (`infraBound`) and the newest same-error streak of one
- * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
+ * bound counts those ends since the newest outcome, stop that went on, or end of a task that ended at the bound (`infraBound`:
+ * the try after an infra-repeats question starts its own count) and the newest same-error streak of one task (`sameInfra`,
+ * which such a task carries to the next), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
  * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
  * is still pending does not reset it either. Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
@@ -313,7 +314,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
-  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak.
+  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak, while its overall
+  // bound counts afresh. Their own ends clear `infraBound` instead of raising it: such a task is done, so every later end is
+  // another task's, and the first of them, which the reducer applies without it in the counts, finds the bound at zero.
   const atBound = new Set<number>();
   for (const t of taskRows) {
     const trigger = parse<TaskTrigger>(t.trigger as string | null, {});
@@ -380,7 +383,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize) {
       if (inWindow) e.infra += 1;
       if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
-        e.infraBound = (e.infraBound ?? 0) + 1;
+        // A task that ended at the bound asked a person already: the next task's bound starts again from its own first end.
+        if (atBound.has(taskId)) delete e.infraBound;
+        else e.infraBound = (e.infraBound ?? 0) + 1;
         const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
         const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };

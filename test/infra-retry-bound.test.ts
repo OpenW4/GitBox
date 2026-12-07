@@ -10,7 +10,7 @@ import { runTask, type SessionDeps } from "../src/task/session.ts";
 import { gateStage } from "../src/task/journal.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { testDatabase } from "./test-db.ts";
-import { INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, NO_ROOM, type InfraLayer, type SessionReport } from "../src/task/contract.ts";
+import { INFRA_FAILURES_MAX, INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, NO_ROOM, type InfraLayer, type SessionReport } from "../src/task/contract.ts";
 import type { ItemEvent, ItemRow, PrFacts, Question, Tries } from "../src/item/contract.ts";
 import type { RunEnd, Task } from "../src/task/contract.ts";
 
@@ -300,4 +300,44 @@ test("a stop that went on stays so when a later run marks the same stop dropped"
   const tries = (await triesAt(db, item, HEAD, null)).fix!;
   await t.close();
   assert.equal(tries.infraBound, 1, "the bound counts only the end after the stop that went on");
+});
+
+test("after an infra-repeats question, the next task at the head backs off on a different infra error and asks again only on the same one", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const spec = { item, kind: "fix" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD };
+  const first = await insertTask(db, spec, NOW);
+  // The streak's error A ends the run of ends, B breaks it up before: the overall bound asks, not the same-error streak.
+  const A = "GitHub answered 502 Bad Gateway", B = "GitHub API timed out";
+  const errorAt = (i: number) => (i >= INFRA_GIVE_UP_MAX - INFRA_SAME_MAX + 1 ? A : i === INFRA_GIVE_UP_MAX - INFRA_SAME_MAX ? B : [A, B][i % 2]!);
+  let at = 0, ends = 0, asked: ReturnType<typeof lost> | null = null;
+  while (!asked && ends < INFRA_GIVE_UP_MAX + 2) {
+    const run = await insertRun(db, { taskId: first.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+    const error = errorAt(ends);
+    const it = lost(first, run.id, error, (await triesAt(db, item, HEAD, null)).fix!, "github");
+    ends++;
+    await endRun(db, run.id, { end: "infra", layer: "github", error }, { at: minute(++at) });
+    if (it.asks.length) asked = it;
+  }
+  assert.ok(asked, `the first task still retried after ${ends} infra ends`);
+  const ask = asked.asks[0];
+  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "infra-repeats", "the first task asks at the bound");
+  assert.ok(!ask.text.includes("with the same error"), "through the overall bound, not the same-error streak");
+  const done = asked.moves.find((m) => m.id === first.id)?.patch;
+  assert.ok(done?.state === "done" && done.result?.cannot?.rule === "infra-repeats", "the first task ends at the bound");
+  await moveTask(db, first.id, ["queued"], done);
+
+  // The question cleared (new code or a recovered layer): a new task at the same head gets its extra try.
+  const second = await insertTask(db, spec, minute(++at));
+  const run = await insertRun(db, { taskId: second.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  const tries = (await triesAt(db, item, HEAD, null)).fix!;
+  await t.close();
+  const other = lost(second, run.id, B, tries, "github");
+  const moved = other.moves.find((m) => m.id === second.id)?.patch;
+  assert.ok(!other.asks.length, "a different infra error does not ask again");
+  // Past the backoff series the task waits on its layer (next.ts queuedHold reads its infra failures).
+  assert.ok(moved?.state === "queued" && ((moved.notBefore ?? "") > NOW || (moved.infraFailures ?? 0) >= INFRA_FAILURES_MAX), "it backs off or waits on the layer instead");
+  const same = lost(second, run.id, A, tries, "github");
+  const again = same.asks[0];
+  assert.ok(again?.kind === "cannot" && again.cause.kind === "cannot" && again.cause.rule === "infra-repeats", "the streak's own error asks again at once");
 });
