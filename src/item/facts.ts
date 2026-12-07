@@ -70,6 +70,7 @@ import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
+import { rateLimited } from "../github/unsent.ts";
 import { githubIdentity, plainLogin } from "../github/identity.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
@@ -141,7 +142,8 @@ const SENSITIVE_CACHE_MAX = 5_000;
 const sensitiveKey = (item: ItemKey, head: string): string => `${keyOf(item)}@${head}`;
 /**
  * The sensitive-content check's failed reads of a head's diff (neither GitHub nor git gave it), by the same key: how many, the
- * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again.
+ * last reason and when it is read again (INFRA_BACKOFF_MS). In memory, as the reasons are: a restart reads the head again. A read
+ * GitHub's rate limit refused is not counted.
  */
 const diffUnread = new Map<string, { failures: number; error: string; at: string; retryAt: string }>();
 /** A failed read counts until the item's tries are reset after it (an answer, new permissions): then the head is read afresh. */
@@ -207,6 +209,8 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   const reasons = await ({ ...realDeps(), ...o.deps }.sensitive)(item.repo, item.number, head).catch(() => null);
   if (!reasons) return;
   if (!Array.isArray(reasons)) {
+    // GitHub's rate limit refused the read: GitHub did not answer, as with `null`, so the head stays unread and nothing counts.
+    if (rateLimited(reasons.diffError)) return;
     const failures = (failed?.failures ?? 0) + 1;
     const backoff = INFRA_BACKOFF_MS[Math.min(failures, INFRA_BACKOFF_MS.length) - 1]!;
     if (!failed && diffUnread.size >= SENSITIVE_CACHE_MAX) { const oldest = diffUnread.keys().next().value; if (oldest !== undefined) diffUnread.delete(oldest); }
