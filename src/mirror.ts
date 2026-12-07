@@ -1506,6 +1506,32 @@ async function sync(args: string[]): Promise<void> {
   await endRun(stuck.length ? 1 : 0);
 }
 
+/** The mode of a run's row when no poll was due: the webhooks keep the mirror current. */
+export const NO_POLL_MODE = "webhooks";
+/** Ends the mode of a poll that stopped at its time budget before it read everything. */
+const POLL_STOPPED = ", stopped at the time budget";
+/** Ends the mode of a poll that finished, with only the hourly catch-up after it cut short at the time budget. */
+const CATCHUP_STOPPED = ", catch-up stopped at the time budget";
+/** Ends the mode of a run without a time budget (`--full`, `--repo`): it never stops at one. */
+const NO_BUDGET = ", no time budget";
+
+/** The mode a poll's row records: the poll's own mode, then whether it stopped at its time budget or had none (`budget` false). */
+export function syncRunMode(mode: string, o: { stopped?: boolean; catchupStopped?: boolean; budget: boolean }): string {
+  if (!o.budget) return `${mode}${NO_BUDGET}`;
+  return o.stopped ? `${mode}${POLL_STOPPED}` : o.catchupStopped ? `${mode}${CATCHUP_STOPPED}` : mode;
+}
+
+/**
+ * A run's row read back (syncRunMode): "stopped" when its poll stopped at the time budget, "finished" when it did not (a
+ * cut-short catch-up included; a poll that left a repo unread or had a failed repo is "finished" too, though it writes no
+ * `polled_at`), null for a run that did not poll under a budget (no poll due, `--full` or `--repo`) or has no mode (failed or
+ * still running).
+ */
+export function pollRunState(mode: string | null): "stopped" | "finished" | null {
+  if (mode === null || mode === NO_POLL_MODE || mode.endsWith(NO_BUDGET)) return null;
+  return mode.endsWith(POLL_STOPPED) ? "stopped" : "finished";
+}
+
 /**
  * A chore after the poll: its name in the log, and its work. `skipped`, when given, is what the run still waits for when the
  * chore is skipped for lack of time: a run of its work already in progress, whose writes the end of the run must not cut.
@@ -1582,14 +1608,14 @@ export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { rea
     const reason = await o.reason();
     if (reason) {
       const { mode, items, stopped, catchupStopped } = await runSync(db, client, opts).finally(() => o.afterPoll?.());
-      const cut = stopped ? `${mode}, stopped at the time budget` : catchupStopped ? `${mode}, catch-up stopped at the time budget` : mode;
+      const cut = syncRunMode(mode, { stopped, catchupStopped, budget: !!opts.pastBudget });
       await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: cut, items });
       const stop = stopped ? "; stopped at the time budget, the next run polls on from the saved high water"
         : catchupStopped ? "; the poll finished, the catch-up was cut short at the time budget and waits for the next hourly one" : "";
       console.log(`sync: mode=${mode} items=${items} points=${client.spent} left=${client.remaining} (${reason})${stop}`);
     } else {
       // The webhooks' re-reads keep the mirror current; the chores below still run on their own schedules.
-      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: "webhooks", items: 0 });
+      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: NO_POLL_MODE, items: 0 });
       console.log("sync: mode=webhooks, no poll due");
     }
     const floor = o.floorMs ?? CHORE_FLOOR_MS;

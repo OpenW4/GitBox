@@ -43,6 +43,8 @@ export type HealthFacts = {
   privateQueued: { n: number; oldest: string | null };
   envWaits: { n: number; oldest: string | null };
   syncRuns: SyncRunRow[];
+  /** Start of the oldest sync run kept: the earliest time a never-written `polled_at` can be counted from. */
+  firstSyncRunAt: string | null;
   syncState: SyncState;
   tracked: Map<string, TrackedRepo>;
   repoErrors: RepoErrorRow[];
@@ -68,6 +70,8 @@ export type HealthFacts = {
 
 /** The window of HealthFacts.startDeadlines. */
 export const START_DEADLINE_WINDOW_MS = 3600_000;
+/** How many of the newest sync runs the health facts load; a streak that fills them is longer than they show. */
+export const SYNC_RUN_WINDOW = 20;
 
 export type HealthOptions = {
   thresholds: HealthThresholds; leaderStaleMs: number; taskQueuedMs: number; foreignWarnMs: number;
@@ -103,7 +107,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const q = queryDb(db);
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
-  const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
+  const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
     userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
@@ -113,7 +117,8 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     build.loadConfidentialReadyAt(db),
     build.loadQueuedStats(db, { privateOnly: true }),
     security.countEnvWaits(db),
-    mirror.loadSyncRuns(db, 20),
+    mirror.loadSyncRuns(db, SYNC_RUN_WINDOW),
+    mirror.loadFirstSyncRunAt(db),
     mirror.loadSyncState(db),
     control.loadTrackedRepos(db),
     mirror.loadRepoErrors(db),
@@ -143,7 +148,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     scale: lanes.get("mark|scale|")?.value ?? null,
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
-    syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
+    syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
     userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, startDeadlines,
     jobWorkers: { ...jobWorkers, host: coreCfg.jobHost },
