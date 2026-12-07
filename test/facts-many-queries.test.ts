@@ -3,7 +3,7 @@
 // that go per repo (the CI times) or per red PR (noNew) are not covered: the fixture has one repo and green CI.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { installFactsDeps, loadFacts, loadFactsMany } from "../src/item/facts.ts";
+import { installFactsDeps, loadFacts, loadFactsMany, refreshFacts } from "../src/item/facts.ts";
 import type { ItemKey } from "../src/item/contract.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -85,3 +85,21 @@ test("each item's facts from loadFactsMany are the ones loadFacts gives it alone
   assert.deepEqual(facts(3).tries?.update?.ownFrom, [`3`.padEnd(40, "b")], "the own update's chain");
   assert.ok(facts(6).tries?.["ci-fix"]?.notOurs?.length, "the not-the-PR's end carried from the older head");
 });
+
+for (const oneQuery of [false, true]) {
+  test(`an item's facts refreshed after its own writes are the ones a full load gives${oneQuery ? ", with the facts statement" : ""}`, async () => {
+    const w = await setup(2);
+    installFactsDeps({ sensitive: async () => [], oneQuery });
+    const k = { repo: "app", number: 2 };
+    const prior = await loadFacts(w.db, k, T1);
+    assert.ok(prior);
+    // The step's own writes: a queued task, the question answered, a new effect.
+    await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'review', 'full', 'op', 'github', 'queued', ?)").run(at(10));
+    await w.db.prepare("UPDATE questions SET state = 'answered' WHERE repo = 'app' AND number = 2").run();
+    await w.db.prepare("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at) VALUES ('app', 2, 'label', '{}', 'pending', ?, ?)").run(at(10), at(10));
+    const refreshed = await refreshFacts(w.db, prior, prior.row);
+    assert.ok(refreshed, "only the item's own rows changed: the facts are refreshed");
+    assert.notDeepEqual(refreshed, prior, "the refresh reads the writes");
+    assert.deepEqual(refreshed, await loadFacts(w.db, k, T1));
+  });
+}
