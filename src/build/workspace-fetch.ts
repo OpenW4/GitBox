@@ -17,7 +17,8 @@
 // counts as ready (recordSeedFetch, then startSeedFetchOn), so no call that needs the dependencies runs in the tree before it;
 // a Rust tree whose crates are missing and that has no crate mirror gets a failed row instead (recordNoMirror), which tells the
 // session's first command that needs them (noMirrorNoted). The harness takes the launcher's row as the seed's fetch
-// (latestSeedFetch) instead of starting another.
+// (latestSeedFetch) instead of starting another. Its reseed records a row for every outcome: the running fetch, the failed
+// no-mirror row, or a done row when the tree needs no fetch (recordNoFetch), so the latest row always follows the current tree.
 //
 // The seed's fetch runs beside the session's model call: the call is made once the tree and the inputs are in place, and the
 // tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). Its running
@@ -448,6 +449,28 @@ export async function recordNoMirror(db: Db, workspaceId: number, dir: string, o
     workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir, mirror: "none" }), state: "failed", result: JSON.stringify({ output: NO_MIRROR_OUTPUT }),
     created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
   }]);
+  forgetEndedFetch(workspaceId);
+}
+
+/** Drops this process's record of a fetch of the workspace that ended, so a failure of an earlier tree is not told to a call that runs on a tree whose row says otherwise. */
+function forgetEndedFetch(workspaceId: number): void {
+  if (seedFetches.get(workspaceId)?.settled) seedFetches.delete(workspaceId);
+}
+
+const NO_FETCH_OUTPUT = "not fetched: the Cargo.lock files match the crates the workspace already holds";
+
+/**
+ * Records that the tree at `dir` in workspace `workspaceId` needs no fetch (seedFetchNeed `unchanged`): a seed fetch row done at
+ * once, so the workspace's latest seed fetch row (latestSeedFetch) follows this tree and not an earlier one's, such as a no-mirror
+ * row of a tree whose crates were missing. No call waits for it.
+ */
+export async function recordNoFetch(db: Db, workspaceId: number, dir: string, o: { now?: () => number } = {}): Promise<void> {
+  const iso = new Date((o.now ?? Date.now)()).toISOString();
+  await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "done", result: JSON.stringify({ output: NO_FETCH_OUTPUT }),
+    created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
+  }]);
+  forgetEndedFetch(workspaceId);
 }
 
 const DROPPED = "failed: not started: ";
@@ -745,7 +768,8 @@ export async function seedFetchIdle(db: Db, workspaceId: number, o: { pollMs?: n
 
 /**
  * A seed fetch row as latestSeedFetch reads it. `noMirror`: recorded by recordNoMirror; `dropped`: recorded for a seed that did not
- * make the workspace ready (dropSeedFetch). No fetch ran for either.
+ * make the workspace ready (dropSeedFetch). No fetch ran for either, nor for a done row recorded for a tree that needed none
+ * (recordNoFetch), which reads as a fetch that succeeded.
  */
 export type SeedFetchRow = { id: number; state: string; output: string; noMirror: boolean; dropped: boolean };
 

@@ -14,7 +14,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { adoptLauncherFetches, adoptSeedFetches, dropSeedFetch, NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { adoptLauncherFetches, adoptSeedFetches, dropSeedFetch, NO_MIRROR_NOTE, recordNoFetch, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { holderId } from "../src/build/holder.ts";
 import { markCalls } from "../src/data/build/index.ts";
 import { FencedError, isFenced } from "../src/db/fence.ts";
@@ -565,4 +565,46 @@ test("the harness takes the launcher's seed fetch as its own; a tree without its
   }
   assert.ok(texts[0]!.includes(NO_MIRROR_NOTE), texts[0]);
   assert.ok(!texts[1]!.includes(NO_MIRROR_NOTE), "told once per run");
+});
+
+test("a reseed records its tree's crate state, so the missing-crates note follows the current tree and not an earlier one's", async () => {
+  const env = { db, api, log: () => {} };
+  /** The text of the first fetch_dependencies call of a new session's run. */
+  const firstCall = async (ws: number): Promise<string> => {
+    const n = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: ws, tool: "fetch_dependencies", args: "{}", state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+    return (await new WorkspaceSession(db, api, ws).call("fetch_dependencies", {}, n)).text;
+  };
+
+  // An earlier tree's crates were missing; the reseed's tree has the warm crates.
+  const id = await workspace("plain");
+  await recordNoMirror(db, id, "/work/src");
+  const warm = { ...(await getWorkspace(db, id))!, warm_commit: base };
+  assert.deepEqual(await fetchIfNeeded(env, warm, base), { state: "unchanged" });
+  const text = await firstCall(id);
+  assert.ok(!text.includes(NO_MIRROR_NOTE), text);
+  assert.deepEqual(await fetchIfNeeded(env, warm, base, { asSeeded: true }), { state: "unchanged" }, "after a restart the seed's row is the reseed's");
+
+  // And the reverse: an earlier tree had its crates; the reseed's tree misses them and has no mirror.
+  const bare = await workspace("plain");
+  await recordNoFetch(db, bare, "/work/src");
+  const cold = (await getWorkspace(db, bare))!;
+  assert.equal(cold.warm_commit, null);
+  assert.deepEqual(await fetchIfNeeded(env, cold, base), { state: "no-mirror" });
+  const told = await firstCall(bare);
+  assert.ok(told.includes(NO_MIRROR_NOTE), told);
+
+  // A fetch of the earlier tree failed in this process and no call reported it: the reseed's tree needs none.
+  const failing = await workspace("mirrored");
+  const broken = Object.create(api) as KubeApi;
+  broken.createPod = async () => { throw new Error("no room on any node"); };
+  const first = (await getWorkspace(db, failing))!;
+  const row = await startSeedFetch(db, broken, first, "/work/src");
+  const stateOf = async () => (await db.get(db.k.selectFrom("workspace_calls").select("state").where("id", "=", row)))!.state;
+  for (let i = 0; i < 200 && await stateOf() === "running"; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await stateOf(), "failed");
+  await new Promise((r) => setTimeout(r, 20)); // the fetch's record is marked ended just after its row
+  assert.deepEqual(await fetchIfNeeded(env, { ...first, warm_commit: base }, base), { state: "unchanged" });
+  const stale = await firstCall(failing);
+  assert.doesNotMatch(stale, /dependencies failed/);
 });
