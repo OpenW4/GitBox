@@ -149,6 +149,29 @@ describe("review report lint of an investigation", () => {
     assert.ok(shown.includes("width stays 100") && shown.includes("repro-0") && shown.includes("assert.equal(width(), 200)"), shown);
   });
 
+  test("repository paths with a reference part in commands, outputs and the test stay clean", async () => {
+    const r: Report = {
+      outcome: "replied", summary: "The search drops the last hit.",
+      investigation: {
+        verdict: "confirmed",
+        reproduction: [{ command: "node --test test/reference-search.test.ts", output: "Error: no hit\n    at search (/home/ci/app/src/reference.ts:40:9)\n    at lint (src/reference-lint.ts:12:3)" }],
+        rootCause: { text: cause, locations: [{ file: "src/reference.ts", line: 40, evidence: "the last hit is cut" }] },
+        test: { path: "test/reference-search.test.ts", command: "pnpm test test/reference-search.test.ts", content: `import { search } from "../src/reference.ts";\nimport "./reference/fixtures.ts";`, output: "1 failing in ./reference-search" },
+        fix: "Keep the last hit.",
+      },
+    };
+    for (const d of [{ dir: () => undefined, semantic: deps().d.semantic }, deps().d]) {
+      const problems = await lint(r, d);
+      assert.deepEqual(problems.filter((p) => p.field.startsWith("investigation.")), []);
+      assert.ok(investigationOf((stripReview(r, problems) as Report).investigation).ok);
+    }
+    // The sandbox's own locations are still refused in code, and the fix turn asks to cut them, not to reword them.
+    const leak = report({ outputs: ["cat /reference/index.txt", "ls /work/inputs/repo-docs"], content: `test("resize", () => { assert.equal(width(), 200); });` });
+    const refused = (await lint(leak, { dir: () => undefined, semantic: deps().d.semantic })).filter((p) => p.field.startsWith("investigation.reproduction."));
+    assert.deepEqual(refused.map((p) => p.field).sort(), ["investigation.reproduction.0.output", "investigation.reproduction.1.output"]);
+    for (const p of refused) assert.ok(!p.message.includes("own words"), p.message);
+  });
+
   test("a reproduction output repeating an owner statement is refused", async () => {
     const statement = "Ship the resize fix only after the release branch is cut next week, not before then";
     const r = report({ outputs: ["width stays 100", `echo: ${statement}`], content: `test("resize", () => { assert.equal(width(), 200); });` });
