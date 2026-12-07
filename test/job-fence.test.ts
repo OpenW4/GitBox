@@ -261,7 +261,7 @@ for (const mode of ["lock", "serializable"] as const) {
             throw e;
           }
           const late = c.scope.run(() => db.write(() => db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'late')").run(c.id), kind.opts));
-          late.catch(() => {}); // Its refusal is asserted below; if the wait check fails first, it must not surface as an unhandled rejection.
+          void late.catch(() => {}); // Its refusal is asserted below; if the wait check fails first, it must not surface as an unhandled rejection.
           try {
             await someoneWaits(db);
           } finally {
