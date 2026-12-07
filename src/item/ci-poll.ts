@@ -1,5 +1,5 @@
 // The core's CI read: the checks of open pull requests with a goal, read from GitHub into pr_checks, where the item facts
-// read CI (src/item/facts.ts ciSummary). Run by the effects job (src/runner/core-steps.ts effectsStep). Storing a reading
+// read CI (src/item/facts.ts ciSummary). Run by the merge job (src/runner/core-steps.ts mergeStep). Storing a reading
 // emits `checks-changed` (src/github/pr-checks.ts saveChecks), so the reducer re-reads the item; its facts make the
 // no-new-failures comparison while main is red. A mergeable state that became known emits `mergeable-changed`.
 import type { Db } from "../db/index.ts";
@@ -99,7 +99,7 @@ export async function ciReadDue(db: Db, now: string): Promise<Map<string, CiRead
   return byRepo;
 }
 
-/** Whether any PR is due for a read (the effects job's schedule). */
+/** Whether any PR is due for a read (the merge job's schedule). */
 export async function ciReadWork(db: Db, now: string): Promise<boolean> {
   const nowMs = Date.parse(now);
   return (await ciReadRows(db)).some((r) => ciReadIsDue(r, nowMs));

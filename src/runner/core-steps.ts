@@ -1,12 +1,13 @@
-// Core v2 jobs (T2.7): the runner steps that run the reducer, tasks, the outbox and the sweep. Each does nothing while
-// the core_v2 setting is off. Registered as steps item, task, effects and sweep (src/runner/steps.ts) and queued by the
-// core's schedule (src/runner/core-schedule.ts).
+// Core v2 jobs (T2.7): the runner steps that run the reducer, tasks, the merge passes, the outbox, the status passes and the
+// sweep. Each does nothing while the core_v2 setting is off. Registered as steps item, task, merge, effects, status and sweep
+// (src/runner/steps.ts) and queued by the core's schedule (src/runner/core-schedule.ts).
 import type { Db } from "../db/index.ts";
 import { sessionDeps as realSessionDeps, runTask, sweepSessions, type SessionDeps } from "../task/session.ts";
 import { cancelGateBuildTasks } from "../task/stop.ts";
 import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
 import { effectWritersInstalled, installEffectWriters, runOutbox, sendEffect, type EffectSender } from "../effects/outbox.ts";
 import { coreWriters } from "../effects/writers.ts";
+import type { EffectKind } from "../effects/contract.ts";
 import { mergeAdapter, type MergeAdapter, type MergeEvent, type MergeJob, type MergePass } from "../merge/adapter.ts";
 import { queueStatusEffects } from "../prstatus/write.ts";
 import { queueMergeCheckEffects } from "../merge/check.ts";
@@ -18,6 +19,7 @@ import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
+import { applyPlaces, type PlaceEvent } from "../item/place.ts";
 import { loadFacts, loadFactsMany, poolTakes, sessionEnvironments, workspacePool, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.ts";
@@ -30,13 +32,13 @@ import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
-import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
+import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type SweepMark } from "../data/jobs/index.ts";
+import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -521,56 +523,45 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
   return [...out.values()];
 }
 
-// ---- effects ------------------------------------------------------------------------------------------------------------
+// ---- merge --------------------------------------------------------------------------------------------------------------
 
 /**
- * Sends due effects (src/effects/outbox.ts) through `send`, reads the CI of PRs with a goal that is due (src/item/ci-poll.ts)
- * through `querier`, then runs a merge pass for each repo whose queue a `request-merge` or `leave-merge` woke, or that has a queue
- * or an active batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
- * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
- * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
- * sent, each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start), a pass
- * already running starts no further round and, once it has built its car, tells no further place after its first
- * (src/merge/train/pass.ts), and the CI read sends no further query batch: what is left stays due, so the next job carries on,
- * and nothing is sent twice. A pass or read cut short so keeps its repo's stored fault until one reaches the end.
+ * The effects that only wake their repo's merge pass, which takes a PR that left the queue out of its car; their outcome never
+ * reports a refusal (design 3.6). The merge step claims them and the effects step leaves them out, so a wake stays pending
+ * until a merge job takes it.
  */
-export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
+export const MERGE_WAKE_KINDS: readonly EffectKind[] = ["request-merge", "leave-merge"];
+
+/**
+ * Claims the due `request-merge` and `leave-merge` effects (MERGE_WAKE_KINDS), reads the CI of PRs with a goal that is due
+ * (src/item/ci-poll.ts) through `querier`, and runs a merge pass for each repo such an effect woke, or that has a queue or an
+ * active batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
+ * re-checks; the status step brings their status comments and merge checks up to date. A repo whose CI read or merge pass fails
+ * is logged and listed on health until that pass succeeds there (src/runner/core-pass-faults.ts); the other repos go on. Once
+ * `o.timeUp` is true each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still
+ * start), a pass already running starts no further round and, once it has built its car, tells no further place after its first
+ * (src/merge/train/pass.ts), and the CI read sends no further query batch: the repos left keep the next job due (mergeWork). A
+ * pass or read cut short so keeps its repo's stored fault until one reaches the end.
+ */
+export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   const clock = deps?.now ?? wall;
-  // The real sender's writers, installed once in the process that sends (src/effects/writers.ts).
-  if (!deps?.send && !effectWritersInstalled()) installEffectWriters(coreWriters());
-  const send = deps?.send ?? sendEffect;
   const log = o.log ?? (() => {});
+  const timeUp = o.timeUp;
   const woken = new Set<string>();
-  // The items an effect or a merge pass touched: their status comments are brought up to date after the pass.
-  const touched = new Map<string, ItemKey>();
-  const touch = (item: ItemKey) => { if (item.number !== 0) touched.set(itemId(item), item); };
-  // A request-merge or a leave-merge only wakes the repo's pass, which takes a PR that left the queue out of its car; its outcome
-  // never reports a refusal (design 3.6).
-  const wrapped: EffectSender = async (d, row, batch) => {
-    if (row.effect.kind !== "status-comment" && row.effect.kind !== "merge-check") touch(row.effect.item);
-    if (row.effect.kind !== "request-merge" && row.effect.kind !== "leave-merge") return await send(d, row, batch);
+  const wake: EffectSender = async (_d, row) => {
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
-  // The status comments of the items whose rows changed since the last pass (STATUS_MARK; all candidates on the first pass).
-  // A caller that brings its own sender (the simulator, tests) gets no comments.
-  let queued = 0;
+  const wakes = await runOutbox(db, now, { send: wake, kinds: { only: MERGE_WAKE_KINDS } });
+  let did = wakes.sent + wakes.failed + wakes.retried;
   const marks = await loadLaneState(db, ["mark"]);
-  if (!deps?.send) {
-    const since = marks.get(`mark|${STATUS_MARK}|`)?.value || undefined;
-    queued += await queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {});
-    await saveLaneState(db, [{ kind: "mark", step: STATUS_MARK, value: now }]);
-  }
-  const timeUp = o.timeUp;
-  const sent = await runOutbox(db, now, { send: wrapped, ...(timeUp && { timeUp }) });
-  if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
-  let did = queued + sent.sent + sent.failed + sent.retried;
   const faults = await loadPassFaults(db, marks);
   const passes: { pass: PassKind; repo: string; error: string }[] = [];
   // Repos whose CI read or merge pass stopped at the time limit before all of it: their stored faults stay until one reaches them.
   const unread: { pass: PassKind; repo: string }[] = [];
   const ran = new Set<PassKind>(["merge"]);
+  // A caller that brings its own sender (the simulator, tests) reads no real GitHub.
   const querier = deps?.querier !== undefined ? deps.querier : deps?.send ? null : undefined;
   // Below its reserve the read fails as each repo's `ci` fault rather than sleep. GitHub's REST endpoint is asked for an unknown
   // mergeable state only where the reads go to GitHub itself. The merge passes do not wait for it: they read next()'s queue, which
@@ -588,10 +579,34 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const merge = deps?.merge ?? mergeAdapter;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
   let applied = 0;
-  // Each merge event is applied as it happens: a merge-started is written before the merge call it names (I2).
+  // A repo's `car-place` events wait here and are applied together (applyPlaces), before the repo's next other event and before
+  // its pass releases the repo's lease, so each item still sees its events in order. Those that move more than the place go through
+  // the reducer. flushPlaces never rejects: it runs as a pass ends, where its failure would replace the pass's own result, and the
+  // train counts every buffered place as told, so one that cannot be emitted must not drop those behind it.
+  const places = new Map<string, PlaceEvent[]>();
+  const flushPlaces = async (repo: string): Promise<void> => {
+    const due = places.get(repo);
+    if (!due) return;
+    places.delete(repo);
+    const left = await applyPlaces(db, due, clock()).catch((e) => {
+      log(`merge places: ${repo}: ${e instanceof Error ? e.message : String(e)}; applied through the reducer`);
+      return due;
+    });
+    for (const e of left) {
+      await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e })
+        .catch((err) => log(`merge places: ${e.item.repo}#${e.item.number}: ${err instanceof Error ? err.message : String(err)}`));
+    }
+  };
+  // Each other merge event is applied as it happens: a merge-started is written before the merge call it names (I2).
   const apply = async (e: MergeEvent) => {
     applied++;
-    touch(e.item);
+    if (e.kind === "car-place") {
+      const due = places.get(e.item.repo);
+      if (due) due.push(e);
+      else places.set(e.item.repo, [e]);
+      return;
+    }
+    await flushPlaces(e.item.repo);
     await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
   };
   // The repos' passes run side by side (owner, 11-26: no per-repo serialisation), MERGE_PASSES_AT_ONCE at a time, so a slow batch
@@ -602,10 +617,13 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const passOf = async (repo: string): Promise<void> => {
     try {
       await withSharedReads(db, async () => {
-        const pass = await merge.run(db, repo, job, apply, timeUp ? { timeUp } : {});
+        // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
+        // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
+        const flush = () => flushPlaces(repo);
+        let pass: Awaited<ReturnType<typeof merge.run>>;
+        try { pass = await merge.run(db, repo, job, apply, { flush, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
         did += pass.events.length + pass.batches.length;
         if (pass.left) unread.push({ pass: "merge", repo });
-        for (const e of pass.events) touch(e.item);
         await emitPass(db, pass, clock());
       });
     } catch (e) {
@@ -616,7 +634,7 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
       passes.push({ pass: "merge", repo, error });
     }
   };
-  // Once time is up a worker starts no repo past its first; the repos left keep the next job due (effectsWork).
+  // Once time is up a worker starts no repo past its first; the repos left keep the next job due (mergeWork).
   const mergePasses = async (): Promise<void> => {
     const repos = await queueRepos(db, woken);
     let nextRepo = 0;
@@ -632,20 +650,11 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   };
   // Both end before the job goes on, also when one fails: a merge pass never outlives its job.
   const [ci, merged] = await Promise.allSettled([ciRead(), mergePasses()]);
+  // Events a pass told for an item of another repo than its own.
+  for (const repo of [...places.keys()]) await flushPlaces(repo);
   if (stopped) throw stopped;
   for (const r of [ci, merged]) if (r.status === "rejected") throw r.reason;
   await notePasses(db, faults, passes, ran, clock(), unread).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
-  // Rows the pass itself changed (a batch's members, the cars behind it) and the items it touched.
-  await queueStatusEffects(db, clock(), { changedSince: now, items: [...touched.values()] }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
-  // The merge checks of the repos where a row changed since the last pass (a change of one row moves the places of the others in its
-  // queue; MERGE_CHECK_MARK, every candidate on the first pass) and of the items touched here. The mark moves only once the pass went through.
-  if (!deps?.send) {
-    const since = marks.get(`mark|${MERGE_CHECK_MARK}|`)?.value || undefined;
-    const scope = since !== undefined ? { changedSince: since, items: [...touched.values()] } : {};
-    await queueMergeCheckEffects(db, clock(), scope)
-      .then(() => saveLaneState(db, [{ kind: "mark", step: MERGE_CHECK_MARK, value: now }]))
-      .catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
-  }
   return { did: did + applied };
 }
 
@@ -660,12 +669,8 @@ async function notePasses(db: Db, known: Awaited<ReturnType<typeof loadPassFault
   await clearPassFaults(db, known.filter((f) => ran.has(f.pass) && !kept(f)));
 }
 
-/** Repos whose merge passes one effects job runs at the same time. */
+/** Repos whose merge passes the merge job runs at the same time. */
 export const MERGE_PASSES_AT_ONCE = 8;
-
-/** The lane_state mark of the effects step's status-comment pass: the `now` of the last pass. */
-const STATUS_MARK = "core_status";
-const MERGE_CHECK_MARK = "core_merge_check";
 
 /**
  * The tracked repos a merge pass is due for: those `woken`, and those with a queue or an active batch. Three reads in one wave,
@@ -692,13 +697,108 @@ export async function emitPass(db: Db, pass: MergePass, at: string): Promise<voi
 }
 
 /**
- * Whether an effects job is due: effects due now, or, where the schedule asks (`check`), a repo with a merge queue or an active
- * batch, or a PR whose CI read is due. The reads stop at the first that answers.
+ * Whether a merge job is due: a `request-merge` or `leave-merge` due now, or, where the schedule asks (`check`), a repo with a
+ * merge queue or an active batch, or a PR whose CI read is due. The reads stop at the first that answers.
  */
-export async function effectsWork(db: Db, now: string, check: { queues: boolean; ci: boolean }): Promise<boolean> {
-  if ((await dueEffects(db, now, 1)).length > 0) return true;
+export async function mergeWork(db: Db, now: string, check: { queues: boolean; ci: boolean }): Promise<boolean> {
+  if ((await dueEffects(db, now, 1, { only: MERGE_WAKE_KINDS })).length > 0) return true;
   if (check.queues && (await queueRepos(db, new Set())).length > 0) return true;
   return check.ci && await ciReadWork(db, now);
+}
+
+// ---- effects ------------------------------------------------------------------------------------------------------------
+
+/**
+ * Sends the due effects (src/effects/outbox.ts) through `send`, all but the merge wakes (MERGE_WAKE_KINDS, the merge step's).
+ * It runs no merge pass, CI read or status pass. Once `o.timeUp` is true no further write is sent: what is left stays due, so
+ * the next job carries on, and nothing is sent twice.
+ */
+export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
+  if (!(await coreOn(db))) return OFF;
+  // The real sender's writers, installed once in the process that sends (src/effects/writers.ts).
+  if (!deps?.send && !effectWritersInstalled()) installEffectWriters(coreWriters());
+  const send = deps?.send ?? sendEffect;
+  const log = o.log ?? (() => {});
+  const timeUp = o.timeUp;
+  const sent = await runOutbox(db, now, { send, kinds: { not: MERGE_WAKE_KINDS }, ...(timeUp && { timeUp }) });
+  if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
+  return { did: sent.sent + sent.failed + sent.retried };
+}
+
+/** Whether an effects job is due: an effect other than a merge wake is due now. 1 statement. */
+export async function effectsWork(db: Db, now: string): Promise<boolean> {
+  return (await dueEffects(db, now, 1, { not: MERGE_WAKE_KINDS })).length > 0;
+}
+
+// ---- status -------------------------------------------------------------------------------------------------------------
+
+/** The lane_state marks of the status step's passes: where the next pass of each starts (statusStep). */
+const STATUS_MARK = "core_status";
+const MERGE_CHECK_MARK = "core_merge_check";
+
+/** The steps whose jobs change rows the status step's passes read: their running jobs hold its marks back. */
+const STATUS_SOURCES = ["merge", "effects"];
+
+/**
+ * Queues the status comments of the items whose rows changed since the last pass (STATUS_MARK; every candidate on the first
+ * pass), then the merge checks of the repos where a row changed since the last pass (a change of one row moves the places of
+ * the others in its queue; MERGE_CHECK_MARK, every candidate on the first pass); the effects step sends them. Each mark moves
+ * only once its pass went through, to the earlier of `now` and the start of every merge or effects job still running: rows
+ * those jobs stamp before they commit are read by the next pass. A caller that brings its own sender (the simulator, tests)
+ * gets no comments.
+ */
+export async function statusStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
+  if (!(await coreOn(db))) return OFF;
+  if (deps?.send) return { did: 0, note: "no status comments for a caller's own sender" };
+  const log = o.log ?? (() => {});
+  const [marks, live] = await db.together(() => Promise.all([loadLaneState(db, ["mark"]), loadLiveJobs(db)]));
+  const mark = statusMark(now, live);
+  const failures: unknown[] = [];
+  const pass = async (step: string, run: (since: string | undefined) => Promise<number>): Promise<number> => {
+    try {
+      const n = await run(marks.get(`mark|${step}|`)?.value || undefined);
+      await saveLaneState(db, [{ kind: "mark", step, value: mark }]);
+      return n;
+    } catch (e) {
+      log(`${step === STATUS_MARK ? "status comments" : "merge checks"}: ${e instanceof Error ? e.message : String(e)}`);
+      failures.push(e);
+      return 0;
+    }
+  };
+  const comments = await pass(STATUS_MARK, (since) => queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {}));
+  const checks = await pass(MERGE_CHECK_MARK, (since) => queueMergeCheckEffects(db, now, since !== undefined ? { changedSince: since } : {}));
+  if (failures.length) throw failures[0];
+  return { did: comments + checks, note: `${comments} status comments and ${checks} merge checks queued` };
+}
+
+/** The status step's next mark: `now`, or the start of the earliest merge or effects job still running when that is earlier. */
+export function statusMark(now: string, live: readonly Pick<LiveJob, "step" | "state" | "started_at">[]): string {
+  let ms = Date.parse(now);
+  for (const j of live) {
+    if (j.state !== "running" || !STATUS_SOURCES.includes(j.step) || !j.started_at) continue;
+    const at = Date.parse(j.started_at);
+    if (Number.isFinite(at) && at < ms) ms = at;
+  }
+  return new Date(ms).toISOString();
+}
+
+/** Least time between two status jobs that follow a row change alone, and before a failed status job is queued again. */
+export const STATUS_POLL_MS = 60_000;
+
+/**
+ * Whether a status job is due, given the newest status job (`status`, any state):
+ * - a merge or effects job ended after it was requested and may have changed rows: it acted, failed, was cancelled or was resumed
+ *   (any such job, not only the newest of its step);
+ * - it failed, and STATUS_POLL_MS passed since it ended (its marks did not move);
+ * - a row changed after it was requested (an item or task step, a webhook or a command), once STATUS_POLL_MS passed since.
+ * At most 2 statements.
+ */
+export async function statusDue(db: Db, nowMs: number, status: Pick<JobRow, "id" | "state" | "requested_at" | "ended_at"> | undefined): Promise<boolean> {
+  const requested = status?.requested_at ?? null;
+  if (status?.state === "failed" && status.ended_at && nowMs - Date.parse(status.ended_at) >= STATUS_POLL_MS) return true;
+  if (await endedSince(db, STATUS_SOURCES, requested, Number(status?.id ?? 0))) return true;
+  if (requested && nowMs - Date.parse(requested) < STATUS_POLL_MS) return false;
+  return await anyItemChangedSince(db, requested);
 }
 
 // ---- sweep --------------------------------------------------------------------------------------------------------------
@@ -733,9 +833,9 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
   const eligible = await emitAutoEligible(db, now).catch((e) => (log(`automatic rule: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
-  // changed since their comment's last write that an effects pass missed.
+  // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
-  // Merge checks an effects pass missed: rows changed after their check was written, approved items with no open check, and
+  // Merge checks a status pass missed: rows changed after their check was written, approved items with no open check, and
   // open checks in repos whose check was turned off.
   await queueMergeCheckEffects(db, now, { sweep: true }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));

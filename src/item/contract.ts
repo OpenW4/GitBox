@@ -303,7 +303,8 @@ export type BackoffWait =
  * `ends`: what ends the wait. `check`: the layer's health check passing after the task's last failure, not before `until` (the
  * end of its backoff, infraRetryMs; left out once the wait is planned past it); `deploy`: new code (AutoCraft's own fault, layer
  * `harness`); `time`: a layer with no stored check is tried again at `until`, the end of its backoff (infraRetryMs). Without `ends`:
- * while the layer's check fails. `until` is in the detail, as a `ci` wait's `reportBy` is: the time-due re-check (waitsDue)
+ * while the layer's check fails; with an `until` alone (the pod wait of a CI or build that could not run), only before it: the
+ * rerun goes at `until`. `until` is in the detail, as a `ci` wait's `reportBy` is: the time-due re-check (waitsDue)
  * re-plans the item then. `volumes`: on the pod or workspace layer, the volume provisioner that creates no volumes (PodFacts.volumes).
  */
 export type InfraWait = WaitBase<"infra", { layer: HealthLayer; taskId?: number; error?: string; ends?: "check" | "deploy" | "time"; until?: string; volumes?: string }>;
@@ -595,6 +596,13 @@ export type Ask = { kind: QuestionKind; text: string; recommendation: Command[];
 /** The sender of an open question that proposes the router's reading of their unclear message, or null for any other question. */
 export const proposalOf = (q: Question | null | undefined): { from: string; via?: Via } | null =>
   q && q.state === "open" && q.cause.kind === "recommendation" ? q.cause.proposal ?? null : null;
+
+/**
+ * An open question that asks about a plan (next.ts planAsk): on a planned issue (request.ts planAsked) text that is no command
+ * answers it as a change to the plan.
+ */
+export const planQuestion = (q: Question | null | undefined): boolean =>
+  !!q && q.state === "open" && q.cause.kind === "recommendation" && q.cause.plan !== undefined;
 
 // ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
 
@@ -1033,10 +1041,16 @@ export type ReviewFacts = {
   finalCovered: boolean;
   /** Goal review: the review is done and its recommendation is ready to ask. */
   reviewDone: boolean;
-  /** The newest review task's result, for the recommendation. */
+  /** The newest review task of any scope: the recommendation question's cause, so a newer review replaces the question. */
   lastReviewTaskId: number | null;
-  /** That review's recommendation; null while none is ready. */
+  /** The recommendation of the newest full review that replied or gave one (a delta review gives none); null when it has none. */
   recommendation: Recommendation | null;
+  /** The full review `recommendation` comes from; null with it. */
+  recommendationTaskId: number | null;
+  /** A fix after that review made parts, so its words describe code that changed since. */
+  fixedSince?: true;
+  /** The newest review is a delta review after that one: others' commits followed the code it judged. */
+  pushedSince?: true;
   /** The changed files that review says it did not read (TaskResult.uncovered); absent when it read them all. */
   uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */
@@ -1614,8 +1628,10 @@ export type View = {
   /**
    * `offGithub`: the router's proposal of a message sent on another surface, whose text quotes that message: it stays off the
    * public GitHub status comment. `carries`: a yes carries the PR (Cause `cannot` `carry`), so `yesRuns` is empty and `yesLine` says the carry.
+   * `planFeedback`: the question of a planned issue's plan (`planned` and planQuestion): text that is no command changes the
+   * plan at once, with no model reading it.
    */
-  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true } | null;
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true; planFeedback?: true } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**

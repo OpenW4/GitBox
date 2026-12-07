@@ -4,6 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import type { Effect, EffectRow, EffectState } from "../../effects/contract.ts";
+import type { ItemKey } from "../../item/contract.ts";
 
 type Raw = { id: number; payload: string; state: string; tries: number; next_at: string; created_at: string; done_at: string | null; error: string | null; result: string | null };
 
@@ -18,7 +19,9 @@ const ONE_PENDING: readonly Effect["kind"][] = ["status-comment", "merge-check"]
 /**
  * Inserts the effects as pending, in their order (ids grow with it), and returns the ids of those added; an effect whose key
  * exists already is skipped (id 0 is never returned). One status comment and one merge check per item: an older one still
- * waiting would overwrite the new state with a stale one, so it is settled as superseded. 2 statements per 1,000 effects.
+ * waiting would overwrite the new state with a stale one, so it is settled as superseded, unless a run has claimed it (it is being
+ * sent; the new one is held back until it settles). A merge check takes the tries and wait of the unclaimed ones it replaces. 2 statements
+ * per 1,000 effects, 3 with a merge check.
  */
 export async function insertEffects(db: Db, effects: Effect[], at: string): Promise<number[]> {
   if (!effects.length) return [];
@@ -42,12 +45,27 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
       }
     }
     const k = q.k as any;
+    // A merge check that replaces one waiting to be tried again keeps its tries and its wait: a write that keeps failing is not sent early
+    // by every change of its text, and reaches the final failure health reports. Before the older rows are settled.
+    for (const part of kx.chunks([...newest.values()].filter((n) => n.kind === "merge-check"))) {
+      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint" }, "v");
+      const older = (eb: any) => eb.selectFrom("main.effects as o").whereRef("o.repo", "=", "v.repo").whereRef("o.number", "=", "v.number").whereRef("o.kind", "=", "v.kind")
+        .where("o.state", "=", "pending").whereRef("o.id", "<", "v.id").where((ob: any) => ob.or([ob("o.leased_until", "is", null), ob("o.leased_until", "<=", at)]));
+      await q.run(k.updateTable("main.effects").from(v)
+        .set((eb: any) => ({
+          tries: eb.fn.coalesce(older(eb).select(eb.fn.max("o.tries").as("t")), eb.lit(0)),
+          next_at: eb.fn.coalesce(older(eb).where("o.next_at", ">", at).select(eb.fn.max("o.next_at").as("n")), eb.val(at)),
+        }))
+        .where((eb: any) => eb("effects.id", "=", eb.ref("v.id"))));
+    }
     for (const part of kx.chunks([...newest.values()].map((n) => ({ ...n, result: JSON.stringify({ superseded: n.id }) })))) {
       const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint", result: "text" }, "v");
       await q.run(k.updateTable("main.effects").from(v)
         .set((eb: any) => ({ state: "done", done_at: at, result: eb.ref("v.result") }))
         .where((eb: any) => eb.and([eb("effects.repo", "=", eb.ref("v.repo")), eb("effects.number", "=", eb.ref("v.number")), eb("effects.kind", "=", eb.ref("v.kind")),
-          eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("v.id"))])));
+          eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("v.id")),
+          // A row a run has claimed is being sent: it settles itself, and the newer row waits for it (dueEffects).
+          eb.or([eb("effects.leased_until", "is", null), eb("effects.leased_until", "<=", at)])])));
     }
   });
   return ids.sort((a, b) => a - b);
@@ -59,12 +77,15 @@ export const ORDERED_KINDS: readonly Effect["kind"][] = ["status-comment", "comm
 /**
  * Pending effects due at `now`, oldest first, that may be sent now: none while an older effect of its item is claimed by a
  * run (so an item's effects go out in order, one at a time), and an ordered kind (ORDERED_KINDS) not while an older one of
- * its kind on the item is waiting to be tried again. 1 statement.
+ * its kind on the item is waiting to be tried again. `kinds` keeps only the rows of the kinds `only` names, or leaves out those
+ * of the kinds `not` names; the order check still looks at every kind. 1 statement.
  */
-export async function dueEffects(db: Db, now: string, limit: number): Promise<EffectRow[]> {
+export async function dueEffects(db: Db, now: string, limit: number, kinds: { only?: readonly Effect["kind"][]; not?: readonly Effect["kind"][] } = {}): Promise<EffectRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.effects as e").select(["e.id", "e.payload", "e.state", "e.tries", "e.next_at", "e.created_at", "e.done_at", "e.error", "e.result"])
     .where("e.state", "=", "pending").where("e.next_at", "<=", now)
+    .$if(kinds.only !== undefined, (b) => b.where(kx.inList(db, "e.kind", [...kinds.only!], "text")))
+    .$if(!!kinds.not?.length, (b) => b.where(kx.inList(db, "e.kind", [...kinds.not!], "text", true)))
     .where((eb) => eb.not(eb.exists(eb.selectFrom("main.effects as o").select("o.id")
       .whereRef("o.repo", "=", "e.repo").whereRef("o.number", "=", "e.number").whereRef("o.id", "<", "e.id").where("o.state", "=", "pending")
       .where((ob) => ob.or([ob("o.leased_until", ">", now), ob.and([ob("e.kind", "in", [...ORDERED_KINDS]), ob("o.kind", "=", ob.ref("e.kind")), ob("o.next_at", ">", now)])])))))
@@ -95,11 +116,20 @@ export async function releaseEffects(db: Db, rows: readonly { id: number; nextAt
     .where((eb: any) => eb.and([eb("effects.id", "=", eb.ref("v.id")), eb("effects.state", "=", "pending"), eb("effects.leased_until", "=", leaseUntil)])))));
 }
 
-/** The items (`repo#number`) with a pending effect of `kind`. 1 statement. */
-export async function pendingEffectItems(db: Db, kind: Effect["kind"]): Promise<Set<string>> {
+/**
+ * The payload of each of `items`' (`repo#number`) newest pending effect of `kind`. Other items' rows are not read. 1 statement per
+ * 1,000 items.
+ */
+export async function pendingEffects(db: Db, kind: Effect["kind"], items: readonly ItemKey[]): Promise<Map<string, Effect>> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.effects").select(["repo", "number"]).where("state", "=", "pending").where("kind", "=", kind));
-  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
+  const out = new Map<string, Effect>();
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "repo", "number", "payload"]).where("state", "=", "pending").where("kind", "=", kind)
+      .where(kx.refIn(db, "effects", part)).orderBy("id"));
+    // Ordered by id: a newer row of the item replaces an older one.
+    for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, JSON.parse(r.payload) as Effect);
+  }
+  return out;
 }
 
 /**

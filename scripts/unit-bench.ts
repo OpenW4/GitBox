@@ -234,7 +234,7 @@ try {
 
   // ---- the effects job ----
   // A status comment and a merge check due for each of EFFECT_PRS started PRs queued in one repo whose merge check is on, sent by
-  // the effects step through the real writers on a fake GitHub; no CI read, no merge pass.
+  // the effects step through the real writers on a fake GitHub (the effects job runs no CI read, merge pass or status pass).
   if (!only || "effects job".includes(only)) {
     const EFFECT_PRS = 10, effectRepo = repos[1]!;
     const { effectsStep } = await import("../src/runner/core-steps.ts");
@@ -265,7 +265,7 @@ try {
         return [status, check].map((e) => ({ repo: effectRepo, number: item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: null, state: "pending", tries: 0, next_at: at, created_at: at }));
       }));
     };
-    await unit(`effects job: ${EFFECT_PRS * 2} writes`, () => quiet(() => effectsStep(db, new Date().toISOString(), { querier: null, merge: { run: async () => ({ events: [], batches: [] }) } as never })), { before: effects, runs: 3 });
+    await unit(`effects job: ${EFFECT_PRS * 2} writes`, () => quiet(() => effectsStep(db, new Date().toISOString())), { before: effects, runs: 3 });
   }
 
   // ---- the effects job's merge events ----

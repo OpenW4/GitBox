@@ -310,6 +310,10 @@ export function nextPr(f: PrFacts): Next {
   if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
   // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
   const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
+  // An `ask author` that others' commits followed describes the code before them: a full review judges the new head.
+  if (goal === "review" && !planned.length && f.review.pushedSince && f.review.recommendation?.commands.some((c) => c.word === "ask-author")) {
+    return start(f, "review", "full", {}, "Commits followed the review that asked the author: the pull request is reviewed again");
+  }
   if (goal === "review" && f.review.reviewDone && !planned.length) return authorRoute(f) ?? { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
   // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
   // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review).
@@ -688,7 +692,8 @@ function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>)
   const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: [CI_RERUN_ID] };
   if (unrun.noEnv) {
     const error = `AutoCraft CI could not run at ${short(head)}: ${unrun.reason}`;
-    if (Date.parse(f.now) - Date.parse(unrun.at) < INFRA_RECHECK_MS) return wait(infraWait(f, "pod", undefined, error), [], error);
+    // The wait names the hour's end, after which the rerun goes: the narrow re-check (src/item/wait-check.ts) keeps it only before.
+    if (Date.parse(f.now) - Date.parse(unrun.at) < INFRA_RECHECK_MS) return wait(infraWait(f, "pod", undefined, error, { until: iso(Date.parse(unrun.at) + INFRA_RECHECK_MS) }), [], error);
     return wait(ciWait(f, reruns), [rerun], `${error}; run it again`);
   }
   if (unrun.tries >= OWN_CI_RERUNS) {
@@ -864,9 +869,16 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}), ...(f.pods.volumes ? { volumes: f.pods.volumes } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
-  // runner: a person's `do` goes to their own runner (or a question on another user's Interactive slots, which ownRunners
-  // counts); any other task to a shared runner first, then to the runner of who asked for it, then the approver's or starter's
-  // (src/runner/core-route.ts routeTasks). The wait names the person's runner it falls back to, else the repo.
+  return runnerWait(task, f, id);
+}
+
+/**
+ * The runner wait of a model task that nothing earlier holds (queuedHold's last hold): a person's `do` goes to their own runner (or
+ * a question on another user's Interactive slots, which ownRunners counts); any other task to a shared runner first, then to the
+ * runner of who asked for it, then the approver's or starter's (src/runner/core-route.ts routeTasks). The wait names the person's
+ * runner it falls back to, else the repo. `id`: the task's id, when it has one. Pure.
+ */
+export function runnerWait(task: Pick<Task, "kind" | "requestedBy">, f: Pick<Facts, "item" | "row" | "now" | "ownRunners" | "runner">, id: number | undefined): Extract<Wait, { kind: "runner" }> {
   const { own, route, first } = taskRoute(task, f);
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
@@ -919,15 +931,23 @@ export function mergeHold(facts: PrFacts): Wait {
     return { kind: "ci", ref, since: since(f, "ci", ref), detail: { head: f.github.head, running: 0, total: 0, ...(place?.in === "queue" ? { close: place.wait } : {}) } };
   }
   const ref = refs.batch(batch.id);
-  const ci = batch.ci;
   // The car did not land for AutoCraft's own check and is tried again at a time: the wait names it.
   const r = f.merge.refused;
   const held = r?.batch === batch.id && r.retryAt && f.now < r.retryAt ? { held: r.reason, until: r.retryAt } : {};
+  return { kind: "ci", ref, since: since(f, "ci", ref), detail: carDetail(f.github.head, batch, held, place) };
+}
+
+/** What a car's `ci` wait reads from the car (MergeFacts.batch). */
+export type CarFacts = Omit<NonNullable<PrFacts["merge"]["batch"]>, "ref">;
+
+/**
+ * The `ci` wait detail of a PR in car `batch`: the car's checks, `held` while its landing waits for a retry, its rerun once made,
+ * and the PR's place when it is a place in this car. Pure.
+ */
+export function carDetail(head: string, batch: CarFacts, held: { held?: string; until?: string }, place: PrFacts["merge"]["place"]): CiWait["detail"] {
+  const ci = batch.ci;
   const car = place?.in === "car" && place.car === batch.id ? { car: { index: place.index, of: place.of, minutesLeft: place.minutesLeft, ...(batch.pr ? { pr: batch.pr } : {}) } } : {};
-  return {
-    kind: "ci", ref, since: since(f, "ci", ref),
-    detail: { head: f.github.head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch.id, ...held, ...(batch.rerun ? { reruns: 1 } : {}), ...car },
-  };
+  return { head, running: ci?.running ?? 0, total: ci?.total ?? 0, batch: batch.id, ...held, ...(batch.rerun ? { reruns: 1 } : {}), ...car };
 }
 
 // ---- question causes (6.2) -----------------------------------------------------------------------------------------------
@@ -1358,17 +1378,19 @@ function recommendationCause(head: string | null, taskId: number | null, pr?: nu
 /**
  * Goal review's one recommendation. Once a fix pushed the head, the review's own text describes code that changed, so the
  * question is asked from the parts' state: the fixed parts, the listed ones, and a fix of the blocking listed parts or a merge.
+ * That holds after later commits too (ReviewFacts.fixedSince).
  */
 /**
  * A review that finds the PR incomplete or wrong, so that only its author can finish it, recommends `ask author`: AutoCraft
  * asks the author at once with the review's words, and the item waits for their push (owner, 11-28, AUTO-162), which check 8
  * reviews. A reply from the author instead sends the recommendation to the maintainers as the question. Only for a review a
- * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question.
+ * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question. So
+ * does a recommendation a newer review follows; after a delta review of later commits, check 10 runs a full review instead.
  */
 function authorRoute(f: PrFacts): Next | null {
   const rec = f.review.recommendation;
   const c = rec?.commands.length === 1 ? rec.commands[0]! : null;
-  if (!rec || c?.word !== "ask-author" || !f.row.started || f.row.started.login === AUTO_RULE) return null;
+  if (!rec || c?.word !== "ask-author" || f.review.recommendationTaskId !== f.review.lastReviewTaskId || !f.row.started || f.row.started.login === AUTO_RULE) return null;
   const author = f.github.author;
   if (!author || isBotLogin(author)) return null;
   const ref = refs.login(author);
@@ -1446,7 +1468,7 @@ function ownSideConflictRoute(f: PrFacts): Next {
 function recommendationAsk(f: PrFacts): Ask {
   const cause = recommendationCause(f.github.head, f.review.lastReviewTaskId);
   const parts = f.row.parts;
-  if (parts.some((p) => p.state === "fixed" && p.fixedAt === f.github.head)) {
+  if (parts.some((p) => p.state === "fixed" && (p.fixedAt === f.github.head || f.review.fixedSince))) {
     const nums = (state: Part["state"], blocking?: true) => parts.filter((p) => p.state === state && (!blocking || p.blocking)).map((p) => p.n);
     const fixed = nums("fixed"), listed = nums("listed"), blocking = nums("listed", true);
     const text = [
@@ -1821,7 +1843,7 @@ function requestBuild(f: PrFacts, b: BuildCheck): Next {
   const head = f.github.head;
   if (b.lost >= BUILD_CHECK_LOSSES && b.lostAt !== null && Date.parse(f.now) - Date.parse(b.lostAt) < INFRA_RECHECK_MS) {
     const error = `AutoCraft's build and test of ${short(head)} could not run ${b.lost} times${b.error ? `: ${b.error}` : ""}`;
-    return wait(infraWait(f, "pod", undefined, error), [], error);
+    return wait(infraWait(f, "pod", undefined, error, { until: iso(Date.parse(b.lostAt) + INFRA_RECHECK_MS) }), [], error);
   }
   const request: Effect = { item: f.item, as: null, key: `build-check:${itemId(f.item)}:${head}:${b.tries + 1}`, kind: "build-check", head };
   return wait(ciWait(f, undefined, { build: true }), [request], `The repo has no CI: AutoCraft builds and tests ${short(head)}`);
@@ -1830,11 +1852,11 @@ function requestBuild(f: PrFacts, b: BuildCheck): Next {
 const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** On the pod or workspace layer, a stalled volume provisioner (PodFacts.volumes) is named: the wait is for build volumes. */
-function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string, o?: { ends: "check" | "deploy" | "time"; until?: string }): Wait {
+function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string, o?: { ends?: "check" | "deploy" | "time"; until?: string }): Wait {
   const volumes = (layer === "pod" || layer === "workspace") && f.pods.volumes ? { volumes: f.pods.volumes } : {};
   return {
     kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer),
-    detail: { layer, taskId, error, ...volumes, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
+    detail: { layer, taskId, error, ...volumes, ...(o?.ends !== undefined && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
   };
 }
 
@@ -1887,7 +1909,7 @@ function pausedWait(f: Facts, p: Pause): PausedWait {
 }
 
 /** A wait keeps its start while the row already waits on the same kind and ref, so re-running next() changes nothing. */
-function since(f: Facts, kind: WaitKind, ref: string): string {
+function since(f: Pick<Facts, "row" | "now">, kind: WaitKind, ref: string): string {
   const w = f.row.wait;
   return w && w.kind === kind && w.ref === ref ? w.since : f.now;
 }

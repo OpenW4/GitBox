@@ -1,4 +1,4 @@
-// A repo's pass in the core's effects job that failed (a merge pass, the CI read), kept as a lane_state mark per pass and repo
+// A repo's pass in the core's merge job that failed (a merge pass, the CI read), kept as a lane_state mark per pass and repo
 // until the same pass succeeds there: health lists each one (src/health-checks.ts). The other repos' passes and the rest of the
 // job go on.
 import type { Db } from "../db/index.ts";

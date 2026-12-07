@@ -651,7 +651,7 @@ async function coreFaultsCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("core-faults", "/pipeline", { group: "steps" })];
 }
 
-/** A repo's merge pass or CI read in the core's effects job that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
+/** A repo's merge pass or CI read in the core's merge job that failed, until that pass succeeds there (src/runner/core-pass-faults.ts). */
 async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
   if (!f.core.on) return [];
   const faults = await (await import("./runner/core-pass-faults.ts")).loadPassFaults(db);
