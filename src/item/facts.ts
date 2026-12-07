@@ -64,6 +64,7 @@ import { changedFrom, pinCheck, pinCommit } from "../deps/on-default.ts";
 import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
+import { loadPassFaults } from "../runner/core-pass-faults.ts";
 import { aheadFor, ownRunner, runnerRoute, viewFor } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
@@ -1459,6 +1460,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const timesOf = (repo: string): Promise<number[]> => ciTimes.get(repo) ?? ciTimes.set(repo, ciTimesMsOf(db, repo)).get(repo)!;
   const medianOf = async (repo: string): Promise<number | null> => medianMs(await timesOf(repo));
   const p95Of = async (repo: string): Promise<number | null> => p95Ms(await timesOf(repo));
+  // The repos' failed CI reads (core pass faults), read once and only when a head is unread.
+  let ciFaults: Promise<Map<string, string>> | undefined;
+  const readErrorOf = async (repo: string): Promise<string | undefined> =>
+    (await (ciFaults ??= loadPassFaults(db).then((fs) => new Map(fs.filter((p) => p.pass === "ci").map((p) => [p.repo, p.error]))))).get(repo);
   // The checks the default branch requires: the merge train's reading of its rules, else what its recent cars stored, else the gate checks.
   const required = new Map<string, Promise<(name: string) => boolean>>();
   const requiredOf = (repo: string): Promise<(name: string) => boolean> => required.get(repo) ?? required.set(repo, (async () => {
@@ -1684,7 +1689,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       forkApprovalRefused: refusedRun ?? fork.denied,
       touchesWorkflows,
       seenAt,
-      medianMs: noCheckReported(ciSum) ? await medianOf(k.repo) : null,
+      medianMs: noCheckReported(ciSum) || ciSum.state === "unread" ? await medianOf(k.repo) : null,
+      ...(ciSum.state === "unread" ? await readErrorOf(k.repo).then((readError) => (readError !== undefined ? { readError } : {})) : {}),
       restart: restartAt(effects, head),
       ...(build ? { build } : {}),
     };

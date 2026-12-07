@@ -120,6 +120,12 @@ function queueLine(q: NonNullable<View["queue"]>): string {
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
 }
 
+/** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */
+export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
+  const list = breaks.map((b) => (b.uses === 1 ? t("{consumer} (1 use)", { consumer: b.consumer }) : t("{consumer} ({uses} uses)", { consumer: b.consumer, uses: b.uses }))).join(", ");
+  return t("Breaks: {list}.", { list });
+}
+
 function peopleLine(p: View["people"]): string | null {
   // One clause per person, naming each role they hold in order: "Started and approved by a, held by b."
   const roles: [string, string | null | undefined][] = [
@@ -147,6 +153,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {
     if (!p.suggested || p.state === "dropped") continue;

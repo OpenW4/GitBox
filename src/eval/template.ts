@@ -39,14 +39,16 @@ const keyOf = (key: string): string => `\`${cleanLine(key, 120).replace(/`/g, ""
 
 /**
  * The issue body: what the detector saw, the investigation's cause with its path:line evidence, the records, the proposed fix.
- * `linked`: the cause keys linked to the issue when it holds more than its own (an issue the grooming updated).
+ * `linked`: the cause keys linked to the issue when it holds more than its own (an issue the grooming updated). `members`: the
+ * causes a detector's misreadings issue gathers (src/eval/file.ts).
  */
-export function evalIssueBody(c: EvalCause, f: EvalFinding, isPublic: (repo: string) => boolean, previous: number | null, linked: readonly string[] = []): string {
+export function evalIssueBody(c: EvalCause, f: EvalFinding, isPublic: (repo: string) => boolean, previous: number | null, linked: readonly string[] = [], members: readonly string[] = []): string {
   const text = [
     `Found by the hourly self-evaluation. Detector \`${c.detector}\`: ${DETECTOR_RULES[c.detector as Detector] ?? ""}`,
     `Severity: ${f.severity}. Cause key: \`${c.key}\`. Seen ${c.seen} times between ${hhmm(c.firstSeen)} and ${hhmm(c.lastSeen)}.`,
     ...(previous ? [`This cause was reported before in issue ${previous}, closed as completed; it came back.`] : []),
     ...(linked.length > 1 ? [`Causes linked to this issue: ${linked.map(keyOf).join(", ")}.`] : []),
+    ...(f.detector_wrong ? [`The detector misreads its records: they show no defect of the work it watches.${members.length ? ` This issue gathers the ${members.length} cause${members.length === 1 ? "" : "s"} it misread: ${members.map(keyOf).join(", ")}.` : ""} Its other causes are not filed until this issue is closed and a new version is deployed.`] : []),
     `## What happens\n\n${issueText(f.cause)}`,
     `## Where in the code\n\n${codeLines(f)}`,
     `## Records\n\n${records(c.evidence, isPublic)}`,

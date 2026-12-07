@@ -19,7 +19,7 @@ export const DETECTOR_RULES: Record<Detector, string> = {
   "calls-per-merge": "A pull request merged in the last 7 days took at least 15 model calls and 3 times the median of merged pull requests.",
   "ci-slow": "A build task (AutoCraft CI, a push's build check, a merge car's build) takes over 15 minutes from queued to ended and over 1.5 times the 7-day median of the same repo and step (at least 3 builds).",
   "pod-start-slow": "A build pod or a workspace's first pod is scheduled or ready more than 3 minutes after its task was claimed, or a resumed workspace pod more than 3 minutes after it was made.",
-  "task-start-gap": "An item task's first model call starts more than 2 minutes after its workspace was ready.",
+  "task-start-gap": "An item task's first model call is queued, or starts running once a Task Runner took it, more than 2 minutes in all after its workspace was ready; the queue wait for a Task Runner is not counted.",
   "task-waits-free-runner": "An item task waits 5 minutes or more for a Task Runner while a runner that may take it reports free slots.",
   "stalled-item": "An open item stays in one wait (a Task Runner, a pod, GitHub, infrastructure, an ended backoff or timed limit) or working with no live task, unchanged past its wait kind's bound; waits on people, CI and other items are left out.",
   "stalled-task": "An item task's run stays claimed past the 24-hour p95 run time of its kind (at least 90 minutes).",

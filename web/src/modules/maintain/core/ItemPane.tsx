@@ -89,6 +89,11 @@ export function ItemPane({ item, mode, fullHref, listHref, onClose }: ItemPanePr
             {d.wait.order && <span className="text-ink/60">{d.wait.order}</span>}
           </p>
         )}
+        {d && d.breaks.length > 0 && (
+          <p className="text-xs text-ink/70">
+            {t("Breaks: {list}.", { list: d.breaks.map((b) => (b.uses === 1 ? t("{consumer} (1 use)", { consumer: b.consumer }) : t("{consumer} ({uses} uses)", { consumer: b.consumer, uses: b.uses }))).join(", ") })}
+          </p>
+        )}
         {d && !phone && (d.people.approvedBy || d.weight !== 5 || d.link || d.head) && (
           <p className="flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-ink/60">
             {d.people.approvedBy && <span>{t("Approved for merge by {who}", { who: d.people.approvedBy })}</span>}

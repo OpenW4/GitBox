@@ -182,6 +182,60 @@ test("a repo read in two parts keeps the part that read when the other fails: it
   w.close();
 });
 
+test("a due PR that GitHub answers as null is an error of its repo's pass, beside the PRs that read", async () => {
+  const w = await world();
+  const db = w.db as unknown as Db;
+  await dueItems(w, [1, 2, 3].map((n) => ({ n, unread: true })));
+  const node = (n: number) => ({
+    number: n, state: "OPEN", isDraft: false, headRefOid: `sha${n}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
+    commits: { nodes: [{ commit: { oid: `sha${n}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }] } } } }] },
+  });
+  const q = {
+    spent: 0, remaining: 5000,
+    async query(text: string) {
+      const numbers = [...text.matchAll(/pr(\d+): pullRequest/g)].map((m) => Number(m[1]));
+      return {
+        rateLimit: { cost: 1, remaining: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() },
+        a0: Object.fromEntries(numbers.map((n) => [`pr${n}`, n === 3 ? null : node(n)])),
+      };
+    },
+  };
+  const passes = await readCi(db, () => q as never, new Date().toISOString(), () => {}, null);
+  assert.equal(passes.length, 1, "one pass entry for the repo");
+  assert.equal(passes[0]!.read, 2, "the PRs that read are counted");
+  assert.match(passes[0]!.error ?? "", /#3\b/, "the pass names the PR that came back null");
+  const stored = (await w.rows("SELECT number FROM pr_checks WHERE repo = 'app'")).map((r) => Number(r.number));
+  assert.ok(!stored.includes(3), "the null PR has no reading");
+  w.close();
+});
+
+test("a part of a repo that fails after an earlier part had a null PR keeps the null PR in the repo's error", async () => {
+  const w = await world();
+  const db = w.db as unknown as Db;
+  await dueItems(w, Array.from({ length: CHECKS_PER_QUERY + 1 }, (_, i) => ({ n: i + 1, unread: true })));
+  const last = CHECKS_PER_QUERY + 1;
+  const node = (n: number) => ({
+    number: n, state: "OPEN", isDraft: false, headRefOid: `sha${n}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
+    commits: { nodes: [{ commit: { oid: `sha${n}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }] } } } }] },
+  });
+  const q = {
+    spent: 0, remaining: 5000,
+    async query(text: string) {
+      if (text.includes(`pr${last}:`)) throw new Error("GitHub could not read the second part");
+      const numbers = [...text.matchAll(/pr(\d+): pullRequest/g)].map((m) => Number(m[1]));
+      return {
+        rateLimit: { cost: 1, remaining: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() },
+        a0: Object.fromEntries(numbers.map((n) => [`pr${n}`, n === 2 ? null : node(n)])),
+      };
+    },
+  };
+  const passes = await readCi(db, () => q as never, new Date().toISOString(), () => {}, null);
+  assert.equal(passes.length, 1);
+  assert.match(passes[0]!.error ?? "", /#2\b/, "the earlier part's null PR stays in the error");
+  assert.match(passes[0]!.error ?? "", /second part/, "the later part's failure is in it too");
+  w.close();
+});
+
 test("one CI read packs several repos' due PRs into queries of at most the per-query limit; a repo with no known owner fails alone", async () => {
   const w = await world();
   await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });

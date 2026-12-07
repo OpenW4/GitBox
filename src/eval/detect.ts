@@ -250,16 +250,20 @@ const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOU
 const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
 
 /**
- * Whether a given-back run counts as a failure of its step: the designed hand-off retries the task at once on whichever runner can
- * take it (src/task/retry.ts), so it counts only when the task's next run was not claimed within the first infra backoff
- * (INFRA_BACKOFF_MS) of its end, judged once that time has passed, or when it is one of giveBacksInRow or more give-backs of the
- * task in a row (with no other end between them). A give-back does not raise the task's try count, so the runs are in claim order,
- * not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
+ * Whether a given-back run counts as a failure of its step. The designed hand-off re-queues the task at once (src/task/retry.ts),
+ * and its next run is claimed once a runner has room and a workspace slot is free, which on a busy day can take minutes; so how
+ * soon it was claimed says nothing. A give-back counts when it is one of giveBacksInRow or more give-backs of the task in a row
+ * (with no other end between them), whatever its retries did. Unless it is part of a streak of giveBacksInRow: one with a later
+ * run of the same task does not count, however late that run was claimed; one with no later run does not count while the task is
+ * queued (its retry waits; a wait that lasts is for task-waits-free-runner and the monitor's stalled-item to report) or cancelled
+ * (it was stopped before a next run). One with no later run counts only while its task is still running, once the first infra
+ * backoff (INFRA_BACKOFF_MS) has passed since its end: the reducer did not apply the end (src/runner/core-steps.ts finish), so
+ * the task was not queued again. A give-back does not raise the task's try count, so the runs are in claim order, not try order.
+ * `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
  */
 function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
-  const end = Date.parse(runs[i]!.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
-  const next = runs[i + 1];
-  if (next ? Date.parse(next.claimedAt) - end > slack : now - end > slack) return true;
+  const run = runs[i]!, end = Date.parse(run.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
+  if (!runs[i + 1] && run.taskState === "running" && now - end > slack) return true;
   let from = i, to = i;
   while (from > 0 && givenBack(runs[from - 1]!)) from--;
   while (to < runs.length - 1 && givenBack(runs[to + 1]!)) to++;
@@ -268,8 +272,10 @@ function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
 
 /**
  * step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task
- * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: a burst of give-backs whose tries went on
- * elsewhere is no failure. A run that ended because its task was cancelled, or at the source size limit, is none either.
+ * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: unless it is part of a streak of
+ * giveBacksInRow, a give-back whose try went on elsewhere is no failure (so a burst of them is none), nor is one whose retry still
+ * waits for runner room or a workspace slot, or whose task was cancelled before a next run. A run that ended because its task
+ * was cancelled, or at the source size limit, is none either.
  */
 function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: number): void {
   const L = EVAL_LIMITS;
@@ -369,7 +375,12 @@ function podStartSlow(out: Map<string, Group>, f: Facts): void {
   }
 }
 
-/** Task runs whose first model call started more than 2 minutes after the workspace was ready (or the claim, for a workspace ready before it). */
+/**
+ * Task runs whose first model call took more than 2 minutes in all to be queued after the workspace was ready (or the claim, for a
+ * workspace ready before it) and to start running once a Task Runner took it. The queue wait for a Task Runner is not counted: a
+ * call bound to a busy login waits for a slot by design, and a wait while a slot was free is task-waits-free-runner's. The note
+ * still shows it.
+ */
 function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS;
   const calls = new Map(f.firstCalls.map((c) => [c.id, c]));
@@ -380,13 +391,13 @@ function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
     const seeded = podsOf(phasesOf(workspaces, r.workspaceId)).flatMap((p) => p.seeded).filter((t) => t <= call.since);
     if (!seeded.length) continue;
     const claimed = Date.parse(r.claimedAt), ready = Math.max(claimed, ...seeded);
-    const start = call.startedAt ?? call.leasedAt ?? (call.state === "queued" ? now : null);
-    if (start === null || start - ready <= L.taskStartGapMs) continue;
+    const gap = (call.since - ready) + (call.leasedAt !== null && call.startedAt !== null ? call.startedAt - call.leasedAt : 0);
+    if (gap <= L.taskStartGapMs) continue;
     const parts = [`${ready === claimed ? "claim (workspace already ready)" : "workspace ready"} → call queued ${dur(call.since - ready)}`];
     if (call.leasedAt !== null) parts.push(`queued → taken by the Task Runner ${dur(call.leasedAt - call.since)}`);
     else parts.push(`still queued after ${dur(now - call.since)}`);
     if (call.leasedAt !== null && call.startedAt !== null) parts.push(`taken → running ${dur(call.startedAt - call.leasedAt)}`);
-    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"} ${dur(start - ready)} after ${ready === claimed ? "the claim" : "the workspace was ready"}: ${parts.join("; ")}`, ref: runRef(r) });
+    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"}; counted start gap ${dur(gap)} after ${ready === claimed ? "the claim" : "the workspace was ready"} (queue wait for a Task Runner not counted): ${parts.join("; ")}`, ref: runRef(r) });
   }
 }
 
