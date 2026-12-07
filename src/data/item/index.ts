@@ -41,7 +41,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -80,6 +80,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
     requests: parse<TaskSpec[]>(r.requests, []),
     mergeQueued: queued,
+    mergePaused: parse<MergeQueued | null>(r.merge_paused ?? null, null),
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
     updateFirst: parse<UpdateFirst | null>(r.update_first, null),
@@ -112,6 +113,7 @@ function stateCols(row: ItemRow) {
     requests: json(row.requests),
     // merge_mode and merge_held stay until their columns are dropped: every queued merge goes through the train.
     merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued ? "batch" : null, merge_queued_at: row.mergeQueued?.at ?? null,
+    merge_paused: jsonOrNull(row.mergePaused ?? null),
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
     merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
@@ -141,17 +143,53 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   return rows.map((r) => itemRowOf(r as StateDbRow));
 }
 
+/**
+ * The repo's rows held out of the merge queue only by a merge pause or unread pins (merge_paused set, ItemRow.mergePaused), as each
+ * PR number with the head it was queued at: the merge pass keeps them in their cars.
+ */
+export async function mergePausedRows(db: Db, repo: string): Promise<Map<number, string>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(["number", "merge_paused"]).where("repo", "=", repo).where("merge_paused", "is not", null));
+  const out = new Map<number, string>();
+  for (const r of rows) {
+    const p = parse<MergeQueued | null>(r.merge_paused as string | null, null);
+    if (p) out.set(Number(r.number), p.head);
+  }
+  return out;
+}
+
 /** The repos with rows in the merge queue (merge_head set, index item_state_queue). */
 export async function mergeQueueRepos(db: Db): Promise<string[]> {
   const q = queryDb(db);
   return (await q.all(q.k.selectFrom("item_state").select("repo").distinct().where("merge_head", "is not", null))).map((r) => r.repo as string);
 }
 
-/** The issue whose implementation PR is `pr` (the item_state row with that pr_number), or null. */
+/** The issue whose implementation PR is `pr` (the item_state row with that pr_number; of two, the lowest number, as issuesOfPrs), or null. */
 export async function issueOfPr(db: Db, pr: ItemKey): Promise<ItemKey | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("item_state").select(["repo", "number"]).where("repo", "=", pr.repo).where("pr_number", "=", pr.number).where("kind", "=", "issue").limit(1));
+  const r = await q.get(q.k.selectFrom("item_state").select(["repo", "number"]).where("repo", "=", pr.repo).where("pr_number", "=", pr.number).where("kind", "=", "issue").orderBy("number").limit(1));
   return r ? { repo: r.repo as string, number: Number(r.number) } : null;
+}
+
+/**
+ * The issue whose implementation PR each of `prs` is (issueOfPr), by the PR's `repo#number`; a PR no issue names is absent. Of
+ * two issues that name one PR the lowest number is kept. 1 statement per chunk.
+ */
+export async function issuesOfPrs(db: Db, prs: readonly ItemKey[]): Promise<Map<string, ItemKey>> {
+  const out = new Map<string, ItemKey>();
+  if (!prs.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
+    // The repo list keeps SQLite's lookup to the PRs' repos; the pair list alone lets it walk every tracked repo's rows.
+    const repos = [...new Set(part.map(([repo]) => repo))];
+    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "pr_number"]).where("kind", "=", "issue").where("repo", "in", repos)
+      .where(kx.tupleIn(db, ["repo", "pr_number"], part, ["text", "bigint"])).orderBy("number"));
+    for (const r of rows) {
+      const pr = keyOf({ repo: r.repo as string, number: Number(r.pr_number) });
+      if (!out.has(pr)) out.set(pr, { repo: r.repo as string, number: Number(r.number) });
+    }
+  }
+  return out;
 }
 
 export async function loadItemRows(db: Db, items: ItemKey[]): Promise<Map<string, ItemRow>> {
@@ -301,14 +339,22 @@ export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKe
   return rows.map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, state: r.state as State, github: r.github as "OPEN" | "CLOSED" | "MERGED", mergedBy: r.merged_by ?? null, updatedAt: r.updated_at ?? null }));
 }
 
-/** A full review that read the code ended at the pull request's current head (the mirror's): the head it was started at. */
-export async function fullReviewedAtHead(db: Db, item: ItemKey): Promise<boolean> {
+/**
+ * The pull requests of `prs` a full review that read the code ended at, at their current head (the mirror's): the head it was
+ * started at. By `repo#number`. 1 statement per chunk.
+ */
+export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!prs.length) return out;
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
-    .select("t.id").where("t.repo", "=", item.repo).where("t.number", "=", item.number).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done")
-    .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
-    .whereRef("t.head_at_start", "=", "i.head_oid").limit(1));
-  return !!r;
+  for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
+    const rows = await q.all(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
+      .select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done")
+      .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
+      .whereRef("t.head_at_start", "=", "i.head_oid"));
+    for (const r of rows) out.add(keyOf({ repo: r.repo as string, number: Number(r.number) }));
+  }
+  return out;
 }
 
 /** Which unstarted items may get a first status comment: those opened after `since` (the release) and the `backfill` set. */
@@ -418,7 +464,7 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * `until` (the end of a task's backoff, when it has one) and at each INFRA_RECHECK_MS mark after their `wait_since`, `github`
  * waits on an autorepin's upstream at their start and each UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound
  * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at its takeover (`takeoverAt`,
- * CORE_TIMERS "Review takeover"), and `github` mirror waits on a head's unread checks at their report bound (the detail's `until`,
+ * CORE_TIMERS "Review takeover"), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
  * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
@@ -448,8 +494,8 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
         if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
         continue;
       }
-      // A mirror wait on unread checks, at the end of its report bound (GithubWait `until`).
-      if (detail.what === "mirror" && typeof detail.until === "string") {
+      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`).
+      if ((detail.what === "ci-read" || detail.what === "mirror") && typeof detail.until === "string") {
         const at = Date.parse(detail.until);
         if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
         continue;
@@ -524,6 +570,22 @@ export async function loadQuestion(db: Db, id: number): Promise<Question | null>
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("questions").select(QUESTION_COLS).where("id", "=", id));
   return r ? questionOf(r as QuestionDbRow) : null;
+}
+
+/** The answered questions of `kind` in `repo` answered at or after `since`, newest answer first. 1 statement. */
+export async function answeredQuestionsSince(db: Db, repo: string, kind: Question["kind"], since: string): Promise<Question[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", repo).where("kind", "=", kind).where("state", "=", "answered")
+    .where("answered_at", ">=", since).orderBy("answered_at", "desc"), { label: "item.answeredQuestionsSince" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
+/** The open questions of `kind` in `repo`, oldest first. 1 statement. */
+export async function openQuestionsIn(db: Db, repo: string, kind: Question["kind"]): Promise<Question[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", repo).where("kind", "=", kind).where("state", "=", "open")
+    .orderBy("id"), { label: "item.openQuestionsIn" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
 /** Inserts an open question; the unique index refuses a second open one for the item (the insert throws). */
@@ -676,11 +738,32 @@ export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; be
   if (o?.before !== undefined) sel = sel.where("id", "<", o.before);
   const rows = (await q.all(o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit))) as EventDbRow[];
   if (o?.limit !== undefined) rows.reverse();
-  return rows.map((r) => ({
-    id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, at: r.at, kind: r.kind as EventKind, actor: r.actor, via: r.via as Via | null,
-    data: parse<unknown>(r.data, null), before: r.state_before as State | null, after: r.state_after as State, line: r.line,
-  }));
+  return rows.map(eventLineOf);
 }
+
+/**
+ * The whole history of each item, oldest first, by `repo#number`; an item with none is absent. 1 statement per chunk, run `alone`
+ * (never fused into a `together` wave): the histories of many items can be many rows.
+ */
+export async function eventLinesMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, EventLine[]>> {
+  const out = new Map<string, EventLine[]>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = (await q.all(q.k.selectFrom("item_events").select(EVENT_COLS).where(kx.refIn(db, "item_events", part)).orderBy("id"), { alone: true, label: "item.eventLinesMany" })) as EventDbRow[];
+    for (const r of rows) {
+      const line = eventLineOf(r);
+      const id = keyOf(line.item);
+      (out.get(id) ?? out.set(id, []).get(id)!).push(line);
+    }
+  }
+  return out;
+}
+
+const eventLineOf = (r: EventDbRow): EventLine => ({
+  id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, at: r.at, kind: r.kind as EventKind, actor: r.actor, via: r.via as Via | null,
+  data: parse<unknown>(r.data, null), before: r.state_before as State | null, after: r.state_after as State, line: r.line,
+});
 
 // ---- effects
 
@@ -730,4 +813,22 @@ export async function effectsOf(db: Db, item: ItemKey): Promise<EffectRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
   return rows.map((r) => effectRowOf(r as EffectDbRow));
+}
+
+/** The effects of each item, oldest first, by `repo#number` (effectsOf over a set); an item with none is absent. 1 statement per chunk of 10,000 items. */
+export async function effectsOfMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, EffectRow[]>> {
+  const out = new Map<string, EffectRow[]>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("effects").select([...EFFECT_COLS, "repo", "number"]).where(kx.refIn(db, "effects", part)).orderBy("id"), { label: "item.effectsOfMany" });
+    for (const r of rows) {
+      const e = effectRowOf(r as EffectDbRow);
+      const key = keyOf({ repo: r.repo, number: Number(r.number) });
+      const list = out.get(key);
+      if (list) list.push(e);
+      else out.set(key, [e]);
+    }
+  }
+  return out;
 }

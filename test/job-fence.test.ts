@@ -1,9 +1,11 @@
 // The job lease fence (src/db/fence.ts): a write from inside a job's scope (src/runner/job-scope.ts) commits only while the
 // job's row still has the claim's number, so once another holder claims the job the old holder's writes fail with
-// FENCED_CODE: a write transaction, a row write and a lone statement alike. A claim waits for the old holder's write under
+// FENCED_CODE: a write transaction, a row write and a lone statement alike, and its rows in a write batch of several jobs
+// (src/agents/batch.ts), whose other jobs' rows still commit. A claim waits for the old holder's write under
 // way, in either `pg_write_mode`. Outside a job the role fence applies as before. Postgres only: SQLite fences nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { finishRun, insertRun, type RunStart } from "../src/agents/runs.ts";
 import { claimJob, markResumed } from "../src/data/jobs/index.ts";
 import { forgetDomainSetting } from "../src/db/domains.ts";
 import { assertFence, FENCED_CODE, FencedError, isFenced, setFence } from "../src/db/fence.ts";
@@ -84,6 +86,31 @@ test("once another holder claims a job, every write from inside the old holder's
     // Outside any job, and in a run no claim leased (a command-line run), nothing checks the job's lease.
     await ws.write!();
     await new JobScope(a.id, () => {}).run(ws.write!);
+  });
+});
+
+test("once another holder claims a job, the old holder's batched run starts and ends fail with FENCED_CODE; another job's in the same batch commit", { skip: needsPg }, async () => {
+  await withApp(async (db) => {
+    const a = await claimed(db, "pod-a:1");
+    const c = await claimed(db, "pod-a:1");
+    const start = (jobId: number): RunStart => ({ jobId, step: "review", stage: 1, promptId: "p", promptVersion: "1", provider: "claude", model: "m", items: [{ repo: repoOf.get(jobId)!, number: 1 }], prompt: "x" });
+    const aRun = await a.scope.run(() => insertRun(db, start(a.id)));
+    await takeBack(db, a.id);
+    assert.notEqual(await claimJob(db, { ...RULES, repo: repoOf.get(a.id)!, id: a.id, holder: "pod-b:1" }), null);
+
+    const fenced = (r: PromiseSettledResult<unknown>) => r.status === "rejected" && isFenced(r.reason) && (r.reason as { code?: unknown }).code === FENCED_CODE;
+    // Asked for in one tick, outside a transaction: both rows go in one batch.
+    const [lateStart, cStart] = await Promise.allSettled([a.scope.run(() => insertRun(db, start(a.id))), c.scope.run(() => insertRun(db, start(c.id)))]);
+    assert.ok(fenced(lateStart!), "the old holder's run start is refused");
+    assert.equal(cStart!.status, "fulfilled", "the other job's run start commits");
+    const cRun = (cStart as PromiseFulfilledResult<number>).value;
+    const [lateEnd, cEnd] = await Promise.allSettled([a.scope.run(() => finishRun(db, aRun, { state: "done" })), c.scope.run(() => finishRun(db, cRun, { state: "done" }))]);
+    assert.ok(fenced(lateEnd!), "the old holder's run end is refused");
+    assert.equal(cEnd!.status, "fulfilled", "the other job's run end commits");
+
+    const runs = async (id: number) => (await db.prepare("SELECT id, state FROM agent_runs WHERE job_id = ? ORDER BY id").all(id) as { id: number; state: string }[]).map((r) => ({ id: Number(r.id), state: r.state }));
+    assert.deepEqual(await runs(a.id), [{ id: aRun, state: "running" }], "nothing of the old holder's late writes committed");
+    assert.deepEqual(await runs(c.id), [{ id: cRun, state: "done" }]);
   });
 });
 

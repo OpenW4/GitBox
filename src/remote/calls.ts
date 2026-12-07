@@ -93,6 +93,11 @@ export function resumeRefusal(parent: runners.SessionParent | undefined, login: 
 export const CLAIM_RETRY_S = scaledS(15);
 /** The oldest helper version that may run a lease. */
 export const REQUIRED_HELPER = "1.2.0";
+/**
+ * The oldest helper version a lease is steered on: from it on the helper closes stdin after a quiet turn (#928), so a claude that gives
+ * no stop reason and holds its result until stdin ends does not wait out the idle limit.
+ */
+export const STEER_HELPER = "1.16.2";
 /** Where interactive calls go (claimOrder): only to the interactive lane, to no claim (the claim's pipeline slots), or, for a helper older than INTERACTIVE_HELPER that has no such lane, to any claim. */
 type InteractiveMode = "lane" | "off" | "legacy";
 /** Where a claim's bound calls go (claimOrder). */
@@ -720,14 +725,15 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
 
 /**
  * Whether a lease of this bundle to this claim can be steered: a protocol 6 claim that says it steers (parseClaim reads `steer` only
- * then), the claude harness, and `claude` hints that stream JSON output, which stream-json input needs (the sandboxed calls; a call
- * with `--output-format json` cannot take further user messages). Codex claims never steer.
+ * then) from a helper of STEER_HELPER or newer (an older one keeps stdin open after a quiet turn and waits out the idle limit), the
+ * claude harness, and `claude` hints that stream JSON output, which stream-json input needs (the sandboxed calls; a call with
+ * `--output-format json` cannot take further user messages). Codex claims never steer.
  */
-export function steerable(claim: Pick<Claim, "steer" | "harness">, bundle: Pick<TaskBundle, "hints">): boolean {
+export function steerable(claim: Pick<Claim, "steer" | "harness" | "helperVersion">, bundle: Pick<TaskBundle, "hints">): boolean {
   const args = bundle.hints.claude?.args ?? [];
   const i = args.indexOf("--output-format");
   const streams = (i >= 0 && args[i + 1] === "stream-json") || args.includes("--output-format=stream-json");
-  return claim.steer === true && claim.harness === "claude" && streams;
+  return claim.steer === true && claim.harness === "claude" && !olderVersion(claim.helperVersion, STEER_HELPER) && streams;
 }
 
 // ---- lease routes ------------------------------------------------------------------
@@ -1164,7 +1170,7 @@ const pollerOf = (db: Db): CallPoller => {
 /**
  * Waits for the call's result. The process's poller reads every waiting call together every allocation.pollMs (CallPoller)
  * and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
- * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full), and, for a follow-up, after STICKY_MS while its session's helper
+ * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full at every look of the wait, parks included), and, for a follow-up, after STICKY_MS while its session's helper
  * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
  * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
  * why. A call the dashboard withdrew because no Task Runner could take it
@@ -1191,12 +1197,15 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /**
    * Asked on each poll while the call is queued, with the call's time in the queue so far: a reason withdraws it, tells
-   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it). At `maxWaitMs`, a
-   * call whose bound runner was full at every look of the check, the last one taken then (`look`, `full`), is given back the same way, without `gaveBack` (a full
-   * runner is not at fault); otherwise the WaitLimitError names `login`'s last `state`.
+   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it). Each such poll first
+   * tells `watch` the call's id and its stored `room_seen_at`, before any look or park, so the check's looks record on the call
+   * when its runner had room. At `maxWaitMs`, a call whose bound runner was full at every look of its whole wait, the looks of
+   * earlier runs that parked on it included through that record and the last one taken then (`look`, `full`), is given back the
+   * same way, without `gaveBack` (a full runner is not at fault); otherwise the WaitLimitError names `login`'s last `state`.
    */
   giveBack?: ((nowMs: number, queuedMs?: number) => Promise<string | null>) & {
-    gaveBack?: (callId: number, nowMs: number) => Promise<void>; look?: (nowMs: number) => Promise<void>; full?: () => boolean; state?: () => string | null; login?: string;
+    gaveBack?: (callId: number, nowMs: number) => Promise<void>; look?: (nowMs: number) => Promise<void>; watch?: (callId: number, roomSeenAt: number | null) => void;
+    full?: () => boolean; state?: () => string | null; login?: string;
   };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
@@ -1287,6 +1296,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         }
         // Only time in the queue counts; a helper running the call is not waiting.
         const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        // The check's looks below record room on this call before the park further down, and start from what earlier runs saw.
+        opts.giveBack?.watch?.(id, queued.roomSeenAt);
         // At the limit the check looks once more, so the call is read by its runner's state now, not up to 15 s ago.
         if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) await opts.giveBack?.look?.(nowMs);
         const back = opts.giveBack ? await opts.giveBack(nowMs, inQueue) : null;

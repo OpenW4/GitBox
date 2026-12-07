@@ -18,14 +18,50 @@ const task = (id: number, o: Partial<Task>): Task => ({
 });
 
 test("a head is accepted through our own pushes only: someone else's commit under it breaks the chain", () => {
-  const fix = task(2, { kind: "fix", scope: null, pushes: true, outcome: "pushed", headAtStart: "a", pushedHead: "b" });
+  const fix = task(2, { kind: "fix", scope: null, pushes: true, outcome: "pushed", headAtStart: "a", pushedHead: "b", trigger: { parts: [1] } });
   const edges = ownEdges([{ from: "b", to: "c" }], [fix]);
   assert.equal(reachedByOwn(edges, "a", "c"), true);
   assert.equal(reachedByOwn(edges, "a", "x"), false);
   assert.equal(reachedByOwn([...edges, { from: "x", to: "d" }], "a", "d"), false);
-  // Our fix-up after the full review keeps it covering the head; the author's push does not.
-  assert.equal(reviewFacts(row(), "c", [task(1, {}), fix], edges).finalCovered, true);
-  assert.equal(reviewFacts(row(), "x", [task(1, {}), fix], edges).finalCovered, false);
+  // Our fix-up after the approval keeps the full review covering the head only once its fix-check read it, which next() starts
+  // first; the author's push never does.
+  const made = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "fixed" as const, fixedAt: "b" }];
+  const unchecked = reviewFacts(row({ parts: made }), "c", [task(1, {}), fix], edges);
+  assert.equal(unchecked.finalCovered, false);
+  assert.deepEqual(unchecked.fixCheck, { fixTask: 2, parts: [1] });
+  // Someone else's push on top of the fix-up leaves the check owed while its parts stay fixed; a push taken away planned them again.
+  assert.deepEqual(reviewFacts(row({ parts: made }), "x", [task(1, {}), fix], edges).fixCheck, { fixTask: 2, parts: [1] });
+  assert.equal(reviewFacts(row({ parts: made.map((p) => ({ ...p, state: "planned" as const })) }), "x", [task(1, {}), fix], edges).fixCheck, undefined);
+  const check = task(3, { scope: "fix-check", headAtStart: "c", trigger: { fixTask: 2, parts: [1] } });
+  const checked = reviewFacts(row(), "c", [task(1, {}), fix, check], edges);
+  assert.equal(checked.finalCovered, true);
+  assert.equal(checked.fixCheck, undefined);
+  assert.equal(reviewFacts(row(), "x", [task(1, {}), fix, check], edges).finalCovered, false);
+});
+
+test("the pre-merge review is due after AutoCraft's change, and covers the head through updates and checked fix-ups only", () => {
+  const pushed = (id: number, kind: Task["kind"], from: string, to: string, o: Partial<Task> = {}) =>
+    task(id, { kind, scope: null, pushes: true, outcome: "pushed", headAtStart: from, pushedHead: to, ...o });
+  const full = task(1, {});
+  const fix = pushed(2, "fix", "a", "b", { trigger: { parts: [1] } });
+  const fixChecked = task(3, { scope: "fix-check", headAtStart: "b", trigger: { fixTask: 2, parts: [1] } });
+  // Approved with no change by AutoCraft since: nothing is due.
+  assert.equal(reviewFacts(row(), "a", [full], ownEdges([], [full])).preMerge, undefined);
+  const pre = task(4, { scope: "pre-merge", headAtStart: "b" });
+  const later = pushed(5, "fix", "b", "c", { trigger: { parts: [2] } });
+  const update = pushed(6, "update", "c", "d");
+  const tasks = [full, fix, fixChecked, pre, later, update];
+  const at = (head: string, ts: Task[]) => reviewFacts(row(), head, ts, ownEdges([], ts)).preMerge;
+  assert.deepEqual(at("b", [full, fix, fixChecked]), { due: true, covered: false });
+  assert.deepEqual(at("b", [full, fix, fixChecked, pre]), { due: true, covered: true });
+  // A fix-up of its findings breaks the cover until its own check read it; an update keeps it.
+  assert.deepEqual(at("d", tasks), { due: true, covered: false });
+  const laterChecked = task(7, { scope: "fix-check", headAtStart: "c", trigger: { fixTask: 5, parts: [2] } });
+  assert.deepEqual(at("d", [...tasks, laterChecked]), { due: true, covered: true });
+  // A CI fix after it owes a new pre-merge review; a quiet PR gets none.
+  const ciFix = pushed(8, "ci-fix", "d", "e");
+  assert.deepEqual(at("e", [...tasks, laterChecked, ciFix]), { due: true, covered: false });
+  assert.equal(reviewFacts(row(), "b", [full, fix, fixChecked], ownEdges([], [full, fix, fixChecked]), null, true).preMerge, undefined);
 });
 
 test("CI reads transient only when every failing check timed out or was cancelled, and optional checks do not count", () => {

@@ -35,7 +35,8 @@ export function fetchScript(commands: string[]): string {
     'if [ -z "$tc" ]; then echo "no active rust toolchain in the image; refusing to run cargo with a toolchain chosen by the repository" >&2; exit 1; fi',
     "cd /src",
     "rm -f .cargo/config .cargo/config.toml",
-    ...commands.map((c, i) => (i === commands.length - 1 ? `exec ${env} ${c}` : `${env} ${c} || exit 1`)),
+    // A command that fails ends the step with its own exit status (cargo's 101, not a generic 1), so the step's result names it.
+    ...commands.map((c, i) => (i === commands.length - 1 ? `exec ${env} ${c}` : `${env} ${c} || exit $?`)),
   ].join("\n");
 }
 

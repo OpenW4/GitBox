@@ -18,9 +18,12 @@ export type FailedCheck = {
   run?: { attempt: number; createdAt: string } | null;
   /**
    * A comparison's reading of a check whose build stops after a failure (AutoCraft CI, CompareRead.ownLog): the step it stopped
-   * at, its first failed one in plan order. No step after it, or after its parallel run, ran, so the check proves nothing about them.
+   * at, its first failed one in plan order, or the last step of the parallel run that step is in, whichever of the run's steps
+   * failed. No step after it, or after its parallel run, ran, so the check proves nothing about them.
    */
   stoppedAt?: string;
+  /** With `stoppedAt` in a parallel run: the step names of that run. */
+  stoppedRun?: string[];
   /** A comparison's reading only: why the check cannot be compared, when its log says so before any parse. */
   bad?: string;
 };
@@ -249,7 +252,8 @@ export type Reading = { kind: "failure"; failure: CiFailure } | { kind: "skip"; 
 
 /**
  * How a comparison reads (src/mainci/no-new.ts), never shown to a model: every failed check (failedRuns `every`), each failed step
- * whole up to `cap` characters per step instead of the tails a fix reads; a check whose steps reach it is marked `cut`. A name that
+ * whole instead of the tails a fix reads, up to `cap` characters per step; the steps `ownLog` reads share one cap (AutoCraft CI:
+ * `cap` bytes for all of them). A check whose steps together reach `cap`, or whose own log was cut, is marked `cut`. A name that
  * several check runs of the head carry is read from one of them (oneRunPerName).
  */
 export type CompareRead = {
@@ -260,8 +264,12 @@ export type CompareRead = {
    */
   ownLog?: (c: { name: string; checkId: number | null }) => Promise<OwnLog | null>;
 };
-/** A check's log read by CompareRead.ownLog: its failed step (none when no step failed), the step its build stopped at, and why it cannot be compared. */
-export type OwnLog = { steps: FailedStep[]; stoppedAt: string | null; cut: boolean; bad?: string };
+/**
+ * A check's log read by CompareRead.ownLog: its failed steps, each with its own log (none when no step failed), where its build
+ * stopped (with the step names of the parallel run it stopped in), whether the logs were cut at the comparison's limit, and why it
+ * cannot be compared.
+ */
+export type OwnLog = { steps: FailedStep[]; stoppedAt: string | null; stoppedRun?: string[]; cut: boolean; bad?: string };
 
 /**
  * The check run a comparison reads for each check that several check runs of the head carry. A check is its name within one
@@ -389,7 +397,7 @@ export async function readFailure(gh: Gh, repo: string, head: string, optional: 
       const size = steps.reduce((n, x) => n + x.tail.length, 0);
       checks.push({
         name: r.name, conclusion: r.conclusion, runId: r.runId, startedAt: r.startedAt, completedAt: r.completedAt, steps, ...(size >= compare.cap || own?.cut ? { cut: true } : {}),
-        ...(own?.stoppedAt ? { stoppedAt: own.stoppedAt } : {}), ...(own?.bad ? { bad: own.bad } : {}),
+        ...(own?.stoppedAt ? { stoppedAt: own.stoppedAt } : {}), ...(own?.stoppedRun ? { stoppedRun: own.stoppedRun } : {}), ...(own?.bad ? { bad: own.bad } : {}),
       });
       continue;
     }

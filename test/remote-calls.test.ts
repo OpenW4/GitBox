@@ -165,7 +165,8 @@ describe("user-local remote calls", async () => {
     const lease = (await leaseFor("bob"))!;
     const text = (o: Promise<Awaited<ReturnType<typeof awaitCall>>>) => o.then((r) => (r.state === "done" ? r.text : r.state));
     const first = text(awaitCall(db, id));
-    let second: Promise<string> | null = null;
+    // Widened by hand: it is assigned in the mocked db.run, which TypeScript does not see, so it would narrow it to null.
+    let second = null as Promise<string> | null;
     const run = db.run.bind(db);
     t.mock.method(db, "run", (async (...args: Parameters<typeof db.run>) => {
       if (!second && new Error().stack!.includes("takeReplies")) {
