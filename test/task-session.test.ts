@@ -3,17 +3,20 @@
 // workspace at the new head; a read-only review runs in a session and workspace of its own that end with it, and one that reports a
 // push never reaches the change or the gate; a task cancelled between turns stops before its next turn. An issue's task gets no
 // PR diff; a delta review of commits that leave the PR's own diff as it was ends accepted before any model turn; a lint step the
-// change made fail goes back to the model as a finding, and only a lint task that ran no step is infra. A review's discussion
+// change made fail goes back to the model as a finding, and so does cargo's stderr when it stopped before building (no clippy
+// output); a lint task that ran no step, or returned neither clippy artifact, is infra. A review's discussion
 // leaves out ours, bots' and resolved threads and keeps maintainers' words first; its prompt says who approved and settled the
 // item, it gets the default branch's rules (placed again before each turn) and the reference tools, and a report that would post
 // a leak gets one fix turn, after which what is left is removed; a conflict names a listed owner statement.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { test } from "node:test";
+import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
 import { appendLog, claim, createTask, finishTask } from "../src/build/tasks.ts";
 import { sessionsOf } from "../src/data/task/sessions.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
-import { lintPlan, readLint } from "../src/task/lint/index.ts";
+import { CLIPPY_ERR_ARTIFACT, lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
@@ -199,7 +202,7 @@ test("an issue's task gets no PR diff, a CI fix whose failure logs are not serve
   await t.close();
 });
 
-test("a lint step the change made fail is a finding for the model; a fetch the change did not break and a task that ran no step are infra", async () => {
+test("a lint step the change made fail, or cargo stopping before it built, is a finding for the model; a fetch the change did not break and a task that ran no step are infra", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "demo", pipeline: 1 }]));
@@ -236,6 +239,26 @@ test("a lint step the change made fail is a finding for the model; a fetch the c
   const lost = await lintTask();
   await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });
   assert.equal((await readLint(db, lost)).kind, "infra-failed");
+
+  // Cargo stopped before it built anything: clippy.txt was empty and not stored, and its stderr is the change's finding.
+  const allPassed = [{ step: "fetch deps", exitCode: 0, durationMs: 5, timedOut: false }, { step: "format", exitCode: 0, durationMs: 5, timedOut: false }, { step: "clippy", exitCode: 0, durationMs: 5, timedOut: false }];
+  const onlyStderr = async (stderr: string) => {
+    const id = await lintTask(source);
+    const tmp = tempPath(id);
+    writeFileSync(tmp, stderr);
+    await storeArtifact(db, id, CLIPPY_ERR_ARTIFACT, tmp);
+    await finishTask(db, env, id, { results: allPassed, summary: "done" });
+    return readLint(db, id);
+  };
+  const MANIFEST_ERROR = "error: failed to parse manifest at `/src/Cargo.toml`\n\nCaused by:\n  duplicate key `serde` in table `dependencies`\n";
+  const broken = await onlyStderr(MANIFEST_ERROR);
+  assert.equal(broken.kind, "result", "cargo's own error goes to the model");
+  assert.ok(broken.kind === "result" && broken.findings.length === 1 && broken.findings[0]!.message === "cargo clippy failed" && broken.findings[0]!.rendered.includes("failed to parse manifest"), "one finding carries cargo's stderr");
+  const dropped = await onlyStderr("    Checking demo v0.1.0 (/src)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.10s\n");
+  assert.equal(dropped.kind, "infra-failed", "a clippy output lost after cargo finished is not the change's failure");
+  const nothing = await lintTask(source);
+  await finishTask(db, env, nothing, { results: allPassed, summary: "done" });
+  assert.equal((await readLint(db, nothing)).kind, "infra-failed", "a task that returned neither clippy artifact is infra");
   await t.close();
 });
 
