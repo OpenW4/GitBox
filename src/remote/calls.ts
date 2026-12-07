@@ -93,6 +93,11 @@ export function resumeRefusal(parent: runners.SessionParent | undefined, login: 
 export const CLAIM_RETRY_S = scaledS(15);
 /** The oldest helper version that may run a lease. */
 export const REQUIRED_HELPER = "1.2.0";
+/**
+ * The oldest helper version a lease is steered on: from it on the helper closes stdin after a quiet turn (#928), so a claude that gives
+ * no stop reason and holds its result until stdin ends does not wait out the idle limit.
+ */
+export const STEER_HELPER = "1.16.2";
 /** Where interactive calls go (claimOrder): only to the interactive lane, to no claim (the claim's pipeline slots), or, for a helper older than INTERACTIVE_HELPER that has no such lane, to any claim. */
 type InteractiveMode = "lane" | "off" | "legacy";
 /** Where a claim's bound calls go (claimOrder). */
@@ -720,14 +725,15 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
 
 /**
  * Whether a lease of this bundle to this claim can be steered: a protocol 6 claim that says it steers (parseClaim reads `steer` only
- * then), the claude harness, and `claude` hints that stream JSON output, which stream-json input needs (the sandboxed calls; a call
- * with `--output-format json` cannot take further user messages). Codex claims never steer.
+ * then) from a helper of STEER_HELPER or newer (an older one keeps stdin open after a quiet turn and waits out the idle limit), the
+ * claude harness, and `claude` hints that stream JSON output, which stream-json input needs (the sandboxed calls; a call with
+ * `--output-format json` cannot take further user messages). Codex claims never steer.
  */
-export function steerable(claim: Pick<Claim, "steer" | "harness">, bundle: Pick<TaskBundle, "hints">): boolean {
+export function steerable(claim: Pick<Claim, "steer" | "harness" | "helperVersion">, bundle: Pick<TaskBundle, "hints">): boolean {
   const args = bundle.hints.claude?.args ?? [];
   const i = args.indexOf("--output-format");
   const streams = (i >= 0 && args[i + 1] === "stream-json") || args.includes("--output-format=stream-json");
-  return claim.steer === true && claim.harness === "claude" && streams;
+  return claim.steer === true && claim.harness === "claude" && !olderVersion(claim.helperVersion, STEER_HELPER) && streams;
 }
 
 // ---- lease routes ------------------------------------------------------------------
