@@ -39,6 +39,7 @@ const waits: Wait[] = [
   ...(["mergeable", "rate-limit", "log", "changes-requested", "mirror", "ci-read", "deps"] as const).map((what): Wait => ({ kind: "github", ref: "budget:merge", since, detail: { what, reason: "computing" } })),
   { kind: "github", ref: "budget:merge", since, detail: { what: "budget" } },
   { kind: "github", ref: "budget:merge", since, detail: { what: "mirror", reason: "computing", until } },
+  { kind: "github", ref: "budget:merge", since, detail: { what: "mirror", reason: "The diff at abcdef1 could not be read: GitHub 502; it is read again" } },
   { kind: "github", ref: "item:r#2", since, detail: { what: "ci-read", head, reason: "CI at abcdef1 is not read yet", until } },
   ...(["merge", "fork-runs", "close", undefined]).map((subject): Wait => ({ kind: "github", ref: "item:r#2", since, detail: { what: "refused", reason: "a rule", subject } } as Wait)),
   { kind: "github", ref: "item:up#3", since, detail: { what: "upstream", item: { repo: "up", number: 3 }, branch: "main", reason: "not yet" } },

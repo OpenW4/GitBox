@@ -346,7 +346,7 @@ function waitDraft(wait: Wait): Draft {
           return shown(said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own")));
         }
         case "mirror": {
-          const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
+          const reason = d.reason ? ` (${oneLine(d.reason.replaceAll(";", ","), 120)})` : "";
           return d.until
             ? said(t("Waiting for the mirror to catch up with GitHub{reason}; ends when the next sync arrives, or at {until} when a person is asked.", { reason, until: when(d.until) }), t("Waiting for the mirror to catch up with GitHub"))
             : said(t("Waiting for the mirror to catch up with GitHub{reason}; ends when the next sync arrives.", { reason }), t("Waiting for the mirror to catch up with GitHub"));
