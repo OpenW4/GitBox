@@ -7,6 +7,7 @@ import type { Db } from "../db/index.ts";
 import { loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { outsideJob } from "../runner/job-scope.ts";
+import { t } from "../i18n/index.ts";
 
 export const APP_PERMISSION_TTL = 60_000;
 
@@ -66,14 +67,22 @@ async function lookup(db: Db, login: string, repo: string, deps: PermissionDeps)
   }
 }
 
-/** A login's write access to a repo: decided, or unknown with the reason. */
-export type WriteCheck = { kind: "yes" } | { kind: "no" } | { kind: "unknown"; why: string };
+/**
+ * A login's write access to a repo: decided, unknown because GitHub failed, or unread because nothing could read it (the app cannot
+ * ask for the repo and no check is recent enough). Unknown and unread carry the reason.
+ */
+export type WriteCheck = { kind: "yes" } | { kind: "no" } | { kind: "unknown"; why: string } | { kind: "unread"; why: string };
 export type PermissionFn = (db: Db, login: string, repo: string) => Promise<AppPermission>;
+
+/** The reason of an unread write check: the GitHub App cannot read the permission and no cached check is young enough. */
+export function unreadWhy(login: string, repo: string): string {
+  return t("the GitHub App cannot read {login}'s permission on {repo} and no check of it is under {minutes} minutes old; sign in to the dashboard to read it", { login, repo, minutes: PERM_READ_TTL / 60_000 });
+}
 
 /**
  * Write access for a command from a surface with no dashboard session to read it with (Discord, an agent): a cached check younger than
  * PERM_WRITE_TTL decides; else the GitHub App is asked, which refreshes the cached row. When the app cannot ask for the repo, a cached
- * check within PERM_READ_TTL decides, and with none it is a no. When GitHub fails, the answer is unknown, never a no.
+ * check within PERM_READ_TTL decides, and with none it is unread, not a no. When GitHub fails, the answer is unknown, never a no.
  */
 export async function freshWrite(db: Db, login: string, repo: string, permission: PermissionFn = (d, l, r) => appPermission(d, l, r)): Promise<WriteCheck> {
   const cached = async (maxAgeMs: number): Promise<WriteCheck | null> => {
@@ -87,7 +96,7 @@ export async function freshWrite(db: Db, login: string, repo: string, permission
   if (app.kind === "ok") return { kind: WRITE_PERMISSIONS.has(app.permission) ? "yes" : "no" };
   if (app.kind === "error") return { kind: "unknown", why: app.why };
   // Nothing can tell: a dashboard sign-in reads it again.
-  return await cached(PERM_READ_TTL) ?? { kind: "no" };
+  return await cached(PERM_READ_TTL) ?? { kind: "unread", why: unreadWhy(login, repo) };
 }
 
 /** `canWrite` and `writeError` of a command actor from `freshWrite`, one check per repo. */
@@ -100,6 +109,6 @@ export function writeAccess(db: Db, login: string, permission?: PermissionFn): {
   };
   return {
     canWrite: async (repo) => (await check(repo)).kind === "yes",
-    writeError: async (repo) => { const w = await check(repo); return w.kind === "unknown" ? w.why : null; },
+    writeError: async (repo) => { const w = await check(repo); return w.kind === "unknown" || w.kind === "unread" ? w.why : null; },
   };
 }

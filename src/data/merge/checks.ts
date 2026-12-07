@@ -79,8 +79,8 @@ export async function mergeCheckUnseen(db: Db): Promise<{ repo: string; since: s
   return rows.map((r) => ({ repo: r.repo, since: r.value ?? "" }));
 }
 
-/** An item whose check may need a write: its head on GitHub as the mirror has it, its row's last change, and the check as last posted. */
-export type MergeCheckCandidate = { item: ItemKey; head: string; changedAt: string; row: MergeCheckRow | null };
+/** An item whose check may need a write: its head on GitHub as the mirror has it, whether the mirror shows it merged, its row's last change, and the check as last posted. */
+export type MergeCheckCandidate = { item: ItemKey; head: string; merged: boolean; changedAt: string; row: MergeCheckRow | null };
 
 /** Whether any posted check is not final yet. 1 statement. */
 export async function anyOpenMergeCheck(db: Db): Promise<boolean> {
@@ -89,11 +89,39 @@ export async function anyOpenMergeCheck(db: Db): Promise<boolean> {
 }
 
 /**
+ * The repo's checks left as success and not final on a PR that is not merged: neither the mirror (`items`) nor the item core
+ * (`item_state`) shows it merged; a PR with no row in either counts as not merged (a car's integration PR). A success that the
+ * train posted for a landing that never pushed, which src/merge/train/land.ts landedAlready puts back in progress. 1 statement.
+ */
+export async function openSuccessMergeChecks(db: Db, repo: string): Promise<MergeCheckRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.merge_checks as c")
+    .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "c.repo").onRef("i.number", "=", "c.number"))
+    .leftJoin("main.item_state as s", (j) => j.onRef("s.repo", "=", "c.repo").onRef("s.number", "=", "c.number"))
+    .select(["c.repo", "c.number", "c.head", "c.check_id", "c.status", "c.text", "c.final", "c.updated_at"])
+    .where("c.repo", "=", repo).where("c.status", "=", "success").where("c.final", "=", 0)
+    .where((eb) => eb.or([eb("i.state", "is", null), eb("i.state", "<>", "MERGED")]))
+    .where((eb) => eb.or([eb("s.state", "is", null), eb("s.state", "<>", "merged")]))
+    .orderBy("c.number"));
+  return rows.map(rowOf);
+}
+
+/** The commits of `at` that are the tip of a car recorded landed, as `<repo>@<sha>`: the train put them on the default branch. 1 statement. */
+export async function landedCarTips(db: Db, at: readonly { repo: string; head: string }[]): Promise<Set<string>> {
+  if (!at.length) return new Set();
+  const rows = await queryDb(db).all(queryDb(db).k.selectFrom("main.merge_batches").select(["repo", "commit_sha"])
+    .where(kx.inList(db, "repo", [...new Set(at.map((a) => a.repo))])).where("state", "=", "merged").where(kx.inList(db, "commit_sha", [...new Set(at.map((a) => a.head))])));
+  return new Set(rows.map((r) => `${r.repo}@${r.commit_sha}`));
+}
+
+/**
  * The repos where a check may need a write. `since`: a PR row of the repo changed since then (a change of one row can move every
  * other queued item's place). `sweep`: a candidate (mergeCheckCandidates) whose row changed after its check was last written, an
- * approved queued item with no open check, or an open check in a repo whose check is not in `on`. 1 statement.
+ * approved queued item with no open check, an open check in a repo whose check is not in `on`, or a check left as success on an
+ * item that neither the mirror nor the item core shows merged, last written before `before` (a failed reopen after a landing that did not push; the cutoff
+ * keeps the sweep off a success a landing has just posted and is about to push). 1 statement.
  */
-export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { since: string } | { sweep: true }): Promise<string[]> {
+export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { since: string } | { sweep: true; before: string }): Promise<string[]> {
   const q = queryDb(db);
   if ("since" in o) {
     const rows = await q.all(q.k.selectFrom("main.item_state as s").select("s.repo").distinct().where("s.kind", "=", "pr").where("s.updated_at", ">=", o.since));
@@ -106,6 +134,7 @@ export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { sin
     .where("s.kind", "=", "pr")
     .where((eb) => eb.or([
       eb.and([eb("c.repo", "is not", null), eb("c.final", "=", 0), ...(on.length ? [eb.or([eb("s.updated_at", ">", eb.ref("c.updated_at")), kx.inList(db, "s.repo", [...on], "text", true)])] : [])]),
+      eb.and([eb("c.final", "=", 0), eb("c.status", "=", "success"), eb("s.state", "<>", "merged"), eb("i.state", "<>", "MERGED"), eb("c.updated_at", "<", o.before)]),
       ...(on.length ? [eb.and([queued(db, eb, on), eb.or([eb("c.repo", "is", null), eb("c.final", "=", 1), eb("s.updated_at", ">", eb.ref("c.updated_at"))])])] : []),
     ])));
   return rows.map((r) => r.repo);
@@ -128,7 +157,7 @@ export async function mergeCheckCandidates(db: Db, on: readonly string[], o: { r
   const sel = q.k.selectFrom("main.item_state as s")
     .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .leftJoin("main.merge_checks as c", (j) => j.onRef("c.repo", "=", "s.repo").onRef("c.number", "=", "s.number"))
-    .select(["s.repo", "s.number", "s.updated_at as changed_at", "i.head_oid", "c.head", "c.check_id", "c.status", "c.text", "c.final", "c.updated_at"])
+    .select(["s.repo", "s.number", "s.updated_at as changed_at", "i.head_oid", "i.state as mirror_state", "c.head", "c.check_id", "c.status", "c.text", "c.final", "c.updated_at"])
     .where("s.kind", "=", "pr")
     .where((eb) => eb.or([
       eb.and([eb("c.repo", "is not", null), eb("c.final", "=", 0)]),
@@ -144,6 +173,6 @@ export async function mergeCheckCandidates(db: Db, on: readonly string[], o: { r
     if (!head) return [];
     const row = r.head !== null && r.status !== null && r.text !== null && r.updated_at !== null
       ? rowOf({ repo: r.repo, number: r.number, head: r.head, check_id: r.check_id, status: r.status, text: r.text, final: r.final ?? 0, updated_at: r.updated_at }) : null;
-    return [{ item: { repo: r.repo, number: Number(r.number) }, head, changedAt: r.changed_at, row }];
+    return [{ item: { repo: r.repo, number: Number(r.number) }, head, merged: r.mirror_state === "MERGED", changedAt: r.changed_at, row }];
   });
 }

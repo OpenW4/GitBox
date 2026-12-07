@@ -280,11 +280,11 @@ export type PausedWait =
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
-   * A queued task whose last run found the source at `head` (the commit the task seeds at) at `bytes`, over the repo's source
-   * size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is raised above it (a
-   * write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
+   * A queued task whose last run found the source at `head` (the commit it refused) at `bytes` (`atLeast`: more than that), over
+   * the repo's source size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is
+   * raised above `bytes` (a write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
    */
-  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string }> & { ref: `source-size:${string}`; until?: never })
+  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string; atLeast?: true }> & { ref: `source-size:${string}`; until?: never })
   /**
    * A queued task whose last run found that AutoCraft's clone of the repo lacks `lacks` objects of the commit at `head` (`missing`: the first few ids) (the commit
    * the task seeds at), and a repair of the clone did not bring them (CloneIncompleteEnd). Ends when that head moves; no time ends it.
@@ -801,11 +801,12 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   /**
-   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or the
-   * default branch's head the run read), the source's size and the setting that gave the limit then. queuedHold holds the task on
-   * it while the task still seeds at that commit and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
+   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or one
+   * on the default branch's side), the source's size (`atLeast`: a lower bound of it), the setting that gave the limit then, and
+   * `seen`, the default branch's head when the refused build was queued. queuedHold holds the task on it while that commit stands
+   * and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
    */
-  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string };
+  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string; atLeast?: true; seen?: string };
   /**
    * The newest run ended on a commit AutoCraft's clone lacks objects of after a repair (CloneIncompleteEnd): the commit (`on` as for
    * lastSource) and the objects still missing. queuedHold holds the task on it while the task still seeds at that commit.
@@ -813,10 +814,13 @@ export type Tries = {
   lastClone?: { head: string; on: "pr" | "default"; missing: string[]; lacks: number };
   /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome, stop that
-   * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too.
+   * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too. The ends of a
+   * task that ended at the bound (infra-repeats) clear it and `infra`, so the next task of its key counts from its own first end.
    * `sameInfra`: the newest of them in a row with one error (infraErrorKey), with that key, how many, and the task of the newest.
-   * A new task starts its own streak unless `carries`: that task ended at the bound, so the try after its question goes on with
-   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome, a stop that went on, or a stop counted as a failed work try ends both.
+   * A new task starts its own streak unless `carries`: that task ended at the bound, so the next task goes on with the streak
+   * and ends at the bound again once the streak reaches INFRA_SAME_MAX (at its first end with that error only when the streak
+   * already held INFRA_SAME_MAX - 1), while other ends back off or wait as usual. Ends that found no room (NO_ROOM) count toward
+   * neither; an outcome, a stop that went on, or a stop counted as a failed work try ends both.
    */
   infraBound?: number;
   sameInfra?: { key: string; n: number; taskId: number; carries?: true };
@@ -849,8 +853,11 @@ export type Tries = {
    * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
    * cannot start another. `from`: the default head the mirror had read when next() started the update (TaskTrigger.notOurs.main);
    * the update may have fetched a newer one, so check 13 also counts the end while the stored default head is still `from`.
+   * `problems`: the merge was clean but the gate refused the merged tree at lint (TaskResult.unclean `problems`); check 13 passes
+   * them to the conflict task (TaskTrigger.lintRefused) while GitHub does not call the PR conflicting. A conflict started for them
+   * ends this only once it pushed, found the default branch merged or found the branch cannot take the merge (src/data/task triesOfRows), so a session that changed nothing counts toward the conflict's tries.
    */
-  unclean?: { taskId: number; base: string; from?: string };
+  unclean?: { taskId: number; base: string; from?: string; problems?: string[] };
 };
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
@@ -1539,7 +1546,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    */
   | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
-  | { kind: "run-ended"; taskId: number; runId: number }
+  /** `cancelled`: the run ended because its task was cancelled while it ran (CancelledEnd), which its history line says. */
+  | { kind: "run-ended"; taskId: number; runId: number; cancelled?: true }
   /** `movedTo`: the live head the run's diff read found when the PR had left the task's start head (InfraEnd.movedTo). */
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string; movedTo?: string }
   /**

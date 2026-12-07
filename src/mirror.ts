@@ -120,7 +120,10 @@ export class Client {
 
   /**
    * Whether a call waits out a rate limit (sleeps until the reset). A client that does not wait throws Transient instead:
-   * a job that serves other work must not sleep for up to an hour inside one read.
+   * a job that serves other work must not sleep for up to an hour inside one read. Its rate-limit errors (the reserve, a secondary
+   * limit, an exhausted limit) read as rate limits (`rateLimited`, src/github/unsent.ts), so when they propagate the outbox keeps a
+   * held write pending without counting a try; a caller that catches the error decides for itself. Its other errors (a token that
+   * could not be minted, a timeout, a query that is too heavy) are not rate limits.
    */
   private readonly waits: boolean;
 
@@ -208,8 +211,13 @@ export class Client {
     if (!/^\s*mutation\b/.test(query)) effect("github-read");
     const { env, key } = await this.childEnv(ownerOfVariables(variables)).catch((e) => { throw markUnsent(e); });
     this.useRate(key);
+    // A client that does not wait never reaches the sleep that clears the figure: one whose reset has passed is stale, so it is dropped.
+    if (!this.waits && this.remaining !== null && this.remaining < this.reserve && this.resetAt && this.resetAt.getTime() <= Date.now()) {
+      this.remaining = null;
+      this.resetAt = null;
+    }
     if (this.remaining !== null && this.remaining < this.reserve) {
-      await this.sleepUntilReset(`${this.remaining} points left, reserve ${this.reserve}`);
+      await this.sleepUntilReset(`rate limit reserve: ${this.remaining} points left, reserve ${this.reserve}`);
     }
     const r = await this.run(query, variables, env);
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {
@@ -217,7 +225,8 @@ export class Client {
         console.log("  secondary rate limit: sleeping 90s");
         await sleep(90_000);
       }
-      throw new Transient("secondary");
+      // A client that does not wait has no sleep to back off with: the write pacer pauses a key on this wording (SECONDARY_LIMIT).
+      throw new Transient(this.waits ? "secondary" : "secondary rate limit");
     }
     if (r.errors.some((e: Node) => e.type === "RATE_LIMITED") || (r.failed && r.text.includes("rate limit"))) {
       await this.sleepUntilReset("rate limit exhausted");
@@ -1506,6 +1515,32 @@ async function sync(args: string[]): Promise<void> {
   await endRun(stuck.length ? 1 : 0);
 }
 
+/** The mode of a run's row when no poll was due: the webhooks keep the mirror current. */
+export const NO_POLL_MODE = "webhooks";
+/** Ends the mode of a poll that stopped at its time budget before it read everything. */
+const POLL_STOPPED = ", stopped at the time budget";
+/** Ends the mode of a poll that finished, with only the hourly catch-up after it cut short at the time budget. */
+const CATCHUP_STOPPED = ", catch-up stopped at the time budget";
+/** Ends the mode of a run without a time budget (`--full`, `--repo`): it never stops at one. */
+const NO_BUDGET = ", no time budget";
+
+/** The mode a poll's row records: the poll's own mode, then whether it stopped at its time budget or had none (`budget` false). */
+export function syncRunMode(mode: string, o: { stopped?: boolean; catchupStopped?: boolean; budget: boolean }): string {
+  if (!o.budget) return `${mode}${NO_BUDGET}`;
+  return o.stopped ? `${mode}${POLL_STOPPED}` : o.catchupStopped ? `${mode}${CATCHUP_STOPPED}` : mode;
+}
+
+/**
+ * A run's row read back (syncRunMode): "stopped" when its poll stopped at the time budget, "finished" when it did not (a
+ * cut-short catch-up included; a poll that left a repo unread or had a failed repo is "finished" too, though it writes no
+ * `polled_at`), null for a run that did not poll under a budget (no poll due, `--full` or `--repo`) or has no mode (failed or
+ * still running).
+ */
+export function pollRunState(mode: string | null): "stopped" | "finished" | null {
+  if (mode === null || mode === NO_POLL_MODE || mode.endsWith(NO_BUDGET)) return null;
+  return mode.endsWith(POLL_STOPPED) ? "stopped" : "finished";
+}
+
 /**
  * A chore after the poll: its name in the log, and its work. `skipped`, when given, is what the run still waits for when the
  * chore is skipped for lack of time: a run of its work already in progress, whose writes the end of the run must not cut.
@@ -1582,14 +1617,14 @@ export async function syncPass(db: Db, client: Querier, opts: SyncOpts, o: { rea
     const reason = await o.reason();
     if (reason) {
       const { mode, items, stopped, catchupStopped } = await runSync(db, client, opts).finally(() => o.afterPoll?.());
-      const cut = stopped ? `${mode}, stopped at the time budget` : catchupStopped ? `${mode}, catch-up stopped at the time budget` : mode;
+      const cut = syncRunMode(mode, { stopped, catchupStopped, budget: !!opts.pastBudget });
       await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: cut, items });
       const stop = stopped ? "; stopped at the time budget, the next run polls on from the saved high water"
         : catchupStopped ? "; the poll finished, the catch-up was cut short at the time budget and waits for the next hourly one" : "";
       console.log(`sync: mode=${mode} items=${items} points=${client.spent} left=${client.remaining} (${reason})${stop}`);
     } else {
       // The webhooks' re-reads keep the mirror current; the chores below still run on their own schedules.
-      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: "webhooks", items: 0 });
+      await finishSyncRun(db, row, { endedAt: iso(new Date()), mode: NO_POLL_MODE, items: 0 });
       console.log("sync: mode=webhooks, no poll due");
     }
     const floor = o.floorMs ?? CHORE_FLOOR_MS;

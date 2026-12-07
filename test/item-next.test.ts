@@ -325,6 +325,10 @@ describe("next() on a pull request", () => {
 
     const human = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, humanRule: "human-review" } }));
     assert.ok(human.type === "ask" && human.ask.kind === "cannot");
+    // A repin-failed refusal stored before the rename to "landing queue" still asks, in the new name.
+    const oldRepin = { reason: "the merge train could not repin dep to 12345678 for its car: lockfile", canClear: false, at: NOW };
+    const repin = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, refused: oldRepin, humanRule: "repin-failed" } }));
+    assert.ok(repin.type === "ask" && repin.ask.kind === "cannot" && repin.ask.text.includes("landing queue could not repin dep") && !repin.ask.text.includes("merge train"));
 
     // Two failed tries of ci-fix at this head: a question, never a third try.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], noNewFailures: false as const };
@@ -861,6 +865,29 @@ describe("next() on a pull request", () => {
     assert.ok(!causeHolds(q, facts("eee9999", q)));
     const moved = decide(facts("eee9999", q));
     assert.ok(moved.type !== "ask" && !(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
+  });
+
+  test("an update whose clean merge the lint checks refused starts a conflict with the lint problems while the default branch stays at that head", () => {
+    const problem = "test/mcp-command-busy.test.ts:13: TS2741: Property 'commandItems' is missing";
+    const facts = (defaultHead: string, conflictWork = 0) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead },
+      tries: {
+        update: { head: "aaa1111", since: null, work: 0, infra: 0, unclean: { taskId: 60, base: "fff0000", problems: [problem] } },
+        ...(conflictWork ? { conflict: { head: "aaa1111", since: null, work: conflictWork, infra: 0, lastTaskId: 62 } } : {}),
+      },
+    });
+    const n = decide(facts("fff0000"));
+    assert.ok(n.type === "start-task" && n.task.kind === "conflict", JSON.stringify(n));
+    assert.deepEqual(n.task.trigger.lintRefused, { base: "fff0000", problems: [problem] }, "the conflict task gets the lint problems");
+    assert.equal(n.task.instruction, null, "never as a person's instruction");
+    const moved = decide(facts("eee9999"));
+    assert.ok(!(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
+    // GitHub calls the PR conflicting: git no longer merges it cleanly, so the conflict is one of files, not the old lint refusal.
+    const conflicting = facts("eee9999");
+    const textual = decide({ ...conflicting, merge: { ...conflicting.merge, mergeable: "conflicting" } });
+    assert.ok(textual.type === "start-task" && textual.task.kind === "conflict" && !textual.task.trigger.lintRefused && !/lint/.test(textual.why), JSON.stringify(textual));
+    const twice = decide(facts("fff0000", 2));
+    assert.ok(twice.type === "ask" && twice.ask.cause.kind === "failed-twice" && twice.ask.cause.task === "conflict", JSON.stringify(twice));
   });
 
   test("an unclean update a not-ours CI fix started counts as a conflict while the stored default head lags the one it fetched", () => {
@@ -1800,6 +1827,16 @@ describe("review, implement and merge on an issue", () => {
     assert.ok(plain.type === "ask");
     assert.deepEqual(plain.ask.recommendation, [{ word: "implement", thenMerge: false }]);
     assert.ok(!plain.ask.options?.some((o) => o.commands.some((c) => c.word === "implement" && c.thenMerge)));
+    // A review that recommends implementing and merging, or merging, an issue nobody approved for merging asks to implement only.
+    const unapprovedRow = { ...issue().row, goal: "review" as const, started: MIRA, approved: null };
+    for (const commands of [[{ word: "implement" as const, thenMerge: true }], [{ word: "merge" as const, fullReview: false }]]) {
+      const asked = decide(issue({ row: unapprovedRow, reviewDone: true, review: { taskId: 40, recommendation: { text: "Implement it and merge it.", commands } } }));
+      assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation");
+      assert.deepEqual(asked.ask.recommendation, [{ word: "implement", thenMerge: false }], JSON.stringify(commands));
+      assert.match(asked.ask.text, /merge is not approved/, "the text does not leave the review's merge standing");
+      assert.ok(!asked.ask.recommendation.some((c) => c.word === "merge"));
+      assert.ok(!asked.ask.options?.some((o) => o.commands.some((c) => c.word === "implement" && c.thenMerge)));
+    }
   });
 });
 
@@ -1920,6 +1957,17 @@ describe("a task whose source was over the repo's size limit", () => {
     assert.ok(held(null), "no head read yet");
     assert.ok(held("aaa1111"), "the mirror still shows the head the task was queued at");
     assert.ok(!held("eee1111"), "the mirror moved to another head");
+  });
+
+  test("a merge build's default-branch parent holds while the mirror still shows the head the build was queued at", () => {
+    const tries = source("ddd0000", "default");
+    const held = (defaultHead: string) => {
+      const h = queuedHold(task("update"), pr({ tries: { update: { ...tries, lastSource: { ...tries.lastSource, seen: "ccc9999" } } }, sourceMaxBytes: 512 * MIB, github: { ...pr().github, defaultHead } }));
+      return h !== "harness" && h.ref === `source-size:${REPO}`;
+    };
+    assert.ok(held("ccc9999"), "the mirror lags behind the commit the run merged");
+    assert.ok(held("ddd0000"), "the mirror shows the refused commit");
+    assert.ok(!held("eee1111"), "the default branch moved on");
   });
 
   test("names the setting in force now, not the one the run ended under", () => {

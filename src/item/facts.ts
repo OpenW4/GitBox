@@ -15,7 +15,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAt, triesAtMany, unplacedRunTasks } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
@@ -27,12 +27,15 @@ import { mergeBreakerKey } from "./merge-breaker.ts";
 import { countMerges, ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
-import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
+import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
 import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
-import { idleReady } from "../build/workspace-idle.ts";
+import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
+import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
+import { loadJobs } from "../data/jobs/index.ts";
+import type { JobRow } from "../data/jobs/types.ts";
 import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { optionalChecksOf } from "../optional-checks.ts";
@@ -1212,8 +1215,9 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
 /**
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
- * seeding or ready and running or about to run something, below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
- * or the item's live pushing session already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only
+ * seeding or ready and running or about to run something, and the parked ones the launcher is about to resume (resumingParked),
+ * below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
+ * or the item's live pushing session already holds a ready workspace that is counted (`pool.holds`), which its next task reuses. A read-only
  * task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
@@ -1237,14 +1241,46 @@ export function podsOf(envs: readonly EnvRecord[], pool: { active: number; holds
 /**
  * The workspace states that hold a slot of the session environment: requested ones too, which start as soon as they can. A ready
  * one holds it only while it runs or is about to run something (src/build/workspace-idle.ts): the launcher parks an idle one when
- * another waits for its slot.
+ * another waits for its slot. A parked one holds it only while the launcher is about to resume it (resumingParked).
  */
 const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 
 /**
+ * The parked workspaces among `parked` that the launcher brings back by itself (src/build/workspace-idle.ts resumePending): a bound
+ * call queued or leased and resumes left, less an item session's whose call is only queued while workspace_wait_park holds it
+ * (the setting on, and the pool has requests waiting: a requested row among `requested`, or items waiting for a slot). Such a
+ * row takes a slot at the launcher's next pass, so the claim counts it. A row the launcher ends before it gets that far is left
+ * out: an item session's whose session is not among `sessionIds` (the live ones), and a review's whose job no longer keeps it
+ * (jobKeepsWorkspace). Nothing is read when no parked row has resumes left; the bound calls (2 statements and the calls' states,
+ * for every row with resumes left), the review jobs (one), the setting and the waiters only for a held candidate.
+ */
+async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested: boolean, sessionIds: ReadonlySet<number>): Promise<WorkspaceRow[]> {
+  const left = parked.filter((w) => {
+    if (w.resume_tries >= RESUME_TRIES) return false;
+    const session = itemSessionOf(w);
+    return session === null || sessionIds.has(session);
+  });
+  const jobs = new Map(left.flatMap((w) => {
+    const job = reviewWorkspaceJob(w);
+    return typeof job === "number" ? [[w.id, job] as const] : [];
+  }));
+  const loaded = jobs.size ? await loadJobs(db, [...new Set(jobs.values())]) : new Map<number, JobRow>();
+  const kept = left.filter((w) => !jobs.has(w.id) || jobKeepsWorkspace(loaded.get(jobs.get(w.id)!)));
+  if (!kept.length) return [];
+  const live = await liveBoundCalls(db, kept);
+  const bound = (w: WorkspaceRow): "queued" | "leased" | null => {
+    const calls = live.get(w.id);
+    return !calls ? null : calls.some((c) => c.state === "leased") ? "leased" : "queued";
+  };
+  const held = kept.some((w) => resumePending(w, bound(w), false) && !resumePending(w, bound(w), true));
+  const waitPark = held && (await readConfig(db, [SETTINGS.workspaceWaitPark.name])).workspaceWaitPark && (requested || await workspaceSlotWaiters(db) > 0);
+  return kept.filter((w) => resumePending(w, bound(w), waitPark));
+}
+
+/**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
- * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * ones, and the parked ones the launcher is about to resume: resumingParked), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a counted (not idle) ready one (by `<repo>#<n>`). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
@@ -1256,20 +1292,22 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const slots = workspaceSlotsOf(env);
   // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
   const [workspaces, runs, sessions, runTasks] = await db.together(() => Promise.all([
-    loadWorkspaces(db, { env: env.id, states: SLOT_STATES }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
+    loadWorkspaces(db, { env: env.id, states: [...SLOT_STATES, "parked"] }), liveRuns(db), liveSessions(db), unplacedRunTasks(db),
   ]));
-  const all = [...workspaces.values()];
+  const all = [...workspaces.values()].filter((w) => w.state !== "parked");
+  const resuming = await resumingParked(db, [...workspaces.values()].filter((w) => w.state === "parked"), all.some((w) => w.state === "requested"), new Set(sessions.map((s) => s.id)));
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
-  const holders = (): Set<string> => {
-    const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
-    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
-  };
   const unplaced = unplacedRuns(runs);
   // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
-  const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
-  const rows = all.filter((w) => !idle.has(w.id));
+  const idle = all.some((w) => w.state === "ready") && all.length + resuming.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
+  const rows = [...all.filter((w) => !idle.has(w.id)), ...resuming];
+  // The items whose live pushing session holds a ready workspace among the counted rows: their next task reuses it. An idle one
+  // is not counted, so it gave its slot up: its item claims only while a slot is free, like any other.
+  const holders = (): Set<string> => {
+    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
+    return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
+  };
   const active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
@@ -1280,8 +1318,10 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
 /**
  * Whether a model task of `item` may take a workspace now (podsOf's workspace fact for a pushing task, its readOnly fact for
  * any other, read afresh). A claim calls it inside its write transaction under the workspace slots' domain (WORKSPACE_SLOTS),
- * which every claim of a slot takes, so it sees every claim before it: one round trip there. `envs`: the enabled environments
- * (sessionEnvironments), read before that transaction, since no claim changes them.
+ * which every claim of a slot takes, so it sees every claim before it. Its reads run there in a few waves, not one: the workspaces,
+ * runs and sessions together; then, each only when needed, the idle check, the review jobs and bound calls of the parked rows with
+ * resumes left, and the setting and the waiters. `envs`: the enabled environments (sessionEnvironments), read before that
+ * transaction, since no claim changes them.
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);

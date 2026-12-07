@@ -7,7 +7,7 @@ import type { Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { itemOfValue, KINDS, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
+import { itemOfValue, KINDS, updatedRange, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
 import { ownedBy } from "../../owners.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
@@ -195,6 +195,11 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
       const hours = Math.min(...vs.map((v) => Number.parseInt(v, 10)));
       return e.and([e("x.state", "in", UNMOVED_STATES), e("x.updated_at", "<", new Date(Date.now() - hours * 3_600_000).toISOString())]);
     }
+    // GitHub's last update, as ISO text in UTC: each value is a half-open range of days; an item never read from GitHub matches none.
+    case "updated": return any(vs.map((v) => {
+      const { gte, lt } = updatedRange(v);
+      return e.and([e("x.gh_updated", "is not", null), ...(gte ? [e("x.gh_updated", ">=", gte)] : []), ...(lt ? [e("x.gh_updated", "<", lt)] : [])]);
+    }));
     case "items": {
       // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
       const refs = vs.flatMap((v) => {
@@ -258,12 +263,16 @@ export function coreConds(db: Db, eb: kx.AnyEb, r: QueryReader, q: Pick<ItemQuer
   return out;
 }
 
-/** The order of `sort` on `x`, then repo and number, so pages never overlap. `updated` is the latest state change of the row. */
+/**
+ * The order of `sort` on `x`, then repo and number, so pages never overlap. `updated` is the latest state change of the row,
+ * `activity` GitHub's last update of the item.
+ */
 export function coreOrder(b: any, sort: ItemQuery["sort"]): any {
   const dir = sort.asc ? "asc" : "desc";
   const nz = (c: string) => (eb: any) => eb.fn.coalesce(c, eb.val(""));
   switch (sort.by) {
     case "created": b = b.orderBy(nz("x.gh_created"), dir); break;
+    case "activity": b = b.orderBy(nz("x.gh_updated"), dir); break;
     case "comments": b = b.orderBy((eb: any) => eb(eb.ref("x.comments"), "+", eb.ref("x.reactions")), dir).orderBy("x.updated_at", "desc"); break;
     case "discord": b = b.orderBy("x.discord", dir).orderBy("x.updated_at", "desc"); break;
     case "priority": b = b.orderBy("x.weight", dir).orderBy((eb: any) => eb.fn.coalesce("x.score", eb.lit(-1)), dir).orderBy("x.updated_at", "desc"); break;

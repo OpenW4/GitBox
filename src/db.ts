@@ -18,6 +18,7 @@ import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { sonarPrefixSqlite } from "./db/sonar-prefix.ts";
 import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
@@ -411,6 +412,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_pod_runs", "node", "TEXT"],
   ["build_pod_runs", "reserved_cpu_m", "INTEGER"],
   ["build_pod_runs", "reserved_mem_bytes", "INTEGER"],
+  // The run's reserved limits of CPU and memory, which a quota on limits.cpu or limits.memory counts (src/build/launcher.ts readView); null on runs of before them.
+  ["build_pod_runs", "reserved_lim_cpu_m", "INTEGER"],
+  ["build_pod_runs", "reserved_lim_mem_bytes", "INTEGER"],
   ["build_pod_runs", "disruptions", "INTEGER NOT NULL DEFAULT 0"],
   ["build_pod_runs", "replaces", "INTEGER NOT NULL DEFAULT 0"],
   // How far a running step container's output reached the task log (src/build/launcher.ts podLog).
@@ -749,6 +753,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "no_log_checks", "TEXT"],
   // When a person last asked for a plain issue review, investigated before or not; `investigate` clears it (src/item/contract.ts ItemRow.reviewAskedAt).
   ["item_state", "review_asked_at", "TEXT"],
+  // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
+  // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
+  ["merge_batches", "rerun_refused_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -851,6 +858,7 @@ function backfill(db: DatabaseSync): void {
   backfillRunTokensSqlite(db);
   backfillItemSessionsSqlite(db);
   sonarOptionalSqlite(db);
+  sonarPrefixSqlite(db);
   repoSwitchSqlite(db);
   switchOffUnapprovedSqlite(db);
   runsRecheckSqlite(db);

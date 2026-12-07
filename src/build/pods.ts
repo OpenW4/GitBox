@@ -18,9 +18,12 @@ import { createHash } from "node:crypto";
 import type { Capabilities, KubeSettings, TaskStep } from "../../web/src/api/types.ts";
 export type { KubeSettings };
 import { BuildError } from "./envs.ts";
+import { parallelRuns } from "./plan-runs.ts";
+export { parallelRuns };
 import { slugOf } from "../owners.ts";
 import { CACHE_VERSION, MAX_WARM_COMMAND } from "../worker/gate.ts";
 import { checkoutsOf, isMount, MAX_CHECKOUTS, type CheckoutRef } from "../worker/ext-checkouts.ts";
+import { SOURCE_SUMMARY_MAX } from "../worker/tarball.ts";
 import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_MOUNT, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 
@@ -229,21 +232,6 @@ export const PULL_REASONS = new Set(["ErrImagePull", "ImagePullBackOff", "Invali
 export type Group = { network: TaskStep["network"]; steps: number[] };
 
 /**
- * The parallel runs of a plan: each run of consecutive steps with the same `parallel` key and at least two steps, as plan
- * indexes in order (src/build/tasks.ts parsePlan accepts the key only on consecutive offline steps).
- */
-export function parallelRuns(plan: readonly { parallel?: string }[]): number[][] {
-  const out: number[][] = [];
-  plan.forEach((s, i) => {
-    if (!s.parallel) return;
-    const last = out[out.length - 1];
-    if (last && last[last.length - 1] === i - 1 && plan[i - 1]!.parallel === s.parallel) last.push(i);
-    else out.push([i]);
-  });
-  return out.filter((r) => r.length >= 2);
-}
-
-/**
  * Runs of consecutive steps with the same network mode; a parallel run (parallelRuns) ends its group, so the step after it
  * starts in a new pod only when every step of the run has ended.
  */
@@ -304,7 +292,7 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
     return { ok: false, summary: "source: the source pod ended without a report" };
   }
   if (!o || typeof o !== "object") return { ok: false, summary: "source: the source pod's report is not valid" };
-  if (o.ok !== true) return { ok: false, summary: typeof o.summary === "string" ? o.summary.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 300) : "source failed" };
+  if (o.ok !== true) return { ok: false, summary: typeof o.summary === "string" ? o.summary.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, SOURCE_SUMMARY_MAX) : "source failed" };
   const env = o.env as Record<string, unknown> | undefined;
   const mounts = o.mounts as { sub?: unknown; target?: unknown }[] | undefined;
   const packages = o.packages as unknown[] | undefined;
@@ -686,14 +674,15 @@ export function runCpu(s: KubeSettings, cpu: StepCpu | null | undefined, steps: 
   return want.map((m) => Math.max(RUN_MIN_CPU_M, Math.floor(m * (room / total))));
 }
 /**
- * What the parallel runs of a plan hold at once in their pods: the most steps of one run, and the largest sum of one run's
- * containers' CPU limits (stepCpuLimitM of stepCpu); one step and no limit sum without a run.
+ * What a plan's step containers hold at once in their pods: the most steps of one parallel run (one without a run), and the
+ * largest CPU limit (stepCpuLimitM of stepCpu) of them: one step's, or the sum of one run's.
  */
 export function widestRun(s: KubeSettings, cpu: StepCpu | null | undefined, plan: readonly CpuStep[]): { steps: number; cpuLimitM: number } {
   const runs = parallelRuns(keyed(plan));
+  const limit = (step: CpuStep): number => stepCpuLimitM(s, stepCpu(s, cpu, step));
   return {
     steps: Math.max(1, ...runs.map((r) => r.length)),
-    cpuLimitM: Math.max(0, ...runs.map((r) => r.reduce((n, i) => n + stepCpuLimitM(s, stepCpu(s, cpu, plan[i]!)), 0))),
+    cpuLimitM: Math.max(0, ...plan.map(limit), ...runs.map((r) => r.reduce((n, i) => n + limit(plan[i]!), 0))),
   };
 }
 
@@ -781,13 +770,14 @@ export function taskRequest(s: KubeSettings, memory?: StepMemory | null, extra =
 /**
  * The limits and ephemeral storage one stage counts against a quota, beside taskRequest's requests: the largest container's,
  * since a pod runs its init containers one after another, or a parallel run's sum, whose containers run at the same time.
- * `run`: the plan's widest parallel run (widestRun), whose CPU limits add up to `cpuLimitM`.
+ * `run`: the plan's widest parallel run and its step containers' largest CPU limit (widestRun). The CPU limit is that or the
+ * AutoCraft-image containers' own; with `warm`, the run may have warm containers, which are limited at the environment's cpuLimit.
  */
-export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false, run: { steps: number; cpuLimitM: number } = { steps: 1, cpuLimitM: 0 }): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
+export function taskLimits(s: KubeSettings, memory?: StepMemory | null, extra = 0, postgres = false, run: { steps: number; cpuLimitM: number } = { steps: 1, cpuLimitM: 0 }, warm = false): { cpuM: number; memBytes: number; ephRequest: number; ephLimit: number } {
   const pg = (side: "requests" | "limits", k: "cpu" | "memory" | "ephemeral-storage") => (postgres ? quantity(POSTGRES_RESOURCES[side][k]!) : 0);
   const n = run.steps;
   return {
-    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), Math.max(quantity(s.cpuLimit), run.cpuLimitM / 1000) + pg("limits", "cpu")) * 1000),
+    cpuM: Math.ceil(Math.max(quantity(APP_CPU_LIMIT), Math.max(warm ? quantity(s.cpuLimit) : 0, run.cpuLimitM / 1000) + pg("limits", "cpu")) * 1000),
     memBytes: Math.ceil(Math.max(quantity(APP_MEMORY_LIMIT), n * (quantity(stepMemory(s, memory).limit) + extra) + pg("limits", "memory"))),
     ephRequest: Math.ceil(n * quantity(s.ephemeralRequest) + pg("requests", "ephemeral-storage")), ephLimit: Math.ceil(n * quantity(s.ephemeralLimit) + pg("limits", "ephemeral-storage")),
   };

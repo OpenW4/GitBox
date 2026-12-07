@@ -1180,16 +1180,23 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     // The outbox's own writes (claims, settles, give-backs) take only their row locks: the runs end while an undeclared
     // write holds the writer lock exclusive.
     const first = await enqueue(db, outboxEffects("a", 6, 5), now());
+    // The runs start once the held write's INSERT is in: the write took the writer lock at its BEGIN. The hold ends after 20 s
+    // at the latest, so runs that wait for the lock end only then and fail the check below.
     let release!: () => void;
+    let locked!: () => void;
+    const writing = new Promise<void>((r) => { locked = r; });
     let holding = true;
     const held = db.write(async () => {
       await db.prepare("INSERT INTO settings (key, value) VALUES ('outbox_test_hold', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+      locked();
       await new Promise<void>((r) => { release = r; setTimeout(r, 20_000).unref(); });
       holding = false;
     });
-    await sleep(100);
+    await Promise.race([writing, held]);
     const sent: Sent[] = [];
     await Promise.all(runners.map((r) => runOutbox(r, now(), { send: recorder(sent), limit: 7 })));
+    // A row one run gave back after the others had passed over it waits for the next run.
+    await runOutbox(runners[0]!, now(), { send: recorder(sent) });
     assert.ok(holding, "the runs ended only after the writer lock was free");
     release();
     await held;
@@ -1206,16 +1213,24 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     await runOutbox(runners[0]!, now(), { send: recorder(sent) });
     assert.deepEqual(sendProblems(sent, [...second, ...added]), []);
 
-    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice. The time counts from
-    // the run's start, so its reads and claim before the first send come out of it: on a busy machine they alone can take
-    // 40 ms. The budget adds several times what a run with nothing to send takes here, and each send a quarter of the budget,
-    // so the run starts a send and stops well before the twelfth.
-    const idleStart = performance.now();
-    await runOutbox(runners[1]!, now(), { send: recorder([]) });
-    const budgetMs = 40 + Math.ceil(4 * (performance.now() - idleStart));
+    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice. The first send takes
+    // the whole budget from its own start, and the run started before it, so the run's time is over once that send is done,
+    // however long its reads and claim took.
+    const budgetMs = 2_000;
     sent.length = 0;
     const third = await enqueue(db, outboxEffects("d", 3, 4), now());
-    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => Math.max(30, Math.ceil(budgetMs / 4))), budgetMs, atOnce: 1 });
+    const quick = recorder(sent, () => 1);
+    let firstSend = true;
+    const slowFirst: EffectSender = async (d, row, batch) => {
+      if (firstSend) {
+        firstSend = false;
+        // The outbox counts its time with Date.now(), and a timer may fire a little early.
+        const start = Date.now();
+        while (Date.now() - start < budgetMs) await sleep(budgetMs - (Date.now() - start));
+      }
+      return await quick(d, row, batch);
+    };
+    await runOutbox(runners[1]!, now(), { send: slowFirst, budgetMs, atOnce: 1 });
     assert.ok(sent.length > 0 && sent.length < third.length, `sent ${sent.length} of ${third.length} before the time was over`);
     await runOutbox(runners[2]!, now(), { send: recorder(sent, () => 1) });
     assert.deepEqual(sendProblems(sent, third), []);

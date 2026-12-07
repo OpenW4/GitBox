@@ -21,7 +21,7 @@ import {
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
-import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
+import { adoptCall, ASK_PROMPT, loadCallOrigin, loadCalls, loadSessionParents, SESSION_FALLBACK_PREFIX, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
@@ -46,10 +46,11 @@ import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
+import { eitherSourceSetting } from "../worker/tarball.ts";
+import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -61,12 +62,12 @@ import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
-import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** How a run that ended because its workspace stopped answering begins its error. */
-const WORKSPACE_STOPPED = "the workspace stopped answering";
+export const WORKSPACE_STOPPED = "the workspace stopped answering";
 /** The ends of a task its workspace stopping may cause; the next one is the work's outcome. */
 const WORKSPACE_STOPS_MAX = 2;
 /** How a run that ended because its last fetch_dependencies call failed in AutoCraft's infrastructure begins its error. */
@@ -85,7 +86,9 @@ const SHA = /^[0-9a-f]{40}$/;
 
 /**
  * One model turn asked of the runner seam. `resume`: the call whose harness session the turn continues. `adopt`: the turn is the
- * reply of that call, which the run queued before a restart and is still open or answered: it is waited for, not asked again.
+ * reply of that call, which the run queued before a restart and is still open or answered: it is waited for, not asked again; a
+ * follow-up among them that its session's runner does not take falls back to a fresh call like a new one, with `fresh`, else the
+ * message it was queued with (`prompt` is the try's first one, not necessarily that call's).
  * `queued`: told the id of the call as soon as it is queued, so a restart finds it on the run.
  */
 export type TurnRequest = {
@@ -93,10 +96,12 @@ export type TurnRequest = {
   prompt: string; resume: string | null; readOnly: boolean; adopt?: string;
   /** The prompt of the fresh call a resumed turn falls back to when its session's runner never takes the resume (`prompt` continues a session; this one starts it). */
   fresh?: string; queued?: (callId: string) => Promise<void>;
+  /** Added to the prompt of the fresh call a turn taken back (`adopt`) falls back to, when that prompt does not hold it already. */
+  freshNote?: string;
   /**
-   * The turn asks the session of `resume` again for a report it gave before a restart lost it. It never falls back to a fresh
-   * call, which would hold neither the task nor the report: a resume the runner refuses or withdraws ends the try with
-   * REPORT_LOST, and the task tries again from the item as it is.
+   * The turn asks the session of `resume` again for a report it gave before a restart lost it, or takes back (`adopt`) a call
+   * that asked so. It never falls back to a fresh call, which would hold neither the task nor the report: a resume the runner
+   * refuses or withdraws ends the try with REPORT_LOST, and the task tries again from the item as it is.
    */
   askAgain?: true;
   /** The call gets the repo's reference documentation tools. */
@@ -480,19 +485,28 @@ const isDocFile = (f: InputFile): boolean => f.path.startsWith(`${REPO_DOCS_DIR}
 
 /** Asked of a session whose reply was not the report. */
 export const REPORT_MESSAGE = "Your last reply was not the JSON report. Do not use tools. Reply with only the JSON report object, as the instructions describe.";
+/** REPORT_MESSAGE as a new session reads it, after the task's prompt and SESSION_GONE_NOTE: it writes the report itself. */
+export const REPORT_FRESH_MESSAGE = "The earlier session's last reply was not the JSON report. Check the tree, finish the task as the instructions describe, and write the JSON report yourself.";
 /** Asked of a session whose reply a restart lost after it was read and before the try used it. */
 export const LOST_REPLY_MESSAGE = "AutoCraft restarted and lost your last reply before it read the report. Do not use tools. Reply with only the JSON report object again, as the instructions describe.";
 /** Asked of a session that reported `pushed` with a tree that holds no change. */
 export const NO_CHANGE_MESSAGE = "You reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or reply with the report that says what you found instead.";
+/** NO_CHANGE_MESSAGE as a new session reads it: the earlier session reported `pushed`, this one has written no report yet. */
+export const NO_CHANGE_FRESH_MESSAGE = "The earlier session reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or write the JSON report that says what you found instead.";
 
-/** The follow-up turn for a gate refusal: every problem, with its file and line where the gate named one. */
-export function refusalMessage(problems: GateProblem[]): string {
+/**
+ * The follow-up turn for a gate refusal: every problem, with its file and line where the gate named one. `fresh`: as a new
+ * session reads it (TurnRequest.fresh), which writes the report itself.
+ */
+export function refusalMessage(problems: GateProblem[], o: { fresh?: boolean } = {}): string {
   const lines = problems.map((p) => `- ${p.path ? `${p.path}${p.line ? `:${p.line}` : ""}: ` : ""}${p.detail} (${p.step}, ${p.code})`);
+  if (o.fresh) return `AutoCraft's checks refused the earlier session's change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then write the JSON report yourself. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
   return `AutoCraft's checks refused your change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then reply with the JSON report again. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
 }
 
-/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). */
-export function unusableMessage(why: string): string {
+/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). `fresh`: as for refusalMessage. */
+export function unusableMessage(why: string, o: { fresh?: boolean } = {}): string {
+  if (o.fresh) return `AutoCraft could not take the earlier session's change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then write the JSON report yourself. If the task cannot be done so, say so in the report with outcome failed.`;
   return `AutoCraft could not take your change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then reply with the JSON report again. If the task cannot be done so, say so in the report with outcome failed.`;
 }
 
@@ -609,11 +623,30 @@ async function ownGateStage(db: Db, task: Task, runId: number, head: string): Pr
 const gateBase = (task: Task, seed: Seed & { ref: string }): string => (seed.at === "default-head" ? seed.ref : task.headAtStart ?? seed.ref);
 
 /**
- * The end of a run whose seed is over the repo's source size limit, keyed on the item's head the seed came from: the default
- * branch's for a seed at its head (the refused commit itself), else the task's head (a merge seed's commit is the harness's own).
+ * The end of a run whose source at `sha` is over the repo's source size limit, keyed on the head the source came from: with
+ * `atDefault` the refused commit itself, on the default branch's side; else the task's head (a merge seed's commit is the
+ * harness's own).
  */
-function sourceSizeEnd(task: Task, kind: KindModule, e: SourceTooLargeError): SourceSizeEnd {
-  return { end: "source-size", ...seedHead(task, kind, e.sha), bytes: e.bytes, limitBytes: e.limitBytes, setting: e.setting, error: e.message };
+function sourceSizeEnd(task: Pick<Task, "headAtStart">, atDefault: boolean, sha: string, size: { bytes: number; limitBytes: number; setting: string }, error: string): SourceSizeEnd {
+  return { end: "source-size", head: atDefault ? sha : task.headAtStart ?? sha, on: atDefault ? "default" : "pr", bytes: size.bytes, limitBytes: size.limitBytes, setting: size.setting, error };
+}
+
+/**
+ * The end of a gate pass a layer's failure ended. A gate build task whose source the repo's own setting (`source_max_mib` or
+ * `source_max_mib:<repo>`) refused as too large ends `source-size`, as an oversized seed does: a write of the setting releases
+ * it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no setting write raises, is
+ * the layer's. `atDefault`: the run seeds at the default branch's head. A refused commit other than the task's head is a merge's
+ * default-branch parent (build-check.ts podBaseOf), so the end is keyed on it as a default-branch one.
+ */
+export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd {
+  const s = infra.source;
+  const size = s?.size;
+  const { repo } = task.item;
+  if (s && size && [SETTINGS.sourceMaxMib.name, settingKey(REPO_SETTINGS.sourceMaxMib.name, repo), eitherSourceSetting(repo)].includes(size.setting)) {
+    const onDefault = atDefault || s.commit !== task.headAtStart;
+    return { ...sourceSizeEnd(task, onDefault, s.commit, size, s.detail), atLeast: true, ...(onDefault && s.main !== undefined && { seen: s.main }) };
+  }
+  return { end: "infra", layer: infra.layer, error: infra.error };
 }
 
 /** The end of a run whose seed is a commit AutoCraft's clone lacks objects of after a repair, keyed on the head as sourceSizeEnd's. */
@@ -645,6 +678,22 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
   const s = kind.seed(task);
   if (s.at !== "merge-commit") return { at: s.at, ref: head };
   return s.ref === head ? { at: s.at, ref: head, ...(s.parents?.length ? { parents: s.parents } : {}) } : null;
+}
+
+/**
+ * The seed of a run whose job left it before its first call (parked while its workspace pod started, or restarted) at the
+ * default branch head: the commit the workspace it requested was made at, while that workspace is still the session's and
+ * would be taken again. As for a run cut off after its first call (resumedSeed), the tree is the one the workspace was seeded
+ * at, whatever the default branch did since: its unused tree is not reseeded, and the launcher's seed fetch is the run's. Null
+ * otherwise: the seed is read again (seedOf), and a lost workspace is made at the fresh head.
+ */
+async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession): Promise<(Seed & { ref: string }) | null> {
+  if (run.callId !== null || run.requestedWorkspaceId == null) return null;
+  const s = kind.seed(task);
+  if (s.at !== "default-head" || s.ref != null) return null;
+  const base = await requestedBase(db, session, run.requestedWorkspaceId);
+  if (!base) return null;
+  return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
 }
 
 /**
@@ -760,12 +809,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
-        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read.
+        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read. Either
+        // way a fresh call it falls back to gets the pass's own prompt: an open call may only ask a session for its report.
         const key = o.key;
         const earlier = resume === null && key !== undefined ? book.take(key) : null;
         const was: EarlierCall = earlier ? await earlierOf(db, earlier.call) : "ended";
         let adopt = was === "open" ? earlier!.call : undefined;
-        const fresh = was === "read" ? withNotes(text, at) : undefined;
+        const fresh = was === "ended" ? undefined : withNotes(text, at);
         const from = was === "read" ? earlier!.call : resume;
         const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
         // The call taken back or continued, with the runner and model it ran on.
@@ -879,9 +929,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
     }
-    const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
+    const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
       ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
@@ -910,7 +960,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A source over the repo's size limit: no try and no infra failure, the item waits for the limit or a new head.
     if (e instanceof SourceTooLargeError) {
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
-      return (ended = sourceSizeEnd(task, kind, e));
+      return (ended = sourceSizeEnd(task, kind.seed(task).at === "default-head", e.sha, e, e.message));
     }
     // A commit AutoCraft's clone lacks objects of, which its repair did not bring: no try and no infra failure, the item waits for a new head.
     if (e instanceof CloneIncompleteError) {
@@ -1042,6 +1092,12 @@ export function continuedNote(limit: TurnStopLimit, note: string): string {
 }
 
 /**
+ * The note a follow-up turn's fresh prompt (TurnRequest.fresh) gives after the task's prompt: the session that took the earlier
+ * turns is gone (its resume was refused or withdrawn), so this one starts in the same tree, and the follow-up comes after it.
+ */
+export const SESSION_GONE_NOTE = "Note from AutoCraft: the session that took the earlier turns of this task is gone, and this is a new one. /work/src keeps its changes. Go on from where it was: check the tree with `git status` and `git diff --stat` before you continue, and run long builds and tests only as far as you need them. What AutoCraft asked of the earlier session follows.";
+
+/**
  * The run after a progress stop goes on where the stopped run was (design 3.5): the task's stop is pending (taskStops: its
  * last end that is not infra is a stop the retry rule let go on), its session is still the task's and live, and the stop's
  * workspace still holds the tree (a parked one resumes on its volume or from its checkpoint). The seed is that tree's commit,
@@ -1084,9 +1140,10 @@ async function stopNote(db: Db, c: Pick<TurnsCtx, "w" | "ws" | "seed">, lastText
 
 /**
  * The first turn of a try a restart cut off: the reply of its open call (`adopt`), the report asked again of a read call (`ask`),
- * or none for a read call whose report the run's journal holds at its gate stage (`gate`): the try goes on from that stage.
+ * or none for a read call whose report the run's journal holds at its gate stage (`gate`): the try goes on from that stage. An open
+ * call that asked its session again for a lost report carries `askAgain`: taken back, it never falls back to a fresh call.
  */
-type First = { adopt: string } | { ask: string } | { gate: GateStageRow };
+type First = { adopt: string; askAgain?: true } | { ask: string } | { gate: GateStageRow };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
@@ -1119,7 +1176,9 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   // A stage newer than this build throws NewerStateError: the job is left for a newer worker.
   const row = call === "read" ? await loadStage<unknown, unknown>(db, run.id, gateStage(run.callId!)) : null;
   const gate = row ? gateStageOf(row) : null;
-  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : gate ? { gate } : call === "read" ? { ask: run.callId! } : null } };
+  // A report asked again (TurnRequest.askAgain) is told by its prompt: turns() sends LOST_REPLY_MESSAGE only to ask so.
+  const askAgain = call === "open" && Number.isSafeInteger(Number(run.callId)) && (await loadCallOrigin(db, Number(run.callId)))?.stdin?.startsWith(LOST_REPLY_MESSAGE) === true;
+  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId!, ...(askAgain && { askAgain: true as const }) } : gate ? { gate } : call === "read" ? { ask: run.callId! } : null } };
 }
 
 /** What became of a run's call: `open` (queued, leased, or answered and unread), `read`, or `ended` (failed or gone). */
@@ -1167,9 +1226,13 @@ async function givenParts(db: Db, task: Task, run: TaskRun, input: SessionInput,
   return parts;
 }
 
-/** Asked of a session whose report would post text the lint refused: every problem, then the whole report again. */
-export function lintMessage(problems: TextProblem[]): string {
+/**
+ * Asked of a session whose report would post text the lint refused: every problem, then the whole report again. `fresh`: as a
+ * new session reads it (TurnRequest.fresh), which writes the report itself and keeps the problems out of its texts.
+ */
+export function lintMessage(problems: TextProblem[], o: { fresh?: boolean } = {}): string {
   const lines = problems.map((p) => `- ${p.field}: ${p.message}`);
+  if (o.fresh) return `AutoCraft posts parts of the report, and the earlier session's report held texts it could not post:\n${lines.join("\n")}\n\nFinish the task as the instructions describe and write the JSON report yourself, keeping these problems out of its texts.`;
   return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts changed as each line asks and nothing else changed.`;
 }
 
@@ -1180,10 +1243,20 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // goes on from its last call.
   const ask = c.first && "ask" in c.first ? c.first.ask : null;
   let adopt = c.first && "adopt" in c.first ? c.first.adopt : undefined;
+  let adoptAskAgain = c.first !== undefined && "adopt" in c.first && c.first.askAgain === true;
   // A try cut off at its gate stage goes on from it, with the counts it had then: the session is not asked again.
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
+  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and SESSION_GONE_NOTE: the
+  // turn's fresh prompt, sent when its session's resume is refused or withdrawn (turnCall). Empty for a session's first turn (its
+  // prompt is the task's prompt already), after a cut (which starts a new session itself) and for a lost reply (asked again,
+  // never in a fresh session). A later ask adds to the earlier ones: the new session hears of every refusal and lint problem.
+  let again: string[] = [];
+  const followUp = (text: string, freshText: string): void => {
+    prompt = text;
+    again.push(freshText);
+  };
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
   // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
@@ -1234,7 +1307,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     if (g.infra) {
       // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
       await c.stopIfEnded();
-      return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+      return gateInfraEnd(task, c.seed.at === "default-head", g.infra);
     }
     if (g.cannot) {
       await c.stopIfEnded();
@@ -1250,7 +1323,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
     }
     refusals++;
-    prompt = refusalMessage(g.problems);
+    followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
     return null;
   };
   for (;;) {
@@ -1267,6 +1340,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       const ready = st.result ? st : await replayable(st);
       if (!ready) {
         prompt = LOST_REPLY_MESSAGE;
+        again = [];
         continue;
       }
       const out = await atGate(ready, end);
@@ -1280,9 +1354,11 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const r = await c.deps.turn({
       db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
-      ...(prompt === LOST_REPLY_MESSAGE && resume !== null && { askAgain: true as const }),
+      ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
+      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again.join("\n\n")}` }),
     });
     adopt = undefined;
+    adoptAskAgain = false;
     n++;
     await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 });
     session.lastCallId = r.callId;
@@ -1298,20 +1374,21 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
         await noteRun(db, run.id, { addLoginCuts: 1 });
       }
       prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText))}`;
+      again = [];
       resume = null;
       continue;
     }
     let report = r.report;
     if (!report) {
       if (reportAsks++ >= 1) return failed(`the session's reply was not the report: ${r.error ?? "unreadable"}`);
-      prompt = REPORT_MESSAGE;
+      followUp(REPORT_MESSAGE, REPORT_FRESH_MESSAGE);
       continue;
     }
     if (kind.lint && report.outcome !== "failed") {
       const stage = lintAsks ? "fix" : "first";
       const problems = await kind.lint(db, task, report, { stage, statements: c.input.ownerStatements, login: run.runner?.login ?? null });
       if (problems.length && !lintAsks++) {
-        prompt = lintMessage(problems);
+        followUp(lintMessage(problems), lintMessage(problems, { fresh: true }));
         continue;
       }
       // What the fix turn did not clear is not posted.
@@ -1319,35 +1396,36 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     if (report.outcome === "failed") {
       // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
-      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, it
-      // is the work's outcome as reported, so the model's cost stays bounded.
+      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, the
+      // dependency fetch's rule below still applies, with its own cap, and else it is the work's outcome as reported, so the
+      // model's cost stays bounded.
       const callId = Number(r.callId), wsId = Number(ws.id);
-      // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
-      // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
-      // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
-      // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost stays
-      // bounded. This is checked before the workspace stopping, as the fetch rows are marked infra too and would otherwise
-      // read as the workspace having stopped.
-      const fetchDown = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
-      if (fetchDown) {
-        const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
-        if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
-          await c.stopIfEnded();
-          return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
-        }
-      } else {
-        // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
-        // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read,
-        // it is the work's outcome as reported.
-        const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
-        const earlier = down === null ? Infinity
-          : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
-        if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
+      const known = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId);
+      // The workspace stopping is checked first, whatever a dependency fetch did before it: workspaceStopped leaves out the
+      // fetch calls that failed in AutoCraft's infrastructure, so a streak of them reads as the fetch's failure below, while a
+      // workspace that stopped after one still ends on the workspace's layer.
+      const down = known ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
+      if (down !== null) {
+        const earlier = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
+        if (earlier < WORKSPACE_STOPS_MAX) {
           await c.stopIfEnded();
           // `down.layer` is always `workspace` (see workspaceStopped). The run waits on that layer even when the calls' execs never
           // started: its check runs a command in the pod, so it also waits out a cluster exec outage that the cluster's check
           // (listing pods, an access review) passes.
           return { end: "infra", layer: down.layer, error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
+        }
+      }
+      // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
+      // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
+      // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
+      // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost
+      // stays bounded.
+      const fetchDown = known ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
+      if (fetchDown) {
+        const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
+        if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
+          await c.stopIfEnded();
+          return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
         }
       }
     }
@@ -1360,13 +1438,13 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
       if (emptyAsks++ >= 1) return failed("the session reported a change, but the tree holds none");
-      prompt = NO_CHANGE_MESSAGE;
+      followUp(NO_CHANGE_MESSAGE, NO_CHANGE_FRESH_MESSAGE);
       continue;
     }
     if ("fails" in change) return failed(change.fails);
     if ("unusable" in change) {
       if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
-      prompt = unusableMessage(change.unusable);
+      followUp(unusableMessage(change.unusable), unusableMessage(change.unusable, { fresh: true }));
       continue;
     }
     const data: GateStageData = {
@@ -1445,7 +1523,8 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promis
  * their own runner runs in its own lane, outside its limit; their question bound to another user runs on that user's Interactive
  * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up the runner could
  * never take (src/remote/calls.ts resumeRefusal) is queued as a fresh call at once; one whose harness session its helper turns out not to hold is
- * withdrawn as a fallback and sent once as a fresh call; a report asked again (`askAgain`) never is: either ends the try as infra
+ * withdrawn as a fallback and sent once as a fresh call, a follow-up taken back after a restart (`adopt`, by its own parent and
+ * with its own message) too, also when it was withdrawn before it was taken back; a report asked again (`askAgain`) never is: either ends the try as infra
  * with REPORT_LOST. A runner that takes no call, or a call that fails, is infra.
  */
 /** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
@@ -1521,11 +1600,23 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     };
   };
   try {
+    // The session the call continues: a follow-up withdrawn for a fresh session falls back once, as a fresh call.
+    let parent: string | null;
+    // The message a call taken back was queued with.
+    let taken: string | null = null;
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
-      // Ended between the run's read of it and now: the try is retried after the infra backoff.
-      if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
-      out = await awaitCall(db, id, wait(id));
+      const origin = await loadCallOrigin(db, id);
+      parent = origin?.parentId == null ? null : String(origin.parentId);
+      taken = origin?.stdin ?? null;
+      if (await adoptCall(db, id)) out = await awaitCall(db, id, wait(id));
+      else {
+        // Withdrawn for a fresh session between the run's read of it and now (a claim found its runner no longer holds the
+        // session): the fallback below asks it again. Ended otherwise: the try is retried after the infra backoff.
+        const error = (await loadCalls(db, [id])).get(id)?.error ?? null;
+        if (parent === null || !error?.startsWith(SESSION_FALLBACK_PREFIX)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
+        out = { state: "unclaimed", why: error.slice(SESSION_FALLBACK_PREFIX.length) };
+      }
     } else {
       // A resume the run's runner could never take (another login's session, a removed credential, a session past the runner's
       // keep) starts a fresh session at once instead of waiting in the queue first.
@@ -1534,17 +1625,19 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       // A report asked again of a session the runner cannot resume is lost with it: a fresh call would hold neither the task nor the report.
       if (refusal !== null && o.askAgain) throw new InfraError("runner", `${REPORT_LOST} the session of call ${o.resume} cannot be resumed (${refusal}); the task tries again`);
       if (refusal !== null) console.log(`task ${o.task.id}: the turn starts a fresh session instead of resuming call ${o.resume}: ${refusal}`);
-      id = refusal === null ? await queued(o.resume) : await queued(null, o.fresh);
+      parent = refusal === null ? o.resume : null;
+      id = parent !== null ? await queued(parent) : await queued(null, o.fresh);
       out = await awaitCall(db, id, wait(id));
-      if (out.state === "unclaimed" && o.resume !== null && refusal === null) {
-        if (o.askAgain) throw new InfraError("runner", `${REPORT_LOST} call ${id}, which asked the session of call ${o.resume} for it again, was withdrawn (${out.why}); the task tries again`);
-        const from = id;
-        id = await queued(null, o.fresh);
-        console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
-        // The run's first call is the one that ran, not the withdrawn one.
-        await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });
-        out = await awaitCall(db, id, wait(id));
-      }
+    }
+    if (out.state === "unclaimed" && parent !== null) {
+      if (o.askAgain) throw new InfraError("runner", `${REPORT_LOST} call ${id}, which asked the session of call ${parent} for it again, was withdrawn (${out.why}); the task tries again`);
+      const from = id;
+      const text = o.fresh ?? taken ?? o.prompt;
+      id = await queued(null, o.freshNote === undefined || text.includes(o.freshNote) ? text : `${text}\n\n${o.freshNote}`);
+      console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
+      // The run's first call is the one that ran, not the withdrawn one.
+      await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });
+      out = await awaitCall(db, id, wait(id));
     }
   } catch (e) {
     if (e instanceof GivenBackError) throw new InfraError("runner", `${GIVEN_BACK} ${e.message}`, { cause: e });
