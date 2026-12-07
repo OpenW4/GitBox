@@ -440,7 +440,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * a CI fix found nothing to change (Tries `undiagnosed`): AutoCraft cannot tell whose failure it is. `detail` is the sorted
  * failing checks, the question's key: it holds across default-branch moves and AutoCraft's own updates while they still fail.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "diff-unread" | "infra-repeats" | "package-sources";
+/**
+ * `base-unbuildable`: the merge train asked again for a resolution onto a car base an earlier conflict task of the PR found takes
+ * none (MergeFacts.unbuildable): no conflict task starts onto it. Asked once per base; it holds while the head, that base and the
+ * default branch's head stay, and after it the PR only waits in the merge queue until the queue's base or the head moves.
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -478,9 +483,10 @@ export type Cause =
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
-   * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked.
+   * `defaultHead`: on a PR's `package-sources` and `base-unbuildable`, the default branch's head when it was asked.
+   * `base`: on `base-unbuildable`, the merge train car base that takes no resolution.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; base?: string; layer?: InfraLayer };
 
 export type QuestionOption = { label: string; commands: Command[] };
 
@@ -1029,7 +1035,17 @@ export type MergeFacts = {
    * car: its merge waits the review-read backoff. A successful read (the mirror's sync, or the landing's) ends it. Absent or null: none.
    */
   reviewsUnread?: { failures: number; at: string } | null;
+  /**
+   * The car base the train found the head not merging onto (`refused.conflict.main`), when an earlier conflict task of the item
+   * ended finding that base takes no resolution (TaskResult.carBase, from the tasks table): its why, detail and task. No conflict
+   * task starts onto it again (next.ts check 13). `asked`: a `cannot` question with rule `base-unbuildable` was already asked
+   * for that base. Absent or null: none.
+   */
+  unbuildable?: UnbuildableBase | null;
 };
+
+/** A car base an earlier conflict task found takes no resolution (MergeFacts.unbuildable). */
+export type UnbuildableBase = { base: string; why: "gone" | "unbuildable"; detail: string; taskId: number; asked: boolean };
 
 /**
  * The login a merge, and the other writes made as the approver, run as: null (the app identity) when the automatic merge

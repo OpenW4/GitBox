@@ -19,6 +19,7 @@ import { branchOf, defaultIdentity, harnessError, landsOwnSide, mergeDefault, me
 import { addResolution } from "../../data/landing/index.ts";
 import { ownerOf, slugOf } from "../../owners.ts";
 import { loadTrain } from "../../data/merge/index.ts";
+import { tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
@@ -122,6 +123,20 @@ function carBaseEnd(base: string, why: "gone" | "unbuildable", detail: string): 
   return { end: "outcome", outcome: "nothing-to-do", result: { summary, carBase: { base, why, detail } } };
 }
 
+/**
+ * The detail of an earlier conflict task of the item whose gate's build found car base `base` cannot be built (TaskResult.carBase
+ * `unbuildable`): a source refused for good stays refused, so no session runs onto it again. Null when none did. A `gone` end does
+ * not count: whether GitHub has the base is read again live, as a car's CI start can push it later.
+ */
+async function unbuildableBefore(db: Db, task: Task, base: string): Promise<string | null> {
+  let found: Task | null = null;
+  for (const t of await tasksOf(db, task.item)) {
+    const c = t.result?.carBase;
+    if (t.id !== task.id && t.kind === "conflict" && t.state === "done" && c?.base === base && c.why === "unbuildable" && (!found || t.id > found.id)) found = t;
+  }
+  return found?.result?.carBase?.detail ?? null;
+}
+
 /** Conflict markers in the merge's conflicted files that the resolved commit still has (more than the head's own file has). */
 export async function markersLeft(side: MergeSide, commit: string, files: string[]): Promise<GateProblem[]> {
   const count = async (rev: string, path: string): Promise<number> => {
@@ -149,7 +164,8 @@ export async function markersLeft(side: MergeSide, commit: string, files: string
  * A merge train car's conflict (`trigger.base`) is resolved onto that car's base in place of the default branch head, and the
  * resolution is kept for that base: the car builder (src/merge/train/build.ts) looks it up by head and base. A car base the build
  * pods cannot download (gone from GitHub) or unpack (its source refused for good) takes no resolution: the task ends with nothing
- * to do and names it (`carBase`), before the session when GitHub lacks it, else when the gate's build is refused.
+ * to do and names it (`carBase`), before the session when GitHub lacks it or an earlier conflict task of the item found the gate's
+ * build refuses that base's source, else when the gate's build is refused.
  *
  * On AutoCraft's side the gate's last step pushes the resolved merge commit to AutoCraft's own branch beside the batch branches
  * (`pushResolution`); it is kept in AutoCraft's clone (`resolvedRef`) and recorded as the PR's resolution, which a merge batch takes
@@ -167,6 +183,8 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     if (car) {
       const at = await carBase(db, side, task.item.repo, car, deps.onGitHub ?? commitOnGitHub);
       if ("gone" in at) return carBaseEnd(car, "gone", at.gone);
+      const stored = await unbuildableBefore(db, task, car);
+      if (stored) return carBaseEnd(car, "unbuildable", stored);
       side = at;
     }
     const m = await mergeDefault(side);

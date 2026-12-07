@@ -7,14 +7,14 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, questionsOf } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
@@ -1724,6 +1724,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
     };
+    // A car base an earlier conflict task found takes no resolution: the questions are read only then.
+    const onto = r?.conflict?.main;
+    if (onto !== undefined && unbuildableTask(tasks, onto)) merge.unbuildable = unbuildableBase(tasks, await questionsOf(db, k), onto);
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",
@@ -1749,6 +1752,26 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     out.set(key, facts);
   }
   return out;
+}
+
+/** The newest done conflict task of the item that found car base `base` takes no resolution (TaskResult.carBase). */
+function unbuildableTask(tasks: readonly Task[], base: string): Task | null {
+  let found: Task | null = null;
+  for (const t of tasks) if (t.kind === "conflict" && t.state === "done" && t.result?.carBase?.base === base && (!found || t.id > found.id)) found = t;
+  return found;
+}
+
+/**
+ * MergeFacts.unbuildable for car base `base`: the newest done conflict task of the item whose end found that base takes no
+ * resolution, and whether a `cannot` question with rule `base-unbuildable` was already asked for it (any state). Null when no
+ * task found it. Pure.
+ */
+export function unbuildableBase(tasks: readonly Task[], questions: readonly Question[], base: string): UnbuildableBase | null {
+  const t = unbuildableTask(tasks, base);
+  const found = t?.result?.carBase;
+  if (!t || !found) return null;
+  const asked = questions.some((q) => q.cause.kind === "cannot" && q.cause.rule === "base-unbuildable" && q.cause.base === base);
+  return { base, why: found.why, detail: found.detail, taskId: t.id, asked };
 }
 
 /** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */
