@@ -38,8 +38,9 @@ export async function steerCall(db: Db, callId: number, text: string, by: string
 }
 
 /**
- * The call's messages, oldest first: delivered (acknowledged), pending (its lease still runs) or not delivered (that lease ended
- * first). A person reads it through steersByUser (`model_call_steers`, `autocraft steer-status`).
+ * The call's messages, oldest first: delivered (acknowledged), pending (its lease has not ended; a lost lease too, until the
+ * lease expiry) or not delivered (that lease ended first). A person reads it through steersByUser (`model_call_steers`,
+ * `autocraft steer-status`).
  */
 export async function steerState(db: Db, callId: number): Promise<SteerRecord[]> {
   return await loadSteers(db, callId);

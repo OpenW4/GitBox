@@ -507,7 +507,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "model_call_steers",
-    description: "The messages sent to a model call with steer_model_call (or by AutoCraft itself), oldest first, so a sender learns later whether one reached the agent: each message's seq, sender, created and delivered times, and state. delivered: the Task Runner wrote it to the agent. pending: the lease it was queued for still runs, and it may still turn not delivered. not-delivered: that lease ended first (the Task Runner stopped answering, the call ended or ran out of time, or the agent gave its answer before it); such a message is never sent again, so fall back to another way. The message text is not shown. Operators, and maintainers with write access to every repository of the call, as for steer_model_call.",
+    description: "The messages sent to a model call with steer_model_call (or by AutoCraft itself), oldest first, so a sender learns later whether one reached the agent: each message's seq, sender, created and delivered times, and state. delivered: the Task Runner wrote it to the agent. pending: the lease it was queued for has not ended yet (a lease whose Task Runner stopped answering reads pending until the lease expires), and it may still turn not delivered. not-delivered: that lease ended first (the Task Runner stopped answering, the call ended or ran out of time, or the agent gave its answer before it); such a message is never sent again, so fall back to another way. The message text is not shown. Operators, and maintainers with write access to every repository of the call, as for steer_model_call.",
     inputSchema: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "integer", minimum: 1, description: "The model call id, as steer_model_call took it." } } },
     annotations: { readOnlyHint: true },
   },
@@ -1900,8 +1900,8 @@ async function modelCallSteers(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
   const a = args(raw, { id: "call" }, ["id"]);
   const id = a.id as number;
-  const rows = await steersByUser(env.db, await env.user(false), id);
-  if (!rows.length) return { text: `No steer messages were sent to model call ${id}.` };
+  const rows = await steersByUser(env.db, await env.user(true), id);
+  if (!rows.length) return { text: `No steer messages are queued or recorded for model call ${id}; a refused message is reported only in the steer reply.` };
   const count = (state: string) => rows.filter((m) => m.state === state).length;
   const iso = (ms: number) => new Date(ms).toISOString();
   return show(

@@ -43,10 +43,13 @@ let claims = 0;
 /** A claim body as the runner sends it, read by the claim route's parser. */
 const body = (extra: Record<string, unknown> = {}) => ({ requestId: `steer-claim-${String(++claims).padStart(4, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: "1.16.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true, ...extra });
 const lease = async (extra: Record<string, unknown> = {}) => (await claimCall(db, caller, parseClaim(body(extra)), async () => true)).lease!;
-/** An MCP session of a credential that sends commands, for `login` with `role`, who may write to the repos `canWrite` allows. */
+/**
+ * An MCP session of a credential that sends commands, for `login` with `role`, who may write to the repos `canWrite` allows.
+ * Only the user read for a write has that access, as when the read user's cached permission is stale or missing.
+ */
 const mcp = (login: string, role: Role, canWrite: (repo: string) => boolean = () => true): McpEnv => ({
   db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0,
-  user: async () => ({ login, role, canWrite: async (repo: string) => canWrite(repo), canRead: async () => true }) as never,
+  user: async (forWrite) => ({ login, role, canWrite: async (repo: string) => forWrite && canWrite(repo), canRead: async () => true }) as never,
 });
 const tool = async (e: McpEnv, name: string, args: unknown) => ((await handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })) as { result: { isError?: boolean; content: { text: string }[] } }).result;
 /** The JSON a tool reply frames after its header line. */
