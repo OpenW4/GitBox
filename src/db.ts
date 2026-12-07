@@ -497,6 +497,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
+  // answeredQuestionsSince).
+  "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",
   // The PRs that hold a commit a dependency pin names (src/data/deps prsWithCommit).
   "CREATE INDEX IF NOT EXISTS main.pr_commits_oid ON pr_commits(repo, oid)",
   // The refused runs newest first (the Agents page's Refused filter), and the later leases of a refused run's call.

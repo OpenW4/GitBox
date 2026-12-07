@@ -15,9 +15,9 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, questionsOf } from "../data/item/index.ts";
-import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
-import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, unplacedRunTasks } from "../data/task/index.ts";
+import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
@@ -1435,17 +1435,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, questions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     aheadFor(db, nowMs),
     loadEnvs(db, { enabled: true, nowMs }),
     mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
-    Promise.all(present.map(async (k) => {
-      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: TASK_WINDOW }), effectsOf(db, k)]);
-      return { k, question, tasks, effects };
-    })),
+    openQuestionsOf(db, present), tasksOfMany(db, present, { limit: TASK_WINDOW }), effectsOfMany(db, present),
     loadItemReads(db, prKeys),
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
@@ -1458,17 +1455,17 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
   ]));
+  const own = present.map((k) => ({ k, question: questions.get(keyOf(k)) ?? null, tasks: ownTasks.get(keyOf(k)) ?? [], effects: ownEffects.get(keyOf(k)) ?? [] }));
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
   const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
   const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await loadRepos(db, { names: pinRepos, all: true }))]) : linkRepoRows;
 
-  // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
+  // Wave 3: comments by each item's own author, the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
   for (const k of prKeys) { const a = prAuthor(rowOf(k), prs.get(keyOf(k))?.item.author); if (a) authorOf.set(keyOf(k), a); }
   for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
-  const byAuthor = new Map<string, ItemKey[]>();
-  for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
+  const authored = present.flatMap((k) => { const author = authorOf.get(keyOf(k)); return author ? [{ repo: k.repo, number: k.number, author }] : []; });
   // Only repos with a PR on a red-main branch name read their red-main state; the branch name alone proves nothing.
   const onRedBranch = prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? ""));
   const redRepos = [...new Set(onRedBranch.map((k) => k.repo))];
@@ -1494,7 +1491,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
   const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
-    Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
+    loadAuthorCommentStats(db, authored),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
       for (const sha of shas) {
@@ -1503,7 +1500,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }
       return [key, null] as const;
     })).then((xs) => new Map(xs)),
-    Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
+    triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     workspacePool(db, envs, nowMs),
     loadLanding(db, prHeads),

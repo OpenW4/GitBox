@@ -567,6 +567,45 @@ test("a PR that left a car below a car waiting for its triage does not close the
   await w.db.close();
 });
 
+test("a landing refused below a car waiting for its triage leaves both cars until the triage ends", async () => {
+  for (const why of ["held", "review"] as const) {
+    const w = await world();
+    const { m0, cars, waiting, heads } = await twoCars(w);
+    await updateCars(w.db, REPO, [{ id: cars[1]!.id, at: T0, set: { fixAt: T0, summary: `${CAR_FIX_NOTE}; it waits for its triage in task #9` } }]);
+    // PR 2 is out of the queue while its car's triage runs; PR 1 is held, or a maintainer's changes-requested review keeps it out.
+    if (why === "held") await hold(w.db, 1);
+    const reviews = why === "review" ? new Map([[1, [{ login: "dana", state: "CHANGES_REQUESTED", at: "2026-12-01T09:00:00.000Z" }]]]) : undefined;
+    const { ci, calls } = fakeCi();
+    const events: MergeEvent[] = [];
+    const queued = waiting.filter((x) => x.item.number !== 2 && (why !== "held" || x.item.number !== 1));
+    const ctx = { ...ctxOf(w, queued, heads, ci, events, w.git, reviews), params: { layer: 4, runs: 4 } as PassCtx["params"] };
+    const train = await loadTrain(w.db, REPO);
+    const after = await land(ctx, train, planLanding(train, new Set([cars[0]!.id]), m0));
+    assert.ok(!calls.some((c) => c.op === "close" || c.op === "cancel"), `${why}: no car is closed or cancelled`);
+    assert.ok(!events.some((e) => e.kind === "left-car"), `${why}: no PR leaves its car`);
+    assert.equal(await w.remoteMain(), m0, `${why}: the default branch did not move`);
+    assert.deepEqual(await merged(w.db), []);
+    assert.deepEqual(after, train, `${why}: the train is left to the triage`);
+    await w.db.close();
+  }
+});
+
+test("a green car still marked as waiting for its triage does not hold a refused landing below it", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  // The fresh CI of a car passed after its triage wait was written on it.
+  await updateCars(w.db, REPO, [{ id: cars[1]!.id, at: T0, set: { fixAt: T0, summary: `${CAR_FIX_NOTE}; it waits for its triage in task #9` } }]);
+  await hold(w.db, 1);
+  const events: MergeEvent[] = [];
+  const ctx = ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, fakeCi().ci, events);
+  const train = await loadTrain(w.db, REPO);
+  await land(ctx, train, planLanding(train, new Set(cars.map((c) => c.id)), m0));
+  assert.equal(await w.remoteMain(), m0, "the default branch did not move");
+  assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [1], "the held PR leaves its car");
+  assert.ok(events.some((e) => e.kind === "joined-car" && e.item.number === 2), "the PR above it rides a rebuilt car");
+  await w.db.close();
+});
+
 /**
  * A packed car A [1, 2] on `main`, car B [3] on it, both open, and on top the moved car M [4, 5] (failure.ts moveRed) of red car R,
  * unstarted while its triage, a queued ci-fix task on PR 5 asked for R, runs with PR 5 out of the merge queue. `waiting` holds 1–4.

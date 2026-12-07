@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -1542,9 +1542,15 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
   return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail } };
 }
 
+/** The phrase where the train puts it, right after the upstreams: the reason goes on to quote the build log, which may hold it too. */
+const MANY_TARGETS = new RegExp(`^[^:]* for its car: the lockfile rebuild of [^:;]+ ${REPIN_MANY_TARGETS}: `);
+
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
   if (rule === "repin-failed") {
     const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
+    if (reason && MANY_TARGETS.test(reason)) {
+      return `${what}. The lockfile rebuild of this upstream fails the same way for more than one target commit, not only for this PR's, so the PR left its car. The fix is the lock command or its environment, not this PR or the other PRs that move the pin; once that is fixed, a yes tries again.`;
+    }
     return `${what}. That repin failed twice, so the PR left its car. Repin the PR yourself, or a yes tries again.`;
   }
   // `human-review` is any refusal only a person can clear; the review wording only where the reason is a required review.
