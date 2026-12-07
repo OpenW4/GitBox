@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -464,22 +464,98 @@ export const coveredHead = (t: Pick<Task, "headAtStart" | "result">): string | n
 /** A review task that ended with a reading of the code (not failed, not cancelled). */
 const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
 
+/** Whether `head` is `base` or is reached from it through those of AutoCraft's own pushes that `keeps` lets through. */
+function reachedThrough(edges: readonly OwnEdge[], base: string, head: string, keeps: (e: OwnEdge) => boolean): boolean {
+  const reached = new Set([head]);
+  for (const h of reached) {
+    if (h === base) return true;
+    for (const e of edges) if (e.to === h && e.from !== h && keeps(e)) reached.add(e.from);
+  }
+  return false;
+}
+
+/** The task whose push made own push `e`: the newest pushing task that started at its `from` and pushed its `to`, or has not ended yet. */
+function pusherOf(tasks: readonly Task[], e: OwnEdge): Task | undefined {
+  let found: Task | undefined;
+  for (const t of tasks) {
+    if (!t.pushes || t.headAtStart !== e.from) continue;
+    if (t.pushedHead === e.to || (t.pushedHead === null && (t.state === "queued" || t.state === "running"))) if (!found || t.id > found.id) found = t;
+  }
+  return found;
+}
+
+/**
+ * AutoCraft's own fix-up that a fix-check reads before the merge (the issue's change to the 11-26 rule): a fix of parts started
+ * after the item's approval. Its push keeps an earlier review's cover only once a fix-check of it ended with a reading.
+ */
+const owesCheck = (row: ItemRow, t: Task): boolean =>
+  t.kind === "fix" && !!t.trigger.parts?.length && row.approved !== null && Date.parse(t.createdAt) >= Date.parse(row.approved.at);
+
+/** The fix tasks a fix-check read (one that ended with a reading: its findings, if any, are parts now). */
+const fixesChecked = (tasks: readonly Task[]): Set<number> =>
+  new Set(tasks.flatMap((t) => (readCode(t) && t.scope === "fix-check" && t.trigger.fixTask !== undefined ? [t.trigger.fixTask] : [])));
+
+/**
+ * Whether `head` is reached from `from` through AutoCraft's own pushes, each of AutoCraft's fix-ups that owes a check (owesCheck)
+ * among them checked by a fix-check; other own pushes pass as they are.
+ */
+export function checkedOwnPath(row: ItemRow, edges: readonly OwnEdge[], tasks: readonly Task[], from: string, head: string): boolean {
+  const checked = fixesChecked(tasks);
+  return reachedThrough(edges, from, head, (e) => { const t = pusherOf(tasks, e); return !t || !owesCheck(row, t) || checked.has(t.id); });
+}
+
+/**
+ * ReviewFacts.preMerge: due on a PR approved for merge that is not quiet once the automatic rule approved it or AutoCraft changed its
+ * code after the approval (changedSinceApproval); covered once a done pre-merge review read a head the current head is reached from
+ * through AutoCraft's updates, conflict merges and checked fix-ups alone. A CI fix or a person's change after it owes a new one.
+ */
+function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], quiet: boolean): ReviewFacts["preMerge"] {
+  const due = row.goal === "merge" && row.approved !== null && !quiet && changedSinceApproval(row, tasks);
+  const checked = fixesChecked(tasks);
+  const keeps = (e: OwnEdge): boolean => {
+    const t = pusherOf(tasks, e);
+    return !!t && (t.kind === "update" || t.kind === "conflict" || (owesCheck(row, t) && checked.has(t.id)));
+  };
+  const covered = tasks.some((t) => readCode(t) && t.scope === "pre-merge" && (() => { const h = coveredHead(t); return h !== null && reachedThrough(edges, h, head, keeps); })());
+  return due || covered ? { due, covered } : undefined;
+}
+
+/**
+ * ReviewFacts.fixCheck: on a PR approved for merge, the oldest of AutoCraft's fix-ups that owes a check (owesCheck) that no fix-check
+ * read yet, while its push still holds: one of its parts is still fixed at the head it pushed. Someone else's push on top of it
+ * leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts droppedPushes).
+ */
+function fixCheckOf(row: ItemRow, tasks: readonly Task[]): ReviewFacts["fixCheck"] {
+  if (row.goal !== "merge" || row.approved === null) return undefined;
+  const checked = fixesChecked(tasks);
+  const holds = (t: Task): boolean => row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
+  const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && holds(t))
+    .sort((a, b) => a.id - b.id)[0];
+  return due ? { fixTask: due.id, parts: [...(due.trigger.parts ?? [])] } : undefined;
+}
+
 /**
  * Checks 8–11 from the item's tasks. `fullCovered`: a full review done since the goal started; every later head is either
  * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
- * accepted delta review at a head the current head is reached from by our own pushes alone: our fix-up after it owes no
- * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
+ * accepted delta review at a head the current head is reached from by our own pushes alone, where each of our fix-ups since
+ * the approval had a fix-check that finished reading, pass or fail (fixesChecked; checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
+ * the merge waits for (preMergeOf; `quiet`: a quiet PR gets none). `reviewDone`: goal review, a full review done since the goal
+ * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
  * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
  */
-export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null): ReviewFacts {
+export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[], readAt?: string | null, quiet = false): ReviewFacts {
   const since = row.started?.at ?? null;
-  const reviews = tasks.filter((t) => readCode(t) && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
+  const reviews = tasks.filter((t) => readCode(t) && t.scope !== "fix-check" && (since === null || t.createdAt >= since)).sort((a, b) => b.id - a.id);
   const full = reviews.filter((t) => t.scope === "full");
-  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && reachedByOwn(edges, h, head); };
+  const covers = (t: Task) => { const h = coveredHead(t); return h !== null && checkedOwnPath(row, edges, tasks, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
+  const preMerge = preMergeOf(row, head, tasks, edges, quiet);
+  const fixCheck = fixCheckOf(row, tasks);
   return {
+    ...(preMerge && { preMerge }),
+    ...(fixCheck && { fixCheck }),
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
@@ -1775,7 +1851,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       ...(redMainChange ? { redMainChange } : {}),
       ...(ruleApprovedMerge(row) ? { sensitive: sensitiveOf(k, head, row.triesSince) } : {}),
       ci,
-      review: reviewFacts(row, head, tasks, edges, readAt),
+      review: reviewFacts(row, head, tasks, edges, readAt, quiet.has(key)),
       merge,
     };
     out.set(key, facts);

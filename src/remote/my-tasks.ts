@@ -28,10 +28,10 @@ const firstSentence = (text: string): string => /^.*?\.(?=\s|$)/.exec(text)?.[0]
  * A person's own `do` task and the harness's `update` have no choice: the first runs on their own runner, the second on none.
  */
 const CORE_CHOICES: readonly (Omit<TaskChoice, "models"> & { prompts: readonly ClaudePromptId[] })[] = [
-  { id: "review", title: "Review", about: "Reviews a pull request at its head, or an issue, in the item's workspace session; a bug's review is its investigation.", prompts: ["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.investigate"] },
+  { id: "review", title: "Review", about: "Reviews a pull request at its head, or an issue, in the item's workspace session; a bug's review is its investigation. An approved pull request's review before the merge and the check of AutoCraft's own fix-ups are reviews too.", prompts: ["task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate"] },
   { id: "fixup", title: "Fix-up", about: "Fixes review findings, red CI and merge conflicts on a pull request's branch.", prompts: ["task.fix", "task.ci-fix", "task.conflict"] },
   { id: "fix", title: "Implement", about: "Plans and implements an issue and opens its pull request.", prompts: ["task.plan", "task.implement"] },
-  { id: "postmerge", title: "Post-merge review", about: "Reviews a merged pull request that AutoCraft changed after its approval.", prompts: ["task.review.post-merge"] },
+  { id: "postmerge", title: "Post-merge review", about: "Reviews what a merge landed beyond the head its review before the merge read (a conflict resolution, AutoCraft's CI fix of the merge car), or a merged pull request no review covered.", prompts: ["task.review.post-merge"] },
 ];
 
 /** The choice a core task of `kind` and `scope` falls under; null for a kind no choice covers (`do`, `update`). */

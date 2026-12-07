@@ -1333,9 +1333,14 @@ describe("next() on a pull request", () => {
     const asked = command([{ word: "do", instructions: "tidy", form: "push" }]).tasks;
     assert.ok(asked.length === 1 && asked[0]!.headAtStart === c1, "a command's task is seeded with our push");
 
-    const pending = decide(at(c1, { state: "pending" }));
+    // AutoCraft changed the code after the approval: the pre-merge review starts while CI runs, and the merge waits for it.
+    const reviewing = decide(at(c1, { state: "pending" }));
+    assert.ok(reviewing.type === "start-task" && reviewing.task.kind === "review" && reviewing.task.scope === "pre-merge", JSON.stringify(reviewing));
+    const pre = task("review", { id: 53, scope: "pre-merge", state: "done", outcome: "replied", headAtStart: c1, endedAt: NOW });
+    const reviewed = (ci: Partial<PrFacts["ci"]> = {}) => ({ ...at(c1, ci), review: reviewFacts(r, c1, [final, fix, pre], [{ from: c0, to: c1 }]) });
+    const pending = decide(reviewed({ state: "pending" }));
     assert.ok(pending.type === "wait" && pending.wait.kind === "ci");
-    assert.equal(decide(at(c1)).type, "merge");
+    assert.equal(decide(reviewed()).type, "merge");
   });
 
   test("a branch forced back under our push is accepted at the old head and plans again what the push fixed", () => {
@@ -1790,5 +1795,46 @@ describe("a task whose source was over the repo's size limit", () => {
   test("names the setting in force now, not the one the run ended under", () => {
     const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB, sourceSetting: "source_max_mib" }));
     assert.ok(h !== "harness" && h.kind === "paused" && h.detail.by === "source-size" && h.detail.setting === "source_max_mib", JSON.stringify(h));
+  });
+});
+
+describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () => {
+  const covered = { ...pr().review, finalCovered: true };
+  const due = { ...covered, preMerge: { due: true, covered: false } };
+
+  test("the merge waits for the pre-merge review, which starts while CI runs", () => {
+    // CI still runs at the head: the review starts now instead of a CI wait.
+    const pending = decide(pr({ row: approved(), review: due, ci: { ...pr().ci, state: "pending", running: 2 } }));
+    assert.ok(pending.type === "start-task" && pending.task.kind === "review" && pending.task.scope === "pre-merge", JSON.stringify(pending));
+    // CI turned green while the review is queued or runs: no merge yet.
+    for (const claimed of [true, false]) {
+      const live = { pushing: null, readOnly: [{ task: task("review", { scope: "pre-merge" }), claimed }] };
+      const n = decide(pr({ row: approved(), review: due, live }));
+      assert.notEqual(n.type, "merge", JSON.stringify(n));
+      assert.ok(n.type === "done" ? n.state === "working" : n.type === "start-task" || n.type === "wait", JSON.stringify(n));
+    }
+    // A done pre-merge review covers the head: the merge goes on, and so it does where none is due.
+    assert.equal(decide(pr({ row: approved(), review: { ...covered, preMerge: { due: true, covered: true } } })).type, "merge");
+    assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge");
+  });
+
+  test("AutoCraft's fix-up is checked before the final check and the pre-merge review", () => {
+    const fixCheck = { fixTask: 50, parts: [1, 2] };
+    const n = decide(pr({ row: approved(), review: { ...pr().review, fixCheck, preMerge: { due: true, covered: false } } }));
+    assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "fix-check" && !n.task.pushes, JSON.stringify(n));
+    assert.deepEqual(n.task.trigger, fixCheck);
+  });
+
+  test("a failed-twice question after a fix-up check found a part not made twice holds while the part is planned", () => {
+    const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const, checkFailed: 2 }];
+    const question: Question = {
+      id: 3, item: { repo: REPO, number: 7 }, kind: "failed-twice", text: "Fix failed twice", recommendation: [], options: [], state: "open", askedAt: NOW,
+      cause: { kind: "failed-twice", head: "aaa1111", task: "fix", taskId: 50, checked: true }, taskId: 50, inbox: [],
+    };
+    assert.equal(causeHolds(question, pr({ row: approved({ parts }), review: covered, question })), true);
+    // A question about the fix's own failed tries goes by its tries, whatever the parts' check count.
+    const tries = { ...question, cause: { kind: "failed-twice" as const, head: "aaa1111", task: "fix" as const, taskId: 50 } };
+    assert.equal(causeHolds(tries, pr({ row: approved({ parts }), review: covered, question: tries })), false);
+    assert.equal(causeHolds(question, pr({ row: approved({ parts: [{ ...parts[0]!, state: "fixed" as const }] }), review: covered, question })), false);
   });
 });

@@ -119,7 +119,7 @@ export const STAGES: StageDef[] = [
       { model: "sonnet", use: "Checks whether the work an issue AutoCraft filed asks for landed on the default branch", remark: "Every place of its evidence needs path:line, checked at the default branch head" },
     ],
     promptIds: [
-      "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue", "task.investigate",
+      "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate",
       "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "interactive.ask", "task.push-check", "takeover.classify", "takeover.proof", "groom.confirm",
     ],
     promptStage: "Item work",
