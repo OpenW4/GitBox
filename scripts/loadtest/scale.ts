@@ -427,7 +427,7 @@ async function main(): Promise<number> {
   // ---- sampling --------------------------------------------------------------------------------------------------------------
   const { sampleLocks } = await import("../../src/db/lock-sample.ts");
   const { scaleOf } = await import("../../src/runner/scale.ts");
-  const { INFRA_ERROR, JOB_HOLD_MS, JOB_WORKER_FRESH_MS, RUNNER_STOPPED } = await import("../../src/data/jobs/index.ts");
+  const { INFRA_ERROR, JOB_HOLD_MS, JOB_WORKER_FRESH_MS, RUNNER_CRASH_LIMIT, RUNNER_STOPPED } = await import("../../src/data/jobs/index.ts");
   const { POLL_MS: WORKER_POLL_MS } = await import("../../src/jobworker/main.ts");
   type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number; inFlight: number;
     /** Job workers that beat within JOB_WORKER_FRESH_MS, and the worst event-loop delay (ms) and largest memory (MB) their rows report. */
@@ -772,10 +772,10 @@ async function main(): Promise<number> {
   const TAKEOVER_TEXT = "the runner restarted while this call ran";
   const takeoverRows = cfg.jobWorkers ? Number((await raw<{ n: unknown }>(`SELECT count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') AND state <> 'done' AND result ILIKE '%${TAKEOVER_TEXT}%'`).catch(() => []))[0]?.n ?? 0) : 0;
   const runErrors = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
-  // With job workers: task runs with a fault or an infra end, jobs that failed as a stopped runner or an infra error leaves them,
+  // With job workers: task runs with a fault or an infra end, jobs that failed as a stopped runner, the crash limit or an infra error leaves them,
   // and task runs another job took over (`job_ends`: a job that resumes keeps its run and does not count).
   const runFaults = cfg.jobWorkers ? await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, fault, ''), 110) AS error, count(*) AS n FROM task_runs WHERE fault IS NOT NULL OR end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC") : [];
-  const failedJobs = cfg.jobWorkers ? (await raw<{ id: unknown; step: string; error: string | null }>("SELECT id, step, error FROM jobs WHERE state = 'failed'")).filter((r) => r.error === RUNNER_STOPPED || INFRA_ERROR.test(r.error ?? "")) : [];
+  const failedJobs = cfg.jobWorkers ? (await raw<{ id: unknown; step: string; error: string | null }>("SELECT id, step, error FROM jobs WHERE state = 'failed'")).filter((r) => r.error === RUNNER_STOPPED || r.error === RUNNER_CRASH_LIMIT || INFRA_ERROR.test(r.error ?? "")) : [];
   const runsTakenOver = cfg.jobWorkers ? Number((await raw<{ n: unknown }>("SELECT count(*) AS n FROM task_runs WHERE job_ends > 0"))[0]?.n ?? 0) : 0;
   await db.close?.();
   ledgerServer.close();
@@ -941,7 +941,7 @@ async function main(): Promise<number> {
         notDoneCalls.length === 0 && ledger.answered === ledger.started && ledger.toolErrors <= allowedTakeoverErrors && toolsAll - toolsDone <= allowedTakeoverRows,
         `calls not done: ${n(notDoneCalls as never) || "none"}; harness started ${ledger.started}, answered ${ledger.answered}, ${ledger.toolErrors} of ${ledger.tools} tool calls failed (${takeoverErrors} by a takeover, ${allowedTakeoverErrors} allowed); ${toolsAll - toolsDone} of ${toolsAll} tool call rows not done (${takeoverRows} by a takeover, ${allowedTakeoverRows} allowed)`],
       ["no task run with a fault or an infra end", runFaultCount === 0, `${runFaultCount}${runFaults.length ? `: ${runFaults.slice(0, 3).map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}`],
-      ["no job failed 'runner stopped' or with an infra error", failedJobs.length === 0, `${failedJobs.length}${failedJobs.length ? `: ${failedJobs.slice(0, 3).map((r) => `job ${Number(r.id)} (${r.step}) ${(r.error ?? "").slice(0, 90)}`).join(" | ")}` : ""}`],
+      ["no job failed 'runner stopped', at the crash limit or with an infra error", failedJobs.length === 0, `${failedJobs.length}${failedJobs.length ? `: ${failedJobs.slice(0, 3).map((r) => `job ${Number(r.id)} (${r.step}) ${(r.error ?? "").slice(0, 90)}`).join(" | ")}` : ""}`],
       ["every stopping worker exited 0 in time and gave its jobs back", stopFailures.length === 0 && ungiven.length === 0,
         `${stopFailures.length} stops not clean${stopFailures[0] ? ` (first: ${stopFailures[0].target} ${stopFailures[0].stopFailed})` : ""}; ${ungiven.length} jobs still running in a stopped worker's name after its exit`],
       [`every job whose lease a worker fault took claimed again within JOB_HOLD_MS + a worker poll + a worker pass + 500 ms (${fmt(GAP_MAX_MS)})`, gaps.every((g) => g.claimed && g.ms <= GAP_MAX_MS),

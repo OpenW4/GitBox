@@ -21,7 +21,7 @@ import { capacityOf, capacityText } from "./runner/capacity.ts";
 import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAITERS_MS, SCALE_WAITERS_WARN } from "./runner/scale.ts";
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
-import { freshWorker, JOB_WORKER_FRESH_MS } from "./data/jobs/index.ts";
+import { freshWorker, JOB_WORKER_FRESH_MS, RUNNER_CRASH_LIMIT } from "./data/jobs/index.ts";
 import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
@@ -79,9 +79,9 @@ export type Check = {
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
   group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes";
-  /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
+  /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
-  /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
+  /** Set on a warning an operator clears by acknowledging it (other than deadline stops and crash-limit ends). */
   ack?: "app-foreign-install";
   /** Items a check counts (the liveness check); reported with `of`. */
   count?: number;
@@ -334,13 +334,22 @@ async function rateCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return [{ id: "github-rate", state: left < THRESHOLDS.rateFail ? "fail" : "warn", text, brief: "GitHub rate limit is nearly used up", since: null, to: "/pipeline" }];
 }
 
-/** One warning per step whose job the runner stopped for running past its limit, until an operator acknowledges it or a later job of the step succeeds. */
+/**
+ * One warning per step whose job the runner stopped for running past its limit, or that ended at the crash limit (RUNNER_CRASH_LIMIT),
+ * until an operator acknowledges it or a later job of the step succeeds.
+ */
 async function deadlineChecks({ f }: CheckCtx): Promise<Check[]> {
-  return f.deadlines.map((d) => ({
-    id: `deadline:${d.step}`, state: "warn", group: "deadlines", ackStep: d.step, to: `/pipeline/${d.jobId}`, since: d.endedAt,
-    text: `${stepTitle(d.step)} was stopped (job ${d.jobId}: ${d.error})${d.count > 1 ? `, ${d.count} times in a row` : ""}`,
-    brief: `${stepTitle(d.step)} was stopped for running too long`,
-  }));
+  return f.deadlines.map((d): Check => {
+    const times = d.count > 1 ? `, ${d.count} times in a row` : "";
+    const crash = d.error === RUNNER_CRASH_LIMIT;
+    return {
+      id: `deadline:${d.step}`, state: "warn", group: "deadlines", ackStep: d.step, to: `/pipeline/${d.jobId}`, since: d.endedAt,
+      text: crash
+        ? `${stepTitle(d.step)} failed: job ${d.jobId} ended uncleanly (a crash, a lost lease or database connection) more often than a job may resume from${times}; the warning stays until acknowledged or a later success${d.step === "eval" ? ", and no new eval is queued until then" : ""}`
+        : `${stepTitle(d.step)} was stopped (job ${d.jobId}: ${d.error})${times}`,
+      brief: crash ? `${stepTitle(d.step)} hit the runner's crash limit` : `${stepTitle(d.step)} was stopped for running too long`,
+    };
+  });
 }
 
 /** A wait as the item core reads it, from its stored columns. */
