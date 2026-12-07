@@ -18,10 +18,16 @@ export type CheckFailures = {
   passed?: true;
   /**
    * The step a check whose build stops after a failure (AutoCraft CI) stopped at, its first failed one in plan order: no step after
-   * it, or after its parallel run, ran. Its failures compare only with a default-branch head where the same check stopped at the
-   * same step. Absent for other checks.
+   * it, or after its parallel run, ran. When that step is in a parallel run, the run's last step instead, the same whichever step
+   * of the run failed. Its failures compare only with a default-branch head where the same check stopped at the same step, or in
+   * the same parallel run. Absent for other checks.
    */
   stoppedAt?: string;
+  /**
+   * The step names of the parallel run `stoppedAt` is in; absent outside one, and in reads stored before stops were named by their
+   * run, whose `stoppedAt` is a failed step of it.
+   */
+  stoppedRun?: string[];
 };
 /**
  * A check's workflow run: its attempt and when GitHub made it, which bound the default-branch head its merge commit holds; `base`,

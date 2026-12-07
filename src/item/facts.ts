@@ -1248,9 +1248,17 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs, nowMs);
-  const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
-  return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
+  return poolTakes(envs, await workspacePool(db, envs, nowMs))({ item, pushes });
+}
+
+/**
+ * Whether the session environment's pool (`envs`, and `pool` as workspacePool read it) takes a model task now: podsOf's workspace
+ * fact for a pushing task, which an item among `pool.holders` reuses its ready workspace for, its readOnly fact for any other
+ * (the pod check of src/item/next.ts queuedHold). A misconfigured pool takes none. Pure.
+ */
+export function poolTakes(envs: readonly EnvRecord[], pool: { active: number; holders: ReadonlySet<string> }): (task: { item: ItemKey; pushes: boolean }) => boolean {
+  const free = podsOf(envs, { active: pool.active }), held = podsOf(envs, { active: pool.active, holds: true });
+  return ({ item, pushes }) => (pushes ? (pool.holders.has(keyOf(item)) ? held : free).workspace : free.readOnly ?? free.workspace);
 }
 
 /** The enabled environments workspaceSlotFree reads the slots of. */

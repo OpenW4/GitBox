@@ -19,7 +19,7 @@ import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/in
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { applyPlaces, type PlaceEvent } from "../item/place.ts";
-import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, poolTakes, sessionEnvironments, workspacePool, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
 import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -208,14 +208,16 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
  * merge path first, people's work before work nobody asked for, then the heaviest item; shared runners first), of every queued task: a read-only task
  * whatever its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff; and of those only
  * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
- * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses is left out before any facts are
- * read; the other holds are read for the tasks the pass would bind, and kept RUNNABLE_KEEP_MS. The schedule and every task job
- * read the same order over all queued tasks, so a job claims only what this order gives its task.
+ * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses, and tasks the workspace pool holds
+ * (poolCands), are left out before any facts are read; the other holds are read for the tasks the pass would bind, and kept
+ * RUNNABLE_KEEP_MS. The schedule and every task job read the same order over all queued tasks, so a job claims only what this
+ * order gives its task.
  */
 async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
-  const cands = await queuedCands(db, now);
-  if (!cands.length) return new Map();
+  const queued = await queuedCands(db, now);
+  if (!queued.length) return new Map();
   const nowMs = Date.parse(now);
+  const cands = await poolCands(db, queued, nowMs);
   for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
   const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
     const fresh = batch.filter(({ task }) => !runnableKept.has(task.id));
@@ -231,6 +233,21 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
   };
   const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable, (ahead) => keepAhead(db, nowMs, ahead));
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
+}
+
+/**
+ * The tasks of `cands` the workspace pool takes now (src/item/facts.ts poolTakes, one read of the environments and the pool): a
+ * task it holds would wait `pod` in queuedHold, so it takes no runner's room and needs no facts. Every one when the read fails.
+ */
+async function poolCands<C extends { task: Task }>(db: Db, cands: readonly C[], nowMs: number): Promise<readonly C[]> {
+  try {
+    const envs = await sessionEnvironments(db, nowMs);
+    const takes = poolTakes(envs, await workspacePool(db, envs, nowMs));
+    return cands.filter(({ task }) => takes(task));
+  } catch (e) {
+    console.error(`core: workspace pool not read for task routing: ${e instanceof Error ? e.message : String(e)}`);
+    return cands;
+  }
 }
 
 /**

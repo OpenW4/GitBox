@@ -633,6 +633,14 @@ export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan
   return request < oldM ? request : null;
 }
 /**
+ * The memory (bytes) a pinned parallel run's steps share when its node had no room for `oldBytes` of it: half, never below
+ * `leastBytes`, what the plan needs with its steps one at a time; null when that is not below `oldBytes`.
+ */
+export function shrunkMemory(oldBytes: number, leastBytes: number): number | null {
+  const bytes = Math.max(Math.ceil(leastBytes), Math.floor(oldBytes / 2));
+  return bytes < oldBytes ? bytes : null;
+}
+/**
  * The largest CPU request (millicores) a stage of the plan makes: its largest step's (stepCpu), or a parallel run's sum, whose
  * steps run at the same time; the environment's cpuRequest for an empty plan.
  */
