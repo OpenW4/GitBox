@@ -127,11 +127,11 @@ export const publicLine = (s: Said): string => sentence(s.pub);
 /**
  * What a task is doing, as a phrase; `runner` is the login whose Task Runner has it. `held`: why the task's call waits for a Task
  * Runner to take it (view.ts heldCallOf), which the phrase says instead of naming the runner as running it. Publicly a held call
- * and a task no Task Runner has claimed read only as waiting to start, and a running task as what it does, without the runner or
- * why the call waits.
+ * and a task no Task Runner has claimed read only as queued to start (the item's label is Working, so not as waiting), and a
+ * running task as what it does, without the runner or why the call waits.
  */
 function taskPhrase(task: Task, runner: string | null, held: string | null): Said {
-  if (held && task.kind !== "update") return { line: t("{why}; ends when a Task Runner takes the {task} task's call.", { why: held, task: task.kind }), head: plain(held), pub: t("Waiting to start") };
+  if (held && task.kind !== "update") return { line: t("{why}; ends when a Task Runner takes the {task} task's call.", { why: held, task: task.kind }), head: plain(held), pub: t("Queued to start") };
   const what = (() => {
     switch (task.kind) {
       case "review":
@@ -153,7 +153,7 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
     }
   })();
   const who = task.kind === "update" ? t("run by AutoCraft") : runner ? t("on {login}'s Task Runner", { login: runner }) : t("waiting for a Task Runner to claim it");
-  return { line: t("{what} ({who}); ends when the run finishes.", { what, who }), head: what, pub: task.kind !== "update" && !runner ? t("Waiting to start") : what };
+  return { line: t("{what} ({who}); ends when the run finishes.", { what, who }), head: what, pub: task.kind !== "update" && !runner ? t("Queued to start") : what };
 }
 
 /** The state sentence of an item, its headline and its public form. */
