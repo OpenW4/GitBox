@@ -165,7 +165,7 @@ function within<T>(work: Promise<T>, ms: number, signal?: AbortSignal): Promise<
     const timer = setTimeout(stop, Math.max(0, ms));
     if (signal?.aborted) return stop();
     signal?.addEventListener("abort", stop, { once: true });
-    work.then((v) => { done(); resolve(v); }, (e: unknown) => { done(); reject(e); });
+    void work.then((v) => { done(); resolve(v); }, (e: unknown) => { done(); reject(e); });
   });
 }
 
