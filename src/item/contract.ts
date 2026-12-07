@@ -763,7 +763,7 @@ export type Tries = {
    * conflict task at the head has ended without failing since. While the default branch is still at `base`, next() check 13
    * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
    * cannot start another. `from`: the default head the mirror had read when next() started the update (TaskTrigger.notOurs.main);
-   * the update fetched a newer one, so check 13 also counts the end while the stored default head is still `from`.
+   * the update may have fetched a newer one, so check 13 also counts the end while the stored default head is still `from`.
    */
   unclean?: { taskId: number; base: string; from?: string };
 };
