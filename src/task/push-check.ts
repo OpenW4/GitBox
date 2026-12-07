@@ -76,11 +76,13 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
  * call's id and its reply text. The wait follows a session turn's give-back rule (src/task/session.ts): a call whose bound runner
  * can no longer take it (offline, not ready, holding with no known end) is given back after GIVE_BACK_AFTER_MS, and one whose
  * runner stayed full until PUSH_CHECK_QUEUE_WAIT_MS is given back then; both are a runner infra error starting with GIVEN_BACK,
- * which src/task/retry.ts retries at once. No runner, a runner that had room but took nothing within PUSH_CHECK_QUEUE_WAIT_MS
- * (NO_ROOM, naming its state), no taker at all (NO_ROOM) or a failed call is infra (runner or call); `what` names the call in
- * those errors.
+ * which src/task/retry.ts retries at once when it ends the try. No runner, a runner that had room but took nothing within
+ * PUSH_CHECK_QUEUE_WAIT_MS, one that became offline or not ready less than GIVE_BACK_AFTER_MS before that limit (both NO_ROOM,
+ * naming its state), no taker at all (NO_ROOM) or a failed call is infra (runner or call); `what` names the call in those errors.
+ * With `giveBack: false` the call is never given back and waits up to PUSH_CHECK_QUEUE_WAIT_MS whatever its runner's state (NO_ROOM
+ * after that): for a reading whose failure does not end the try, such as a review takeover's proof after the session's push.
  */
-export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task, promptId: K, input: ClaudeInput[K], what: string): Promise<{ id: number; text: string }> {
+export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task, promptId: K, input: ClaudeInput[K], what: string, o: { giveBack?: boolean } = {}): Promise<{ id: number; text: string }> {
   const run = (await runsOf(db, task.id)).find((r) => r.endedAt === null && r.runner !== null);
   const login = run?.runner?.login;
   if (!login) throw new InfraError("runner", `task ${task.id} has no open run on a Task Runner for its ${what}`);
@@ -92,7 +94,7 @@ export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task
   const tier = tierOfModel(model);
   const lane = runLane(task, login);
   const own = lane === "own";
-  const giveBack = giveBackCheck(db, login, task.item.repo, tier, lane, PUSH_CHECK_QUEUE_WAIT_MS);
+  const giveBack = o.giveBack === false ? undefined : giveBackCheck(db, login, task.item.repo, tier, lane, PUSH_CHECK_QUEUE_WAIT_MS);
   const args = claudeArgs(promptId, model, false, undefined, parts.system);
   let out: Awaited<ReturnType<typeof awaitCall>>, id: number;
   try {

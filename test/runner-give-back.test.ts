@@ -10,7 +10,7 @@ import { DROP_DEDUPE_MS, DROP_LIMIT } from "../src/remote/cooloff.ts";
 import { GIVE_BACK_AFTER_MS, giveBackCheck } from "../src/runner/core-route.ts";
 import { both, NOW, seedCall, seedRunners } from "./data/runners-helpers.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
-import { awaitCall, enqueueCall } from "../src/remote/calls.ts";
+import { awaitCall, enqueueCall, withdrawCall } from "../src/remote/calls.ts";
 import { allocation, GivenBackError, WaitLimitError } from "../src/agents/call.ts";
 import { CALL_WAIT_LIMIT } from "../src/data/jobs/index.ts";
 import { resetTries, retryRule } from "../src/task/retry.ts";
@@ -226,6 +226,8 @@ both("a push check whose bound runner stays full until its queue limit, or is of
   const q = queryDb(db);
   const poll = allocation.pollMs;
   allocation.pollMs = 10;
+  // Every check started, so the end of the test settles those an earlier failed step left waiting in the queue.
+  const started: { done: boolean }[] = [];
   try {
     const [fullToken, offlineToken] = await seedRunners(db, 2);
     // Fresh in real time, since awaitCall reads Date.now(): u0's one slot runs another call. Each write to the runner rows also
@@ -247,9 +249,14 @@ both("a push check whose bound runner stays full until its queue limit, or is of
       await insertRun(db, { taskId: task.id, try: 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
       return task;
     };
-    const check = (task: Awaited<ReturnType<typeof running>>) => askTaskRunner(db, task, PUSH_CHECK_ID,
-      [{ ref: `org/b#${task.item.number}`, kind: "conflict", scope: "Resolve the conflict.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }], "push check")
-      .then(() => null, (x: unknown) => x);
+    const check = (task: Awaited<ReturnType<typeof running>>) => {
+      const s = { done: false };
+      started.push(s);
+      return askTaskRunner(db, task, PUSH_CHECK_ID,
+        [{ ref: `org/b#${task.item.number}`, kind: "conflict", scope: "Resolve the conflict.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }], "push check")
+        .then(() => null, (x: unknown) => x)
+        .finally(() => { s.done = true; });
+    };
     const queuedCheck = async (): Promise<number> => {
       for (let i = 0; i < 500; i++) {
         const r = await q.get(q.k.selectFrom("main.remote_calls").select("id").where("prompt_id", "=", PUSH_CHECK_ID).where("state", "=", "queued"));
@@ -292,6 +299,7 @@ both("a push check whose bound runner stays full until its queue limit, or is of
         await sleep(20);
       }
       for (let i = 0; i < 500 && !done; i++) await sleep(10);
+      assert.ok(shift >= GIVE_BACK_AFTER_MS, "not given back before the runner was offline for GIVE_BACK_AFTER_MS");
       assert.ok(shift < PUSH_CHECK_QUEUE_WAIT_MS, "given back before the queue limit");
       assert.ok(out instanceof InfraError && out.layer === "runner", `a runner infra error, not ${String(out)}`);
       assert.ok(out.message.startsWith(GIVEN_BACK), out.message);
@@ -302,6 +310,13 @@ both("a push check whose bound runner stays full until its queue limit, or is of
       clock.mock.restore();
     }
   } finally {
+    // A check still waiting ends with its withdrawn call, so no poll loop outlives the test.
+    for (let i = 0; i < 500 && started.some((s) => !s.done); i++) {
+      for (const r of await q.all(q.k.selectFrom("main.remote_calls").select("id").where("prompt_id", "=", PUSH_CHECK_ID).where("state", "=", "queued"))) {
+        await withdrawCall(db, Number(r.id), "the test ended", ["queued"]);
+      }
+      await sleep(10);
+    }
     allocation.pollMs = poll;
   }
 });
