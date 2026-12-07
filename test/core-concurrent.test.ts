@@ -573,7 +573,8 @@ test("serializable mode, item domain: commands sent while 3 connections write th
     await sender.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
     await sender.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', 'serializable') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
     await setDomains(sender, "item");
-    const item = key(1);
+    // Items are keyed by the repo's short name, which is what request() finds among the tracked repos.
+    const item: ItemKey = { repo: "app", number: 1 };
     let clock = Date.parse(T0);
     const now = () => new Date((clock += 1000)).toISOString();
     const by = (at: string) => ({ login: "mira", at, via: "github" as const });
@@ -604,7 +605,7 @@ test("serializable mode, item domain: commands sent while 3 connections write th
           const r = await request(sender, { actor: { login: "mira", githubId: 1 }, on: item, items: [], text: `weight ${1 + (i % 9)}`, via: "github", replyTo: `comment:sent-${i}` }, {
             readers: false, now,
             store: {
-              tracked: async () => new Set([REPO]),
+              tracked: async () => new Set([item.repo]),
               refusal: async () => null,
               facts: deps.loadFacts!,
               reduce: (db, e) => reduceItem(db, e, deps, { afterCommit: "background" }),
@@ -616,11 +617,13 @@ test("serializable mode, item domain: commands sent while 3 connections write th
         running = false;
       }
     };
-    await Promise.all([send(), ...writers.map((db, w) => write(db, w))]);
+    // All of them end before the database closes, also when one fails.
+    const ends = await Promise.allSettled([send(), ...writers.map((db, w) => write(db, w))]);
+    for (const end of ends) if (end.status === "rejected") throw end.reason;
     await sender.settled();
 
     assert.deepEqual(sent.map((x) => x.kind), sent.map(() => "applied"), "every command applied");
-    const recorded = new Set((await sender.prepare("SELECT event_key FROM item_events WHERE repo = ? AND number = ?").all(REPO, item.number)).map((r) => String(r.event_key)));
+    const recorded = new Set((await sender.prepare("SELECT event_key FROM item_events WHERE repo = ? AND number = ?").all(item.repo, item.number)).map((r) => String(r.event_key)));
     assert.deepEqual(sent.filter((x) => !recorded.has(x.said)).map((x) => x.said), [], "every command's event is recorded");
     assert.ok([...recorded].some((k) => k.startsWith("comment:p")), "the pipeline wrote the item meanwhile");
   } finally {

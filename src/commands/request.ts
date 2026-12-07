@@ -22,7 +22,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { itemDomain, JOBS_DOMAIN } from "../db/domains.ts";
-import { isLockTimeout } from "../db/errors.ts";
+import { isConflict, isLockTimeout } from "../db/errors.ts";
 import { serialBackoffMs } from "../db/write-mode.ts";
 import { t } from "../i18n/index.ts";
 import { canActMany, permKey, PERM_READ_TTL } from "../data/access/index.ts";
@@ -201,19 +201,30 @@ const STORE: RequestStore = {
 };
 
 /**
- * How long a person's command or message write is run again after it gave up on contention (a serializable write that failed on
- * conflicts SERIAL_TRIES times, or a lock wait that ran out): the person waits a little longer rather than lose the command.
+ * How long after its first try a person's command or message write that gave up on contention is still run again: the person
+ * waits a little longer rather than lose the command. That covers the quick give-ups (a serializable write that failed on
+ * conflicts SERIAL_TRIES times, a deadlock). A lock wait that ran out after a longer busy timeout (30 s by default on Postgres)
+ * is past it already, so that write fails after its one try.
  */
 const BUSY_RETRY_MS = 5_000;
 
-/** The answer when a person's command or message could not be written even after BUSY_RETRY_MS of tries. */
-export const commandBusyLine = (): string => t("AutoCraft is busy; your command was not recorded, send it again.");
+/** Whether `e` says a write gave up on contention: a lock wait that ran out (SerializationGaveUp too), a deadlock or a serialization failure. */
+export const gaveUpOnContention = (e: unknown): boolean => isLockTimeout(e) || isConflict(e);
+
+/** The mark on an error thrown after a command's write for one of its items committed (applyReading). */
+type AfterRecord = { afterRecord?: boolean };
+
+/** The answer when a person's command or message gave up on contention (`e`): whether any of it may have been recorded. */
+export const commandBusyLine = (e?: unknown): string =>
+  (e as AfterRecord | undefined)?.afterRecord
+    ? t("AutoCraft is busy; some items of your command may have run already, so check them before sending it again.")
+    : t("AutoCraft is busy; your command was not recorded, send it again.");
 
 /**
  * The store's write (RequestStore.write): `fn` under `domains`, run again with backoff while it gives up on contention
- * (isLockTimeout, which takes SerializationGaveUp), for up to BUSY_RETRY_MS; then its last error is thrown as it is. A failed
- * write rolled back, and the event keys keep a rerun from recording anything twice. Inside a caller's open write it runs once:
- * that write's own retry decides.
+ * (gaveUpOnContention) within BUSY_RETRY_MS of the first try; then its last error is thrown as it is. A failed write rolled
+ * back, and the event keys keep a rerun from recording anything twice. Inside a caller's open write it runs once: that write's
+ * own retry decides.
  */
 async function busyWrite<T>(db: Db, fn: () => Promise<T>, domains: readonly string[]): Promise<T> {
   if (db.inTransaction("write")) return await db.write(fn, { locks: domains });
@@ -222,7 +233,7 @@ async function busyWrite<T>(db: Db, fn: () => Promise<T>, domains: readonly stri
     try {
       return await db.write(fn, { locks: domains });
     } catch (e) {
-      if (!isLockTimeout(e) || Date.now() >= until) throw e;
+      if (!gaveUpOnContention(e) || Date.now() >= until) throw e;
       await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
     }
   }
@@ -798,9 +809,12 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const r = await noteReach(db, req, s, o, named, by);
   if (!r.ok) return refused(r.code, r.line);
   const { item, to } = r;
-  await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
   const said = saidKey(req, "note");
-  await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to, read: { reader: "parser" } });
+  // The note's rows and its history event in one write: one that gives up on contention stores neither.
+  await s.write(db, async () => {
+    await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
+    await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to, read: { reader: "parser" } });
+  }, [itemDomain(item)]);
   return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: peopleText(to) }), r.cannot].filter(Boolean).join(" ") };
 }
 
@@ -1004,20 +1018,28 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
 
   const note = readNote(reading);
   const quietOf = quietOnce(db, s, targets);
-  for (const x of targets) {
-    const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
-    if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
-    const { key } = x;
-    const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
-    // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
-    // issue saying the part is on the PR while the PR never got it. Under both items' domains.
-    const pr = implementationPrOf(x.facts);
-    await s.write(db, async () => {
-      await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
-      await handToPr(db, s, x, by, now, said, req.text);
-    }, [itemDomain(key), ...(pr !== null ? [itemDomain({ repo: key.repo, number: pr })] : [])]);
-    const v = await s.view(db, key);
-    results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+  // Each item has a write of its own, so a failure after one committed leaves it recorded: commandBusyLine then says so.
+  let recorded = false;
+  try {
+    for (const x of targets) {
+      const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
+      if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
+      const { key } = x;
+      const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
+      // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
+      // issue saying the part is on the PR while the PR never got it. Under both items' domains.
+      const pr = implementationPrOf(x.facts);
+      await s.write(db, async () => {
+        await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+        await handToPr(db, s, x, by, now, said, req.text);
+      }, [itemDomain(key), ...(pr !== null ? [itemDomain({ repo: key.repo, number: pr })] : [])]);
+      recorded = true;
+      const v = await s.view(db, key);
+      results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+    }
+  } catch (e) {
+    if (recorded && typeof e === "object" && e !== null) (e as AfterRecord).afterRecord = true;
+    throw e;
   }
   if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
   return { kind: "applied", said, reading, items: results };
