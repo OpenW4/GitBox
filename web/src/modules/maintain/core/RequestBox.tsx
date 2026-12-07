@@ -49,7 +49,7 @@ export function RequestBox({ items, placeholder, label, head, questionId, quick,
         <div className="flex flex-wrap gap-2">
           {quick.map((q) => q.confirm
             ? <ConfirmButton key={q.text} idle="secondary" size="md" label={q.label} confirmLabel={q.confirm} disabled={req.busy || items.length === 0} reset={itemsKey} onConfirm={() => void press(q.text)} />
-            : <Button key={q.text} type="button" disabled={req.busy || items.length === 0} onClick={() => void press(q.text)}>{q.label}</Button>)}
+            : <Button key={q.text} type="button" className="max-md:h-11" disabled={req.busy || items.length === 0} onClick={() => void press(q.text)}>{q.label}</Button>)}
         </div>
       )}
       <div role="status" aria-live="polite" className={last?.ok ? "whitespace-pre-line text-sm text-ink/80" : "whitespace-pre-line text-sm text-warn"}>{last?.reply ?? ""}</div>
