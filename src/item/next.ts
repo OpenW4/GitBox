@@ -1469,7 +1469,14 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
   return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail } };
 }
 
-function humanRuleText(rule: CannotRule, reason: string | undefined): string {
+/**
+ * How repin-failed refusals stored before the rename to "landing queue" open (src/merge/train/repin.ts REPIN_ASK now says
+ * "the landing queue could not repin"); the question reads them with the new name. The rule itself comes from the refusal's `repin`.
+ */
+const REPIN_ASK_BEFORE = /^the merge train could not repin\b/;
+
+function humanRuleText(rule: CannotRule, stored: string | undefined): string {
+  const reason = rule === "repin-failed" ? stored?.replace(REPIN_ASK_BEFORE, "the landing queue could not repin") : stored;
   if (rule === "repin-failed") {
     const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The landing queue could not repin this PR's dependency pins with the rest of its car";
     return `${what}. That repin failed twice, so the PR left its car. Repin the PR yourself, or a yes tries again.`;

@@ -117,7 +117,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
-    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
+    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the landing queue: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
@@ -158,7 +158,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       if (reviews.unread.length) return train;
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder).
-      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
+      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the landing queue: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing

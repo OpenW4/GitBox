@@ -37,8 +37,12 @@ import type { PassCtx } from "./types.ts";
 
 /** The build task step name of a repin's lockfile rebuild. */
 export const REPIN_STEP = "merge-repin";
-/** The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed). */
-export const REPIN_ASK = "the merge train could not repin";
+/**
+ * The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed, which the refusal's
+ * `repin` picks, not this text). Reasons stored before the rename say "the merge train could not repin"; src/item/next.ts
+ * (REPIN_ASK_BEFORE) reads those with these words.
+ */
+export const REPIN_ASK = "the landing queue could not repin";
 
 const short = (sha: string): string => sha.slice(0, 8);
 const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);

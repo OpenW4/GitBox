@@ -118,7 +118,7 @@ export function queueText(v: Pick<View, "public" | "label"> & { queue: View["que
     if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
     return q.car.minutesLeft > 0 ? t("{car}: about {minutes} minutes of CI left", { car, minutes: q.car.minutesLeft }) : t("{car}: CI ends soon", { car });
   }
-  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the merge queue");
+  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the landing queue");
 }
 
 /**

@@ -405,7 +405,7 @@ The move (`autocraft migrate`, also run at the first start of 1.3.0, before the 
 | `repos optional-check <repo> <check> on\|off` | `set_optional_check` | Adds or removes an optional check. |
 | `repos build-feature <repo> <feature> on\|off` | `set_build_feature` | Switches a build feature for the repo. |
 | `repos merge-settings <repo> [--quiet M] [--hold M \| --hold-auto] [--runs K] [--beta B]` | `set_merge_settings` | Sets the repo's landing queue settings: quiet time (0 to 30 minutes), hold limit (1 to 120 minutes, or automatic), runs in flight (1 to 8), beta (0 to 10). |
-| `repos merge-dry-run <repo> on\|off` | `set_merge_dry_run` | Runs the repo's merge queue dry or live. |
+| `repos merge-dry-run <repo> on\|off` | `set_merge_dry_run` | Runs the repo's landing queue dry or live. |
 | `repos merge-check <repo> on\|off` | `set_merge_check` | Switches AutoCraft's merge check on the repo's PRs. |
 | `repos resume-breaker merge:<repo>\|outside-surge` | `resume_breaker` | Resumes a tripped breaker. |
 | `stats` | `stats` | Items per state and repo, the tasks running now, and the last 7 days of tasks. |

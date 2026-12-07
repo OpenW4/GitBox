@@ -43,7 +43,7 @@ export type PassOptions = {
 };
 
 /** The closing comment of the cars the code before the train built: the first pass supersedes them. */
-export const CUTOVER_NOTE = "the merge queue moved to the train";
+export const CUTOVER_NOTE = "the merge queue moved to the landing queue";
 /** The summary start of a car that ended because its CI did not start (registry "Car publish retry"); the backoff counts them. */
 export const PUBLISH_FAILED_NOTE = "its CI did not start after";
 
