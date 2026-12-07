@@ -28,7 +28,8 @@ test("labels-apply is not queued for a repo with no item due for labels, whateve
 test("a repo whose due item a job could not label is not queued again until its due items change", async () => {
   const w = await (await world()).repo();
   await w.issue(2, { label: "bugfix" });
-  const lanes = LANES.filter((l) => l.name === "labels");
+  // The lane's clock reading (it changes every 4 hours) is fixed, so a 4-hour mark passing during the test cannot change the fingerprint.
+  const lanes = LANES.filter((l) => l.name === "labels").map((l) => ({ ...l, extra: async () => "0" }));
   const found = await detectAutopilot(w.db, { lanes });
   assert.deepEqual(found.proposals.map((p) => [p.step, p.params.repo]), [["labels-apply", "app"]]);
   const [job] = await applyProposals(w.db, found.proposals);
