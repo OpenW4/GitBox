@@ -856,8 +856,8 @@ export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" |
     const r = await q.get(k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"))
       .insertInto("main.task_runs").columns(["task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
       .expression((eb: any) => eb.selectFrom("m").select([
-        "m.id", eb.cast(eb.val(run.try), "integer").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
-        eb.cast(eb.val(run.callId), "bigint").as("call_id"), eb.cast(eb.val(run.workspaceId), "bigint").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
+        "m.id", eb.cast(eb.val(run.try), "bigint").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
+        eb.cast(eb.val(run.callId), "text").as("call_id"), eb.cast(eb.val(run.workspaceId), "text").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
       ])).returning(RUN_COLS));
     return r ? runOf(r as RunDbRow) : null;
   });
