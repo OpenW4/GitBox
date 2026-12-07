@@ -21,13 +21,14 @@
 //    verdict, a wait that ran out, or a car rebuilt with the fix that fails one of its jobs again (the fix is retired) goes on as cases
 //    1 to 3 with the culprit call. One triage per PR head, in any car.
 //
-// A red car of two or more PRs that goes to its triage, waits for its culprit call or waits for the car below with its failure read
-// and new, with PRs to run under it (cars above it, or PRs that wait in no car), moves to the top of the train once (moveRed); while
-// its failure is not read because the car below still runs, it stays where it is and the cars above run on. The other PRs are packed
-// on its base and start at once, and its PRs are built on top of them as a `moved` car that carries the diagnosis, whose verdict is
-// carried out on that car. Only a moved car, or a car with nothing to run under it, keeps cars above it waiting: while its triage
-// session runs, the CI of every car above it is cancelled (pauseAbove), and a fix, an ejection or a split rebuilds or ends those
-// cars; otherwise they are rebuilt on the red car as they were once the session ended or its wait ran out (resumePaused).
+// A red car of two or more PRs that goes to its triage, waits for its culprit call or waits for a lower car that still runs with its
+// failure read and new (the car right under it ended green), with PRs to run under it (cars above it, or PRs that wait in no car),
+// moves to the top of the train once (moveRed): the other PRs are packed on its base and start at once, and its PRs are built on top
+// of them as a `moved` car that carries the diagnosis, whose verdict is carried out on that car. While its failure is not read
+// because the car below still runs, it stays where it is and the cars above run on. Only a moved car, or a car with nothing to run
+// under it, keeps cars above it waiting: while its triage session runs, the CI of every car above it is cancelled (pauseAbove), and a
+// fix, an ejection or a split rebuilds or ends those cars; otherwise they are rebuilt on the red car as they were once the session
+// ended or its wait ran out (resumePaused).
 //
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
@@ -622,9 +623,9 @@ function movable(ctx: PassCtx, train: Train, car: Car): boolean {
 
 /**
  * Moves red car `car` to the top of the train while its failure is diagnosed (its triage runs, or it waits for its culprit call or,
- * with its failure read and new, for the car below), so the other PRs do not wait for the diagnosis: the car and every car above it
- * end, and the PRs of the cars above with the PRs that wait in no car are packed on its base and start at once (outside.ts
- * rebuildFrom, as after an ejection).
+ * with its failure read and new against the green car right under it, for a lower car that still runs), so the other PRs do not wait
+ * for the diagnosis: the car and every car above it end, and the PRs of the cars above with the PRs that wait in no car are packed on
+ * its base and start at once (outside.ts rebuildFrom, as after an ejection).
  * Its own PRs, those still queued at their car heads and the one its running triage took out of the queue, are built as one car on
  * top of them, with this car as its parent. That car is `moved` and carries the triage, the culprit call, the reruns and the wait
  * note, so the verdict is read and carried out on it; its PRs do not leave the train, so the triage goes on. The train after
@@ -939,8 +940,9 @@ const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.get
 export type FailureOutcome = { train: Train; red: Car | null };
 
 /**
- * The waits of a red car that has new failures, or a failure not read yet, and no rerun coming: it does not land as it is, and no car
- * is stacked on it. Not the culprit call, which no timer bounds.
+ * The waits of a red car that has new failures, or a failure not read yet while a car below still runs, and no rerun coming: it does
+ * not land as it is, and no car is stacked on it. Not the culprit call, which no timer bounds, nor a failure unread with no car below
+ * running (log-unread).
  */
 const RED_WAITS: ReadonlySet<string> = new Set(["below-running"]);
 

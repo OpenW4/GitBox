@@ -12,7 +12,7 @@ import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
-import { applyVerdict, decideFailure, failureFacts, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
+import { applyVerdict, decideFailure, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { rebuildFrom } from "../src/merge/train/outside.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
 import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, RerunStart, Waiting } from "../src/merge/train/types.ts";
@@ -610,30 +610,20 @@ test("a red car of two whose car below still runs is not moved, and the cars abo
   }
 });
 
-test("once the car below fails with the same failure, a known flake only reruns the failed jobs, and nothing new restarts nothing", async () => {
+test("once the car below ended green, a known flake of the red car only reruns its failed jobs, and the cars above keep their CI", async () => {
   const db = await migrated();
   try {
     const t = await belowRunningWorld(db);
     await recordFlakes(db, REPO, "elsewhere", [{ entry: FLAKY.id, check: FLAKY.check }], AT, "2026-01-01T00:00:00.000Z");
-    t.w.failing.set(t.below.tip, [CHANGED]);
-    t.w.failing.set(t.red.tip, [CHANGED, FLAKY]);
-    const readings = new Map([[t.below.id, failed()], [t.red.id, failed()], [t.above.id, pendingReading()]]);
-    const train = await loadTrain(db, REPO);
-    const facts = await failureFacts(t.w.ctx, train, t.red, failed(), { ...t.o, readings });
-    assert.deepEqual(facts.failing, [FLAKY], "the failure is read against the car below");
-    const verdict = decideFailure(t.red, failed(), facts, PARAMS);
-    assert.ok(verdict.kind === "rerun" && verdict.why === "known-flake");
-    const after = await applyVerdict(t.w.ctx, train, t.red, failed(), facts, verdict, t.o);
+    t.w.failing.set(t.red.tip, [FLAKY]);
+    const greenReading: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+    const readings = new Map([[t.below.id, greenReading], [t.red.id, failed()], [t.above.id, pendingReading()]]);
+    const out = await handleFailures(t.w.ctx, await loadTrain(db, REPO), readings, t.o);
     assert.deepEqual(t.w.reran, [[7]], "the failed run is rerun once");
-    assert.deepEqual(after.cars.map((c) => c.id), [t.below.id, t.red.id, t.above.id], "no car is moved or rebuilt");
+    assert.ok(!out.train.cars.some((c) => c.parentId === t.red.id), "the red car is not moved");
+    assert.deepEqual(out.train.cars.map((c) => c.id), [t.below.id, t.red.id, t.above.id], "no car is moved or rebuilt");
     assert.deepEqual(t.w.cancelled, [], "the car above keeps its CI");
-    assert.ok(!t.w.events.some((e) => e.kind === "left-car"));
-
-    // The same failure as the car below's and nothing else: nothing new, so the car's run counts by the red-main rule.
-    t.w.failing.set(t.red.tip, [CHANGED]);
-    const same = await failureFacts(t.w.ctx, train, t.red, failed(), { ...t.o, readings });
-    assert.deepEqual(same.failing, []);
-    assert.deepEqual(decideFailure(t.red, failed(), same, PARAMS), { kind: "wait", why: "tip-run" });
+    assert.ok(!t.w.events.some((e) => e.kind === "left-car"), "no PR leaves its car");
   } finally {
     await db.close();
   }
