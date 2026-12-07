@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, claimClass, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -8,7 +8,7 @@ import { AUTO_RULE, itemId, type ItemRow } from "../src/item/contract.ts";
 import { taskRoute } from "../src/item/next.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { RunnerRow, UserSettings } from "../src/data/runners/types.ts";
-import { DEFAULT_SCORE_CTX } from "../src/sched/score.ts";
+import { DEFAULT_SCORE_CTX, schedBand } from "../src/sched/score.ts";
 
 const NOW = Date.parse("2026-11-29T18:00:00Z");
 const T = new Date(NOW).toISOString();
@@ -65,6 +65,17 @@ test("a runner takes a task only while it can run it: a maintainer's, claiming, 
   assert.deepEqual(routed(view([runner("lee", { role: "viewer" })]), { task: task(2, "review"), row: row(2, auto) }), {});
   // A pushing task also needs the push check's model on the same login.
   assert.deepEqual(routed(view([runner("lee", { models: { mid: "claude-sonnet-4" } })]), { task: task(3, "fix"), row: row(3, auto) }), {});
+});
+
+test("the reviews that hold an approved PR's merge, before it and of AutoCraft's fix-ups, take the approved lane; the post-merge review does not", () => {
+  const post = task(1, "review", { scope: "post-merge" });
+  const notApproved = row(1, { approved: null, goal: "review" });
+  for (const scope of ["pre-merge", "fix-check"] as const) {
+    const t = task(1, "review", { scope });
+    assert.ok(claimClass(t, row(1)) < claimClass(post, row(1)), `${scope} is claimed before the post-merge review`);
+    assert.ok(schedBand(t, row(1)) > schedBand(post, row(1)), `${scope} ranks above the post-merge review`);
+    assert.ok(schedBand(t, row(1)) > schedBand(t, notApproved), `${scope} of a PR not approved for merge`);
+  }
 });
 
 test("slots count every lease and every task bound to the login that has no lease yet", () => {
@@ -310,7 +321,7 @@ const LOGINS = ["mira", "lee", "dylan", "ben"] as const;
 const REPOS = ["app", "lib"] as const;
 const KINDS: { kind: TaskKind; scope: Task["scope"] }[] = [
   { kind: "review", scope: "full" }, { kind: "review", scope: "final" }, { kind: "review", scope: "delta" }, { kind: "review", scope: "issue" },
-  { kind: "review", scope: "post-merge" }, { kind: "fix", scope: null }, { kind: "ci-fix", scope: null }, { kind: "conflict", scope: null },
+  { kind: "review", scope: "post-merge" }, { kind: "review", scope: "pre-merge" }, { kind: "review", scope: "fix-check" }, { kind: "fix", scope: null }, { kind: "ci-fix", scope: null }, { kind: "conflict", scope: null },
   { kind: "implement", scope: null }, { kind: "plan", scope: null },
 ];
 const some = <T,>(r: Rng, xs: readonly T[], p: number): T[] => xs.filter(() => r.chance(p));

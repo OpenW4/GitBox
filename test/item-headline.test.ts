@@ -36,8 +36,11 @@ const waits: Wait[] = [
   { kind: "runner", ref: "any", since, detail: { task: "fix", why: "not-opted-in" } },
   { kind: "pod", ref: "workspace:r", since, detail: { pool: "workspace" } },
   { kind: "pod", ref: "workspace:r", since, detail: { pool: "workspace", unhealthy: "rust" } },
-  ...(["mergeable", "rate-limit", "log", "changes-requested", "mirror", "deps"] as const).map((what): Wait => ({ kind: "github", ref: "budget:merge", since, detail: { what, reason: "computing" } })),
+  ...(["mergeable", "rate-limit", "log", "changes-requested", "mirror", "ci-read", "deps"] as const).map((what): Wait => ({ kind: "github", ref: "budget:merge", since, detail: { what, reason: "computing" } })),
   { kind: "github", ref: "budget:merge", since, detail: { what: "budget" } },
+  { kind: "github", ref: "budget:merge", since, detail: { what: "mirror", reason: "computing", until } },
+  { kind: "github", ref: "budget:merge", since, detail: { what: "mirror", reason: "The diff at abcdef1 could not be read: GitHub 502; it is read again" } },
+  { kind: "github", ref: "item:r#2", since, detail: { what: "ci-read", head, reason: "CI at abcdef1 is not read yet", until } },
   ...(["merge", "fork-runs", "close", undefined]).map((subject): Wait => ({ kind: "github", ref: "item:r#2", since, detail: { what: "refused", reason: "a rule", subject } } as Wait)),
   { kind: "github", ref: "item:up#3", since, detail: { what: "upstream", item: { repo: "up", number: 3 }, branch: "main", reason: "not yet" } },
   { kind: "github", ref: "item:up#3", since, detail: { what: "upstream", item: { repo: "up", number: 3 } } },
@@ -70,7 +73,7 @@ const questions = [
 ];
 
 const task = (kind: Task["kind"], scope: string | null = null): Task => ({ kind, scope } as unknown as Task);
-const tasks = [task("review"), task("review", "delta"), task("review", "final"), task("review", "post-merge"), task("review", "issue"), task("fix"), task("ci-fix"),
+const tasks = [task("review"), task("review", "delta"), task("review", "final"), task("review", "post-merge"), task("review", "pre-merge"), task("review", "fix-check"), task("review", "issue"), task("fix"), task("ci-fix"),
   task("conflict"), task("update"), task("implement"), task("do", "push"), task("do", "read-only")];
 
 const row = (r: Partial<ItemRow>): ItemRow => ({ state: "idle", goal: null, wait: null, parked: null, mergeStarted: null, ...r } as unknown as ItemRow);
