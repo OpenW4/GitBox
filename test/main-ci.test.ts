@@ -250,3 +250,35 @@ test("a head read again whose gate runs were cancelled when the branch moved on 
   const later = await (async () => { await pollMainCi(db, client); return (await loadMainCiAt(db, [{ repo: "app", sha: a1 }])).get(`app@${a1}`)!; })();
   assert.equal(later.state, "red");
 });
+
+test("a head read again whose gate passed and only a non-gate check was cancelled is stored optional", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: ago(180), pipeline: 1 }));
+  await putRepos(db, { name: "app", visibility: "public", synced_at: ago(180) });
+  const a1 = "a".repeat(40), b2 = "b".repeat(40);
+  const run = (name: string, status: string, conclusion: string | null) => ({ __typename: "CheckRun", name, status, conclusion, detailsUrl: null });
+  const commit = (oid: string, committed: number, done: boolean) => ({
+    oid, committedDate: ago(committed), messageHeadline: `Change ${oid.slice(0, 1)}`,
+    statusCheckRollup: { contexts: { nodes: done
+      ? [run("ci / gate (ubuntu-24.04)", "COMPLETED", "SUCCESS"), run("ci / docs", "COMPLETED", "CANCELLED")]
+      : [run("ci / gate (ubuntu-24.04)", "IN_PROGRESS", null), run("ci / docs", "IN_PROGRESS", null)] } },
+  });
+  let tip = commit(a1, 30, false), a1Now = tip;
+  const client: Querier = {
+    spent: 0, remaining: null,
+    query: async (q, v) => {
+      const vars = v as Record<string, string>;
+      if (q.includes("defaultBranchRef")) return Object.fromEntries(Object.keys(vars).map((k) => [k.replace("o", "r"), { defaultBranchRef: { name: "main", target: tip } }])) as never;
+      if (q.includes("object(oid:")) return Object.fromEntries(Object.keys(vars).filter((k) => k.startsWith("s")).map((k) => [`a${k.slice(1)}`, { object: vars[k] === a1 ? a1Now : null }])) as never;
+      return {} as never;
+    },
+  };
+  await pollMainCi(db, client);
+  tip = commit(b2, 10, false);
+  a1Now = commit(a1, 30, true);
+  await pollMainCi(db, client);
+  const row = (await loadMainCiAt(db, [{ repo: "app", sha: a1 }])).get(`app@${a1}`)!;
+  assert.deepEqual([row.state, row.settled_state], ["optional", "optional"], "the gate passed, so the head keeps its result");
+});

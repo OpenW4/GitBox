@@ -213,7 +213,9 @@ export async function saveHeads(db: Db, heads: Head[], at: string, o: { reread?:
     // (that would end a green streak's successor or a red streak wrongly); it ends superseded, or stays running.
     const gone = new Set(h.cancelled);
     const real = classify(h.checks.map((c) => (gone.has(c.name) ? { ...c, state: "skipped" as CheckState } : c)), optional(h.repo), expected);
-    return real === "red" || (real === "optional" && state === "optional") ? real : real === "running" ? "running" : "superseded";
+    // A head whose gate checks passed and whose only failure was a cancelled non-gate check keeps its first result (optional).
+    if (state === "optional" && (real === "optional" || real === "green")) return "optional";
+    return real === "red" ? real : real === "running" ? "running" : "superseded";
   };
   const saved = await saveMainHeads(db, heads.map((h) => ({
     repo: h.repo, sha: h.sha, branch: h.branch, state: stateOf(h),
