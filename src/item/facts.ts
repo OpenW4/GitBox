@@ -1859,10 +1859,6 @@ function repoWideRound(round: RoundRows): RoundRows {
   };
 }
 
-/**
- * The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. `givenAhead`:
- * the runner snapshot to route over instead of reading one (the shadow check's second load).
- */
 /** The facts rows of `keys` (one chunk) the context statement carried (FactsContext.carried). */
 function carriedRows(keys: readonly ItemKey[], carried: Readonly<Record<string, unknown>>): FactsRows {
   const out = emptyFactsRows();
@@ -1870,6 +1866,10 @@ function carriedRows(keys: readonly ItemKey[], carried: Readonly<Record<string, 
   return out;
 }
 
+/**
+ * The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. `givenAhead`:
+ * the runner snapshot to route over instead of reading one (the shadow check's second load). `withRead`: FactsDeps.with.
+ */
 async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}, withRead?: WithRead) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
