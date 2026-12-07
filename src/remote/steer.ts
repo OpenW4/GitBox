@@ -33,7 +33,7 @@ export async function steerCall(db: Db, callId: number, text: string, by: string
   const r = await insertSteer(db, { callId, text: body, by: sender, now: nowMs });
   if (r === "full") return { delivered: false, reason: `${STEER_PENDING_MAX} messages already wait for the Task Runner to take them; send this one after it has` };
   if (r === "lost") return { delivered: false, reason: "the Task Runner running the call stopped answering: its lease is lost" };
-  if (r === "unsteerable") return { delivered: false, reason: "the Task Runner running the call cannot steer it (a runner before protocol 6 or older than the steering minimum ${STEER_HELPER}, a Codex harness, or a call without stream-json output)" };
+  if (r === "unsteerable") return { delivered: false, reason: `the Task Runner running the call cannot steer it (a runner before protocol 6 or older than the steering minimum ${STEER_HELPER}, a Codex harness, or a call without stream-json output)` };
   if ("state" in r) return { delivered: false, reason: r.state === null ? "no such model call" : r.state === "queued" ? "the call is not running: it waits for a Task Runner" : `the call is not running: it is ${r.state}` };
   return { queued: true, seq: r.seq };
 }

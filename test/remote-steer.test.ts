@@ -99,7 +99,7 @@ test("a call that is not running, or whose lease cannot be steered, reports the 
   assert.equal(sl.id, stale);
   assert.equal((await bundleOf(db, sl.secret))?.steer, undefined, "a 1.16.1 claude claim that says it steers leases a stream-json call unsteerable");
   const tooOld = await steerCall(db, stale, "hello", "bob");
-  assert.ok("reason" in tooOld && /cannot steer/.test(tooOld.reason), "a lease of a runner older than the steering minimum");
+  assert.ok("reason" in tooOld && /cannot steer/.test(tooOld.reason) && tooOld.reason.includes(`minimum ${STEER_HELPER}`) && !tooOld.reason.includes("${"), "a lease of a runner older than the steering minimum");
   await end(sl.secret);
 
   assert.equal(steerable({ steer: true, harness: "codex", helperVersion: STEER_HELPER }, bundleWith(STREAMED)), false, "Codex cannot steer");
