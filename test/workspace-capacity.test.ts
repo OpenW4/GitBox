@@ -1,14 +1,15 @@
-// The workspace pool and the build pass share one view of the cluster's room (src/build/launcher.ts sharedCapacity): a workspace
-// that holds a pod takes its request off its node for builds, what the build pass claims is already gone when the workspace pass
-// reads the view, and a pod that has a node but is not ready yet (image pull, warm copy) takes room too, so the pool does not
-// grow over room that is already spoken for.
+// The workspace pool and the build pass read the same kind of view of the cluster's room (src/build/launcher.ts sharedCapacity):
+// a workspace that holds a pod takes its request off its node for builds, what the build loop claimed is already gone from the
+// view the workspace loop reads fresh each pass (workspaceReads), and a pod that has a node but is not ready yet (image pull,
+// warm copy) takes room too, so the pool does not grow over room that is already spoken for. The workspace loop runs beside
+// the build loop (runLauncherLoops), so a build pass that does not end never holds up a requested workspace.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { envSettings, createEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
-import { launcherPass, LauncherState, sharedCapacity } from "../src/build/launcher.ts";
+import { launcherPass, LauncherState, runLauncherLoops, sharedCapacity, workspaceLauncherPass, workspaceReads } from "../src/build/launcher.ts";
 import { createTask } from "../src/build/tasks.ts";
 import { workspaceRequest } from "../src/build/workspace-pods.ts";
 import { workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
@@ -86,11 +87,40 @@ test("a placed workspace and a build claim each take room the workspace pass the
   const task = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await launcherPass(deps, lstate);
   assert.equal((await db.get(db.k.selectFrom("build_tasks").select("state").where("id", "=", task)))!.state, "running");
-  assert.ok(await room() < placed, "the build's claim is off the view the workspace pass reads");
+  assert.ok(await room() < placed, "the build's claim is off the build pass's view");
+  const fresh = (await sharedCapacity(deps, workspaceReads(lstate), s) as { cap: { countFit(r: typeof probe): number } }).cap.countFit(probe);
+  assert.ok(fresh < placed, "a workspace pass's own fresh view sees the build's stored reservation");
 
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", task));
   await db.run(db.k.updateTable("workspaces").set({ state: "ended" }).where("id", "=", ws));
   await disable("shared");
+});
+
+test("a requested workspace starts while the build pass never ends", async () => {
+  await createEnv(db, { id: "beside", label: "Beside", kind: "kubernetes", slots: 4, settings: SETTINGS }, "op");
+  kube.nodes = [node("node-d", "8")];
+  const wstate = new WorkspaceState();
+  const ws = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "beside", owner: "cli" }, clock);
+  const stop = new AbortController();
+  const lines: string[] = [];
+  // The workspace pass in flight, so the test ends only after the loop's last one.
+  let current: Promise<void> = Promise.resolve();
+  void runLauncherLoops(stop.signal, (l) => lines.push(l), {
+    pods: () => new Promise<void>(() => {}),
+    workspaces: () => (current = workspaceLauncherPass(deps, new LauncherState(), wstate)),
+  });
+  let state = (await getWorkspace(db, ws))!.state;
+  while (state === "requested") {
+    await new Promise((r) => setTimeout(r, 20));
+    state = (await getWorkspace(db, ws))!.state;
+  }
+  stop.abort();
+  await current;
+  await wstate.idle();
+  assert.equal(state, "starting");
+  assert.deepEqual(lines, [], "the workspace loop logged no error");
+  await db.run(db.k.updateTable("workspaces").set({ state: "ended" }).where("id", "=", ws));
+  await disable("beside");
 });
 
 /** Starts three workspaces on a node with room for one and passes five times; the ones that waited, and the stored sizes. */
@@ -101,7 +131,8 @@ async function startsOverRoom(envId: string, nodeName: string, hold: (id: number
   const wstate = new WorkspaceState();
   const cycle = async () => {
     await launcherPass(deps, lstate);
-    wstate.capacity = (s) => sharedCapacity(deps, lstate, s);
+    const reads = workspaceReads(lstate);
+    wstate.capacity = (s) => sharedCapacity(deps, reads, s);
     await workspacePass(deps, wstate);
     await wstate.idle();
   };

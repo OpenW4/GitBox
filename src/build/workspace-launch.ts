@@ -1,4 +1,5 @@
-// The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, after the build-task pass.
+// The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, in a loop of its own beside the
+// build-task pass (src/build/launcher.ts runLauncherLoops), so a long build pass never holds up requested workspaces.
 //
 //   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first; any other
 //                          one also leaves free the slots that claims promised to runs whose workspace is not requested yet
@@ -37,8 +38,9 @@
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
 // while seeding also copies in the gate's extra checkouts and sets the checkout's mtimes.
 // The pool's size: `workspaceSlots` under capacity `fixed`. Under `cluster`, the workspaces holding a pod plus how many more
-// fit on the nodes and in the quota, read from the build pass's capacity view (src/build/launcher.ts sharedCapacity, so
-// builds and workspaces book the same room), with `workspaceSlots` as the ceiling; it stays where it is while one of the
+// fit on the nodes and in the quota, read from a capacity view read fresh each workspace pass, never older than the pass
+// (src/build/launcher.ts sharedCapacity over workspaceReads), which books build runs by the reservations stored on them, so
+// builds and workspaces book the same room, with `workspaceSlots` as the ceiling; it stays where it is while one of the
 // pool's pods is Unschedulable. The pass stores it on the environment (reported_workspace_slots, read by the claim's slot
 // check through workspaceSlotsOf) and sends a capacity-freed re-check when it grows.
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
@@ -170,9 +172,12 @@ export class WorkspaceState {
    * reads only its own namespace's pods, so the scheduler's answer is the one view of the room other namespaces' pods take.
    */
   fullUntil = new Map<string, number>();
-  /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
+  /** The nodes' warm status, shared with the build-task launcher (its pass refreshes it; the workspace loop copies it in before each pass); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
-  /** The build pass's capacity view for an environment's settings (src/build/launcher.ts sharedCapacity); null: every pool runs its fixed slots. */
+  /**
+   * This pass's capacity view for an environment's settings, read fresh for the pass (src/build/launcher.ts sharedCapacity over
+   * workspaceReads), with build runs booked by their stored reservations; null: every pool runs its fixed slots.
+   */
   capacity: ((s: KubeSettings) => Promise<CapView | null>) | null = null;
   /** Per environment, why its capacity view could not be read, logged when it changes. */
   capacityError = new Map<string, string>();
@@ -335,7 +340,7 @@ async function envPass(c: Ctx): Promise<void> {
 }
 
 /**
- * Under capacity `cluster`, the shared capacity view (its free room, with what the build pass claimed already taken off), one
+ * Under capacity `cluster`, this pass's capacity view (its free room, with the build runs' stored reservations taken off), one
  * workspace pod's request, and whether one of the pool's pods sits Unschedulable. A pod pinned to one node (a resume onto its
  * kept volume, a warm copy from its node) is left out of that: no room there says nothing of the others. Null under `fixed`,
  * or when the view cannot be read (logged when the reason changes): the pool then runs its fixed slots.
