@@ -156,6 +156,15 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
   return out;
 }
 
+/** The result of the item's newest full review that replied or asked a decision; null when it has none. 1 statement. */
+export async function latestFullReview(db: Db, item: ItemKey): Promise<TaskResult | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("tasks").select("result").where("repo", "=", item.repo).where("number", "=", item.number)
+    .where("kind", "=", "review").where("state", "=", "done").where(kx.inList(db, "outcome", ["replied", "needs-decision"]))
+    .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "=", "full")])).orderBy("id", "desc").limit(1), { label: "task.latestFullReview" });
+  return r ? parse<TaskResult | null>(r.result, null) : null;
+}
+
 /**
  * The item's plan tasks and issue reviews (investigations included) that ended with a result, oldest first: what its plans, current
  * plan and investigation read (src/task/plan.ts, src/task/investigate.ts).

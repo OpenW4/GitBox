@@ -63,10 +63,10 @@ export function veilRow(r: Reader, x: { v: View; card: ItemCardFacts | undefined
  */
 export function veilItem(r: Reader, x: { v: View; card: ItemCardFacts | undefined; canAct: boolean; talk: Talk | null; duplicates: ItemDuplicate[]; heldOutside: boolean; runners?: ItemRunnerReason[] }): ItemResponse {
   const { v } = x;
-  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, investigation: null, canAct: false, talk: null, duplicates: [], heldOutside: false, wait: null };
+  if (veiled(r, v.item)) return { ...veiledBase(v.item, v.kind, v.label), parts: [], link: null, plan: null, planned: false, investigation: null, breaks: [], canAct: false, talk: null, duplicates: [], heldOutside: false, wait: null };
   return {
     item: v.item, kind: v.kind, ...factsOf(x.card), ...stateFor(stateFields(v), r),
-    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, investigation: v.investigation ?? null, canAct: x.canAct, talk: x.talk,
+    question: v.question ? questionShape(v.question) : null, head: headOf(x.card), parts: v.parts, link: v.link, plan: v.plan, planned: v.planned, investigation: v.investigation ?? null, breaks: (v.breaks ?? []).filter((b) => r.sees(b.consumer)), canAct: x.canAct, talk: x.talk,
     duplicates: x.duplicates.filter((d) => !veiled(r, d.item)), heldOutside: x.heldOutside, wait: waitFor(v.wait, r),
     ...(r.staff && x.runners?.length && { runners: x.runners }),
   };

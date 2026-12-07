@@ -58,7 +58,8 @@ import { taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
-import { REFERENCE_SERVER } from "../remote/bundle.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
+import { visibleConsumersOf } from "../deps/consumers.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -99,6 +100,8 @@ export type TurnRequest = {
   askAgain?: true;
   /** The call gets the repo's reference documentation tools. */
   reference?: boolean;
+  /** The call gets the consumer_uses tool on the repo's downstream consumers (SessionInput.consumers). */
+  consumers?: boolean;
   /** The catalogue prompt, model and effort the turn runs with in place of the task's own (a review variant's passes). */
   as?: TurnAs;
   /**
@@ -131,6 +134,8 @@ export type InputDeps = {
   repoDocs(db: Db, repo: string): Promise<{ name: string; text: string }[]>;
   /** Whether the repo has private reference documentation, whose tools a review's calls get. */
   reference(repo: string): boolean;
+  /** The repo's downstream consumers the item's tasks may see (src/deps/consumers.ts visibleConsumersOf), by name. */
+  consumers(db: Db, repo: string): Promise<string[]>;
   parts(db: Db, item: ItemKey): Promise<Part[]>;
   question(db: Db, item: ItemKey): Promise<Question | null>;
   /** Whether the item is a pull request, as the mirror has it: only a PR has a diff to place. */
@@ -282,6 +287,7 @@ export const inputDeps: InputDeps = {
     });
   },
   reference: (repo) => referenceDir(repo) !== undefined,
+  consumers: async (db, repo) => (await visibleConsumersOf(db, repo)).map((c) => c.repo),
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
   isPr: async (db, item) => (await loadItems(db, [item], "ref")).get(refKey(item.repo, item.number))?.kind === "pr",
@@ -418,6 +424,9 @@ export function unreadChecks(task: Task, logs: CiLogs): string[] | null {
   return [...names].sort();
 }
 
+/** The task kinds whose sessions get the repo's downstream consumers and the consumer_uses tool (SessionInput.consumers). */
+const CONSUMER_KINDS: readonly Task["kind"][] = ["review", "plan", "implement", "fix"];
+
 /** The inputs the harness places for a task (design 3.1), with the files written into the pod: CI logs and the PR diff. */
 /** `movedOk`: a PR head that moved since the task started leaves the diff out instead of ending the run (HeadMovedError). */
 export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones; movedOk?: boolean }): Promise<{ input: SessionInput; files: InputFile[] }> {
@@ -427,11 +436,12 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const context = o.kind?.context ? await o.kind.context(db, task) : null;
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item);
-  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs] = await Promise.all([
+  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
+    CONSUMER_KINDS.includes(task.kind) ? d.consumers(db, task.item.repo) : Promise.resolve([]),
   ]);
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
@@ -440,7 +450,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const input: SessionInput = {
     task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: instructionOf(task),
     parts, ownerStatements, earlier, question, context, standing, reference: task.kind === "review" && d.reference(task.item.repo),
-    ...(o.upstreams && { upstreams: o.upstreams }),
+    ...(o.upstreams && { upstreams: o.upstreams }), ...(consumers.length && { consumers }),
   };
   return { input, files };
 }
@@ -756,7 +766,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           try {
             r = await deps.turn({
               db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
-              ...(input.reference && { reference: true }), ...(where && { sibling: { login: where.login } }),
+              ...(input.reference && { reference: true }), ...(input.consumers?.length && { consumers: true }), ...(where && { sibling: { login: where.login } }),
             });
             break;
           } catch (e) {
@@ -1218,6 +1228,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     if (n > 0 && c.docs.length) await c.w.placeInputs(db, ws, c.input, c.docs);
     const r = await c.deps.turn({
       db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
+      ...(c.input.consumers?.length && { consumers: true }),
       ...(prompt === LOST_REPLY_MESSAGE && resume !== null && { askAgain: true as const }),
     });
     adopt = undefined;
@@ -1403,9 +1414,9 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
   return {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier: tierOfModel(p.model), effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: o.as?.maxTurns ?? TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
-    servers: [ITEM_SERVER], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
+    servers: [ITEM_SERVER, ...(o.reference ? [REFERENCE_SERVER] : []), ...(o.consumers ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
-    ...(o.reference && { servers: [ITEM_SERVER, REFERENCE_SERVER], referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
+    ...(o.reference && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }
 

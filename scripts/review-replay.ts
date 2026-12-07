@@ -288,7 +288,7 @@ let fetched = "";
 // ---- the MCP servers the session's harness reaches, as the dashboard serves them for a lease ------------------------------
 
 const secret = randomBytes(24).toString("hex");
-let lease: { id: number; runId: number | null; login: string; servers: string[]; mounts: []; referenceRepo: null } | null = null;
+let lease: { id: number; runId: number | null; login: string; servers: string[]; mounts: []; referenceRepo: null; repo: string | null } | null = null;
 const TICK_MS = 15_000;
 
 async function workCall(tool: unknown, args: unknown, opts: { signal: AbortSignal; tick: () => void }): Promise<WorkspaceToolResult> {
@@ -373,7 +373,7 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const taskDir = mkdtempSync(join(RUN, "task", `call-${b.callId}-`));
   const mcpFile = join(taskDir, "mcp.json");
   writeFileSync(mcpFile, JSON.stringify(helper.mcpConfig(mcpUrl, b.mcpServers, secret)), { mode: 0o600 });
-  lease = { id: b.callId, runId: o.run.id, login: o.run.runner!.login, servers: b.mcpServers, mounts: [], referenceRepo: null };
+  lease = { id: b.callId, runId: o.run.id, login: o.run.runner!.login, servers: b.mcpServers, mounts: [], referenceRepo: null, repo: o.task.item.repo };
   const c = adapter.command({ bundle: b, model, bin, token: tok.token, mounts: [], taskDir, mcpFile, sessionDir, ...(parent && { resumeId: parent.sessionId }), lease: { server: mcpUrl, secret } });
   const started = Date.now();
   log(`turn ${b.callId}: ${model}, effort ${p.effort}${parent ? `, resuming call ${b.resume!.parentCallId}` : ""}`);

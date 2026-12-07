@@ -1,8 +1,8 @@
 // The per-lease tools of a remote call (src/remote/protocol.ts ROUTES.tool and ROUTES.mcp): the item tools over the
-// snapshot, the repo's reference documentation and the workspace tools, each served only to a call whose bundle lists its
-// server. The first two and the tarball mounts read the runner's disk (the snapshot, the diff cache, the reference index,
-// the clones): the dashboard serves them itself when it shares that disk, and otherwise asks the runner's worker API
-// (AUTOCRAFT_RUNNER_URL, src/build/worker-api.ts /remote/), which checks the lease again. The workspace tools are relayed
+// snapshot, the repo's reference documentation, the uses of its public items in its consumers and the workspace tools, each
+// served only to a call whose bundle lists its server. The first three and the tarball mounts read the runner's disk (the
+// snapshot, the diff cache, the reference index, the clones): the dashboard serves them itself when it shares that disk, and
+// otherwise asks the runner's worker API (AUTOCRAFT_RUNNER_URL, src/build/worker-api.ts /remote/), which checks the lease again. The workspace tools are relayed
 // to the job that owns the workspace (src/build/workspace-relay.ts).
 import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
@@ -16,7 +16,8 @@ import { ThreadCall } from "../thread-call.ts";
 import { snapshotFile } from "../itemtools/snapshot.ts";
 import { MAX_AROUND, MAX_RESULTS, referenceAround, referenceSearch, type Passage, type SearchOptions } from "../data/external/index.ts";
 import { diffCacheDir } from "../task/review/diff.ts";
-import { REFERENCE_SERVER } from "./bundle.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "./bundle.ts";
+import { consumerUses, HITS_MAX, itemNames, NAMES_MAX, type ConsumerDeps } from "../deps/consumers.ts";
 import { relayWorkspaceCall } from "../build/workspace-relay.ts";
 import { WORKSPACE_SERVER, WORKSPACE_TOOLS, type WorkspaceToolResult } from "../build/workspace-tools.ts";
 import type { Mount, TaskBundle } from "./protocol.ts";
@@ -57,18 +58,37 @@ const REFERENCE_TOOLS = [
   },
 ];
 
-/** The tool definitions of each task server, as tools/list returns them. */
-export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: ITEM_TOOLS, [REFERENCE_SERVER]: REFERENCE_TOOLS, [WORKSPACE_SERVER]: WORKSPACE_TOOLS };
+const CONSUMER_TOOLS = [
+  {
+    name: "consumer_uses",
+    description: `Where the tracked repositories that depend on this repository (its downstream consumers) use some of its public items. Give public item names, as paths (crate::color::to_hex) or identifiers (to_hex). Returns, per consumer, the commit it pins this repository to, its default branch head, the number of uses of each item on that branch and up to ${HITS_MAX} file:line hits. Matching is by text: the last segment of each name as a whole word.`,
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["items"],
+      properties: {
+        items: { type: "array", items: { type: "string" }, minItems: 1, maxItems: NAMES_MAX, description: `The public item names, 1 to ${NAMES_MAX}.` },
+      },
+    },
+  },
+];
 
-export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null };
+/** The tool definitions of each task server, as tools/list returns them. */
+export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: ITEM_TOOLS, [REFERENCE_SERVER]: REFERENCE_TOOLS, [CONSUMERS_SERVER]: CONSUMER_TOOLS, [WORKSPACE_SERVER]: WORKSPACE_TOOLS };
+
+/** `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. */
+export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null };
 
 /** The live lease of a secret with what its tools need from the call, or null. */
 export async function taskLease(db: Db, secret: string | undefined): Promise<TaskLease | null> {
   const f = secret ? await loadLeaseBundle(db, secret, Date.now()) : null;
   if (!f) return null;
   const b = JSON.parse(f.bundle) as Omit<TaskBundle, "callId">;
-  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo };
+  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null };
 }
+
+/** How the consumer tools check out a consumer's default branch (tests point it at fixed trees). */
+export const consumerOptions: { checkout: ConsumerDeps["checkout"] } = {
+  checkout: async (repo, branch, head) => (await import("../sandbox/index.ts")).checkoutForCommit(repo, branch, head, console.log),
+};
 
 class BadArgs extends Error {}
 
@@ -126,6 +146,15 @@ async function reference(db: Db, lease: TaskLease, name: string, raw: unknown): 
   return { text: served.map(passageText).join("\n\n") + cut };
 }
 
+/** Serves the uses of the lease repo's public items in its consumers (src/deps/consumers.ts). */
+async function consumers(db: Db, lease: TaskLease, raw: unknown): Promise<ToolResult> {
+  const a = object(raw, ["items"]);
+  const names = itemNames(a.items);
+  if (typeof names === "string") throw new BadArgs(names);
+  if (!lease.repo) return { text: "this call names no repository whose consumers it may read", isError: true };
+  return { text: await consumerUses(db, lease.repo, names, consumerOptions) };
+}
+
 // One worker for the item tools of this process; it opens the snapshot on its first call. A read can wait up to the
 // snapshot's 30 s busy timeout while a refresh writes; the call limit leaves room for that wait plus the query, and stays
 // under the runner's tool timeout so the caller gets this error instead of a dropped request.
@@ -136,10 +165,10 @@ const items = (name: string, raw: unknown): Promise<ToolResult> => itemsThread.c
 /** The runner's worker API, for a dashboard that does not share the runner's disk (AUTOCRAFT_RUNNER_URL); null: the files are local. */
 export const runnerUrl = (env: NodeJS.ProcessEnv = process.env): string | null => envVar("RUNNER_URL", env)?.replace(/\/+$/, "") || null;
 
-/** Tool calls the runner answers within this; the item and reference tools read files and an index, nothing slower. */
+/** Tool calls the runner answers within this; the item and reference tools read files and an index, and the consumer tools stop searching at their own time limit (SEARCH_MS) below it. */
 const RUNNER_TOOL_TIMEOUT_MS = 60_000;
 
-/** Runs an item or reference tool on the runner, which checks the lease again. */
+/** Runs an item, reference or consumer tool on the runner, which checks the lease again. */
 async function runnerTool(base: string, secret: string, server: string, name: string, raw: unknown, signal?: AbortSignal): Promise<ToolResult> {
   const timeout = AbortSignal.timeout(RUNNER_TOOL_TIMEOUT_MS);
   const res = await fetch(`${base}/remote/tools/${server}/${name}`, {
@@ -164,9 +193,10 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   if (typeof name !== "string" || !tools.some((t) => t.name === name)) return { text: `unknown tool ${JSON.stringify(name)}`, isError: true };
   try {
     const runner = opts.local ? null : runnerUrl();
-    if (runner && (server === ITEM_SERVER || server === REFERENCE_SERVER)) return await runnerTool(runner, secret, server, name, raw, opts.signal);
+    if (runner && (server === ITEM_SERVER || server === REFERENCE_SERVER || server === CONSUMERS_SERVER)) return await runnerTool(runner, secret, server, name, raw, opts.signal);
     if (server === ITEM_SERVER) return await items(name, raw);
     if (server === REFERENCE_SERVER) return await reference(db, lease, name, raw);
+    if (server === CONSUMERS_SERVER) return await consumers(db, lease, raw);
     const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now())))?.id === lease.id;
     return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, ...opts });
   } catch (e) {
