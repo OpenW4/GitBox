@@ -53,6 +53,7 @@ import { withdrawGoneCalls } from "../../data/runners/index.ts";
 import { ClaimWaits, heldMsOf } from "../../remote/claim-wait.ts";
 import { scaled, TIME_SCALE } from "../../remote/time-scale.ts";
 import { isBusy } from "../../db.ts";
+import { commandBusyLine, gaveUpOnContention } from "../../commands/request.ts";
 import { hasFreshRunner, parseStatus, storeStatus } from "../../remote/helpers.ts";
 import { addressKey, parseLoginStart, pollLogin, startLogin } from "../../remote/device-login.ts";
 import { ENCODINGS, LIVE_BATCH_MAX, ROUTES, toolContent, TRANSCRIPT_MAX, type ClaimReply, type LoginPollReply, type LoginStartReply, type StatusReply, type ToolReply } from "../../remote/protocol.ts";
@@ -749,10 +750,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const api = (req.url ?? "").startsWith("/api/");
       if (e instanceof HttpError) return send(res, nonce, api ? apiError(e.status, e.message) : errorPage(nonce, e.status, "Request refused", e.message));
       // The database stayed locked past the connection's busy timeout (the helper routes wait only briefly): try again shortly.
-      if (isBusy(e)) {
+      // A command's write can also give up on a deadlock or serialization failure.
+      const command = req.method === "POST" && (req.url ?? "").split("?")[0] === "/api/v2/request";
+      if (isBusy(e) || (command && gaveUpOnContention(e))) {
         if (res.headersSent) return void res.destroy();
         res.writeHead(503, secure({ "cache-control": "no-store", "content-type": "application/json; charset=utf-8", "retry-after": String(BUSY_RETRY_S) }, "default-src 'none'"));
-        return void res.end(JSON.stringify({ error: "the database is busy; try again shortly" }));
+        // A command's write rolled back after request()'s own retries: say what was recorded, so the person knows what to send again.
+        return void res.end(JSON.stringify({ error: command ? commandBusyLine(e) : "the database is busy; try again shortly" }));
       }
       console.error(`${req.method} ${(req.url ?? "").split("?")[0]}: ${(e as Error).stack ?? e}`);
       if (!res.headersSent) send(res, nonce, api ? apiError(500, "server error; it is logged") : errorPage(nonce, 500, "Something went wrong", "The error is logged on the server."));
