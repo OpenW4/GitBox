@@ -1,18 +1,23 @@
 // A Task Runner that keeps giving its bound calls back cools off; a busy one keeps its calls and is not counted. One refreshing its
 // login or holding for its reserve until a known time keeps them until then, and the model queue names that wait. A turn whose
-// runner stays full until its queue limit goes back without counting as an infra failure.
+// runner stays full until its queue limit goes back without counting as an infra failure; so does the gate's push check.
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
 import { dropSnapshotCache } from "../src/data/runners/snapshot-cache.ts";
 import { DROP_DEDUPE_MS, DROP_LIMIT } from "../src/remote/cooloff.ts";
 import { GIVE_BACK_AFTER_MS, giveBackCheck } from "../src/runner/core-route.ts";
 import { both, NOW, seedCall, seedRunners } from "./data/runners-helpers.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
-import { awaitCall, enqueueCall } from "../src/remote/calls.ts";
+import { awaitCall, enqueueCall, withdrawCall } from "../src/remote/calls.ts";
 import { allocation, GivenBackError, WaitLimitError } from "../src/agents/call.ts";
 import { CALL_WAIT_LIMIT } from "../src/data/jobs/index.ts";
 import { resetTries, retryRule } from "../src/task/retry.ts";
-import { GIVEN_BACK } from "../src/task/contract.ts";
+import { GIVEN_BACK, NO_ROOM } from "../src/task/contract.ts";
+import { askTaskRunner, PUSH_CHECK_ID, PUSH_CHECK_QUEUE_WAIT_MS } from "../src/task/push-check.ts";
+import { insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
+import { InfraError } from "../src/effects/infra.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
 
@@ -136,6 +141,31 @@ both("giveBackCheck: a runner that stops taking calls during a hold, or a hold t
   assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
 });
 
+both("giveBackCheck: a hold's end reported by a runner of the login that would not take the turn (another harness, or without its tier) does not keep it", async ({ db }) => {
+  const q = queryDb(db);
+  const HOLD = 30 * 60_000, MIN = 60_000, at = NOW, iso = (ms: number) => new Date(ms).toISOString();
+  // u0 and u1 each have a claude runner offering the top tier, held for its reserve with no known end.
+  const held = await seedRunners(db, 2);
+  await q.run(q.k.updateTable("main.remote_helpers").set({ readiness: "quota-held", until: null }).where("token_id", "in", held));
+  // Each login's second runner reports a login refresh that ends in 10 minutes: u0's runs codex, u1's is claude without the top tier.
+  const others = [{ login: "u0", harness: "codex", models: { top: "gpt-6-astra", small: "gpt-6-mini" } }, { login: "u1", harness: "claude", models: { small: "claude-haiku-4" } }];
+  for (const o of others) {
+    const id = Number((await q.get(q.k.insertInto("main.mcp_tokens").values({ login: o.login, token_hash: `h2-${o.login}`, kind: "runner", created_at: "2026-05-01T00:00:00.000Z", expires_at: "2099-01-01T00:00:00.000Z" }).returning("id")))!.id);
+    await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: id, login: o.login, readiness: "login-refresh", until: iso(at + 10 * MIN), harness: o.harness, models: JSON.stringify(o.models),
+      reserve: JSON.stringify({ fiveHour: 20, weekly: 20 }), reported_at: at, slots: 3, busy: 0 }));
+  }
+  await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: at }).where("token_id", "in", held));
+  dropSnapshotCache(db);
+
+  for (const login of ["u0", "u1"]) {
+    const check = giveBackCheck(db, login, "org/b", "top", "slots", HOLD);
+    assert.equal(await check(at, 0), null, `${login}: the hold has just begun`);
+    assert.equal(check.holding(), false, `${login}: no runner that takes the turn named an end`);
+    assert.match((await check(at + GIVE_BACK_AFTER_MS, GIVE_BACK_AFTER_MS)) ?? "", /quota-held/, `${login}: given back by the 2-minute rule`);
+    assert.equal(check.holding(), false);
+  }
+});
+
 both("a bound call whose runner holds for its usage limit until a known time names that wait", async ({ db }) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.access").values({ login: "olga", role: "operator" }));
@@ -213,6 +243,105 @@ both("a turn whose bound runner stays full until its queue limit is given back a
     assert.match(o.message, /u0's runner: ok/);
     assert.equal(own.full(), false);
   } finally {
+    allocation.pollMs = poll;
+  }
+});
+
+both("a push check whose bound runner stays full until its queue limit, or is offline for 2 minutes, is given back and retried at once, not ended as no room", async ({ db }) => {
+  const q = queryDb(db);
+  const poll = allocation.pollMs;
+  allocation.pollMs = 10;
+  // Every check started, so the end of the test settles those an earlier failed step left waiting in the queue.
+  const started: { done: boolean }[] = [];
+  try {
+    const [fullToken, offlineToken] = await seedRunners(db, 2);
+    // Fresh in real time, since awaitCall reads Date.now(): u0's one slot runs another call. Each write to the runner rows also
+    // makes the call poller read the push-check call again.
+    const fresh = async () => {
+      const now = Date.now();
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now }).where("token_id", "=", fullToken!));
+      await q.run(q.k.updateTable("main.remote_helpers").set({ reported_at: now - 10 * 60_000 }).where("token_id", "=", offlineToken!));
+      await q.run(q.k.updateTable("main.remote_calls").set({ heartbeat_at: now, leased_at: now - 5000 }).where("state", "=", "leased"));
+      dropSnapshotCache(db);
+    };
+    await q.run(q.k.updateTable("main.remote_helpers").set({ slots: 1 }).where("token_id", "=", fullToken!));
+    await seedCall(db, { state: "leased", tokenId: fullToken!, userLogin: "u0", tier: "top" });
+    // A running conflict task whose open run is on `login`'s Task Runner.
+    const running = async (number: number, login: string) => {
+      const at = new Date().toISOString();
+      const task = await insertTask(db, { item: { repo: "org/b", number }, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at);
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at }));
+      await insertRun(db, { taskId: task.id, try: 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+      return task;
+    };
+    const check = (task: Awaited<ReturnType<typeof running>>) => {
+      const s = { done: false };
+      started.push(s);
+      return askTaskRunner(db, task, PUSH_CHECK_ID,
+        [{ ref: `org/b#${task.item.number}`, kind: "conflict", scope: "Resolve the conflict.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }], "push check")
+        .then(() => null, (x: unknown) => x)
+        .finally(() => { s.done = true; });
+    };
+    const queuedCheck = async (): Promise<number> => {
+      for (let i = 0; i < 500; i++) {
+        const r = await q.get(q.k.selectFrom("main.remote_calls").select("id").where("prompt_id", "=", PUSH_CHECK_ID).where("state", "=", "queued"));
+        if (r) return Number(r.id);
+        await sleep(10);
+      }
+      throw new Error("the push check was never queued");
+    };
+    const ended = async (id: number) => q.get(q.k.selectFrom("main.remote_calls").select(["state", "error"]).where("id", "=", id));
+    const retriedAtOnce = (error: string) => {
+      const tries = { ...resetTries("h1", null), infra: 3 }, at = new Date().toISOString();
+      const d = retryRule(tries, { end: "infra", layer: "runner", error }, at);
+      assert.ok(d.type === "backoff" && d.until === at && d.infraFailures === tries.infra, JSON.stringify(d));
+    };
+
+    // The full runner: at the limit the push check goes back, not as no room, and the try is retried at once.
+    await fresh();
+    const fullCheck = check(await running(1, "u0"));
+    const fullId = await queuedCheck();
+    await q.run(q.k.updateTable("main.remote_calls").set({ queued_ms: PUSH_CHECK_QUEUE_WAIT_MS + 60_000 }).where("id", "=", fullId));
+    await fresh();
+    const e = await fullCheck;
+    assert.ok(e instanceof InfraError && e.layer === "runner", `a runner infra error, not ${String(e)}`);
+    assert.ok(e.message.startsWith(GIVEN_BACK) && !e.message.startsWith(NO_ROOM), e.message);
+    assert.match(e.message, /u0's Task Runner stayed full/);
+    assert.match((await ended(fullId))?.error ?? "", /^given back: /);
+    retriedAtOnce(e.message);
+
+    // The offline runner: given back by the 2-minute rule, long before the queue limit. The clock runs ahead while the check waits.
+    await fresh();
+    const real = Date.now.bind(Date);
+    let shift = 0;
+    const clock = mock.method(Date, "now", () => real() + shift);
+    try {
+      let out: unknown, done = false;
+      void check(await running(2, "u1")).then((x) => { out = x; done = true; });
+      const offlineId = await queuedCheck();
+      while (!done && shift < PUSH_CHECK_QUEUE_WAIT_MS) {
+        shift += 5_000;
+        await sleep(20);
+      }
+      for (let i = 0; i < 500 && !done; i++) await sleep(10);
+      assert.ok(shift >= GIVE_BACK_AFTER_MS, "not given back before the runner was offline for GIVE_BACK_AFTER_MS");
+      assert.ok(shift < PUSH_CHECK_QUEUE_WAIT_MS, "given back before the queue limit");
+      assert.ok(out instanceof InfraError && out.layer === "runner", `a runner infra error, not ${String(out)}`);
+      assert.ok(out.message.startsWith(GIVEN_BACK), out.message);
+      assert.match(out.message, /u1's Task Runner can no longer take it \(offline\)/);
+      assert.match((await ended(offlineId))?.error ?? "", /^given back: /);
+      retriedAtOnce(out.message);
+    } finally {
+      clock.mock.restore();
+    }
+  } finally {
+    // A check still waiting ends with its withdrawn call, so no poll loop outlives the test.
+    for (let i = 0; i < 500 && started.some((s) => !s.done); i++) {
+      for (const r of await q.all(q.k.selectFrom("main.remote_calls").select("id").where("prompt_id", "=", PUSH_CHECK_ID).where("state", "=", "queued"))) {
+        await withdrawCall(db, Number(r.id), "the test ended", ["queued"]);
+      }
+      await sleep(10);
+    }
     allocation.pollMs = poll;
   }
 });

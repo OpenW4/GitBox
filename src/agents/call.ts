@@ -57,6 +57,8 @@ const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
   "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP, "takeover.classify": TASK_STEP, "takeover.proof": TASK_STEP,
   // Queued by a merge pass with no job (it outlives the pass): the item core's effects step.
   "merge.culprit": { step: "effects", stage: 6 },
+  // Asked by the outbox before a follow-up is filed (src/effects/followup-dupes.ts): the item core's effects step.
+  "followup.dupe.jev": { step: "effects", stage: 6 }, "followup.dupe.haiku": { step: "effects", stage: 6 },
   ...Object.fromEntries(TASK_PROMPT_IDS.map((id) => [id, TASK_STEP])),
 };
 
