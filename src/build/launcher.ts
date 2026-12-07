@@ -748,7 +748,9 @@ const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) 
  * request or its widest parallel run's sum (planCpu, widestRun) and its memory, with an in-memory warm target: a producer's,
  * or a consumer's sized from the key's last published version (decideWarm checks the node's version against what was reserved).
  * With node and quota reads (under either capacity) a parallel run's sum is at most what a node and the quota hold (capBounds,
- * capRequest); its steps share it. `least`: what the plan needs with its steps one at a time, below which no cap goes.
+ * capRequest); its steps share it. Under cluster capacity every run's request, a single step's too, is capped so, and the step
+ * containers request at most it (the run's reserved_cpu_m, cpuCap). `least`: what the plan needs with its steps one at a time at
+ * the environment's cpuRequest, below which no cap goes.
  * `needMem`: the memory of `least` no start can do without, so without a consumer's warm copy, which a cold start leaves out.
  */
 async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; least: Res; needMem: number; memory: StepMemory }> {
@@ -764,16 +766,18 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const cpu = stepCpuOf(c.s, sizing, plan);
-  const reserve = (steps: readonly TaskStep[]): Res => {
+  const reserve = (steps: readonly TaskStep[], stepCpus: StepCpu = cpu): Res => {
     // A parallel run's containers run at the same time: their requests and limits add up.
-    const run = widestRun(c.s, cpu, steps);
+    const run = widestRun(c.s, stepCpus, steps);
     const lim = taskLimits(c.s, memory, extra, postgres, run, warm);
-    return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
+    return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpus, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
   };
   let res = reserve(plan);
   const parallel = parallelRuns(plan).length > 0;
-  const least = parallel ? reserve(plan.map(({ parallel: _, ...step }) => step)) : res;
-  if (parallel) {
+  // The least: the steps one at a time, each at the environment's cpuRequest (no learned CPU, and without cpuFromRequest,
+  // whose step without history asks for half the cpuLimit). A task that does not fit even so is still too large.
+  const least = reserve(plan.map(({ parallel: _, cpuFromRequest: __, ...step }) => step), {});
+  if (c.cluster || parallel) {
     const b = await parallelBounds(c);
     if (b) res = capRequest(res, least, capRooms(b), b.hard);
   }

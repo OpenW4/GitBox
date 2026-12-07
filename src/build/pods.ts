@@ -615,9 +615,10 @@ export const SHRINK_MIN_CPU_M = 1000;
 /**
  * The CPU request (millicores) of a pinned step pod of group `index` that its node had no room for, which requested `oldM`: half
  * of it, at least SHRINK_MIN_CPU_M and at least what the `cpuFromRequest` steps of this and every later group request (stepCpu),
- * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`. A parallel run
- * with such steps needs what they keep their size in (runCpu): their sum, its other steps' least and its Postgres sidecar. When
- * `reservedM`, the run's reservation, is already below that (capped to what a node holds), only its largest such step counts.
+ * since the run's reservation drops to it and caps every later stage's steps (with the Postgres sidecar's room for a step that
+ * runs beside it); null when that is not below `oldM`. A parallel run with such steps needs what they keep their size in
+ * (runCpu): their sum, its other steps' least and its Postgres sidecar. When `reservedM`, the run's reservation, is already
+ * below that (capped to what a node holds), only its largest such step counts.
  */
 export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number, reservedM = oldM): number | null {
   const groups = groupsOf(plan);
@@ -626,8 +627,10 @@ export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan
   const runs = parallelRuns(plan);
   const need = (i: number): number => {
     const run = runs.find((r) => r.includes(i));
-    if (!run) return stepCpu(s, cpu, plan[i]!);
-    const pg = groups.find((g) => g.steps.includes(i))!.steps.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
+    const group = groups.find((g) => g.steps.includes(i))!.steps;
+    // Alone, a step runs beside the sidecar from its group's first `postgres` step on (stepPod takes it off the reservation).
+    if (!run) return stepCpu(s, cpu, plan[i]!) + (group.some((j) => j <= i && plan[j]!.postgres) ? postgresCpuM() : 0);
+    const pg = group.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
     const kept = run.map((j) => runKeepM(plan[j]!, stepCpu(s, cpu, plan[j]!)));
     const all = kept.reduce((n, m) => n + m, pg);
     return all <= reservedM ? all : pg + Math.max(...kept.filter((_, k) => plan[run[k]!]!.cpuFromRequest));
@@ -1054,8 +1057,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const par = writing ? null : parallelRun(plan, group);
   const pgFirst = group.steps.findIndex((i) => plan[i]!.postgres);
   const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s, group.steps.filter((i) => plan[i]!.postgres).map(postgresDatabase)) : null;
+  const pgM = pg ? postgresCpuM() : 0;
   // The steps of a parallel run share the run's reservation, beside the sidecar.
-  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? postgresCpuM() : 0) : [];
+  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pgM) : [];
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
@@ -1084,7 +1088,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, postgresEnv(i));
-    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
+    // A step from the group's first `postgres` step on runs beside the sidecar, which the reservation counts within it.
+    const beside = pg && group.steps.indexOf(i) >= pgFirst ? pgM : 0;
+    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap === undefined ? Infinity : Math.max(RUN_MIN_CPU_M, c.cpuCap - beside), stepCpu(c.s, c.cpu, step));
     return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",

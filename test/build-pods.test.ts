@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
-import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
+import { authenticate, createEnv, kubeReport, updateEnv } from "../src/build/envs.ts";
 import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import { KubeError, type CapacityApi, type ExecResult, type KNode, type KPod, type KPvc, type KResourceQuota, type KubeApi } from "../src/build/kube-api.ts";
 import { podLimits, podRequest } from "../src/build/capacity.ts";
@@ -17,7 +17,7 @@ import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask, warmKeyOf } from "../src/build/tasks.ts";
-import { setWarmTarget } from "../src/build/sizing.ts";
+import { clearBuildSize, setBuildSize, setWarmTarget } from "../src/build/sizing.ts";
 import { stepLines } from "../src/autoci/report.ts";
 import { changeWarmRepos, queueWarm, recordWarmBytes, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -472,6 +472,47 @@ test("a memory-short pinned stage whose steps fit a node only without the in-mem
   await d.close();
 });
 
+test("under cluster capacity, a step whose request is above a node's room or the quota's hard requests.cpu runs with its request capped to them", async () => {
+  // A test step sized from the CPU request, with no history, asks for more than the environment's cpuRequest.
+  // With a Postgres sidecar, the sidecar runs beside the step within the same reservation.
+  const cpuRequest = quantity(DEFAULT_SETTINGS.cpuRequest);
+  const runCapped = async (room: number, postgres: boolean) => {
+    const requires = { os: "linux" as const, toolchains: ["rust-stable"], ...(postgres ? { services: ["postgres"] } : {}) };
+    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true, ...(postgres ? { postgres: true } : {}) }] });
+    await capacityPass();
+    assert.equal((await queued(id)).state, "running", "it fits at the environment's cpuRequest, so it is not too large");
+    kube.end(kube.only(id));
+    await capacityPass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await capacityPass();
+    const spec = kube.only(id).spec as { containers: { name: string; resources: { requests: { cpu: string } } }[]; initContainers?: { restartPolicy?: string; resources: { requests: { cpu: string } } }[] };
+    const step = spec.containers.find((c) => c.name.startsWith("step-"))!;
+    const want = quantity(step.resources.requests.cpu);
+    assert.ok(want <= room, "the step container's request fits the room");
+    assert.ok(want > cpuRequest, "and keeps what the room holds above the cpuRequest");
+    const running = [...spec.containers, ...(spec.initContainers ?? []).filter((c) => c.restartPolicy === "Always")];
+    assert.equal(running.length, postgres ? 2 : 1, postgres ? "the sidecar runs beside the step" : "the step runs alone");
+    assert.ok(running.reduce((n, c) => n + quantity(c.resources.requests.cpu), 0) <= room, "the pod's running containers fit it too");
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+    for (let i = 0; i < 3 && kube.pods.size; i++) await capacityPass();
+    assert.equal(kube.pods.size, 0);
+  };
+  await updateEnv(db, "pods", { settings: { postgresImage: "postgres:18@sha256:" + "0".repeat(64) } }, "op");
+  for (const postgres of [false, true]) {
+    const nodeRoom = 6;
+    kube.nodes = [node("node-a", String(nodeRoom))];
+    await runCapped(nodeRoom, postgres);
+
+    const quotaCpu = 5;
+    kube.nodes = [node("node-a", "64")];
+    kube.quotas = [{ metadata: { name: "q" }, status: { hard: { "requests.cpu": String(quotaCpu) }, used: { "requests.cpu": "0" } } }];
+    await runCapped(quotaCpu, postgres);
+    kube.quotas = [];
+  }
+  await updateEnv(db, "pods", { settings: { postgresImage: null } }, "op");
+  kube.nodes = [];
+});
+
 test("a task whose pod disappears is requeued once, then failed", async () => {
   const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await pass();
@@ -693,15 +734,20 @@ test("under cluster capacity, a small task backfills behind a head that does not
 
 test("under cluster capacity, a head that only a cordoned node could run holds no room: the health text does not say so and a small task is claimed", async () => {
   const cordoned = { ...node("node-big", "64"), spec: { unschedulable: true } };
-  kube.nodes = [node("node-a", "6"), cordoned];
+  const small8 = { ...node("node-a", "6"), status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "6", memory: "8Gi" } } };
+  kube.nodes = [small8, cordoned];
+  await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('big-app', 1)");
+  await putRepos(db, { name: "big-app", visibility: "public" });
+  await setBuildSize(db, "big-app", quantity("12Gi"), null, "op");
   const reserveMinutes = 30;
   await writeSetting(db, "build_head_reserve_minutes", String(reserveMinutes));
   const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
   const a = await simple();
   await capacityPass();
   assert.equal((await queued(a)).state, "running");
-  // Sized from the CPU request, the head asks for more than node-a holds even when empty; only the cordoned node could run it.
-  const head = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  // With its step memory, even with its steps one at a time at the least a run reserves (CPU is capped to a node's room, memory
+  // is not), the head asks for more than node-a holds even when empty; only the cordoned node could run it.
+  const head = await createTask(db, { step: "verify", repo: "big-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await db.run(db.k.updateTable("build_tasks").set({ queued_at: new Date(clock - (reserveMinutes + 1) * 60_000).toISOString() }).where("id", "=", head));
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
   const small = await simple();
@@ -714,6 +760,7 @@ test("under cluster capacity, a head that only a cordoned node could run holds n
   await capacityPass();
   assert.equal(kube.pods.size, 0);
   await deleteSetting(db, "build_head_reserve_minutes");
+  await clearBuildSize(db, "big-app", "op");
   kube.nodes = [];
 });
 
