@@ -802,8 +802,8 @@ export class Runner {
         // Already dispatched: it keeps its dispatch and gets its place in this pass's order (see the finally).
         if (workers && q.dispatched) continue;
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
-        // Woken right after it parked: its earlier process has not been reaped yet.
-        if (this.running.has(q.id)) continue;
+        // Woken right after it parked: its earlier process has not been reaped, or its end not recorded, yet.
+        if (this.host.mine(q.id)) continue;
         const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
         // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
         // readings, commands and the core's other short jobs.

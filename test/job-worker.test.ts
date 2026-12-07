@@ -1,6 +1,7 @@
 // The job worker (src/jobworker/main.ts) on the parking tests' task fixtures (test/park-steps.ts), with in-process workers that
 // stand for two pods: they claim disjoint jobs, also when their claims run at once; a job whose lease ran out is taken back by
-// another worker as a crash resume, and the old holder's next renewal stops its run without recording an end; a stop parks or
+// another worker as a crash resume, but a worker in the runner's process neither takes back nor claims a job the runner runs or has
+// not recorded the end of; the old holder's next renewal stops its run without recording an end; a stop parks or
 // resumes its jobs and gives their leases up; under job_host `runner` a worker claims nothing, and under `workers` it claims only
 // the jobs the runner dispatched.
 import assert from "node:assert/strict";
@@ -161,6 +162,23 @@ test("a worker in the runner's process does not take back a job the runner runs 
     await (await w.worker("runner:1", 4, (job) => job === id)).pass();
     const r = await w.row(id);
     assert.deepEqual([r.state, r.held_by, Number(r.crash_resumes)], ["running", "runner:1", 0]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("a worker in the runner's process claims no woken job the runner has not recorded the end of", async () => {
+  const w = await world();
+  try {
+    const id = await queueIdle(w.db, "r1");
+    // The job parked in the runner and was woken before the runner recorded its end: alsoMine still counts it.
+    let theirs = true;
+    const a = await w.worker("runner:1", 4, (job) => theirs && job === id);
+    assert.deepEqual(await a.pass(), []);
+    const r = await w.row(id);
+    assert.deepEqual([r.state, r.held_by], ["queued", null]);
+    theirs = false;
+    assert.deepEqual(await a.pass(), [id], "once the runner recorded its end, the worker claims it");
   } finally {
     await w.close();
   }
