@@ -44,10 +44,29 @@ test("a listed part is filed once and a post-merge review is due only after Auto
   assert.equal(first.length, 1);
   assert.equal(first[0]!.kind, "open-issue");
   assert.equal(first[0]!.key, again[0]!.key);
-  assert.equal(await postMergeReviewDue(db, row, "abc"), false);
+  assert.equal(await postMergeReviewDue(db, row, "abc"), null);
   const t = await insertTask(db, { item: ITEM, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
   await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
-  assert.equal(await postMergeReviewDue(db, row, "abc"), true);
+  assert.deepEqual(await postMergeReviewDue(db, row, "abc"), {});
+  await tdb.close();
+});
+
+test("no post-merge review runs when the merge landed the head the pre-merge review covered; one reads the difference when it landed more", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const row = await approvedRow(db);
+  // AutoCraft changed the code after the approval: without a covering pre-merge review the whole merge is reviewed, as before.
+  const t = await insertTask(db, { item: ITEM, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: null }), {});
+  // The merge landed exactly the reviewed head: nothing is reviewed after it.
+  assert.equal(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb" }), null);
+  // A conflict resolution or a car fix landed with it: only what it landed beyond the reviewed head is reviewed.
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", combined: true }), { reviewed: "bbb" });
+  assert.deepEqual(await postMergeReviewDue(db, row, "m1", { reviewed: "bbb", carFixed: true }), { reviewed: "bbb" });
+  // A finding the pre-merge review planned and no fix-up made yet is filed by nobody at a hand merge: the whole merge is reviewed.
+  const planned = { ...row, parts: [{ n: 2, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const }] };
+  assert.deepEqual(await postMergeReviewDue(db, planned, "m1", { reviewed: "bbb" }), {});
   await tdb.close();
 });
 
@@ -57,7 +76,7 @@ test("a clean update or a hand-merged item starts no post-merge review and files
   const row = await approvedRow(db);
   const t = await insertTask(db, { item: ITEM, kind: "update", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
   await moveTask(db, t.id, ["queued"], { state: "done", at: "2026-11-29T11:00:00.000Z", outcome: "pushed", pushedHead: "bbb" });
-  assert.equal(await postMergeReviewDue(db, row, "abc"), false);
+  assert.equal(await postMergeReviewDue(db, row, "abc"), null);
   const cur = (await loadItemRow(db, ITEM))!;
   assert.ok(await writeItemRow(db, { ...cur, approved: null }, cur.version));
   assert.equal((await followUpEffects(db, ITEM, AT)).length, 0);
