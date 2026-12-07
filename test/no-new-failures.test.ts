@@ -1,5 +1,6 @@
 // Core v2 no-new-failures rule (design 4.3): failures are keyed by test id or location, never by check name.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -294,6 +295,33 @@ test("a node:test log that does not name every failure cannot be compared; a fai
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ a\u0007b (2ms)"), "a control character");
   assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
+});
+
+test("scripts/test-report.ts leaves a file whose only failure is a failing TODO out of `failures by file`", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { summaryTests } = await import("../src/core/failure-locations.ts");
+  const error = { failureType: "testCodeFailure", message: "boom", cause: { message: "boom", code: "ERR_ASSERTION" } };
+  const fail = (file: string, name: string, todo?: unknown) => ({ type: "test:fail", data: { name, file: join(process.cwd(), file), nesting: 0, todo, details: { type: "test", duration_ms: 1, error } } });
+  async function* events() {
+    yield fail("test/zz-a.test.ts", "real failure");
+    yield fail("test/zz-b.test.ts", "not done yet", true);
+    yield fail("test/zz-c.test.ts", "not done either", "later");
+    yield { type: "test:summary", data: { duration_ms: 5, counts: { tests: 3, passed: 0, failed: 1, skipped: 0, todo: 2, cancelled: 0 } } };
+  }
+  const json = process.env.TEST_REPORT_JSON;
+  delete process.env.TEST_REPORT_JSON;
+  let out = "";
+  try {
+    for await (const s of report(0)(events())) out += s;
+  } finally {
+    if (json !== undefined) process.env.TEST_REPORT_JSON = json;
+  }
+  const list = out.slice(out.indexOf("failures by file"));
+  assert.ok(list.includes("test/zz-a.test.ts"), "the real failure's file is listed");
+  assert.ok(!list.includes("test/zz-b.test.ts") && !list.includes("test/zz-c.test.ts"), "a file with only a failing TODO is not");
+  const keys = summaryTests(out) ?? [];
+  assert.ok(keys.includes("test/zz-a.test.ts"));
+  assert.ok(!keys.some((k) => k.startsWith("test/zz-b.test.ts") || k.startsWith("test/zz-c.test.ts")), "no bare-path key for a TODO-only file");
 });
 
 test("node:test failures are neither learned as flakes nor taken for known ones", async () => {
