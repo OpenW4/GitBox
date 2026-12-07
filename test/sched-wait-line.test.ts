@@ -3,7 +3,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildRecord, callRecord, githubRecord, launchRecord, waitLineText, type LaunchRow, type WaitRecord } from "../src/sched/wait-line.ts";
-import { needOf } from "../src/sched/wait-read.ts";
+import { buildRoom, needOf } from "../src/sched/wait-read.ts";
+import type { EnvRecord } from "../src/data/build/index.ts";
 import { placeIn, type AheadView } from "../src/runner/core-route.ts";
 import { waitFor } from "../src/dash/api/v2/common.ts";
 import type { WaitBuildTask } from "../src/data/sched/index.ts";
@@ -35,6 +36,20 @@ test("a build task's place has before it exactly the tasks the claim takes first
       assert.equal(rec.of, tasks.length);
     }
   }
+});
+
+test("the build room counts only environments that may run a PR build: not the warm producer, a confidential one or one holding the signing key", () => {
+  const env = (o: Record<string, unknown>): EnvRecord =>
+    ({ id: "e", kind: "kubernetes", enabled: true, confidential: false, capabilities: null, settings: {}, slots: 1, running: 0, ...o }) as unknown as EnvRecord;
+  const plain = env({ id: "plain", slots: 4, running: 1 });
+  const confidential = env({ id: "conf", confidential: true, slots: 3, running: 3 });
+  const signer = env({ id: "signer", kind: "worker", capabilities: { warmSigner: true }, slots: 2, running: 2 });
+  const producer = env({ id: "warm", settings: { warmWriter: true }, slots: 5, running: 5 });
+  const disabled = env({ id: "off", enabled: false, slots: 6, running: 0 });
+  const room = buildRoom([plain, confidential, signer, producer, disabled])!;
+  assert.deepEqual(room, buildRoom([plain]), "only the environment that may run a PR build counts");
+  assert.ok(room.running < room.slots, "busy slots no PR build can use do not hide free ones");
+  assert.equal(buildRoom([confidential, signer]), null, "no environment that may run a PR build: no room");
 });
 
 test("a requested workspace starts after item sessions' ones and older requests of its kind; with workspace_wait_park, also after every one of its kind whose call is leased", () => {
