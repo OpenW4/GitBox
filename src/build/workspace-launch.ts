@@ -32,6 +32,7 @@
 // While ready, a checkpoint (`git diff --binary` against the base commit) is stored every CHECKPOINT_EVERY_MS. Seeding,
 // checkpoints and parking run in the background, at most one per workspace, so a slow exec never holds up the pass.
 // Stateless between passes apart from what is in flight: after a restart a `seeding` row seeds again (from an empty tree).
+// A ready workspace's seed fetch a launcher that restarted left running is fetched again on its row (adoptLauncherFetches).
 // A pod of a resumed workspace has a new name (workspaceName with an incarnation), and so has a volume it rebuilds on.
 // A layout-2 workspace (src/build/workspace-layout.ts) first reads its CI gate at the base commit (`prepared`, in the
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
@@ -268,6 +269,12 @@ async function envPass(c: Ctx): Promise<void> {
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
+  // The seed fetches a launcher that restarted left running, on this machine or another: fetched again on the same rows.
+  const adopt = c.pass.rows.filter((w) => w.state === "ready" && !c.state.busy.has(w.id)).map((w) => w.id);
+  if (adopt.length) {
+    await (await import("./workspace-fetch.ts")).adoptLauncherFetches(c.d.db, api, adopt, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its takeover`) })
+      .catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: seed fetch takeover: ${errText(e)}`));
+  }
 
   const back = c.state.backoff.get(c.env.id);
   // The pool's size under cluster capacity; null: the fixed workspaceSlots.
@@ -1359,7 +1366,7 @@ async function freshVolumeFetch(c: Ctx, w: WorkspaceRow, checkpoint: Uint8Array 
     c.d.log(`workspace launcher: workspace ${w.id}: seeded on a new volume without its crates: the environment has no crate mirror to fetch them through`);
   }
   if (need !== "fetch") return null;
-  return await f.recordSeedFetch(c.d.db, w.id, SRC_ROOT, { now: c.now });
+  return await f.recordSeedFetch(c.d.db, w.id, SRC_ROOT, { now: c.now, launcher: true });
 }
 
 /** Applies the stored checkpoint to a rebuilt tree: the diff applied, or null when there is none. Throws when it does not apply. */

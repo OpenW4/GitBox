@@ -14,7 +14,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { adoptLauncherFetches, adoptSeedFetches, dropSeedFetch, NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { holderId } from "../src/build/holder.ts";
 import { markCalls } from "../src/data/build/index.ts";
 import { FencedError, isFenced } from "../src/db/fence.ts";
@@ -402,6 +402,54 @@ test("a reseed does not wait for a seed fetch whose job exited: its fetch pod is
   fencing.deletePod = async () => { throw new FencedError("another copy took over"); };
   await assert.rejects(seedFetchSettled(db, fenced, { api: fencing, pollMs: 5 }), isFenced);
   await markCalls(db, [{ id: fencedRow, set: { state: "done", finished_at: new Date().toISOString() } }]);
+});
+
+test("the launcher takes over its own seed fetch row that a launcher on another machine left running; a job's row stays with the job", async () => {
+  const rowOf = async (row: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "held_by", "deadline_at", "args"]).where("id", "=", row)))!;
+  /** A running seed row as `launcher` (or a job) records it, but held by `heldBy`, a process that is not this one. */
+  const leftRow = async (ws: number, heldBy: string, launcher: boolean) => {
+    const recorded = await recordSeedFetch(db, ws, "/work/src", launcher ? { launcher: true } : {});
+    const { args } = await rowOf(recorded);
+    await dropSeedFetch(db, recorded, "stands in for another process's row");
+    const iso = new Date().toISOString();
+    return Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: ws, tool: "seed", args, state: "running", created_at: iso, started_at: iso, deadline_at: new Date(Date.now() + 60_000).toISOString(), held_by: heldBy }).returning("id")))!.id);
+  };
+  const launched = await workspace("mirrored");
+  const jobs = await workspace("mirrored");
+  const launcherRow = await leftRow(launched, "elsewhere-node:1", true);
+  const jobRow = await leftRow(jobs, "elsewhere-node:2", false);
+  const jobBefore = await rowOf(jobRow);
+  const launcherBefore = await rowOf(launcherRow);
+  const podsOf = (ws: number) => kube.created.filter((p) => p.metadata.labels["craft.build/workspace-fetch"] === String(ws)).length;
+
+  // A relay cannot tell that a holder on another machine is gone.
+  await adoptSeedFetches(db, api, launched);
+  assert.equal((await rowOf(launcherRow)).held_by, "elsewhere-node:1", "the relay leaves the row to its holder");
+
+  await adoptLauncherFetches(db, api, [launched, jobs]);
+  const taken = await rowOf(launcherRow);
+  assert.equal(taken.held_by, holderId(), "the launcher holds the row now");
+  assert.ok(taken.deadline_at! > launcherBefore.deadline_at!, "with a later deadline");
+  assert.equal(await seedFetchWait(db, launched), null, "the fetch ran again on the same row and succeeded");
+  assert.equal((await rowOf(launcherRow)).state, "done");
+  assert.equal(podsOf(launched), 1);
+  assert.deepEqual(await rowOf(jobRow), jobBefore, "the job's row is left as it was");
+  assert.equal(podsOf(jobs), 0, "and no fetch ran for it");
+
+  // A row this launcher runs is its own: a later pass starts nothing beside it.
+  const own = await recordSeedFetch(db, launched, "/work/src", { launcher: true });
+  await adoptLauncherFetches(db, api, [launched]);
+  assert.equal(podsOf(launched), 1);
+  assert.equal((await rowOf(own)).state, "running");
+  await dropSeedFetch(db, own, "the test is done with it");
+
+  // A job's relay that takes over a launcher row left on its machine makes it the job's: the launcher leaves it alone afterwards.
+  const relayed = await workspace("mirrored");
+  const relayedRow = await leftRow(relayed, holderId(spawnSync("true").pid!), true);
+  await adoptSeedFetches(db, api, relayed);
+  assert.equal(await seedFetchWait(db, relayed), null);
+  assert.doesNotMatch((await rowOf(relayedRow)).args, /launcher/, "the relay's takeover drops the launcher's mark");
 });
 
 test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {
