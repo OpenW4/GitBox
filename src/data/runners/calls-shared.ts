@@ -86,7 +86,7 @@ export const DROP_COOLOFF_RESET_MS = scaled(24 * 3600_000);
 export const FAILURE_WINDOW_MS = scaled(30 * 60_000);
 
 /** Prompts that judge an item: a lower tier never answers them. */
-const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.investigate", "task.review.post-merge", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
+const JUDGING = new Set(["task.review.full", "task.review.delta", "task.review.final", "task.review.issue", "task.investigate", "task.review.post-merge", "task.review.fix-check", "task.push-check", "classify.haiku", "security.verify", "security.fixcheck"]);
 export const judges = (promptId: string): boolean => JUDGING.has(promptId) || promptId.startsWith("dupes.compare-");
 
 /** The named lock of one login's lease transactions (lowercase). */

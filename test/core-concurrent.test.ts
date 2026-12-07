@@ -40,6 +40,7 @@ import { savePick } from "../src/data/runners/picks.ts";
 import { submitLease } from "../src/data/runners/calls-submit.ts";
 import { withdrawCalls, withdrawItemCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
 import { endJob } from "../src/runner/lifecycle.ts";
+import { request } from "../src/commands/request.ts";
 import { sha256hex } from "../src/data/runners/calls-shared.ts";
 import type { LiveLease } from "../src/data/runners/types.ts";
 import { seedCall, seedRunners } from "./data/runners-helpers.ts";
@@ -556,6 +557,75 @@ test("random histories on 4 connections keep the item invariants under item doma
   const t = await testDatabase();
   try {
     await randomHistory(t, { domains: "item" });
+  } finally {
+    await t.close();
+  }
+});
+
+// A person's command (request(), src/commands/request.ts) sent while the pipeline writes the same item: its write declares the
+// item's domain, so it waits for the item's other writers instead of failing on conflicts with them, and is recorded.
+test("serializable mode, item domain: commands sent while 3 connections write the same item are all recorded", { skip: needsPg, timeout: 120_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const sender = await t.open({ app: true });
+    const writers: Db[] = [];
+    for (let i = 0; i < 3; i++) writers.push(await t.open({ app: true }));
+    await sender.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await sender.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', 'serializable') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await setDomains(sender, "item");
+    // Items are keyed by the repo's short name, which is what request() finds among the tracked repos.
+    const item: ItemKey = { repo: "app", number: 1 };
+    let clock = Date.parse(T0);
+    const now = () => new Date((clock += 1000)).toISOString();
+    const by = (at: string) => ({ login: "mira", at, via: "github" as const });
+    await reduceItem(sender, { item, at: now(), key: "comment:start", kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
+
+    let running = true;
+    const pressure = COMMANDS.filter((c) => ["hold", "resume", "weight 8", "review"].includes(c.text));
+    // The pipeline's writes of the item: declared steps, undeclared rechecks, and undeclared writes that reduce inside, as the claim does.
+    const write = async (db: Db, w: number): Promise<void> => {
+      for (let i = 0; running; i++) {
+        const at = now();
+        const c = pressure[(w + i) % pressure.length]!;
+        const event: ItemEvent = { item, at, key: `comment:p${w}-${i}`, kind: "command", by: by(at), commands: c.commands, text: c.text };
+        try {
+          if (i % 3 === 0) await reduceItem(db, event, deps);
+          else if (i % 3 === 1) await db.write(() => recheckItem(db, item, at, "recheck", { deps }));
+          else await db.write(async () => { await sleep(Math.random() * 4); await reduceItem(db, event, deps); });
+        } catch (e) {
+          // The pressure's own writes may give up; the commands may not.
+          if (!isLockTimeout(e)) throw e;
+        }
+      }
+    };
+    const sent: { said: string; kind: string }[] = [];
+    const send = async (): Promise<void> => {
+      try {
+        for (let i = 0; i < 16; i++) {
+          const r = await request(sender, { actor: { login: "mira", githubId: 1 }, on: item, items: [], text: `weight ${1 + (i % 9)}`, via: "github", replyTo: `comment:sent-${i}` }, {
+            readers: false, now,
+            store: {
+              tracked: async () => new Set([item.repo]),
+              refusal: async () => null,
+              facts: deps.loadFacts!,
+              reduce: (db, e) => reduceItem(db, e, deps, { afterCommit: "background" }),
+            },
+          });
+          sent.push({ said: r.kind === "applied" ? r.said : "", kind: r.kind === "applied" && r.items.every((x) => x.ok) ? "applied" : r.kind });
+        }
+      } finally {
+        running = false;
+      }
+    };
+    // All of them end before the database closes, also when one fails.
+    const ends = await Promise.allSettled([send(), ...writers.map((db, w) => write(db, w))]);
+    for (const end of ends) if (end.status === "rejected") throw end.reason;
+    await sender.settled();
+
+    assert.deepEqual(sent.map((x) => x.kind), sent.map(() => "applied"), "every command applied");
+    const recorded = new Set((await sender.prepare("SELECT event_key FROM item_events WHERE repo = ? AND number = ?").all(item.repo, item.number)).map((r) => String(r.event_key)));
+    assert.deepEqual(sent.filter((x) => !recorded.has(x.said)).map((x) => x.said), [], "every command's event is recorded");
+    assert.ok([...recorded].some((k) => k.startsWith("comment:p")), "the pipeline wrote the item meanwhile");
   } finally {
     await t.close();
   }

@@ -25,7 +25,7 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadCrashHold, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
@@ -211,6 +211,8 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   },
   {
     // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
+    // An eval that ended at the crash limit (RUNNER_CRASH_LIMIT) would fail the same way each hour: none is queued until an operator
+    // acknowledges its warning (ackDeadline) or a later eval succeeds (loadCrashHold).
     name: "eval",
     topics: [],
     scope: "cleanup",
@@ -219,6 +221,11 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => {
       const repo = await evalRepo(db);
       if (!repo) return [];
+      const held = await loadCrashHold(db, "eval");
+      if (held !== null) {
+        ctx.notes.eval = `eval job ${held} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
+        return [];
+      }
       const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
@@ -376,8 +383,9 @@ const nextUtcMidnight = (ms: number): number => Date.parse(dayStart(ms)) + 86_40
 type LimitRow = { step: string; perDay: number | null };
 
 /**
- * Limits of steps the item core owns (the registry has no step for them): the merge limit its facts read (src/item/facts.ts)
- * and the first status comments of a day (src/prstatus/write.ts).
+ * Limits the item core owns, not a step's own (no job of a step counts toward them): the merge limit its facts read
+ * (src/item/facts.ts), which shares its name with the core's `merge` step, and the first status comments of a day
+ * (src/prstatus/write.ts). Their label comes before any step's title.
  */
 export const CORE_LIMITS: readonly { step: string; label: string; perDay: number }[] = [
   { step: "merge", label: "Merge", perDay: MERGE_PER_DAY },
@@ -510,12 +518,12 @@ export async function setEnabled(db: Db, enabled: boolean, by: string, mode: "of
   await switchesChanged(db, [null]);
 }
 
-/** Jobs the runner stopped for running past their step's limit that nobody has acknowledged and no later job of the step has beaten. */
+/** Jobs the runner stopped for running past their step's limit, or that ended at the crash limit, that nobody has acknowledged and no later job of the step has beaten. */
 export async function deadlineStops(db: Db): Promise<DeadlineStop[]> {
   return await loadDeadlineStops(db);
 }
 
-/** An operator acknowledges the deadline stops of a step: they leave the warnings until the next one. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step: they leave the warnings until the next one, and an eval held by one is queued again. */
 export async function ackDeadline(db: Db, step: string, by: string): Promise<void> {
   await ackDeadlines(db, [step], by);
 }
@@ -553,7 +561,8 @@ export async function resetLimitCount(db: Db, step: unknown, by: string): Promis
 
 /** What a step is doing now: running, queued, or why it is not (the planner's last reading); null when unknown. */
 async function stepStatus(db: Db, step: string, why: string | undefined): Promise<string | null> {
-  const jobs = (await readsOf(db)).inputs.live.filter((j) => j.step === step);
+  // A core limit counts no job of the step that shares its name (CORE_LIMITS): the merge job's state is not the Merge limit's.
+  const jobs = CORE_LIMITS.some((c) => c.step === step) ? [] : (await readsOf(db)).inputs.live.filter((j) => j.step === step);
   const j = jobs.find((x) => x.state === "running") ?? jobs[0];
   return j ? j.state : why ?? null;
 }
@@ -563,7 +572,7 @@ export async function stageLimits(db: Db): Promise<StageLimit[]> {
   const [reads, why] = await db.together(() => Promise.all([loadReads(db, ms), stageStatus(db)]));
   return await withPassReads(db, { reads }, async () => await Promise.all(LIMIT_STEPS.map(async (step) => {
     const [l, usedToday, pausedReason, status] = await Promise.all([limitRow(db, step), usageToday(db, step), pauseReason(db, step), stepStatus(db, step, why[step])]);
-    return { step, title: steps.get(step)?.title ?? CORE_LIMITS.find((c) => c.step === step)?.label ?? step, perDay: l.perDay, usedToday, pausedReason, status };
+    return { step, title: CORE_LIMITS.find((c) => c.step === step)?.label ?? steps.get(step)?.title ?? step, perDay: l.perDay, usedToday, pausedReason, status };
   })));
 }
 

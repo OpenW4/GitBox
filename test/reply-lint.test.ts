@@ -107,7 +107,7 @@ describe("review report lint of an investigation", () => {
   const deps = () => {
     const asked: string[] = [];
     const semantic: SemanticDeps = { async jev(text) { asked.push(text); return 0; }, async haiku(text) { asked.push(text); return false; } };
-    const d: ReviewLintDeps = { dir: () => ref, semantic: () => semantic };
+    const d: ReviewLintDeps = { dir: async () => ref, semantic: () => semantic };
     return { d, asked };
   };
   /** A report as a session writes it: the review kind reads its investigation from the raw report. */
@@ -160,14 +160,14 @@ describe("review report lint of an investigation", () => {
         fix: "Keep the last hit.",
       },
     };
-    for (const d of [{ dir: () => undefined, semantic: deps().d.semantic }, deps().d]) {
+    for (const d of [{ dir: async () => undefined, semantic: deps().d.semantic }, deps().d]) {
       const problems = await lint(r, d);
       assert.deepEqual(problems.filter((p) => p.field.startsWith("investigation.")), []);
       assert.ok(investigationOf((stripReview(r, problems) as Report).investigation).ok);
     }
     // The sandbox's own locations are still refused in code, and the fix turn asks to cut them, not to reword them.
     const leak = report({ outputs: ["cat /reference/index.txt", "ls /work/inputs/repo-docs"], content: `test("resize", () => { assert.equal(width(), 200); });` });
-    const refused = (await lint(leak, { dir: () => undefined, semantic: deps().d.semantic })).filter((p) => p.field.startsWith("investigation.reproduction."));
+    const refused = (await lint(leak, { dir: async () => undefined, semantic: deps().d.semantic })).filter((p) => p.field.startsWith("investigation.reproduction."));
     assert.deepEqual(refused.map((p) => p.field).sort(), ["investigation.reproduction.0.output", "investigation.reproduction.1.output"]);
     for (const p of refused) assert.ok(!p.message.includes("own words"), p.message);
   });
