@@ -169,9 +169,14 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 /** The name on a `✖ <name> (<n>ms)` line, without the duration. */
 export function nodeName(line: string): string {
+  return nodeNameAndDuration(line).name;
+}
+
+/** The name on a `✖` line, and whether the line ends in its `(<n>ms)` duration. */
+function nodeNameAndDuration(line: string): { name: string; timed: boolean } {
   const text = line.trimStart().slice(1).trim();
   const at = text.lastIndexOf(" (");
-  return at >= 0 && NODE_DURATION.test(text.slice(at + 1)) ? text.slice(0, at).trim() : text;
+  return at >= 0 && NODE_DURATION.test(text.slice(at + 1)) ? { name: text.slice(0, at).trim(), timed: true } : { name: text, timed: false };
 }
 
 /**
@@ -192,11 +197,11 @@ function nodeTests(lines: readonly string[]): { tests: string[]; missed: string 
     // A failing TODO test has a `⚠` line instead: it is no failure.
     const j = [i + 1, i + 2].find((k) => /^\s*✖ /.test(lines[k] ?? ""));
     if (j === undefined) continue;
-    const name = nodeName(lines[j]!);
+    const { name, timed } = nodeNameAndDuration(lines[j]!);
     const file = repoPath(at[1]!);
-    // The reporter indents what follows a name (its error and stack) or leaves a blank line: an unindented line is the rest of a
-    // name that ran onto another line, which its first line alone does not key.
-    const more = /^\S/.test(lines[j + 1] ?? "");
+    // A name that runs onto another line, which its first line alone does not key, shows as a `✖` line with no duration (the
+    // duration ends the name's last line, whether the next line is indented, blank or not), or one followed by an unindented line.
+    const more = !timed || /^\S/.test(lines[j + 1] ?? "");
     if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name) || more) { dropped = true; continue; }
     files.add(file);
     out.add(repoPath(name) === file ? file : `${file}: ${name}`);
