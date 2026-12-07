@@ -3,10 +3,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
+import type { Expression, SqlBool } from "kysely";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
 import { drainJobItems } from "./items.ts";
-import type { HeldRow } from "./leases.ts";
+import type { HeldRow, LeaseGuard } from "./leases.ts";
 import { nowIso, numberOf } from "./sql.ts";
 import type { JobFlags, JobPatch, JobPulse, JobResult, PulseRow } from "./types.ts";
 
@@ -94,50 +95,87 @@ const waitingForTaker = (eb: kx.AnyEb) => {
 export type ResumeKind = "graceful" | "crash" | "handover";
 
 /**
+ * The condition of one statement over `rows` that keeps it off a row whose lease changed since a take-back read it (LeaseGuard): a
+ * row without a guard passes; one with a guard passes while it has the holder and claim number read and, when its lease was read
+ * run out, while that lease is still run out by the server's clock. Null when no row has a guard. Its values travel as parameters:
+ * a batch (jobsBatch), which writes them into its text, takes no guard.
+ */
+function leaseKept(db: Db, rows: readonly { id: number; lease?: LeaseGuard }[]): ((eb: kx.AnyEb) => Expression<SqlBool>) | null {
+  const guarded = rows.flatMap((r) => (r.lease ? [{ id: r.id, lease: r.lease }] : []));
+  if (!guarded.length) return null;
+  const expired = guarded.filter((r) => r.lease.expired).map((r) => r.id);
+  return (eb) => eb.or([
+    kx.inList(db, "id", guarded.map((r) => r.id), "bigint", true),
+    eb.and([
+      eb("held_by", "is not distinct from", kx.caseOf<string | null>("id", guarded.map((r) => [r.id, r.lease.held_by] as const))),
+      // The CASE is cast: Postgres reads its parameters as text, and it has no bigint = text.
+      eb("hold_epoch", "=", eb.cast<number>(kx.caseOf<number>("id", guarded.map((r) => [r.id, r.lease.hold_epoch] as const)), "bigint")),
+      ...(expired.length ? [eb.or([kx.inList(db, "id", expired, "bigint", true), eb("held_until", "<", kx.serverIso(db))])] : []),
+    ]),
+  ]);
+}
+
+/**
  * The guarded update of `resumeJob` over many ids: a running job without a cancel request, resumed fewer than
  * MAX_TOTAL_RESUMES times (a graceful resume of a job that only waits for a Task Runner to take a queued call is not
  * limited; a crash resume fewer than MAX_RESUMES), not a command-line run and not stopped at its deadline
- * goes back to the queue, its lease given up; a dispatched job stays dispatched (its `dispatched_at` moves to now). Ids missing from
- * the result did not resume.
+ * goes back to the queue, its lease given up; a dispatched job stays dispatched (its `dispatched_at` moves to now). A row with a `lease`
+ * resumes only while that lease is kept (leaseKept). Ids missing from the result did not resume.
  */
-export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[]> {
+export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind; lease?: LeaseGuard }[]): Promise<{ id: number; resumes: number; crash_resumes: number; log_path: string | null; dispatched_at: string | null }[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
   const at = nowIso();
   // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
-  const one = async (ids: number[], crash: boolean) => await q.all(q.k.updateTable("jobs")
+  const batch = async (part: typeof rows, crash: boolean) => await q.all(q.k.updateTable("jobs")
     .set((eb) => ({
       state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
       dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
     }))
-    .where(kx.inList(db, "id", ids, "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
+    .where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
+    .$call((b) => { const kept = leaseKept(db, part); return kept ? b.where(kept) : b; })
     // A park counts in `resumes` too (src/runner/park.ts) but not toward the restart limit: `waits` has its own cap.
     .where((eb) => crash ? eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES) : eb.or([eb(eb("resumes", "-", eb.ref("waits")), "<", MAX_TOTAL_RESUMES), waitingForTaker(eb)]))
     .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
     .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
     .returning(["id", "resumes", "crash_resumes", "log_path", "dispatched_at"]));
-  const graceful = rows.filter((r) => r.kind !== "crash").map((r) => r.id), crash = rows.filter((r) => r.kind === "crash").map((r) => r.id);
-  const run = async () => [...(graceful.length ? await one(graceful, false) : []), ...(crash.length ? await one(crash, true) : [])];
-  return graceful.length && crash.length ? await db.write(run) : await run();
+  // One statement per 500 rows: a guarded row binds four parameters (leaseKept).
+  const parts = [
+    ...kx.batches(rows.filter((r) => r.kind !== "crash")).map((part) => [part, false] as const),
+    ...kx.batches(rows.filter((r) => r.kind === "crash")).map((part) => [part, true] as const),
+  ];
+  const run = async () => {
+    const out: Awaited<ReturnType<typeof batch>> = [];
+    for (const [part, crash] of parts) out.push(...await batch(part, crash));
+    return out;
+  };
+  return parts.length > 1 ? await db.write(run) : await run();
 }
 
-/** Sets the end of running jobs (a job that left `running` meanwhile is untouched): state, error as given, pid and lease cleared, progress cleared where asked; one statement per 500 rows. */
-export async function markEnded(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]): Promise<number> {
+/** One job end markEnded writes; with `lease`, it is written only while that lease is kept (leaseKept). */
+export type JobEnd = { id: number; state: string; error: string | null; clearProgress: boolean; lease?: LeaseGuard };
+
+/**
+ * Sets the end of running jobs (a job that left `running` meanwhile is untouched, as is one whose `lease` was not kept): state, error
+ * as given, pid and lease cleared, progress cleared where asked; one statement per 500 rows. Returns the ids it ended.
+ */
+export async function markEnded(db: Db, rows: JobEnd[]): Promise<number[]> {
   const q = queryDb(db);
-  let n = 0;
-  for (const s of markEndedStatements(db, rows)) n += (await q.run(s)).changes;
-  return n;
+  const ids: number[] = [];
+  for (const s of markEndedStatements(db, rows)) ids.push(...(await q.all(s.returning("id"))).map((r) => Number(r.id)));
+  return ids;
 }
 
-/** markEnded's statements, one per 500 rows; a batch takes them only without an error text, which travels as a parameter. */
-export function markEndedStatements(db: Db, rows: { id: number; state: string; error: string | null; clearProgress: boolean }[]) {
+/** markEnded's statements, one per 500 rows; a batch takes them only without an error text or a lease, which travel as parameters. */
+export function markEndedStatements(db: Db, rows: JobEnd[]) {
   const q = queryDb(db);
   const t = nowIso();
   return kx.batches(rows).map((part) => q.k.updateTable("jobs").set({
     state: kx.caseOf("id", part.map((r) => [r.id, r.state] as const)), ended_at: t, pid: null, held_by: null, held_until: null,
     error: kx.caseOf<string | null>("id", part.map((r) => [r.id, r.error] as const)),
     progress: (eb) => eb.case().when(kx.inList(db, "id", part.filter((r) => r.clearProgress).map((r) => r.id), "bigint")).then(eb.lit(null)).else(eb.ref("progress")).end(),
-  }).where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running"));
+  }).where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running")
+    .$call((b) => { const kept = leaseKept(db, part); return kept ? b.where(kept) : b; }));
 }
 
 /** Sets the stop error of running jobs the runner flagged for their deadline or lack of progress. */
@@ -155,7 +193,8 @@ export async function markDeadlineStops(db: Db, rows: { id: number; error: strin
 /** Running jobs with their leases, for `recover`; `error` lets the caller keep or fill the stored one. */
 export async function loadRunning(db: Db): Promise<HeldRow[]> {
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until"]).where("state", "=", "running").orderBy("id"));
+  const rows = await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until", "hold_epoch"]).where("state", "=", "running").orderBy("id"));
+  return rows.map((r) => ({ ...r, hold_epoch: Number(r.hold_epoch) }));
 }
 
 /**
