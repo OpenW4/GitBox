@@ -6,7 +6,7 @@ import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
-import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
+import { loadArtifactFiles, loadLogTails, loadTasks, type TaskRecord } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
 import { CLIPPY_COMMAND } from "../../worker/rust-targets.ts";
@@ -46,13 +46,31 @@ export function lintSteps(files: string[]): TaskStep[] {
 }
 
 export type Finding = { level: "warning" | "error"; code: string | null; message: string; file: string; line: number; rendered: string };
+/** A lint step stopped for time: its name and the cap the task's plan gave it, in seconds. */
+export type LintTimeout = { step: string; timeoutSec: number };
 /**
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
  * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran), "network" when the
  * dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
- * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf).
+ * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `timedOut`: a step
+ * was stopped at its time cap (lintTimeoutOf), apart from a memory kill or a lost pod: another try on the same tree may stop the
+ * same way.
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; timedOut?: LintTimeout } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+
+/**
+ * The step a lint task was stopped on for time, with the cap its plan gave that step; null when none was, or when a step ran
+ * out of memory (a memory kill reads as one, also on a step marked timed out too).
+ */
+export function lintTimeoutOf(t: Pick<TaskRecord, "results" | "plan">): LintTimeout | null {
+  if (t.results.some((r) => r.oomKilled)) return null;
+  const hit = t.results.find((r) => r.timedOut);
+  if (!hit) return null;
+  return { step: hit.step, timeoutSec: t.plan.find((s) => s.name === hit.step)?.timeoutSec ?? 0 };
+}
+
+/** A cap in seconds as people read it: minutes when whole, with the seconds beside. */
+export const capText = (sec: number): string => (sec >= 60 && sec % 60 === 0 ? `${sec / 60}-minute cap (${sec} s)` : `${sec}-second cap`);
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -158,8 +176,10 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
     const source = sourceRefusalOf(t);
     return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
   }
-  const killed = t.results.find((r) => r.timedOut || r.oomKilled);
-  if (killed) return { kind: "infra-failed", reason: `the lint task's ${killed.step} step ${killed.timedOut ? "timed out" : "ran out of memory"}` };
+  const oom = t.results.find((r) => r.oomKilled);
+  if (oom) return { kind: "infra-failed", reason: `the lint task's ${oom.step} step ran out of memory` };
+  const timedOut = lintTimeoutOf(t);
+  if (timedOut) return { kind: "infra-failed", reason: `the lint task's ${timedOut.step} step timed out at its ${capText(timedOut.timeoutSec)}`, timedOut };
   const failedStep = t.results.find((r) => r.exitCode !== 0);
   if (failedStep) {
     const tail = ((await loadLogTails(db, [{ id: taskId, step: failedStep.step }], { maxBytes: STEP_TAIL_BYTES })).get(taskId)?.text ?? "").slice(-STEP_TAIL_BYTES).trim();

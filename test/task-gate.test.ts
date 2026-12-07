@@ -16,7 +16,9 @@ import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDep
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, errorLines, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { taskEnded } from "../src/data/build/ended.ts";
+import { InfraError } from "../src/effects/infra.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
@@ -265,6 +267,51 @@ test("a merge's lint task checks out the default-branch parent and gets the chan
   };
   assert.deepEqual(await sent({ ...input(taskOf("ci-fix"), [rs]), parents: [MAIN] }), { head: MAIN, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${MAIN}..${PUSHED}\n` });
   assert.deepEqual(await sent(input(taskOf("fix"), [rs])), { head: BASE, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${BASE}..${PUSHED}\n` });
+});
+
+test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 20_000 }, async () => {
+  const tree: TreeReader = {
+    git: async (args) => ({ code: 0, stdout: args[0] === "ls-remote" ? `${"d".repeat(40)}\tHEAD\n` : args[0] === "diff" ? "diff --git a/src/lib.rs b/src/lib.rs\n" : "" }),
+    file: async () => ({ ok: false }),
+  };
+  const rs = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
+  const i = input(taskOf("fix"), [rs]);
+  const fresh = async (): Promise<Db> => {
+    const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+    await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+    await reloadRepoOwners(db);
+    return db;
+  };
+  // Runs the lint, ends its task as failed with clippy stopped as `clippy` says, and returns the task and what the lint threw.
+  const run = async (db: Db, clippy: Record<string, unknown>): Promise<{ id: number; thrown: unknown }> => {
+    const linted = lintOnPod(db, i, tree).then(() => null, (e: unknown) => e);
+    let id: number | undefined;
+    for (let n = 0; n < 1000 && id === undefined; n++) {
+      await new Promise((r) => setImmediate(r));
+      id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
+    }
+    const [fetch, format] = lintPlan(["src/lib.rs"])!.map((s) => s.name);
+    const results = [{ step: fetch, exitCode: 0, durationMs: 1000, timedOut: false }, { step: format, exitCode: 0, durationMs: 1000, timedOut: false }, { step: "clippy", exitCode: null, durationMs: 3_600_000, timedOut: false, ...clippy }];
+    await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id!);
+    await taskEnded(db, [id!]);
+    return { id: id!, thrown: await linted };
+  };
+
+  const db = await fresh();
+  const first = await run(db, { timedOut: true });
+  assert.ok(first.thrown instanceof InfraError && first.thrown.layer === "lint", String(first.thrown));
+  const second = await run(db, { timedOut: true });
+  assert.ok(second.id !== first.id, "the second try runs a lint task of its own");
+  assert.ok(second.thrown instanceof GateCannot && second.thrown.cannot.rule === "lint-timeout", String(second.thrown));
+  const detail = (second.thrown as GateCannot).cannot.detail;
+  for (const want of ["clippy", String(first.id), String(second.id)]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+
+  // Out of memory, also on a step marked timed out: infra every time, never a question.
+  const oom = await fresh();
+  for (const clippy of [{ oomKilled: true }, { oomKilled: true, timedOut: true }]) {
+    const r = await run(oom, clippy);
+    assert.ok(r.thrown instanceof InfraError && r.thrown.layer === "lint", String(r.thrown));
+  }
 });
 
 test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 10_000 }, async () => {
