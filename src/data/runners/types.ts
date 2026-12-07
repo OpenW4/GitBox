@@ -54,6 +54,8 @@ export type QueuedCall = {
   cls: number; repo: string | null;
   /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
   workspace?: boolean;
+  /** A turn of an item session (`remote_calls.item_session`), which the no-taker sweep keeps for its runner's known hold; absent where it was not read. */
+  itemSession?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };

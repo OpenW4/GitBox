@@ -1,13 +1,14 @@
 // The core's CI read (src/item/ci-poll.ts) from the merge job: a PR with a goal whose checks were never stored is read
 // from GitHub, and its item leaves the CI wait; a merge pass that throws on one repo ends neither the job nor the CI read,
-// and health lists it. A read-only ask on an item with a goal is scheduled whatever the item waits on.
+// and health lists it. A read-only ask on an item with a goal is scheduled whatever the item waits on. A read cut short at
+// time-up leaves the repos it did not reach due, with their faults, and the next read starts with them.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { world } from "./world-db.ts";
+import { T0, world } from "./world-db.ts";
 import type { Db } from "../src/db/index.ts";
 import type { Querier } from "../src/mirror.ts";
 import { mergeStep, taskWork } from "../src/runner/core-steps.ts";
-import { loadPassFaults } from "../src/runner/core-pass-faults.ts";
+import { loadPassFaults, recordPassFault } from "../src/runner/core-pass-faults.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { insertTask } from "../src/data/task/index.ts";
 import { enqueue } from "../src/effects/outbox.ts";
@@ -247,5 +248,52 @@ test("one CI read packs several repos' due PRs into queries of at most the per-q
   assert.ok(queries.some((q) => new Set(q.map((p) => p.repo)).size > 1), "a query reads more than one repo");
   const read = queries.flat().map((p) => p.numbers.map((n) => `${p.repo}#${n}`)).flat().sort();
   assert.deepEqual(read, ["app", "lib"].flatMap((r) => due.get(r)!.map((x) => `${r}#${x.number}`)).sort(), "every due PR of the readable repos once");
+  w.close();
+});
+
+test("a CI read cut short at time-up stores what it read, keeps the faults of the repos it left, and starts there next time", async () => {
+  const w = await world();
+  const db = w.db as unknown as Db;
+  // A query's worth of never-read PRs in each of "app" (1..n) and "lib" (n+1..2n): one query each, "app" first by name.
+  const n = CHECKS_PER_QUERY;
+  await dueItems(w, Array.from({ length: 2 * n }, (_, i) => ({ n: i + 1, unread: true })));
+  await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
+  for (const table of ["items", "item_state", "classifications"]) await w.db.prepare(`UPDATE ${table} SET repo = 'lib' WHERE repo = 'app' AND number > ?`).run(n);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  const repoOf = (pr: number): string => (pr > n ? "lib" : "app");
+  const asked: string[] = [];
+  const q = {
+    spent: 0, remaining: 5000,
+    async query(text: string) {
+      const numbers = [...text.matchAll(/pr(\d+): pullRequest/g)].map((m) => Number(m[1]));
+      asked.push(...new Set(numbers.map(repoOf)));
+      return {
+        rateLimit: { cost: 1, remaining: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() },
+        a0: Object.fromEntries(numbers.map((pr) => [`pr${pr}`, {
+          number: pr, state: "OPEN", isDraft: false, headRefOid: `sha${pr}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
+          commits: { nodes: [{ commit: { oid: `sha${pr}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }] } } } }] },
+        }])),
+      };
+    },
+  };
+  const storedIn = async (repo: string): Promise<number> => (await w.rows("SELECT number FROM pr_checks WHERE repo = ?", repo)).length;
+
+  // The job's time cannot be read after the first query: that counts as time up, and the first query's answers are kept.
+  const passes = await readCi(db, () => q as never, new Date().toISOString(), () => {}, null, { timeUp: async () => { throw new Error("the job row could not be read"); } });
+  assert.deepEqual(asked, ["app"], "only the first query is sent");
+  assert.deepEqual(passes.map((p) => [p.repo, p.read, p.error ?? null, p.left ?? false]).sort(), [["app", n, null, false], ["lib", 0, null, true]]);
+  assert.equal(await storedIn("app"), n, "what was read is stored");
+  assert.equal(await storedIn("lib"), 0);
+  const later = new Date(Date.now() + 2 * CI_READ_MS).toISOString();
+  assert.equal((await ciReadDue(db, later)).get("lib")?.length, n, "the repo left stays due");
+
+  // The next job's time is up before its read: its one query reads the repo left last time, though "app" is due again and comes
+  // first by name, and only the repo it did not reach keeps its stored fault.
+  for (const repo of ["app", "lib"]) await recordPassFault(db, { pass: "ci", repo, at: T0, error: "an earlier read failed" });
+  asked.length = 0;
+  await mergeStep(db, later, { querier: q as never, send: async () => ({ ok: true, result: null }), merge: { run: async () => ({ events: [], batches: [] }) } as never }, { timeUp: async () => true });
+  assert.deepEqual(asked, ["lib"], "the repo whose readings are oldest is read first");
+  assert.equal(await storedIn("lib"), n);
+  assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["ci app"], "the repo the read did not reach keeps its fault; the one it read clears");
   w.close();
 });

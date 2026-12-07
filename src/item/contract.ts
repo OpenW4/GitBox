@@ -464,8 +464,10 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
 /**
- * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
- * `repin`); a yes tries the merge, and so the repin, again.
+ * `repin-failed`: the merge train's repin of a car holding the PR failed a second time, with the same lock command error or to the
+ * same target commit (MergeRefused `repin`; counted since the last done repin of its upstreams and the last yes to any repin-failed
+ * question of the repo that names them, on any PR, src/merge/train/repin.ts); a yes tries the merge, and so the repin, again. A
+ * reason holding REPIN_MANY_TARGETS before the failure failed so for more than one target commit.
  */
 /**
  * `infra-repeats`: a task's runs kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
@@ -490,6 +492,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
  */
 export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout";
+/** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
+export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -1090,8 +1094,9 @@ export type MergeFacts = {
   /**
    * The newest car the train ejected the PR from at its current head as a culprit of the car's failure (merge_ejections; a
    * batch-era failed-alone batch counts the same): the car's tip whose CI failed, the tests that failed there (from its `ejected`
-   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's), or once the
-   * train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. `onMain`: once a CI fix of
+   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's) at or after the
+   * ejection, or once the train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. A later
+   * ejection at the same head shows again, whatever was set aside before it. `onMain`: once a CI fix of
    * the car ended at this head and the default branch moved past the car's base, that branch's head, which the next CI fix merges
    * the PR with in place of the base (TaskTrigger.onMain); null before then.
    */
@@ -1524,7 +1529,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * Resource events. `keys` are the re-check keys the emitter knows are affected:
  * - `item-moved`: `{ kind: "item", ref: "<repo>#<n>" }` of the item that moved (its dependants wait on it).
  * - `batch-changed`: `{ kind: "ci", ref: "batch:<id>" }` and `{ kind: "item", ref: "batch:<id>" }` (members and the cars
- *   behind it), and `{ kind: "ci", ref: "queue:<repo>" }` when a batch forms.
+ *   behind it). A batch that forms wakes no PR waiting on `queue:<repo>`: its members come by their `joined-car` merge events,
+ *   and a queued PR whose place changed by its `car-place` event.
  * - `main-ci`: `{ kind: "ci", ref: "main:<repo>" }`; also opens or closes the repo's red-main PR (src/item/red-main.ts).
  * - `main-moved`: `{ kind: "ci", ref: "main:<repo>" }`, once per new default-branch head whose CI has not ended (its `main-ci`
  *   follows when it does): a PR red with an older head's failures goes on at once (CiFacts.onDefault `newer`).

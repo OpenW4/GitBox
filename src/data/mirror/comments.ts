@@ -63,6 +63,34 @@ export async function loadCommentStats(db: Db, keys: KeySource, f: Filter = {}):
   return out;
 }
 
+/**
+ * loadCommentStats of each item over its comments by one author: per row, what `loadCommentStats(db, [row], { authors: [row.author] })`
+ * gives, by `repo#number`, one row per item. 1 statement per chunk of 10,000 rows.
+ */
+export async function loadAuthorCommentStats(db: Db, rows: readonly { repo: string; number: number; author: string }[]): Promise<Map<RefKey, CommentStats>> {
+  const out = new Map<RefKey, CommentStats>();
+  if (!rows.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(rows)) {
+    const want = kx.valuesTable(db, part.map((r) => ({ repo: r.repo, number: r.number, author: r.author })), { repo: "text", number: "bigint", author: "text" }, "k");
+    const found = await q.all(q.k.selectFrom("comments as c").innerJoin(want, (j) => j.onRef("k.repo", "=", "c.repo").onRef("k.number", "=", "c.number").onRef("k.author", "=", "c.author"))
+      .select((eb) => [
+        "c.repo", "c.number", eb.fn.countAll<number>().as("n"),
+        eb.fn.max<string | null>("c.created_at").as("newest"),
+        eb.fn.sum<number | null>(eb.fn<number>("length", [eb.fn.coalesce("c.body", eb.val(""))])).as("length"),
+        eb.fn.sum<number>(eb.case().when("c.url", "is not", null).then(eb.lit(1)).else(eb.lit(0)).end()).as("urls"),
+        kx.jsonRows(db, eb.selectFrom("comments as a").select("a.author").distinct().whereRef("a.repo", "=", "c.repo").whereRef("a.number", "=", "c.number")
+          .where("a.author", "is not", null).whereRef("a.author", "=", "k.author")).as("authors"),
+      ])
+      .groupBy(["c.repo", "c.number", "k.author"]), { label: "mirror.loadAuthorCommentStats" });
+    for (const r of found) out.set(refKey(r.repo, Number(r.number)), {
+      n: Number(r.n), newest: r.newest, length: Number(r.length ?? 0), hasUrls: Number(r.urls) > 0,
+      authors: kx.parseJsonRows<{ author: string }>(r.authors).map((a) => a.author),
+    });
+  }
+  return out;
+}
+
 // The review states that count as a reviewer's opinion (COMMENTED does not); the same list as merge's FORMAL_STATES.
 const FORMAL_STATES = ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"];
 

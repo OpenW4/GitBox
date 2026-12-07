@@ -184,7 +184,8 @@ async function serve(): Promise<void> {
   stalls.step("the pipeline");
   // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
   // its jobs back (park, or resume as after a stop) before the database closes.
-  let workerDone: Promise<void> | null = null;
+  // Widened by hand: it is assigned in the serve callback, which TypeScript does not see, so it would narrow it to null.
+  let workerDone = null as Promise<void> | null;
   const stopJobStalls = worker ? watchJobStalls(() => [...worker.host.running.keys()].map(String)) : null;
   try {
     await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000, () => {

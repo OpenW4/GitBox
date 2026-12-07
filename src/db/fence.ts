@@ -9,6 +9,10 @@
 // holder, or no holder: the writes a job leaves running after its end or park are not refused, since those clear `held_by`
 // and keep the number. Only a claim moves the number, and it takes the job's fence lock exclusive first (jobClaimLock), so
 // each write of a job whose lease another holder claimed committed before the claim or fails.
+//
+// Work that writes for several jobs at once outside any of them (src/agents/batch.ts) names their leases with withJobFences:
+// its writes then take each job's fence lock shared and check each lease, as a write from inside each job would.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Compilable } from "kysely";
 import { envVar } from "../env.ts";
 import { currentScope } from "../runner/job-scope.ts";
@@ -56,36 +60,65 @@ export function currentFence(): Fence | null {
   return fence;
 }
 
-type JobFence = { jobId: number; holder: string; epoch: number };
+/** A job's lease as the fence checks it: the job, the holder that claimed it and the claim's number. */
+export type JobFence = { readonly jobId: number; readonly holder: string; readonly epoch: number };
 
 /** The lease of the running job (src/runner/job-scope.ts), or null outside a job or in one no claim leased. */
-function jobFence(): JobFence | null {
+export function currentJobLease(): JobFence | null {
   const s = currentScope();
   return s?.lease ? { jobId: s.jobId, holder: s.lease.holder, epoch: s.lease.epoch } : null;
 }
 
+/** Two leases are one when job, holder and number match. */
+export const leaseKey = (l: JobFence): string => `${l.jobId}:${l.epoch}:${l.holder}`;
+
+const named = new AsyncLocalStorage<readonly JobFence[]>();
+
+/**
+ * Runs `fn` with its writes fenced by `leases` as well as by the running job's own lease: each write takes every one of
+ * their jobs' fence locks shared and checks every lease. An inner call replaces the leases an outer one named. The job
+ * scope's other rules (a job that ended refuses its access) do not come with it.
+ */
+export const withJobFences = <T>(leases: readonly JobFence[], fn: () => T): T => named.run(leases, fn);
+
+/** The leases a write checks: the running job's and those withJobFences named, each once, in the order of their job keys. */
+function jobFences(): JobFence[] {
+  const own = currentJobLease();
+  const out = new Map<string, JobFence>();
+  for (const l of [...(own ? [own] : []), ...(named.getStore() ?? [])]) if (!out.has(leaseKey(l))) out.set(leaseKey(l), l);
+  return [...out.values()].sort((a, b) => jobKey(a.jobId) - jobKey(b.jobId) || a.jobId - b.jobId);
+}
+
+/**
+ * The distinct job keys of `leases`, in their order: the job fence locks a write takes, in key order. A claim of several jobs
+ * (claimReady) takes them exclusive in dispatch order, so Postgres can end the claim or the write as a deadlock; each runs
+ * again (retryRows).
+ */
+const jobKeys = (leases: readonly JobFence[]): number[] => [...new Set(leases.map((l) => jobKey(l.jobId)))];
+
 const quoted = (text: string): string => `'${text.replace(/'/g, "''")}'`;
 
 /**
- * The statements a write transaction runs after its other locks (empty when the process has no fence and runs no leased
- * job): the fence lock shared, then the epoch check, which as a statement of its own reads the lease as committed once the
- * lock is held; inside a leased job, then the job's fence lock shared and the check of the job's lease. The role, epochs,
- * job and holder go in as literals (the holder quoted); nothing has parameters, and it runs in the BEGIN round trip.
+ * The statements a write transaction runs after its other locks (empty when the process has no fence and checks no job
+ * lease): the fence lock shared, then the epoch check, which as a statement of its own reads the lease as committed once
+ * the lock is held; for the leases it checks (jobFences: inside a leased job its own, and those withJobFences named), then
+ * each of their jobs' fence locks shared, in key order, and the check of each lease. The role, epochs, jobs and holders go
+ * in as literals (the holders quoted); nothing has parameters, and it runs in the BEGIN round trip.
  * A serializable write reads the leases in its snapshot, which it takes after the write gate (src/db/write-mode.ts) and
  * before its first lock wait. The takeover holds the gate exclusive, so that snapshot holds the epoch it committed; a claim
- * does not, so a serializable write (`o.serializable`) takes the job's fence lock before its BEGIN instead
- * (jobFenceSessionSql) and leaves it out here.
+ * does not, so a serializable write (`o.serializable`) takes the jobs' fence locks before its BEGIN instead
+ * (jobFenceSessionSql) and leaves them out here.
  */
 export function fenceSql(o: { serializable?: boolean } = {}): string {
   const f = currentFence();
-  const j = jobFence();
+  const js = jobFences();
   let out = "";
   if (f) {
     out += `; SELECT pg_advisory_xact_lock_shared(${FENCE_LOCK}, ${roleKey(f.role)}); DO $fence$BEGIN IF NOT EXISTS (SELECT 1 FROM leader_leases WHERE role = '${f.role}' AND epoch = ${f.epoch}) THEN `
       + `RAISE EXCEPTION 'this process no longer leads the ${f.role}: another copy took over' USING ERRCODE = '${FENCED_CODE}'; END IF; END$fence$`;
   }
-  if (j) {
-    if (!o.serializable) out += `; SELECT pg_advisory_xact_lock_shared(${JOB_FENCE_LOCK}, ${jobKey(j.jobId)})`;
+  if (!o.serializable) for (const key of jobKeys(js)) out += `; SELECT pg_advisory_xact_lock_shared(${JOB_FENCE_LOCK}, ${key})`;
+  for (const j of js) {
     out += `; DO $jobfence$BEGIN IF NOT EXISTS (SELECT 1 FROM jobs WHERE id = ${j.jobId} AND hold_epoch = ${j.epoch} AND (held_by = ${quoted(j.holder)} OR held_by IS NULL)) THEN `
       + `RAISE EXCEPTION 'job ${j.jobId} is no longer held by this run: another holder claimed it' USING ERRCODE = '${FENCED_CODE}'; END IF; END$jobfence$`;
   }
@@ -93,13 +126,12 @@ export function fenceSql(o: { serializable?: boolean } = {}): string {
 }
 
 /**
- * For a serializable write inside a leased job: the statement that takes the job's fence lock shared as a session lock, run
- * before the write's BEGIN, so its snapshot comes after a claim it waited for; the caller releases it after the COMMIT or
- * ROLLBACK. Empty outside a leased job.
+ * For a serializable write that checks job leases (fenceSql): the statements that take their jobs' fence locks shared as
+ * session locks, in key order, run before the write's BEGIN, so its snapshot comes after a claim it waited for; the caller
+ * releases them after the COMMIT or ROLLBACK. Empty when it checks none.
  */
 export function jobFenceSessionSql(): string {
-  const j = jobFence();
-  return j ? `SELECT pg_advisory_lock_shared(${JOB_FENCE_LOCK}, ${jobKey(j.jobId)})` : "";
+  return jobKeys(jobFences()).map((key) => `SELECT pg_advisory_lock_shared(${JOB_FENCE_LOCK}, ${key})`).join("; ");
 }
 
 /**
@@ -123,7 +155,7 @@ export class FencedError extends Error {
  */
 export async function assertFence(db: Db): Promise<void> {
   const f = currentFence();
-  const j = jobFence();
+  const j = currentJobLease();
   if ((!f && !j) || db.dialect !== "postgres") return;
   const q = queryDb(db);
   if (f) {

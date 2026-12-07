@@ -2,12 +2,12 @@
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Part, Question, View, ViewLabel } from "./contract.ts";
 import { itemId, proposalOf } from "./contract.ts";
-import type { Break, Task } from "../task/contract.ts";
-import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
-import { latestBreaks, liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
+import type { Break, Task, TaskRun } from "../task/contract.ts";
+import { ciMedianMsOf, eventLinesMany, fullReviewedAtHeads, issuesOfPrs, loadItemRow, loadItemRows, openQuestionsOf } from "../data/item/index.ts";
+import { latestBreaksOf, liveTasksMany, planTasksMany, runsOfTasks } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
 import { newestInvestigation } from "../task/investigate.ts";
-import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
+import { liveBoundCalls, loadWorkspaces, type BoundCall, type WorkspaceRow } from "../data/build/index.ts";
 import { loadQueue } from "../data/runners/index.ts";
 import { queueViewIn, type QueuedCall } from "../remote/queue-view.ts";
 import { waitRecords, type CallReading } from "../sched/wait-read.ts";
@@ -15,7 +15,7 @@ import { waitLineText, type WaitRecord } from "../sched/wait-line.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { queueOf, type MergeQueue } from "../merge/adapter.ts";
-import { loadItems } from "../data/mirror/index.ts";
+import { loadItems, type ItemOf } from "../data/mirror/index.ts";
 import { editedBody } from "../github/edited-body.ts";
 import { delayed, headline, publicLine, stateSaid, yesText } from "./line.ts";
 
@@ -25,10 +25,10 @@ function shownTask(tasks: Task[]): Task | null {
   return [...tasks].sort((a, b) => rank(a) - rank(b) || a.id - b.id)[0] ?? null;
 }
 
-async function runnerOf(db: Db, task: Task | null): Promise<string | null> {
+/** The open run of a running task, from its loaded runs; null for a task that is not running or has none open. */
+function openRunOf(task: Task | null, runs: ReadonlyMap<number, TaskRun[]>): TaskRun | null {
   if (!task || task.state !== "running") return null;
-  const runs = await runsOf(db, task.id);
-  return runs.find((r) => r.endedAt === null)?.runner?.login ?? null;
+  return runs.get(task.id)?.find((r) => r.endedAt === null) ?? null;
 }
 
 /** The queued call a running task's run waits on: a call bound to its run's workspace (its turn, or a review's pass) that no Task Runner took yet. */
@@ -37,16 +37,20 @@ type HeldCall = { callId: number; runner: string | null };
 /** What a running task's run waits on: its queued call (HeldCall), and its workspace while that waits for the launcher to start it. */
 type RunHold = { held: HeldCall | null; workspace: { id: number; envId: string } | null };
 
-async function runHoldOf(db: Db, task: Task | null, o: { workspace: boolean }): Promise<RunHold> {
-  const none: RunHold = { held: null, workspace: null };
-  if (!task || task.state !== "running") return none;
-  const run = (await runsOf(db, task.id)).find((r) => r.endedAt === null);
-  const id = run?.workspaceId ?? (o.workspace ? run?.requestedWorkspaceId : null) ?? null;
-  if (!run || !id) return none;
-  const ws = (await loadWorkspaces(db, { ids: [Number(id)] })).get(Number(id));
-  const workspace = o.workspace && ws?.state === "requested" ? { id: Number(ws.id), envId: ws.env_id } : null;
+/** The workspace a running task's open run holds (or, with `waits`, the one it requested): what runHoldOf reads. */
+const holdWorkspaceId = (run: TaskRun | null, waits: boolean): number | null => {
+  const id = run?.workspaceId ?? (waits ? run?.requestedWorkspaceId : null) ?? null;
+  return id ? Number(id) : null;
+};
+
+/** What the open run waits on, from the loaded workspaces and their live bound calls. */
+function runHoldOf(run: TaskRun | null, o: { waits: boolean; workspaces: ReadonlyMap<number, WorkspaceRow>; bound: ReadonlyMap<number, BoundCall[]> }): RunHold {
+  const id = holdWorkspaceId(run, o.waits);
+  if (!run || !id) return { held: null, workspace: null };
+  const ws = o.workspaces.get(id);
+  const workspace = o.waits && ws?.state === "requested" ? { id: Number(ws.id), envId: ws.env_id } : null;
   if (!run.workspaceId) return { held: null, workspace };
-  const live = ws ? (await liveBoundCalls(db, [ws])).get(ws.id) ?? [] : [];
+  const live = ws ? o.bound.get(Number(ws.id)) ?? [] : [];
   const queued = live.find((c) => c.state === "queued");
   return { held: queued ? { callId: queued.id, runner: run.runner?.login ?? null } : null, workspace };
 }
@@ -81,11 +85,11 @@ async function heldWhy(db: Db, held: ReadonlyMap<string, { item: ItemKey; call: 
  */
 export type ViewOptions = { ciMedianMs?: number | null; now?: string; history?: boolean; waits?: boolean };
 
-async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQueue>): Promise<View["queue"]> {
+function queueFor(row: ItemRow, queues: ReadonlyMap<string, MergeQueue>): View["queue"] {
   if (!row.mergeQueued) return null;
-  const queue = queues.get(row.item.repo) ?? await queueOf(db, row.item.repo);
-  const at = queue.entries.findIndex((e) => itemId(e.item) === itemId(row.item));
-  if (at < 0) return null;
+  const queue = queues.get(row.item.repo);
+  const at = queue ? queue.entries.findIndex((e) => itemId(e.item) === itemId(row.item)) : -1;
+  if (!queue || at < 0) return null;
   const d = row.wait?.kind === "ci" ? row.wait.detail : null;
   return { place: at + 1, of: queue.entries.length, batch: d?.batch ?? null, ...(d?.car ? { car: d.car } : {}) };
 }
@@ -97,42 +101,71 @@ const waitsOnCi = (row: ItemRow): boolean => row.state === "waiting" && row.wait
 const readsDescription = (row: ItemRow): boolean =>
   row.kind === "pr" && row.state !== "merged" && row.state !== "closed" && row.parts.some((p) => p.suggested && p.state !== "dropped");
 
-/** The PR's title and body as the mirror has them; null when the mirror has no row for it. */
-async function descriptionOf(db: Db, item: ItemKey): Promise<Description | null> {
-  const got = (await loadItems(db, [item], "text")).get(itemId(item));
-  return got ? { title: got.title ?? null, body: got.body ?? null } : null;
+/** Whether an item's view reads whether a full review ended at its head: an idle PR nobody gave a goal. */
+const readsReviewed = (row: ItemRow): boolean => row.kind === "pr" && row.state === "idle" && row.goal === null;
+
+/** The view inputs of one chunk of items, each read once for all of them; an input no item of the chunk needs is not read. */
+type ChunkInputs = {
+  questions: Map<string, Question>; tasks: Map<string, Task[]>; history: Map<string, EventLine[]>; planned: Map<string, Task[]>; breaks: Map<string, Break[]>;
+  issues: Map<string, ItemKey>; reviewed: Set<string>; descriptions: Map<string, Description>; runs: Map<number, TaskRun[]>;
+  workspaces: Map<number, WorkspaceRow>; bound: Map<number, BoundCall[]>;
+};
+
+/**
+ * Reads the view inputs of `rows` in four waves whose loaders take a fixed number of statements per chunk of keys (one each, but
+ * two for the live calls), and none when no item needs them: the items' own rows in one `together` scope (questions, live tasks,
+ * history, plans, breaks, linked issues, reviews at head, descriptions), then the runs of the running tasks shown, then the
+ * workspaces their open runs hold, then those workspaces' live calls.
+ */
+async function loadChunk(db: Db, rows: readonly ItemRow[], o: ViewOptions): Promise<ChunkInputs> {
+  const items = rows.map((r) => r.item);
+  const issues = rows.filter((r) => r.kind === "issue").map((r) => r.item), prs = rows.filter((r) => r.kind === "pr").map((r) => r.item);
+  const described = rows.filter(readsDescription).map((r) => r.item);
+  const [questions, tasks, history, planned, breaks, issueOf, reviewed, text] = await db.together(() => Promise.all([
+    openQuestionsOf(db, items), liveTasksMany(db, items), o.history === false ? new Map<string, EventLine[]>() : eventLinesMany(db, items),
+    planTasksMany(db, issues), latestBreaksOf(db, prs), issuesOfPrs(db, prs), fullReviewedAtHeads(db, rows.filter(readsReviewed).map((r) => r.item)),
+    described.length ? loadItems(db, described, "text") : Promise.resolve(new Map<string, ItemOf<"text">>()),
+  ]));
+  const descriptions = new Map<string, Description>();
+  for (const item of described) {
+    const got = text.get(itemId(item));
+    if (got) descriptions.set(itemId(item), { title: got.title ?? null, body: got.body ?? null });
+  }
+  const running = rows.map((r) => shownTask(tasks.get(itemId(r.item)) ?? [])).filter((t): t is Task => t?.state === "running");
+  const runs = await runsOfTasks(db, running.map((t) => t.id));
+  const open = running.map((t) => openRunOf(t, runs));
+  const ids = [...new Set(open.map((r) => holdWorkspaceId(r, o.waits === true)).filter((id): id is number => id !== null))];
+  const workspaces = await loadWorkspaces(db, { ids });
+  const held = new Set(open.flatMap((r) => (r?.workspaceId ? [Number(r.workspaceId)] : [])));
+  const bound = await liveBoundCalls(db, [...workspaces.values()].filter((w) => held.has(Number(w.id))));
+  return { questions, tasks, history, planned, breaks, issues: issueOf, reviewed, descriptions, runs, workspaces, bound };
 }
 
 /**
- * One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. `medians`: the CI
- * median of each repo with an item waiting on CI, read once for the batch.
+ * One item's view inputs, built from its chunk's loaded inputs; `hold`: its running task's queued call, whose reason heldWhy reads
+ * for the whole batch. `medians`: the CI median of each repo with an item waiting on CI, read once for the batch.
  */
-async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>, medians: ReadonlyMap<string, number | null>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; hold: RunHold }> {
-  const [question, tasks, history, queue, planned, breaks, description] = await Promise.all([
-    openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues),
-    row.kind === "issue" ? planTasksOf(db, row.item) : Promise.resolve([] as Task[]),
-    row.kind === "pr" ? latestBreaks(db, row.item) : Promise.resolve(null),
-    readsDescription(row) ? descriptionOf(db, row.item) : Promise.resolve(null),
-  ]);
-  const task = shownTask(tasks);
-  const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : waitsOnCi(row) ? (medians.has(row.item.repo) ? medians.get(row.item.repo) ?? null : await ciMedianMsOf(db, row.item.repo)) : null;
+function gather(row: ItemRow, o: ViewOptions, c: ChunkInputs, queues: ReadonlyMap<string, MergeQueue>, medians: ReadonlyMap<string, number | null>): { input: Omit<Parameters<typeof viewOf>[0], "held">; hold: RunHold } {
+  const id = itemId(row.item);
+  const task = shownTask(c.tasks.get(id) ?? []);
+  const run = openRunOf(task, c.runs);
   return {
     input: {
       row,
-      question,
+      question: c.questions.get(id) ?? null,
       task,
-      runner: await runnerOf(db, task),
-      queue,
-      link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : await issueOfPr(db, row.item),
-      history,
-      planTasks: planned,
-      breaks,
+      runner: run?.runner?.login ?? null,
+      queue: queueFor(row, queues),
+      link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : c.issues.get(id) ?? null,
+      history: c.history.get(id) ?? [],
+      planTasks: row.kind === "issue" ? c.planned.get(id) ?? [] : [],
+      breaks: row.kind === "pr" ? c.breaks.get(id) ?? null : null,
       now: o.now ?? new Date().toISOString(),
-      ciMedianMs,
-      reviewed: row.kind === "pr" && row.state === "idle" && row.goal === null ? await fullReviewedAtHead(db, row.item) : false,
-      description,
+      ciMedianMs: o.ciMedianMs !== undefined ? o.ciMedianMs : waitsOnCi(row) ? medians.get(row.item.repo) ?? null : null,
+      reviewed: readsReviewed(row) && c.reviewed.has(id),
+      description: readsDescription(row) ? c.descriptions.get(id) ?? null : null,
     },
-    hold: await runHoldOf(db, task, { workspace: o.waits === true }),
+    hold: runHoldOf(run, { waits: o.waits === true, workspaces: c.workspaces, bound: c.bound }),
   };
 }
 
@@ -141,12 +174,12 @@ export async function view(db: Db, item: ItemKey, o: ViewOptions = {}): Promise<
   return row ? ((await views(db, [item], o, new Map([[itemId(item), row]]))).get(itemId(item)) ?? null) : null;
 }
 
-/** Items whose view inputs one `together` scope gathers. */
+/** Items whose view inputs one chunk loads together. */
 const VIEW_CHUNK = 100;
 
 export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loaded?: Map<string, ItemRow>): Promise<Map<string, View>> {
   const rows = loaded ?? await loadItemRows(db, items);
-  const got = new Map<string, Awaited<ReturnType<typeof gather>>>();
+  const got = new Map<string, ReturnType<typeof gather>>();
   // Each repo's merge queue is read once for all its queued items, not once per item.
   const queues = new Map<string, MergeQueue>();
   for (const repo of new Set([...rows.values()].filter((r) => r.mergeQueued).map((r) => r.item.repo))) queues.set(repo, await queueOf(db, repo));
@@ -157,12 +190,12 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
     const read = await db.together(() => Promise.all(repos.map(async (repo) => [repo, await ciMedianMsOf(db, repo)] as const)));
     for (const [repo, ms] of read) medians.set(repo, ms);
   }
-  // A chunk's items gather side by side in one `together` scope: each read of gather is one fused round trip for the chunk.
+  // A chunk's inputs are each read once for all its items (loadChunk); the views are built from them.
   const list = [...rows];
   for (let i = 0; i < list.length; i += VIEW_CHUNK) {
     const part = list.slice(i, i + VIEW_CHUNK);
-    const gathered = await db.together(() => Promise.all(part.map(([, row]) => gather(db, row, o, queues, medians))));
-    part.forEach(([id], j) => got.set(id, gathered[j]!));
+    const inputs = await loadChunk(db, part.map(([, row]) => row), o);
+    for (const [id, row] of part) got.set(id, gather(row, o, inputs, queues, medians));
   }
   const held = new Map<string, { item: ItemKey; call: HeldCall }>();
   for (const [id, g] of got) if (g.hold.held) held.set(id, { item: g.input.row.item, call: g.hold.held });
@@ -212,8 +245,8 @@ export function shownParts(parts: readonly Part[], open: boolean, description: D
 }
 
 /**
- * The view from loaded rows. Pure. `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksOf), for its plan and
- * its investigation. `breaks`: the consumers a PR's newest full review at its current head found the change breaks (latestBreaks).
+ * The view from loaded rows. Pure. `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksMany), for its plan and
+ * its investigation. `breaks`: the consumers a PR's newest full review at its current head found the change breaks (latestBreaksOf).
  * `description`: the PR's mirrored title and body, read when a part has a suggestion (shownParts).
  */
 export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; breaks?: Break[] | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"]; description?: Description | null }): View {

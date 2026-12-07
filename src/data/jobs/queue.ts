@@ -287,13 +287,15 @@ export async function dispatchJobs(db: Db, rows: readonly { id: number; rank: nu
  * write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this process does not
  * run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a row a claim earlier
  * in the same transaction blocks stays queued. A claimed job keeps its dispatch: a wake or resume queues it claimable again.
+ * It takes the jobs' fence locks exclusive in dispatch order, while a write batch of several jobs takes them shared in key order
+ * (src/db/fence.ts), so Postgres can end the claim as a deadlock whatever the write mode; the claim runs again (retryRows) then.
  * Returns the jobs claimed with their claim numbers.
  */
 export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null }): Promise<(ReadyJob & { epoch: number })[]> {
   if (o.limit <= 0) return [];
   const q = queryDb(db);
   const page = o.limit * READY_SCAN;
-  return await jobsWrite(db, async () => {
+  return await retryRows(db, () => jobsWrite(db, async () => {
     // Fresh per try: the write runs again after a deadlock.
     const out: (ReadyJob & { epoch: number })[] = [];
     let lastRank: number | null = null, lastId = 0;
@@ -316,7 +318,7 @@ export async function claimReady(db: Db, o: { holder: string; limit: number; rul
       }
       if (out.length >= o.limit || rows.length < page) return out;
     }
-  });
+  }));
 }
 
 /**
