@@ -46,26 +46,24 @@ export async function loadIdleRows(db: Db, o: { waitedBefore: string }): Promise
 
 // ---- what the wait line reads (src/sched/wait-read.ts) ----------------------------------------------------------------------
 
-/** A queued build task as the claim orders it (src/build/choose.ts byClaimOrder). */
+/** A queued build task as the claim orders it (src/build/choose.ts byClaimOrder): src/sched/wait-read.ts gives the claim's own candidates. */
 export type WaitBuildTask = { id: number; repo: string; number: number | null; priority: number; queuedAt: string };
 /** An item waiting for a slot of the workspace pool at its claim (a `pod` wait on workspace:<repo> with no workspace and no unhealthy pool). */
 export type WaitClaim = { repo: string; number: number; since: string };
 /** A pending effect a limit held back, with the limit its last try named (src/effects/paced.ts). */
 export type WaitPaced = { id: number; repo: string; number: number; nextAt: string; createdAt: string; ref: string | null };
 
-export type WaitRows = { builds: WaitBuildTask[]; claims: WaitClaim[]; paced: WaitPaced[] };
+export type WaitRows = { claims: WaitClaim[]; paced: WaitPaced[] };
 
-/** Only the parts asked for are read: one wave of at most 3 statements. */
-export async function loadWaitRows(db: Db, o: { builds: boolean; claims: boolean; paced: boolean }): Promise<WaitRows> {
+/** Only the parts asked for are read: one wave of at most 2 statements. */
+export async function loadWaitRows(db: Db, o: { claims: boolean; paced: boolean }): Promise<WaitRows> {
   const q = queryDb(db);
-  const [builds, claims, paced] = await db.together(() => Promise.all([
-    o.builds ? q.all(q.k.selectFrom("build_tasks").select(["id", "repo", "number", "priority", "queued_at"]).where("state", "=", "queued").orderBy("priority", "desc").orderBy("id")) : Promise.resolve([]),
+  const [claims, paced] = await db.together(() => Promise.all([
     o.claims ? q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"])
       .where("state", "=", "waiting").where("wait_kind", "=", "pod").where("wait_ref", "like", "workspace:%")) : Promise.resolve([]),
     o.paced ? q.all(q.k.selectFrom("effects").select(["id", "repo", "number", "next_at", "created_at", "result"]).where("state", "=", "pending").where("result", "like", "%\"paced\"%")) : Promise.resolve([]),
   ]));
   return {
-    builds: builds.map((r) => ({ id: Number(r.id), repo: r.repo, number: r.number === null ? null : Number(r.number), priority: Number(r.priority), queuedAt: r.queued_at })),
     claims: claims.flatMap((r) => (slotClaim(r.wait_detail) ? [{ repo: r.repo, number: Number(r.number), since: String(r.wait_since ?? "") }] : [])),
     paced: paced.map((r) => ({ id: Number(r.id), repo: r.repo, number: Number(r.number), nextAt: r.next_at, createdAt: r.created_at, ref: pacedRef(r.result) })),
   };
