@@ -38,7 +38,11 @@ export async function steerCall(db: Db, callId: number, text: string, by: string
   return { queued: true, seq: r.seq };
 }
 
-/** The call's messages, oldest first: delivered (acknowledged), pending (its lease still runs) or not delivered (that lease ended first). */
+/**
+ * The call's messages, oldest first: delivered (acknowledged), pending (its lease has not ended; a lost lease too, until the
+ * lease expiry) or not delivered (that lease ended first). A person reads it through steersByUser (`model_call_steers`,
+ * `autocraft steer-status`).
+ */
 export async function steerState(db: Db, callId: number): Promise<SteerRecord[]> {
   return await loadSteers(db, callId);
 }
@@ -48,18 +52,40 @@ export type Steerer = { login: string; role: Role; canWrite: (repo: string) => P
 const targetOf = (refs: ItemRef[]): string | null => (refs.length ? `${refs[0]!.repo}#${refs[0]!.number}` : null);
 
 /**
+ * The call a person may steer, or read the messages of: an operator, or a maintainer with write access to every repo the call
+ * names; a call that names no repo is for operators only. HttpError 403 otherwise, 404 for no such call; `verb` names the act
+ * in the plural and the singular ("steer", "steers").
+ */
+async function requireSteerer(db: Db, user: Steerer, callId: number, [verb, verbs]: [string, string]): Promise<NonNullable<Awaited<ReturnType<typeof loadSteerTarget>>>> {
+  if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers ${verb} model calls`);
+  const c = await loadSteerTarget(db, callId);
+  if (!c) throw new HttpError(404, "no such model call");
+  if (user.role !== "operator") {
+    if (!c.repos.length) throw new HttpError(403, `only operators ${verb} a call that names no repository`);
+    for (const repo of c.repos) if (!(await user.canWrite(repo).catch(() => false))) throw new HttpError(403, `only an operator, or a maintainer with write access to ${repo}, ${verbs} this call`);
+  }
+  return c;
+}
+
+/**
  * steerCall for a person, with the permission of cancelling work: an operator, or a maintainer with write access to every repo the
  * call names; a call that names no repo is for operators only. Audited as `call-steer`, delivered or not.
  */
 export async function steerByUser(db: Db, user: Steerer, callId: number, text: string, via?: string): Promise<SteerResult> {
-  if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, "only operators and maintainers steer model calls");
-  const c = await loadSteerTarget(db, callId);
-  if (!c) throw new HttpError(404, "no such model call");
-  if (user.role !== "operator") {
-    if (!c.repos.length) throw new HttpError(403, "only operators steer a call that names no repository");
-    for (const repo of c.repos) if (!(await user.canWrite(repo).catch(() => false))) throw new HttpError(403, `only an operator, or a maintainer with write access to ${repo}, steers this call`);
-  }
+  const c = await requireSteerer(db, user, callId, ["steer", "steers"]);
   const r = await steerCall(db, callId, text, user.login);
   await addAudit(db, [{ login: user.login, action: "call-steer", target: targetOf(c.items), details: { id: callId, promptId: c.promptId, ...("seq" in r ? { seq: r.seq } : { notDelivered: r.reason }), ...(via && { via }) } }]);
   return r;
+}
+
+/** One message of a call as its senders read it later: steerState without the text. */
+export type SteerStatus = Omit<SteerRecord, "text">;
+
+/**
+ * steerState for a person, with steerByUser's permission (the messages may hold what only those who steer the call should read):
+ * whether each message was delivered, still pends, or was left behind when its lease ended. Not audited; it changes nothing.
+ */
+export async function steersByUser(db: Db, user: Steerer, callId: number): Promise<SteerStatus[]> {
+  await requireSteerer(db, user, callId, ["read the steer messages of", "reads the steer messages of"]);
+  return (await steerState(db, callId)).map(({ seq, by, createdAt, deliveredAt, state }) => ({ seq, by, createdAt, deliveredAt, state }));
 }

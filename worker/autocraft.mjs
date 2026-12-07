@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.2";
+export const HELPER_VERSION = "1.16.3";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -5848,6 +5848,10 @@ const repoWhy = (has) => (has.has("my_items")
   ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
   : "the server did not offer it");
 /** @param {Set<string>} has */
+const steerStatusWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to every repository the call names (a call that names no repository: operators only), read a model call's steer messages, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  : "the server did not offer it");
+/** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
 
 // The permission each command's help names. Every server command also needs a credential with Agent access.
@@ -5876,7 +5880,8 @@ export const CLI_COMMANDS = [
   { path: ["calls"], tool: "list_model_calls", usage: "", summary: "model calls waiting for a Task Runner, and why each waits", why: () => LOCAL_WHY, needs: N_LOCAL },
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy, needs: N_MAINT, example: `autocraft calls pick 123` },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
-  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered; `autocraft steer-status <call>` shows later whether it was delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer-status"], tool: "model_call_steers", args: ["id"], usage: "<call>", summary: "the messages sent to a model call, each with its seq, sender, created and delivered times and state: delivered, pending (its lease has not ended; a lost lease reads pending until the lease expiry ends it) or not delivered (that lease ended first; it is never sent again)", why: steerStatusWhy, needs: N_STEER, example: `autocraft steer-status 4711` },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --manual-only off` },
@@ -6416,7 +6421,7 @@ const LOCAL_TAIL = [
 /** The help topic of each server command group; groups not named here are in "admin". */
 const GROUP_TOPIC = /** @type {Record<string, string>} */ ({
   do: "items", skill: "items", withdraw: "items", item: "items", history: "items", notes: "items", items: "items", commands: "commands",
-  queue: "queue", workspace: "workspaces", repos: "repos", prompts: "prompts", calls: "runner", steer: "runner", settings: "runner",
+  queue: "queue", workspace: "workspaces", repos: "repos", prompts: "prompts", calls: "runner", steer: "runner", "steer-status": "runner", settings: "runner",
 });
 
 /**
