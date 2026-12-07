@@ -29,6 +29,7 @@ import { ownersExplicitPg, OWNERS_EXPLICIT_VERSION } from "./owners-explicit.ts"
 import { linksOnRowsPg, LINKS_ON_ROWS_VERSION } from "./links-on-rows.ts";
 import { weightAutoPg, WEIGHT_AUTO_VERSION } from "./weight-auto.ts";
 import { workspacesOffPg, WORKSPACES_OFF_VERSION } from "./workspaces-off.ts";
+import { passRecordsEndedPg, PASS_RECORDS_ENDED_VERSION } from "./pass-records-ended.ts";
 import { runnerMaxCallsPg, RUNNER_MAX_CALLS_VERSION } from "./runner-max-calls.ts";
 import { takeoverHoursPg, TAKEOVER_HOURS_VERSION } from "./takeover-hours.ts";
 import { buildClassAutoPg, BUILD_CLASS_AUTO_VERSION } from "./build-class-auto.ts";
@@ -198,7 +199,7 @@ const retired = (name: keyof typeof RETIRED_MIGRATIONS): string => `${name} ${RE
 /** The schema stamp a migrated Postgres database stores in settings: the schema file's stamp and the trigger and view generators. */
 export function pgStamp(): string {
   return stamp ??= createHash("sha256").update(pgSchemaStamp()).update(pgTriggerSql()).update(JSON.stringify(pgScopeViews("app"))).update(PIN_SEARCH_PATH)
-    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`workspaces-off ${WORKSPACES_OFF_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).update(`takeover-hours ${TAKEOVER_HOURS_VERSION}`).update(`build-class-auto ${BUILD_CLASS_AUTO_VERSION}`).update(`sonar-prefix ${SONAR_PREFIX_VERSION}`).digest("hex").slice(0, 16);
+    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`workspaces-off ${WORKSPACES_OFF_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).update(`takeover-hours ${TAKEOVER_HOURS_VERSION}`).update(`build-class-auto ${BUILD_CLASS_AUTO_VERSION}`).update(`sonar-prefix ${SONAR_PREFIX_VERSION}`).update(`pass-records-ended ${PASS_RECORDS_ENDED_VERSION}`).digest("hex").slice(0, 16);
 }
 
 export type { PgClient };
@@ -283,6 +284,7 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "Max calls at once per Task Runner", table: "remote_helpers", run: () => runnerMaxCallsPg(client) });
     await m.step({ label: "review takeover in hours", table: "settings", run: () => takeoverHoursPg(client) });
     await m.step({ label: "automatic build priority classes", table: "build_envs", run: () => buildClassAutoPg(client) });
+    await m.step({ label: "pass records of ended tasks", table: "task_runs", run: () => passRecordsEndedPg(client) });
     await m.step({ label: "plan task kind", table: "tasks", run: () => widenTaskKindsPg(client) });
     // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
     await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });

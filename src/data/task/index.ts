@@ -225,7 +225,10 @@ export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<
 
 /**
  * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
- * the patch is not changed.
+ * the patch is not changed. A move to done or cancelled also drops the passes record (pass_record) of the task's ended runs, which
+ * no later try reads. A done task's last run keeps its record: when it ended stopped or infra, that record is the review's only cost
+ * record (scripts/review-cost.mjs reads it when the result has none). A run not yet ended keeps its record, from which its end
+ * (src/runner/core-steps.ts lose) withdraws its calls.
  */
 export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null }): Promise<boolean> {
   if (!from.length) return false;
@@ -240,6 +243,11 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
   if (patch.sessionId !== undefined) set.session_id = patch.sessionId;
   return db.write(async () => {
     if ((await q.run(q.k.updateTable("main.tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes !== 1) return false;
+    if (patch.state === "done" || patch.state === "cancelled") {
+      const ended = q.k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("ended_at", "is not", null).where("pass_record", "is not", null);
+      await q.run(patch.state === "cancelled" ? ended : ended.where((eb) => eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
+        .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))));
+    }
     // A task that stops running wakes the job parked on one of its waits (src/runner/park.ts), which then sees the stop.
     if (from.includes("running") && patch.state !== "running") await wakeJobs(db, [wakeKey.task(id)]);
     return true;
@@ -794,9 +802,19 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
-    // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
+    // A stop keeps its passes record while its task is live: the next try goes on from it (src/task/session.ts continuation). An
+    // infra end keeps its record too, though no try reads it: if it is a done task's last run, the record is its only cost record
+    // (moveTask). Any other end drops it. The task's end drops what such runs kept (moveTask), and a stop or infra end of a task
+    // that had already ended drops its own just below, unless it is the last run of a done task.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
     }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
+    if (ended && (end.end === "stopped" || end.end === "infra")) {
+      await q.run(q.k.updateTable("main.task_runs").set({ pass_record: null }).where("id", "=", id).where("pass_record", "is not", null).where((eb) => eb.or([
+        eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "cancelled")),
+        eb.and([eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "done")),
+          eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one")).whereRef("l.task_id", "=", "main.task_runs.task_id").where("l.id", ">", id))]),
+      ])));
+    }
     // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
     // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
     // (src/task/session.ts headMovedEnd).
