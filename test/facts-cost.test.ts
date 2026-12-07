@@ -37,7 +37,7 @@ const BUDGET = {
 const KEPT_READ = 1;
 const warmTrips = 3;
 /** Postgres round trips of a task job with the facts statement (BEGIN and COMMIT count), measured with a small margin. */
-const JOB_TRIPS = { first: 32, unbound: 38, resumed: 25 } as const;
+const JOB_TRIPS = { first: 27, unbound: 33, resumed: 21 } as const;
 
 // The budgets count one way's statements: the shadow check (AUTOCRAFT_FACTS_SHADOW) loads the facts both ways and is left off
 // here; test/facts-single-query.test.ts compares the two ways.
