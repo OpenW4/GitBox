@@ -22,6 +22,7 @@ test("incremental sync stops at the first old item and requests no further page"
 
 // ---- search-based incremental sync ----
 import { mkdtempSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { reconcileRepo, runSync } from "../src/mirror.ts";
 import { setHomeOwner } from "../src/repos.ts";
@@ -263,6 +264,7 @@ test("a per-repo read that fails with a transient error past the budget is a bud
   const conn = (nodes: unknown[], hasNextPage = false) => ({ nodes, pageInfo: { hasNextPage, endCursor: hasNextPage ? "next" : null } });
   let thrown = false;
   let afterThrow = 0;
+  const read: string[] = [];
   const c = {
     spent: 0, remaining: 4000 as number | null,
     async query(q: string, v: Record<string, unknown>) {
@@ -271,9 +273,13 @@ test("a per-repo read that fails with a transient error past the budget is a bud
         const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
         return { repositoryOwner: { repositories: { nodes: [repo("a"), repo("b")], pageInfo: { hasNextPage: false, endCursor: null } } } };
       }
-      // Repo a's first page says there is more; the request for the next one fails.
-      if (v.after) { thrown = true; throw new Transient("502 bad gateway"); }
-      return { repository: { issues: conn([node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")], true), pullRequests: conn([]) } };
+      if (!read.includes(String(v.name))) read.push(String(v.name));
+      // Repo b answers only the smallest page, and says there is more; the request for the next one fails.
+      const b = v.name === "b";
+      if (b && v.after) { thrown = true; throw new Transient("502 bad gateway"); }
+      if (b && Number(v.first) > 10) throw new Transient("query too heavy");
+      const open = (v.states as string[]).includes("OPEN");
+      return { repository: { issues: conn(open ? [node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")] : [], b), pullRequests: conn([]) } };
     },
   };
   const high = async () => (await db.all(db.k.selectFrom("repos").select(["name", "high_water"]).orderBy("name"))).map((x) => ({ ...x }));
@@ -281,13 +287,56 @@ test("a per-repo read that fails with a transient error past the budget is a bud
   const r = await runSync(db, c, { ...opts, pastBudget: () => thrown }, new Date("2026-11-02T10:05:00Z"));
   assert.equal(r.mode, "per-repo");
   assert.ok(r.stopped);
-  assert.equal(afterThrow, 0, "no request follows the failed one: no retry, and repo b is not read");
-  assert.deepEqual(await high(), before, "the half-read repo keeps its high water");
-  const errors = await db.all(db.k.selectFrom("sync_repo_errors").select("repo").where("repo", "=", "a"));
+  assert.deepEqual(read, ["a", "b"]);
+  assert.equal(afterThrow, 0, "no request follows the failed one");
+  assert.deepEqual((await high())[1], before[1], "the half-read repo keeps its high water");
+  const errors = await db.all(db.k.selectFrom("sync_repo_errors").select("repo").where("repo", "=", "b"));
   assert.equal(errors.length, 0, "the stop is not recorded as a failure of the repo");
   const state = await loadSyncState(db);
   assert.equal(state.org_high_water, null);
   assert.equal(state.polled_at, null);
+});
+
+test("a search where every request fails past the budget ends the run with the error, not as a stop", async () => {
+  const { syncPass, Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  let calls = 0;
+  const c = { spent: 0, remaining: 4000 as number | null, async query(): Promise<never> { calls++; throw new Transient("502 bad gateway"); } };
+  await assert.rejects(syncPass(db, c, { ...opts, pastBudget: () => calls > 1 }, { reason: async () => "test", chores: [], stuck: [] }), /502/);
+  const run = (await db.get(db.k.selectFrom("sync_runs").select("error")))!;
+  assert.match(String(run.error), /502/);
+});
+
+test("a repo read where every request fails past the budget is recorded as a failed repo, after the page size was halved", async () => {
+  const { Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const sizes: number[] = [];
+  const c = { spent: 0, remaining: 4000 as number | null, async query(_q: string, v: Record<string, unknown>): Promise<never> { sizes.push(Number(v.first)); throw new Transient("502 bad gateway"); } };
+  const r = await runSync(db, c, { ...opts, trackedOnly: true, pastBudget: () => true }, new Date("2026-11-02T10:05:00Z"));
+  assert.ok(r.stopped);
+  assert.ok(sizes.length > 1 && sizes.at(-1)! < sizes[0], "halving costs no wait, so the budget does not refuse it");
+  const errors = await db.all(db.k.selectFrom("sync_repo_errors").select(["repo", "kind"]));
+  assert.deepEqual(errors.map((e) => ({ ...e })), [{ repo: "a", kind: "transient" }]);
+});
+
+test("no request is sent after a backoff sleep that ran past the budget", async (t) => {
+  const { Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The mirror imports `sleep` by name: the mocked timer reaches it only once the builtin's exports are synced.
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
+  let calls = 0;
+  let slept = false;
+  const c = { spent: 0, remaining: 4000 as number | null, async query(): Promise<never> { calls++; throw new Transient("502 bad gateway"); } };
+  const run = assert.rejects(runSync(db, c, { ...opts, pastBudget: () => slept }, new Date("2026-11-02T10:05:00Z")), /502/);
+  // The second request fails at the smallest page size, so a sleep follows it; the budget runs out during that sleep.
+  while (calls < 2) await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  slept = true;
+  t.mock.timers.runAll();
+  await run;
+  assert.equal(calls, 2);
 });
 
 test("sync stores the text hashes the planner compares", async () => {
