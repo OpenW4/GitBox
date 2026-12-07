@@ -33,7 +33,7 @@ export type CapPod = {
   /**
    * A workspace pod or one its session started (build, moved build or fetch pod; src/build/workspace-pods.ts). Builds never yield
    * to one: under `workspacePriority` `craft` its class already puts it ahead of build pods in the scheduler's queue and never
-   * preempts; under `cluster-default` it names no class and waits behind build pods; and one pinned to its volume's node cannot
+   * preempts; under `cluster-default` it names no class and runs at the cluster's default priority; and one pinned to its volume's node cannot
    * get room from builds pausing everywhere.
    */
   workspace?: boolean;
