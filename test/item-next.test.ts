@@ -165,6 +165,7 @@ describe("next() on a pull request", () => {
     const noEnv = (now: string) => decide({ ...at({ ...ownFailing, ownCiUnrun: { reason: "The build could not run", at: ended, tries: 0, noEnv: true, layer: "pod", layerHealthy: true } }), now });
     const infra = noEnv(NOW);
     assert.ok(infra.type === "wait" && infra.wait.kind === "infra" && reruns(infra) === 0, JSON.stringify(infra));
+    assert.ok(infra.wait.detail.until !== undefined && infra.wait.detail.until > NOW && infra.wait.detail.until <= late, "the wait names the end of the hour");
     assert.ok(reruns(noEnv(late)) === 1);
     // Another check's real failure beside it gets its CI fix, which leaves AutoCraft CI out.
     const withReal = unrun(0, NOW, {

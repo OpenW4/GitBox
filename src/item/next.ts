@@ -688,7 +688,8 @@ function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>)
   const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: [CI_RERUN_ID] };
   if (unrun.noEnv) {
     const error = `AutoCraft CI could not run at ${short(head)}: ${unrun.reason}`;
-    if (Date.parse(f.now) - Date.parse(unrun.at) < INFRA_RECHECK_MS) return wait(infraWait(f, "pod", undefined, error), [], error);
+    // The wait names the hour's end, after which the rerun goes: the narrow re-check (src/item/wait-check.ts) keeps it only before.
+    if (Date.parse(f.now) - Date.parse(unrun.at) < INFRA_RECHECK_MS) return wait(infraWait(f, "pod", undefined, error, { until: iso(Date.parse(unrun.at) + INFRA_RECHECK_MS) }), [], error);
     return wait(ciWait(f, reruns), [rerun], `${error}; run it again`);
   }
   if (unrun.tries >= OWN_CI_RERUNS) {
@@ -864,9 +865,16 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
     return { kind: "pod", ref, since: since(f, "pod", ref), detail: { pool: "workspace", ...(f.pods.unhealthy ? { unhealthy: f.pods.unhealthy } : {}), ...(f.pods.volumes ? { volumes: f.pods.volumes } : {}) } };
   }
   if (HARNESS_KINDS.includes(task.kind)) return "harness";
-  // runner: a person's `do` goes to their own runner (or a question on another user's Interactive slots, which ownRunners
-  // counts); any other task to a shared runner first, then to the runner of who asked for it, then the approver's or starter's
-  // (src/runner/core-route.ts routeTasks). The wait names the person's runner it falls back to, else the repo.
+  return runnerWait(task, f, id);
+}
+
+/**
+ * The runner wait of a model task that nothing earlier holds (queuedHold's last hold): a person's `do` goes to their own runner (or
+ * a question on another user's Interactive slots, which ownRunners counts); any other task to a shared runner first, then to the
+ * runner of who asked for it, then the approver's or starter's (src/runner/core-route.ts routeTasks). The wait names the person's
+ * runner it falls back to, else the repo. `id`: the task's id, when it has one. Pure.
+ */
+export function runnerWait(task: Pick<Task, "kind" | "requestedBy">, f: Pick<Facts, "item" | "row" | "now" | "ownRunners" | "runner">, id: number | undefined): Extract<Wait, { kind: "runner" }> {
   const { own, route, first } = taskRoute(task, f);
   const ref = first ? refs.login(first) : refs.repo(f.item.repo);
   return {
@@ -1821,7 +1829,7 @@ function requestBuild(f: PrFacts, b: BuildCheck): Next {
   const head = f.github.head;
   if (b.lost >= BUILD_CHECK_LOSSES && b.lostAt !== null && Date.parse(f.now) - Date.parse(b.lostAt) < INFRA_RECHECK_MS) {
     const error = `AutoCraft's build and test of ${short(head)} could not run ${b.lost} times${b.error ? `: ${b.error}` : ""}`;
-    return wait(infraWait(f, "pod", undefined, error), [], error);
+    return wait(infraWait(f, "pod", undefined, error, { until: iso(Date.parse(b.lostAt) + INFRA_RECHECK_MS) }), [], error);
   }
   const request: Effect = { item: f.item, as: null, key: `build-check:${itemId(f.item)}:${head}:${b.tries + 1}`, kind: "build-check", head };
   return wait(ciWait(f, undefined, { build: true }), [request], `The repo has no CI: AutoCraft builds and tests ${short(head)}`);
@@ -1830,11 +1838,11 @@ function requestBuild(f: PrFacts, b: BuildCheck): Next {
 const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** On the pod or workspace layer, a stalled volume provisioner (PodFacts.volumes) is named: the wait is for build volumes. */
-function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string, o?: { ends: "check" | "deploy" | "time"; until?: string }): Wait {
+function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, error: string, o?: { ends?: "check" | "deploy" | "time"; until?: string }): Wait {
   const volumes = (layer === "pod" || layer === "workspace") && f.pods.volumes ? { volumes: f.pods.volumes } : {};
   return {
     kind: "infra", ref: layer, since: f.infra[layer] ?? since(f, "infra", layer),
-    detail: { layer, taskId, error, ...volumes, ...(o && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
+    detail: { layer, taskId, error, ...volumes, ...(o?.ends !== undefined && { ends: o.ends }), ...(o?.until !== undefined && { until: o.until }) },
   };
 }
 
@@ -1887,7 +1895,7 @@ function pausedWait(f: Facts, p: Pause): PausedWait {
 }
 
 /** A wait keeps its start while the row already waits on the same kind and ref, so re-running next() changes nothing. */
-function since(f: Facts, kind: WaitKind, ref: string): string {
+function since(f: Pick<Facts, "row" | "now">, kind: WaitKind, ref: string): string {
   const w = f.row.wait;
   return w && w.kind === kind && w.ref === ref ? w.since : f.now;
 }

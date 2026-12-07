@@ -3,17 +3,25 @@
 // automatic rule takes up only what an opted-in runner can review, and two failures at one head ask once and stop.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { itemId } from "../src/item/contract.ts";
-import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, PrFacts, Question, Recommendation, Wait } from "../src/item/contract.ts";
-import { implementedParts, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
+import { isDeepStrictEqual } from "node:util";
+import { AUTO_RULE, infraRetryMs, itemId, triesKey } from "../src/item/contract.ts";
+import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait } from "../src/item/contract.ts";
+import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
-import { afterUpdateOf, ownEdges, reviewFacts } from "../src/item/facts.ts";
+import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, reviewFacts } from "../src/item/facts.ts";
+import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check.ts";
+import type { AheadView } from "../src/runner/core-route.ts";
+import type { RunnerRow } from "../src/data/runners/types.ts";
+import type { EnvRecord } from "../src/data/build/index.ts";
+import { OUTSIDE_SURGE_KEY } from "../src/data/control/index.ts";
+import { queryDb } from "../src/db/query-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
-import { loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, itemsWaitingOn, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, newestRunOf, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
@@ -50,6 +58,8 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     effects: [] as Effect[],
     nextCalls: [] as string[],
     commandCalls: 0,
+    /** How often the facts were loaded. */
+    factsLoads: 0,
     decide,
     /** The PR head the mirror shows. */
     head: "h1",
@@ -65,7 +75,12 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
       s.rows.set(itemId(row.item), structuredClone({ ...row, version: version + 1 }));
       return true;
     },
-    itemsWaitingOn: async (_db, keys) => [...s.rows.values()].filter((r) => r.state === "waiting" && keys.some((k) => k.kind === r.wait?.kind && k.ref === r.wait?.ref)).map((r) => r.item),
+    itemsWaitingOn: async (_db, keys) => [...s.rows.values()].flatMap((r) => {
+      const on = r.state === "waiting" ? keys.find((k) => k.kind === r.wait?.kind && k.ref === r.wait?.ref) : undefined;
+      return on ? [{ item: r.item, on }] : [];
+    }),
+    // No narrow state by default: every re-check takes the full step.
+    readWaitState: async () => null,
     waitsDue: async () => [],
     eventApplied: async (_db, item, k) => s.lines.some((l) => l.item === itemId(item) && l.key === k),
     insertEventLine: async (_db, line, k) => {
@@ -92,6 +107,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     insertRun: async (_db, run) => { const r: TaskRun = { ...run, id: ++ids, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null }; s.runs.set(r.id, r); return r; },
     itemKindOf: async () => "pr",
     loadFacts: async (_db, item, now) => {
+      s.factsLoads++;
       const row = s.rows.get(itemId(item));
       if (!row) return null;
       const live = liveOf(item);
@@ -1189,4 +1205,271 @@ test("instructions sent while the implementation runs hold its PR's merge until 
   const open = applyCommands(issue, [{ word: "implement", thenMerge: true, instructions: late }], ola, { question: null, head: null, live: { pushing: null, readOnly: [] }, implementationPr: 10 });
   assert.equal(open.row.parts.find((p) => p.title === late)?.handedTo, 10);
   assert.match(open.line, /#10/);
+});
+
+// ---- re-checks woken by their wait's own key -----------------------------------------------------------------------------
+
+test("a re-check whose wait holds reads only what its key names: no prefetch, no facts, no next(), no write", async () => {
+  const db = await testDb();
+  try {
+    const prRef = itemId(key(2)) as `${string}#${number}`;
+    const implementationWait: Wait = { kind: "item", ref: prRef, since: T0, detail: { item: key(2), why: "implementation-pr" } };
+    const { s, deps } = world([rowOf(1, { kind: "issue", state: "waiting", goal: "merge", prNumber: 2, wait: implementationWait })], decide);
+    let mirror = "OPEN";
+    const read: string[] = [];
+    let prefetches = 0;
+    const woke = { ...deps,
+      readWaitState: async (_db: unknown, item: ItemKey, on: RecheckKey) => { read.push(`${itemId(item)} ${on.kind} ${on.ref}`); return { kind: "item" as const, state: mirror }; },
+      prefetchSensitive: async () => { prefetches++; },
+      prefetchReads: async () => { prefetches++; return new Map(); },
+    };
+    const moved = (min: number): RecheckEvent => ({ kind: "item-moved", other: key(2), state: "working", at: at(min), keys: [{ kind: "item", ref: prRef }] });
+
+    const [held] = await reduce(db, moved(1), { deps: woke });
+    assert.deepEqual(read, [`${itemId(key(1))} item ${prRef}`], "the state of what the key names is read");
+    assert.deepEqual([s.factsLoads, s.nextCalls.length, prefetches], [0, 0, 0], "no facts, no next(), no prefetch");
+    assert.deepEqual([held!.changed, held!.after, held!.line], [false, "waiting", null]);
+    assert.ok(held!.next.type === "wait" && held!.next.wait.ref === prRef, "the answer is the row's own wait");
+    assert.deepEqual([s.rows.get(itemId(key(1)))!.version, s.lines.length], [0, 0], "nothing is written");
+
+    // Once the PR has merged in the mirror the woken step runs in full, and the row moves.
+    mirror = "MERGED";
+    await reduce(db, moved(2), { deps: woke });
+    assert.ok(s.factsLoads > 0, "an ended wait loads the facts");
+    const loads = s.factsLoads;
+    assert.notDeepEqual(s.rows.get(itemId(key(1)))!.wait, implementationWait, "the row leaves the wait");
+
+    // The sweep carries no key: it takes the full step even while the wait holds.
+    mirror = "OPEN";
+    s.rows.set(itemId(key(1)), rowOf(1, { kind: "issue", state: "waiting", goal: "merge", prNumber: 2, wait: implementationWait }));
+    await recheckItem(db, key(1), at(3), "sweep", { deps: woke });
+    assert.ok(s.factsLoads > loads, "the sweep loads the facts");
+  } finally {
+    await db.close();
+  }
+});
+
+/** The wait a next() result leaves a row on (a wait, or the hold of a start or a merge); null for none. */
+const waitOfNext = (n: Next): Wait | null => (n.type === "wait" ? n.wait : n.type === "merge" ? n.hold : n.type === "start-task" && n.hold !== "harness" ? n.hold : null);
+const waitBody = (w: Wait | null) => (w ? JSON.parse(JSON.stringify({ ...w, since: null })) : null);
+
+/**
+ * Leaves a row on the wait next() gives over `before`, then asks waitHolds over `state` (read for that wait's key) and next() over
+ * `after`, which `state` was built from the same inputs as: waitHolds must be true exactly when next() gives the same wait again.
+ * Returns whether the wait held.
+ */
+function agrees(before: Facts, after: Facts, state: WaitState): boolean {
+  const n = next(before);
+  const w = waitOfNext(n);
+  assert.ok(w, `next() waits: ${JSON.stringify(n)}`);
+  const row: ItemRow = { ...before.row, state: "waiting", wait: w };
+  const again = waitOfNext(next({ ...after, row } as Facts));
+  const same = isDeepStrictEqual(waitBody(again), waitBody(w));
+  const holds = waitHolds(row, { kind: w.kind, ref: w.ref } as RecheckKey, state, after.now);
+  assert.equal(holds, same, `waitHolds says ${holds} on ${JSON.stringify(w)}; next() gives ${JSON.stringify(again)}`);
+  return holds;
+}
+
+const MIRA = { login: "mira", at: T0, via: "github" as const };
+const RULE = { login: AUTO_RULE, at: T0, via: "auto" as const };
+const READY = { first: "mira", ready: true };
+
+function prFactsOf(over: Partial<PrFacts> = {}): PrFacts {
+  return {
+    kind: "pr", item: key(7), row: rowOf(7, { goal: "merge", approved: MIRA, started: MIRA, acceptedHead: "h1" }), now: at(10), question: null, live: { pushing: null, readOnly: [] },
+    tries: {}, runner: { review: READY, fix: READY, "ci-fix": READY, conflict: READY, implement: READY }, ownRunners: {}, repins: {},
+    pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", draft: false, head: "h1", base: "main", defaultBranch: "main", defaultHead: null, author: "lee", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null }, redMain: null,
+    ci: { head: "h1", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+    review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
+    merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+    ...over,
+  };
+}
+
+function issueFactsOf(over: Partial<IssueFacts> = {}): IssueFacts {
+  return {
+    kind: "issue", item: key(9), row: rowOf(9, { kind: "issue", goal: "implement", approved: MIRA, started: MIRA }), now: at(10), question: null, live: { pushing: null, readOnly: [] },
+    tries: {}, runner: { review: READY, implement: READY, plan: READY }, ownRunners: {}, repins: {}, pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", author: "lee", authorActiveAt: null, defaultBranch: "main", defaultHead: "f0" },
+    reviewDone: false, reviewEnded: false, review: null, investigates: false, implementationPr: null, plan: null, closeRefused: null,
+    ...over,
+  };
+}
+
+/** A queued fix of PR 7, not asked for by a person. */
+const queuedFix = (o: Partial<Task> = {}): Task => ({
+  id: 41, item: key(7), kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: "h1", state: "queued",
+  outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null, ...o,
+});
+
+test("a woken wait's narrow check agrees with next() over the full facts while it holds and once it ends", () => {
+  // item: an issue's open implementation PR, then merged; a blocker that is open, then landed.
+  const impl = (state: "open" | "merged") => issueFactsOf({ implementationPr: { number: 2, state } });
+  assert.equal(agrees(impl("open"), impl("open"), { kind: "item", state: "OPEN" }), true);
+  assert.equal(agrees(impl("open"), impl("merged"), { kind: "item", state: "MERGED" }), false);
+  const blocked = (state: "open" | "merged") => issueFactsOf({
+    links: { waitsOn: [{ item: key(3), source: "after", state, pin: null, head: null, atHead: true, repinRan: false, hold: true }], neededBy: [], neededByPeople: [], depsUnread: false },
+  });
+  assert.equal(agrees(blocked("open"), blocked("open"), { kind: "item", state: "OPEN" }), true);
+  assert.equal(agrees(blocked("open"), blocked("merged"), { kind: "item", state: "CLOSED" }), false);
+
+  // pod: the pool is full, then a slot frees, then the environment fails its health check.
+  const env = { id: "k", kind: "kubernetes", enabled: true, confidential: false, health: null, settings: { workspaceSlots: 2 } } as unknown as EnvRecord;
+  const sick = { ...env, health: { state: "fail", text: "down", since: T0 } } as EnvRecord;
+  const queued = queuedFix();
+  const pooled = (pods: PodFacts) => prFactsOf({ pods, live: liveOf([queued]) });
+  const holdsOf = { live: [queued], pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} };
+  const full = podsOf([env], { active: 2 });
+  assert.equal(agrees(pooled(full), pooled(full), { kind: "pod", pods: full, ...holdsOf }), true);
+  const free = podsOf([env], { active: 0 });
+  assert.equal(agrees(pooled(full), pooled(free), { kind: "pod", pods: free, ...holdsOf }), false);
+  const failing = podsOf([sick], { active: 2 });
+  assert.equal(agrees(pooled(full), pooled(failing), { kind: "pod", pods: failing, ...holdsOf }), false);
+  // What next() checks before the pod ends the pod wait too: the pipeline switch off for an automatic item, an infra failure in the tries.
+  const autoPod = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
+  const podOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, pods: full, live: liveOf([queued]), ...o });
+  assert.equal(agrees(podOf({}), podOf({}), { kind: "pod", pods: full, ...holdsOf }), true);
+  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) });
+  assert.equal(agrees(podOf({}), podOff, { kind: "pod", pods: full, ...holdsOf, pipelineOn: false }), false);
+  const layerFailed = { [triesKey(queued)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
+  assert.equal(agrees(podOf({}), podOf({ tries: layerFailed, infra: { runner: T0 } }), { kind: "pod", pods: full, ...holdsOf, tries: layerFailed }), false);
+  // A pod wait with no task queued takes the full step.
+  assert.equal(waitHolds({ ...autoPod, state: "waiting", wait: waitOfNext(next(podOf({}))) }, { kind: "pod", ref: `workspace:${REPO}` }, { kind: "pod", pods: full, ...holdsOf, live: [] }, at(10)), false);
+
+  // runner: the approver's runner is busy, then free; offline, then online. The routes come from the same view as the facts'.
+  const NOW_MS = Date.parse(at(10));
+  const runnerRow = (o: Partial<RunnerRow> = {}): RunnerRow => ({
+    tokenId: 1, login: "mira", role: "maintainer", label: null, machine: null, helperVersion: null, createdAt: T0, expiresAt: "2027-01-01T00:00:00Z",
+    canAgent: true, canAnswer: true, readiness: "ready", until: null, reason: null, harness: "claude", models: { top: "claude-opus-4", mid: "claude-sonnet-4", small: "claude-haiku-4" },
+    reserve: null, usage: null, reportedAt: NOW_MS - 10_000, slots: 4, busy: 0, lastError: null, idleClaimAt: NOW_MS - 5_000, idleTiers: null, loginRenewsAt: null,
+    interactiveLane: true, maxCalls: 64, leased: 0, yielding: 0, ownLaneLeased: 0, beatAt: null, ...o,
+  });
+  const aheadOf = (r: RunnerRow): AheadView => ({
+    view: {
+      snapshot: { at: NOW_MS, runners: [r], settings: new Map(), cooled: new Map(), denied: new Set(), leasedByLogin: new Map([[r.login, { leased: r.leased, interactive: 0, bound: 0, asks: 0 }]]), started: { live: [], prs: [] } },
+      accepted: { top: ["opus"], mid: ["sonnet"], small: ["haiku"] }, pending: new Map(), interactivePending: new Map(), now: NOW_MS,
+    },
+    order: [],
+  });
+  const fix = queuedFix();
+  const routed = (r: RunnerRow) => {
+    const base = prFactsOf({ live: liveOf([fix]) });
+    const f = { ...base, ...itemRoutes(aheadOf(r), base.row, base.live, { quiet: false, redMain: false }) };
+    return { f, state: { kind: "runner" as const, live: [fix], ahead: aheadOf(r), quiet: false, redBranch: false, pods: base.pods, pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} } };
+  };
+  const busy = routed(runnerRow({ slots: 2, leased: 1 })), idle = routed(runnerRow());
+  assert.equal(agrees(busy.f, busy.f, busy.state), true);
+  assert.equal(agrees(busy.f, idle.f, idle.state), false);
+  const offline = routed(runnerRow({ reportedAt: NOW_MS - 60 * 60_000 }));
+  assert.equal(agrees(offline.f, offline.f, offline.state), true);
+  assert.equal(agrees(offline.f, idle.f, idle.state), false);
+  // A wait whose task a runner claimed meanwhile does not hold, whatever the route says.
+  assert.equal(waitHolds({ ...busy.f.row, state: "waiting", wait: waitOfNext(next(busy.f)) }, { kind: "runner", ref: "login:mira" }, { ...busy.state, live: [{ ...fix, state: "running" }] }, at(10)), false);
+
+  // What next() checks before the runner ends the runner wait too, whichever key woke it: a full pool, a misconfigured one, the
+  // pipeline switch off for an automatic task, an infra failure in the task's tries.
+  const noSlot: PodFacts = { workspace: false, readOnly: false, build: true };
+  const noEnvironment: PodFacts = { workspace: false, build: false, misconfigured: "no kubernetes environment is enabled" };
+  for (const pods of [noSlot, noEnvironment]) assert.equal(agrees(busy.f, { ...busy.f, pods }, { ...busy.state, pods }), false);
+  const autoRow = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
+  const autoBusy = { ...busy.f, row: autoRow, ...itemRoutes(aheadOf(runnerRow({ slots: 2, leased: 1 })), autoRow, busy.f.live, { quiet: false, redMain: false }) };
+  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) };
+  assert.equal(agrees(autoBusy, autoBusy, busy.state), true);
+  assert.equal(agrees(autoBusy, switchedOff, { ...busy.state, pipelineOn: false }), false);
+  const failedLayer = { [triesKey(fix)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
+  assert.equal(agrees(busy.f, { ...busy.f, tries: failedLayer, infra: { runner: T0 } }, { ...busy.state, tries: failedLayer }), false);
+
+  // infra: the layer's check fails, then passes; a backoff with no stored check before its time, then after it.
+  const holds = { live: [fix], pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} };
+  const failed = (o: Partial<PrFacts>) => prFactsOf({ live: liveOf([fix]), ...o });
+  assert.equal(agrees(failed({ infra: { runner: T0 } }), failed({ infra: { runner: T0 } }), { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds }), true);
+  assert.equal(agrees(failed({ infra: { runner: T0 } }), failed({}), { kind: "infra", healthy: true, checked: false, releasedAt: null, ...holds }), false);
+  const tries = { [triesKey(fix)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
+  const backoff = (now: string) => failed({ tries, now });
+  const ahead = at(10), past = new Date(Date.parse(at(9)) + infraRetryMs(INFRA_FAILURES_MAX) + 60_000).toISOString();
+  assert.equal(agrees(backoff(ahead), backoff(ahead), { kind: "infra", healthy: true, checked: false, releasedAt: null, ...holds }), true);
+  assert.equal(agrees(backoff(ahead), backoff(past), { kind: "infra", healthy: true, checked: false, releasedAt: null, ...holds }), false);
+
+  // A misconfigured session pool's wait ends once the environments are fixed, though the layer's stored check still fails.
+  const misconfigured = failed({ pods: noEnvironment }), fixedPool = failed({ pods: { workspace: true, build: true } });
+  const checkFails = { kind: "infra" as const, healthy: false, checked: true, releasedAt: null, ...holds };
+  assert.equal(agrees(misconfigured, misconfigured, { ...checkFails, misconfigured: noEnvironment.misconfigured }), true);
+  assert.equal(agrees(misconfigured, fixedPool, checkFails), false);
+  // A pause that comes on while the layer still fails ends the infra wait of an automatic task.
+  const infraOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, live: liveOf([fix]), infra: { runner: T0 }, ...o });
+  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) });
+  assert.equal(agrees(infraOf({}), infraOf({}), { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds }), true);
+  assert.equal(agrees(infraOf({}), pausedOff, { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds, pipelineOn: false }), false);
+  // A pod wait that names the hour's end holds before it, and not after it.
+  const hourly: Wait = { kind: "infra", ref: "pod", since: T0, detail: { layer: "pod", error: "the build could not run", until: at(20) } };
+  const hourlyRow: ItemRow = { ...busy.f.row, state: "waiting", wait: hourly };
+  assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(10)), true);
+  assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(30)), false);
+
+  // paused: the repo's switch is off, then on; the outside surge is tripped, then cleared.
+  const auto = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
+  const pausedBy = (o: { repoOn: boolean; outside: boolean; trips: string[] }) => {
+    const trips = new Set(o.trips);
+    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, repoOn: o.repoOn, pipelineOn: true, outside: o.outside, trips, mergeLimit: null }) });
+    return { f, state: { kind: "paused" as const, pipelineOn: true, repoOn: o.repoOn, trips, outside: o.outside, redBranch: false } };
+  };
+  const off = pausedBy({ repoOn: false, outside: false, trips: [] }), on = pausedBy({ repoOn: true, outside: false, trips: [] });
+  assert.equal(agrees(off.f, off.f, off.state), true);
+  assert.equal(agrees(off.f, on.f, on.state), false);
+  const surge = pausedBy({ repoOn: true, outside: true, trips: [OUTSIDE_SURGE_KEY] }), cleared = pausedBy({ repoOn: true, outside: true, trips: [] });
+  assert.equal(agrees(surge.f, surge.f, surge.state), true);
+  assert.equal(agrees(surge.f, cleared.f, cleared.state), false);
+
+  // access: no step makes an access wait any more, so one always ends.
+  const access: Wait = { kind: "access", ref: "login:mira", since: T0, detail: { login: "mira", write: "merge" } };
+  assert.equal(waitHolds({ ...auto, state: "waiting", wait: access }, { kind: "access", ref: "login:mira" }, { kind: "access" }, at(10)), false);
+});
+
+test("on the real tables a dry re-check reads a few statements, and a writing step loads the facts once", async () => {
+  const db = await connectDb(":memory:");
+  try {
+    const q = queryDb(db);
+    await q.run(q.k.insertInto("main.tracked_repos").values({ name: REPO, added_by: "op", added_at: T0, pipeline: 1 }));
+    await putRepos(db, { name: REPO, default_branch: "main" });
+    const mirror = (n: number, kind: "issue" | "pr", state: string) => q.run(q.k.insertInto("main.items").values({
+      repo: REPO, number: n, kind, state, title: `#${n}`, body: "", author: "lee", labels: "[]", assignees: "[]",
+      ...(kind === "pr" ? { head_ref: `lee/change-${n}`, head_oid: `h${n}`, head_repo: REPO, base_ref: "main", maintainer_can_modify: 1 } : {}),
+    }));
+    await mirror(1, "issue", "OPEN");
+    await mirror(2, "pr", "OPEN");
+    await mirror(5, "pr", "OPEN");
+    // The issue waits on its open implementation PR.
+    const prRef = itemId(key(2)) as `${string}#${number}`;
+    const issueRow = await ensureItemRow(db, key(1), "issue", T0);
+    const waiting: ItemRow = { ...issueRow, state: "waiting", goal: "implement", started: MIRA, prNumber: 2, wait: { kind: "item", ref: prRef, since: T0, detail: { item: key(2), why: "implementation-pr" } } };
+    assert.ok(await writeItemRow(db, waiting, issueRow.version));
+    const stored = await loadItemRow(db, key(1));
+
+    const moved: RecheckEvent = { kind: "item-moved", other: key(2), state: "working", at: at(1), keys: [{ kind: "item", ref: prRef }] };
+    const dry = await db.meter(() => reduce(db, moved));
+    assert.equal(dry.value[0]?.changed, false);
+    assert.deepEqual(await loadItemRow(db, key(1)), stored, "the row is untouched");
+    const full = await db.meter(() => recheckItem(db, key(1), at(1), "recheck"));
+    assert.equal(full.value.after, "waiting", "the full step finds the same wait");
+    // The dry step reads the items the key wakes and what the quick check reads (the row and the state of what the key names), nothing more.
+    const woken = await db.meter(() => itemsWaitingOn(db, moved.keys));
+    const quick = await db.meter(() => db.read(() => db.together(() => Promise.all([lockItemRow(db, key(1)), readWaitState(db, key(1), { kind: "item", ref: prRef }, at(1))]))));
+    assert.ok(dry.stats.statements <= woken.stats.statements + quick.stats.statements, `a dry re-check reads no more than the key lookup and the quick check (${dry.stats.statements} against ${woken.stats.statements} and ${quick.stats.statements})`);
+    assert.ok(dry.stats.statements * 10 < full.stats.statements, `far fewer than the full step (${dry.stats.statements} against ${full.stats.statements})`);
+
+    // A command that queues a task writes, and the step reads its writes back without loading the facts again.
+    let loads = 0;
+    const counted: Partial<ReduceDeps> = { loadFacts: (...args) => { loads++; return loadFacts(...args); } };
+    const command: ItemEvent = { item: key(5), at: at(2), key: "comment:do5", kind: "command", by: MIRA, commands: [{ word: "do", instructions: "rename it", form: "push" }], text: "do rename it" };
+    const done = await reduceItem(db, command, counted);
+    const tasks = await tasksOf(db, key(5));
+    assert.equal(loads, 1, "the facts load once");
+    assert.equal(tasks.length, 1, "the queued task is not queued twice");
+    assert.notEqual(done.after, "idle", "next() sees the queued task");
+    assert.ok(done.next.type === "wait" && "taskId" in done.next.wait.detail && done.next.wait.detail.taskId === tasks[0]!.id, `the wait names the task: ${JSON.stringify(done.next)}`);
+  } finally {
+    await db.close();
+  }
 });

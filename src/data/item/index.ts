@@ -253,21 +253,21 @@ export async function writeItemRow(db: Db, row: ItemRow, version: number): Promi
   });
 }
 
-/** The items waiting on any of the keys (index item_state_wait). */
-export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<ItemKey[]> {
+/** The items waiting on any of the keys (index item_state_wait), each with the key its wait matched. */
+export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<{ item: ItemKey; on: RecheckKey }[]> {
   if (!keys.length) return [];
   const q = queryDb(db);
   const seen = new Set<string>();
-  const out: ItemKey[] = [];
+  const out: { item: ItemKey; on: RecheckKey }[] = [];
   const distinct = [...new Map(keys.map((k) => [`${k.kind}\u0000${k.ref}`, [k.kind, k.ref] as const])).values()];
   for (const part of kx.chunks(distinct)) {
-    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number"]).where("state", "=", "waiting")
+    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_ref"]).where("state", "=", "waiting")
       .where(kx.tupleIn(db, ["wait_kind", "wait_ref"], part, ["text", "text"])).orderBy("repo").orderBy("number"));
     for (const r of rows) {
       const item = { repo: r.repo, number: Number(r.number) };
       if (!seen.has(keyOf(item))) {
         seen.add(keyOf(item));
-        out.push(item);
+        out.push({ item, on: { kind: r.wait_kind, ref: r.wait_ref } as RecheckKey });
       }
     }
   }
