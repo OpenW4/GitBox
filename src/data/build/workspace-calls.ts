@@ -144,19 +144,49 @@ export async function loadCallResult(db: Db, id: number, workspaceId?: number): 
     .$if(workspaceId !== undefined, (b) => b.where("workspace_id", "=", workspaceId!)))) ?? null;
 }
 
+/** How far back, at least, countStartDeadlines reads in one step when it looks for the start of the current run of start-deadline failures. */
+export const START_DEADLINE_LOOKBACK_MS = 24 * 3600_000;
+/** Rows countStartDeadlines reads per statement while walking back. */
+const START_DEADLINE_PAGE = 500;
+
 /**
- * Tool calls that failed at a start deadline and finished at or after `sinceIso`, by where: their exec into the pod did not start
- * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). 1 statement.
+ * Tool calls that failed at a start deadline in the `windowMs` before `nowMs`, by where: their exec into the pod did not start
+ * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). `since`: when the
+ * current run of such failures began, the oldest failure reached walking back from the newest while each is less than `windowMs`
+ * before the next; null with none in the window. The counts come from one grouped statement; the walk reads newest first in pages,
+ * in steps of max(START_DEADLINE_LOOKBACK_MS, windowMs), and goes on past a step's start only while the run does, so it ends at
+ * the first real gap however long the run is. 1 statement, plus 1 per page and step walked.
  */
-export async function countStartDeadlines(db: Db, sinceIso: string): Promise<{ exec: number; relay: number }> {
+export async function countStartDeadlines(db: Db, nowMs: number, windowMs: number): Promise<{ exec: number; relay: number; since: string | null }> {
   const q = queryDb(db);
   const start = (eb: any) => kx.jsonText(db, eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end(), "$.start");
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls")
+  const counts = await q.all(q.k.selectFrom("main.workspace_calls")
     .select((eb) => [start(eb).as("start"), eb.fn.countAll<number>().as("n")] as const)
-    .where("state", "=", "failed").where("finished_at", ">=", sinceIso).groupBy((eb) => start(eb)));
-  const out = { exec: 0, relay: 0 };
-  for (const r of rows) if (r.start === "exec" || r.start === "relay") out[r.start] = Number(r.n);
-  return out;
+    .where("state", "=", "failed").where("finished_at", ">=", new Date(nowMs - windowMs).toISOString())
+    .where((eb) => eb(start(eb), "in", ["exec", "relay"])).groupBy("start"));
+  const out = { exec: 0, relay: 0, since: null as string | null };
+  for (const c of counts) if (c.start === "exec" || c.start === "relay") out[c.start] = Number(c.n);
+  if (!out.exec && !out.relay) return out;
+  const step = Math.max(START_DEADLINE_LOOKBACK_MS, windowMs);
+  let below: number | null = null, oldestMs = NaN;
+  for (;;) {
+    const lo: number = (below ?? nowMs) - step;
+    const page = await q.all(q.k.selectFrom("main.workspace_calls").select("finished_at")
+      .where("state", "=", "failed").where("finished_at", ">=", new Date(lo).toISOString())
+      .$if(below !== null, (b) => b.where("finished_at", "<", new Date(below!).toISOString()))
+      .where((eb) => eb(start(eb), "in", ["exec", "relay"])).orderBy("finished_at", "desc").limit(START_DEADLINE_PAGE));
+    for (const r of page) {
+      if (r.finished_at === null) continue;
+      const ms = Date.parse(r.finished_at);
+      if (out.since !== null && oldestMs - ms >= windowMs) return out;
+      out.since = r.finished_at;
+      oldestMs = ms;
+    }
+    if (out.since === null) return out;
+    if (page.length === START_DEADLINE_PAGE) below = oldestMs;
+    else if (oldestMs - lo >= windowMs) return out;
+    else below = lo;
+  }
 }
 
 /** Calls of the workspace for the tool session, oldest first: by id, ids, tool, call number `n` and the build that made them (all given filters apply). */
