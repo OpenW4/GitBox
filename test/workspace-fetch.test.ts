@@ -14,7 +14,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { FETCH_CALL_MS, NO_MIRROR_NOTE, recordNoMirror, runMirrorPod, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { adoptLauncherFetches, adoptSeedFetches, dropSeedFetch, FETCH_CALL_MS, NO_MIRROR_NOTE, recordNoFetch, recordNoMirror, recordSeedFetch, runMirrorPod, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { holderId } from "../src/build/holder.ts";
 import { markCalls } from "../src/data/build/index.ts";
 import { FencedError, isFenced } from "../src/db/fence.ts";
@@ -427,6 +427,112 @@ test("a reseed does not wait for a seed fetch whose job exited: its fetch pod is
   await markCalls(db, [{ id: fencedRow, set: { state: "done", finished_at: new Date().toISOString() } }]);
 });
 
+test("the launcher takes over its own seed fetch row that a launcher on another machine left running; a job's row stays with the job", async () => {
+  const rowOf = async (row: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "held_by", "deadline_at", "args"]).where("id", "=", row)))!;
+  /** A running seed row as `launcher` (or a job) records it, but held by `heldBy`, a process that is not this one. */
+  const leftRow = async (ws: number, heldBy: string, launcher: boolean) => {
+    const recorded = await recordSeedFetch(db, ws, "/work/src", launcher ? { launcher: true } : {});
+    const { args } = await rowOf(recorded);
+    await dropSeedFetch(db, recorded, "stands in for another process's row");
+    const iso = new Date().toISOString();
+    return Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: ws, tool: "seed", args, state: "running", created_at: iso, started_at: iso, deadline_at: new Date(Date.now() + 60_000).toISOString(), held_by: heldBy }).returning("id")))!.id);
+  };
+  const launched = await workspace("mirrored");
+  const jobs = await workspace("mirrored");
+  const launcherRow = await leftRow(launched, "elsewhere-node:1", true);
+  const jobRow = await leftRow(jobs, "elsewhere-node:2", false);
+  const jobBefore = await rowOf(jobRow);
+  const launcherBefore = await rowOf(launcherRow);
+  const podsOf = (ws: number) => kube.created.filter((p) => p.metadata.labels["craft.build/workspace-fetch"] === String(ws)).length;
+
+  // A relay cannot tell that a holder on another machine is gone.
+  await adoptSeedFetches(db, api, launched);
+  assert.equal((await rowOf(launcherRow)).held_by, "elsewhere-node:1", "the relay leaves the row to its holder");
+
+  await adoptLauncherFetches(db, api, [launched, jobs]);
+  const taken = await rowOf(launcherRow);
+  assert.equal(taken.held_by, holderId(), "the launcher holds the row now");
+  assert.ok(taken.deadline_at! > launcherBefore.deadline_at!, "with a later deadline");
+  assert.equal(await seedFetchWait(db, launched), null, "the fetch ran again on the same row and succeeded");
+  assert.equal((await rowOf(launcherRow)).state, "done");
+  assert.equal(podsOf(launched), 1);
+  assert.deepEqual(await rowOf(jobRow), jobBefore, "the job's row is left as it was");
+  assert.equal(podsOf(jobs), 0, "and no fetch ran for it");
+
+  // A row this launcher runs is its own: a later pass starts nothing beside it.
+  const own = await recordSeedFetch(db, launched, "/work/src", { launcher: true });
+  await adoptLauncherFetches(db, api, [launched]);
+  assert.equal(podsOf(launched), 1);
+  assert.equal((await rowOf(own)).state, "running");
+  await dropSeedFetch(db, own, "the test is done with it");
+
+  // A job's relay that takes over a launcher row left on its machine makes it the job's: the launcher leaves it alone afterwards.
+  const relayed = await workspace("mirrored");
+  const relayedRow = await leftRow(relayed, holderId(spawnSync("true").pid!), true);
+  await adoptSeedFetches(db, api, relayed);
+  assert.equal(await seedFetchWait(db, relayed), null);
+  assert.doesNotMatch((await rowOf(relayedRow)).args, /launcher/, "the relay's takeover drops the launcher's mark");
+});
+
+test("the launcher's takeover fails a marked row a later seed row superseded, in a ready workspace only, and does not fetch it again", async () => {
+  const rowOf = async (row: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "held_by", "result"]).where("id", "=", row)))!;
+  /** A running launcher row held by a process that is not this one. */
+  const leftRow = async (ws: number) => {
+    const recorded = await recordSeedFetch(db, ws, "/work/src", { launcher: true });
+    const args = (await db.get(db.k.selectFrom("workspace_calls").select("args").where("id", "=", recorded)))!.args;
+    await dropSeedFetch(db, recorded, "stands in for another process's row");
+    const iso = new Date().toISOString();
+    return Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: ws, tool: "seed", args, state: "running", created_at: iso, started_at: iso, deadline_at: new Date(Date.now() + 60_000).toISOString(), held_by: "elsewhere-node:1" }).returning("id")))!.id);
+  };
+  const podsOf = (ws: number) => kube.created.filter((p) => p.metadata.labels["craft.build/workspace-fetch"] === String(ws)).length;
+
+  // A workspace that is not ready is left alone, its rows included.
+  const parked = await workspace("mirrored");
+  const parkedRow = await leftRow(parked);
+  await moveWorkspace(db, parked, ["ready"], "parked");
+  await adoptLauncherFetches(db, api, [parked]);
+  assert.equal((await rowOf(parkedRow)).state, "running");
+
+  // A later seed row whose fetch already succeeded: the earlier row is failed, naming the launcher, and no fetch runs for it.
+  const later = await workspace("mirrored");
+  const laterRow = await leftRow(later);
+  const done = await recordSeedFetch(db, later, "/work/src", { launcher: true });
+  await markCalls(db, [{ id: done, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  await adoptLauncherFetches(db, api, [later]);
+  const failed = await rowOf(laterRow);
+  assert.equal(failed.state, "failed");
+  assert.match(failed.result!, /launcher restarted/);
+  assert.equal(podsOf(later), 0);
+
+  // A Node workspace's row waits while the earlier launcher's offline install still runs in the workspace pod, or the check cannot tell.
+  const node = await workspace("plain");
+  await moveWorkspace(db, node, ["ready"], "ready", { toolchain: "node-24" });
+  const nodeRow = await leftRow(node);
+  let probe = 0;
+  const probing = Object.create(api) as KubeApi;
+  probing.exec = async (ns, pod, c, argv, o) => {
+    if (!argv.join(" ").includes("/proc/")) return await api.exec(ns, pod, c, argv, o);
+    return { exitCode: probe, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false };
+  };
+  const errors: unknown[] = [];
+  await adoptLauncherFetches(db, probing, [node], { fail: (_id, e) => errors.push(e) });
+  assert.equal((await rowOf(nodeRow)).held_by, "elsewhere-node:1", "the row stays with its holder while the install runs");
+  assert.equal(podsOf(node), 0, "and no second fetch starts beside it");
+  probe = 3;
+  await adoptLauncherFetches(db, probing, [node], { fail: (_id, e) => errors.push(e) });
+  assert.equal((await rowOf(nodeRow)).held_by, "elsewhere-node:1", "a check that cannot tell keeps the row too");
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /could not tell/);
+  probe = 1;
+  await adoptLauncherFetches(db, probing, [node]);
+  assert.equal((await rowOf(nodeRow)).held_by, holderId(), "once no install runs, the launcher takes the row over");
+  assert.equal(await seedFetchWait(db, node), null);
+  assert.equal((await rowOf(nodeRow)).state, "done");
+  assert.equal(podsOf(node), 1);
+});
+
 test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {
   const cold = (await getWorkspace(db, await workspace("mirrored")))!;
   assert.equal(cold.warm_commit, null);
@@ -482,4 +588,46 @@ test("the harness takes the launcher's seed fetch as its own; a tree without its
   }
   assert.ok(texts[0]!.includes(NO_MIRROR_NOTE), texts[0]);
   assert.ok(!texts[1]!.includes(NO_MIRROR_NOTE), "told once per run");
+});
+
+test("a reseed records its tree's crate state, so the missing-crates note follows the current tree and not an earlier one's", async () => {
+  const env = { db, api, log: () => {} };
+  /** The text of the first fetch_dependencies call of a new session's run. */
+  const firstCall = async (ws: number): Promise<string> => {
+    const n = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: ws, tool: "fetch_dependencies", args: "{}", state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+    return (await new WorkspaceSession(db, api, ws).call("fetch_dependencies", {}, n)).text;
+  };
+
+  // An earlier tree's crates were missing; the reseed's tree has the warm crates.
+  const id = await workspace("plain");
+  await recordNoMirror(db, id, "/work/src");
+  const warm = { ...(await getWorkspace(db, id))!, warm_commit: base };
+  assert.deepEqual(await fetchIfNeeded(env, warm, base), { state: "unchanged" });
+  const text = await firstCall(id);
+  assert.ok(!text.includes(NO_MIRROR_NOTE), text);
+  assert.deepEqual(await fetchIfNeeded(env, warm, base, { asSeeded: true }), { state: "unchanged" }, "after a restart the seed's row is the reseed's");
+
+  // And the reverse: an earlier tree had its crates; the reseed's tree misses them and has no mirror.
+  const bare = await workspace("plain");
+  await recordNoFetch(db, bare, "/work/src");
+  const cold = (await getWorkspace(db, bare))!;
+  assert.equal(cold.warm_commit, null);
+  assert.deepEqual(await fetchIfNeeded(env, cold, base), { state: "no-mirror" });
+  const told = await firstCall(bare);
+  assert.ok(told.includes(NO_MIRROR_NOTE), told);
+
+  // A fetch of the earlier tree failed in this process and no call reported it: the reseed's tree needs none.
+  const failing = await workspace("mirrored");
+  const broken = Object.create(api) as KubeApi;
+  broken.createPod = async () => { throw new Error("no room on any node"); };
+  const first = (await getWorkspace(db, failing))!;
+  const row = await startSeedFetch(db, broken, first, "/work/src");
+  const stateOf = async () => (await db.get(db.k.selectFrom("workspace_calls").select("state").where("id", "=", row)))!.state;
+  for (let i = 0; i < 200 && await stateOf() === "running"; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await stateOf(), "failed");
+  await new Promise((r) => setTimeout(r, 20)); // the fetch's record is marked ended just after its row
+  assert.deepEqual(await fetchIfNeeded(env, { ...first, warm_commit: base }, base), { state: "unchanged" });
+  const stale = await firstCall(failing);
+  assert.doesNotMatch(stale, /dependencies failed/);
 });
