@@ -547,7 +547,8 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     let v = variantOf(cfg.reviewVariant);
     if ("error" in v) {
       // A typo in the setting would otherwise fail every full review; the record then names auto, which is what runs.
-      console.error(`review_variant setting: ${v.error}; running the auto plan instead`);
+      const why = v.error.startsWith("review_variant") ? v.error : `review_variant: ${v.error}`;
+      console.error(`${why}; the full review runs the auto plan instead`);
       v = variantOf("auto");
       if ("error" in v) return { end: failed(v.error) };
     }
