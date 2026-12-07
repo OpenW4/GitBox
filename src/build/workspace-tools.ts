@@ -731,7 +731,9 @@ export class WorkspaceSession {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
-      if (!found || found.pod.status?.phase !== "Running" || Date.now() - firstRead > BUILD_CALL_START_MS) {
+      // An ended moved pod whose mover makes the on-node pod again is not the call's end: the call waits for that pod.
+      const remaking = !!found && (found.pod.status?.phase === "Succeeded" || found.pod.status?.phase === "Failed") && buildCallWait(io, cmd.n, found) !== null;
+      if (!found || (found.pod.status?.phase !== "Running" && !remaking) || Date.now() - firstRead > BUILD_CALL_START_MS) {
         // The pod may have run the call between the status read and the pod read.
         const again = await this.exec(["status", n, "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
         if (again.header?.kind !== "error" || again.header.code !== "nocall") {
@@ -770,7 +772,9 @@ export class WorkspaceSession {
     if (later) return later.why;
     const found = await buildPodOf(this.io(), n).catch(() => null);
     const phase = found?.pod.status?.phase;
-    if (!found || phase === "Succeeded" || phase === "Failed") return null;
+    if (!found) return null;
+    // An ended moved pod whose mover makes the on-node pod again is still a wait; any other ended pod is not.
+    if (phase === "Succeeded" || phase === "Failed") return buildCallWait(this.io(), n, found);
     return buildCallWait(this.io(), n, found) ?? "the build pod is starting the command";
   }
 

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { createEnv, envSettings } from "../src/build/envs.ts";
 import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { onNodeBuildPod } from "../src/build/workspace-build.ts";
-import { haltMove, movableWhy, moveTiming, moveWarmUse, watchBuild } from "../src/build/workspace-move.ts";
+import { haltMove, movableWhy, moveTiming, moveWait, moveWarmUse, watchBuild } from "../src/build/workspace-move.ts";
 import { buildCallOf, buildPodName, MOVED_LABEL } from "../src/build/workspace-pods.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WarmNode } from "../src/build/warm-status.ts";
@@ -111,6 +111,8 @@ class MoveKube implements Partial<KubeApi> {
   endAfter = 0;
   /** Creates refused because a pod of that name still terminated. */
   conflicts = 0;
+  /** Called with the pod a refused create met. */
+  onConflict: ((existing: KPod) => void) | null = null;
   async getNode(): Promise<null> {
     return null;
   }
@@ -121,8 +123,12 @@ class MoveKube implements Partial<KubeApi> {
   }
   async createPod(_ns: string, pod: object): Promise<void> {
     const p = pod as { metadata: { name: string; labels: Record<string, string> }; spec: KPod["spec"] };
-    if (this.pods.has(p.metadata.name)) {
+    const old = this.pods.get(p.metadata.name);
+    if (old) {
       this.conflicts++;
+      this.onConflict?.(old);
+      // A pod that was deleted is gone once a create of its name has found it still there.
+      if (old.metadata.deletionTimestamp) this.pods.delete(p.metadata.name);
       throw new KubeError(409, `pods "${p.metadata.name}" already exists`);
     }
     this.pods.set(p.metadata.name, { metadata: { name: p.metadata.name, labels: p.metadata.labels }, spec: p.spec, status: unschedulable() });
@@ -131,7 +137,8 @@ class MoveKube implements Partial<KubeApi> {
     const p = this.pods.get(name);
     if (!p || p.metadata.deletionTimestamp) return;
     p.metadata.deletionTimestamp = new Date().toISOString();
-    setTimeout(() => { if (this.pods.get(name) === p) this.pods.delete(name); }, 400);
+    // A moved pod is gone at once; an on-node pod terminates until a create of its name has met it (createPod).
+    if (p.metadata.labels?.[MOVED_LABEL]) this.pods.delete(name);
   }
   async exec(_ns: string, pod: string, _container: string, argv: string[], _o: ExecOptions): Promise<ExecResult> {
     const script = argv[0] === "sh" ? argv[3] : argv[1];
@@ -140,7 +147,8 @@ class MoveKube implements Partial<KubeApi> {
     if (script === "mark") return answer(JSON.stringify({ state: "done" }));
     if (script === "receive") {
       const p = this.pods.get(pod);
-      if (p && this.endAfter > 0 && ++this.receives >= this.endAfter) p.status = { phase: "Failed", reason: "Error" };
+      this.receives++;
+      if (p && this.endAfter > 0 && this.receives >= this.endAfter) p.status = { phase: "Failed", reason: "Error" };
       return answer("", 1, "tar: Unexpected EOF in archive");
     }
     return answer("");
@@ -197,9 +205,17 @@ test("a moved pod that ends after the on-node pod was deleted makes the on-node 
   kube.endAfter = 1;
   const io = { db, api: kube as unknown as KubeApi, workspaceId: ws };
   const { name, moved, call } = await seedMove(kube, 2);
+  // The first create of the on-node pod's name meets the deleted pod, while the moved pod has ended and the mover is not done:
+  // a session that looks then must see a wait, not the ended pod as the command's start.
+  let waitThen: string | null | undefined;
+  kube.onConflict = () => {
+    const p = kube.pods.get(moved);
+    if (p && waitThen === undefined) waitThen = moveWait(io, 2, p);
+  };
   watchBuild(io, 2);
   try {
     await until(() => !kube.pods.has(moved) && !!remade(kube, name));
+    assert.equal(typeof waitThen, "string", "the ended moved pod is a wait while the on-node pod is made again");
     assert.equal(kube.receives, 1, "one copy was tried before the pod ended");
     const again = remade(kube, name);
     assert.ok(again, "the on-node pod exists again");
