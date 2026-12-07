@@ -199,7 +199,7 @@ export class AtCommands {
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
     // On one item the thread posted about, the head the mirror had when that post was written is the one the person is taken to have seen.
     const head = await commandHead(db, here, d.named.length ? d.named : items);
-    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), head, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
+    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), head, log: this.#d.log, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
     if (shown.readOnly) {
       // A question is answered by a reply to its message, where it was asked: no thread, nothing to follow.
       const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");

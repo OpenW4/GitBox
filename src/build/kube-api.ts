@@ -9,6 +9,12 @@ import { fakeKubeApi } from "./kube-fake.ts";
 
 export const SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount";
 
+/**
+ * A failure of an exec's input itself (the local process that produces it failed), not of the connection to the pod: an exec
+ * whose stdin iterator throws one is not marked `transport`.
+ */
+export class LocalInputError extends Error {}
+
 export type ContainerState = {
   waiting?: { reason?: string; message?: string };
   running?: { startedAt?: string };
@@ -395,7 +401,8 @@ function execStream(ws: WsConn, o: ExecOptions): Promise<ExecResult> {
       } catch (e) {
         exitCode = null;
         error = clean(`the input failed: ${(e as Error).message}`);
-        transport = true;
+        // The input's own failure (LocalInputError: a local process that produced it failed) says nothing about the connection.
+        transport = !(e instanceof LocalInputError);
         return end();
       }
       if (!ended) ws.send(Buffer.from([255, 0]));

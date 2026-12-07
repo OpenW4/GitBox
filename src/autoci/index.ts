@@ -20,6 +20,7 @@ import {
   type CiConclusion, type CiRunPatch, type CiRunRow, type TaskRecord,
 } from "../data/build/index.ts";
 import { listItems, loadItems, loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
+import { loadTrain } from "../data/merge/index.ts";
 import { createTask, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
@@ -36,7 +37,10 @@ export { CI_CHECK_NAME, CI_RERUN_ID };
 export const LIVE_EVERY_MS = 90_000;
 /** Live updates per repo owner in one pass: they share the owner's bulk write budget with the other repos' checks and comments. */
 export const LIVE_PER_OWNER = 10;
-/** A repo's runs with a task queued or going at once; the others wait for room, oldest first, the default branch's before any PR's. */
+/**
+ * A repo's runs with a task queued or going at once; the others wait for room, oldest first, the default branch's before the merge
+ * train's cars' and theirs before any PR's. A car's run does not wait for room: the train lands only on it, and a repo has few cars.
+ */
 export const ACTIVE_MAX = 20;
 /** AutoCraft CI's share of the build queue (MAX_QUEUED in all): its runs wait for room past this many queued tasks, so other build work still queues. */
 export const QUEUED_MAX = 200;
@@ -254,11 +258,18 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     going.set(r.repo, (going.get(r.repo) ?? 0) + 1);
     if (tasks.get(r.taskId)?.state === "queued") queued++;
   }
-  const waiting = active().filter((r) => r.taskId === null).sort((a, b) => (a.number === 0 ? 0 : 1) - (b.number === 0 ? 0 : 1) || a.id - b.id);
+  const unstarted = active().filter((r) => r.taskId === null);
+  const cars = new Set<string>();
+  for (const repo of new Set(unstarted.filter((r) => r.number > 0).map((r) => r.repo))) {
+    for (const c of (await loadTrain(db, repo)).cars) if (c.pr) cars.add(`${repo}#${c.pr.number}`);
+  }
+  const isCar = (r: CiRunRow): boolean => cars.has(`${r.repo}#${r.number}`);
+  const rank = (r: CiRunRow): number => (r.number === 0 ? 0 : isCar(r) ? 1 : 2);
+  const waiting = unstarted.sort((a, b) => rank(a) - rank(b) || a.id - b.id);
   const failedRepos = new Set<string>();
   for (const r of waiting) {
     if (queued >= QUEUED_MAX) break;
-    if ((going.get(r.repo) ?? 0) >= ACTIVE_MAX || failedRepos.has(r.repo)) continue;
+    if (((going.get(r.repo) ?? 0) >= ACTIVE_MAX && !isCar(r)) || failedRepos.has(r.repo)) continue;
     try {
       const id = await queueTask(db, r, mains.get(r.repo) ?? r.head);
       if (!(await patch(r, { taskId: id, attempts: r.attempts + 1 }))) { await cancelTasks(db, { ids: [id] }, ACTOR, () => "The AutoCraft CI run changed while its build was queued."); continue; }
