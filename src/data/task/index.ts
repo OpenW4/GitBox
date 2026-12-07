@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { notifyJobsReady, wakeJobs, wakeKey, wakeUpdate } from "../jobs/index.ts";
 import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
@@ -268,15 +268,33 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
   if (patch.infraFailures !== undefined) set.infra_failures = patch.infraFailures;
   if (patch.notBefore !== undefined) set.not_before = patch.notBefore;
   if (patch.sessionId !== undefined) set.session_id = patch.sessionId;
+  const ends = patch.state === "done" || patch.state === "cancelled";
+  const wakes = from.includes("running") && patch.state !== "running";
+  const droppable = (eb: kx.AnyEb) => {
+    const ended = eb("ended_at", "is not", null);
+    return patch.state === "cancelled" ? ended : eb.and([ended, eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
+      .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))]);
+  };
+  if (db.dialect === "postgres" && (ends || wakes)) {
+    // One statement: the move, the older runs' records and the wake of the job parked on the task, which run only when the move matched.
+    const k = q.k as any;
+    const at = new Date().toISOString();
+    return db.write(async () => {
+      let qb = k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"));
+      const moved = (eb: kx.AnyEb) => eb.exists(eb.selectFrom("t").select(eb.lit(1).as("one")));
+      if (ends) qb = qb.with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"));
+      if (wakes) qb = qb.with("w", () => wakeUpdate(db, [wakeKey.task(id)], at).where(moved).returning("dispatched_at"));
+      const row = await q.get(qb.selectFrom("t").select(wakes ? ["t.id", (eb: kx.AnyEb) => eb.exists(eb.selectFrom("w").select(eb.lit(1).as("one")).where("w.dispatched_at", "is not", null)).as("dispatched")] : ["t.id"]));
+      if (!row) return false;
+      if (wakes && (row as { dispatched?: boolean }).dispatched) await notifyJobsReady(db);
+      return true;
+    });
+  }
   return db.write(async () => {
     if ((await q.run(q.k.updateTable("main.tasks").set(set as never).where("id", "=", id).where("state", "in", from))).changes !== 1) return false;
-    if (patch.state === "done" || patch.state === "cancelled") {
-      const ended = q.k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("ended_at", "is not", null).where("pass_record", "is not", null);
-      await q.run(patch.state === "cancelled" ? ended : ended.where((eb) => eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
-        .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))));
-    }
+    if (ends) await q.run(q.k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(droppable));
     // A task that stops running wakes the job parked on one of its waits (src/runner/park.ts), which then sees the stop.
-    if (from.includes("running") && patch.state !== "running") await wakeJobs(db, [wakeKey.task(id)]);
+    if (wakes) await wakeJobs(db, [wakeKey.task(id)]);
     return true;
   });
 }
@@ -893,30 +911,48 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ why: end.why, ...(end.result ? { result: end.result } : {}), ...(end.cannot ? { cannot: end.cannot } : {}) } satisfies OutcomeData);
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
-  return db.write(async () => {
-    const ended = (await q.run(q.k.updateTable("task_runs").set({
+  const set = {
     ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
     layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
-    // A stop keeps its passes record while its task is live: the next try goes on from it (src/task/session.ts continuation). An
-    // infra end keeps its record too, though no try reads it: if it is a done task's last run, the record is its only cost record
-    // (moveTask). Any other end drops it. The task's end drops what such runs kept (moveTask), and a stop or infra end of a task
-    // that had already ended drops its own just below, unless it is the last run of a done task.
-    ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
+  };
+  const keepsRecord = end.end === "stopped" || end.end === "infra";
+  // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
+  // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
+  // (src/task/session.ts headMovedEnd).
+  const keepsGate = (eb: kx.AnyEb) => eb.not(eb.and([eb("stage", "like", `${GATE_STAGE_PREFIX}%`), eb("result", "is", null)]));
+  // A stop or infra end of a task that had already ended drops its own passes record, unless it is the last run of a done task.
+  const dropsRecord = (eb: kx.AnyEb) => eb.or([
+    eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "cancelled")),
+    eb.and([eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "done")),
+      eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one")).whereRef("l.task_id", "=", "main.task_runs.task_id").where("l.id", ">", id))]),
+  ]);
+  if (db.dialect === "postgres") {
+    // One statement: the end, then the journal's rows, which read the run the end touched.
+    const k = q.k as any;
+    return db.write(async () => {
+      const row = await q.get(k.with("e", () => k.updateTable("main.task_runs").set({ ...set, pass_record: keepsRecord ? (eb: kx.AnyEb) => eb.case().when(dropsRecord(eb)).then(null).else(eb.ref("pass_record")).end() : null })
+        .where("id", "=", id).where("ended_at", "is", null).returning("id"))
+        .with("d", () => k.deleteFrom("main.task_run_stages").where("run_id", "=", id).where((eb: kx.AnyEb) => eb.exists(eb.selectFrom("e").select(eb.lit(1).as("one"))))
+          .$if(end.end === "infra", (qb: any) => qb.where(keepsGate)).returning("run_id"))
+        .selectFrom("e").select("e.id"));
+      return row !== undefined;
+    });
+  }
+  return db.write(async () => {
+    const ended = (await q.run(q.k.updateTable("task_runs").set({
+      ...set,
+      // A stop keeps its passes record while its task is live: the next try goes on from it (src/task/session.ts continuation). An
+      // infra end keeps its record too, though no try reads it: if it is a done task's last run, the record is its only cost
+      // record (moveTask). Any other end drops it. The task's end drops what such runs kept (moveTask).
+      ...(!keepsRecord && { pass_record: null }),
     }).where("id", "=", id).where("ended_at", "is", null))).changes === 1;
-    if (ended && (end.end === "stopped" || end.end === "infra")) {
-      await q.run(q.k.updateTable("main.task_runs").set({ pass_record: null }).where("id", "=", id).where("pass_record", "is not", null).where((eb) => eb.or([
-        eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "cancelled")),
-        eb.and([eb("task_id", "in", eb.selectFrom("main.tasks").select("id").where("state", "=", "done")),
-          eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one")).whereRef("l.task_id", "=", "main.task_runs.task_id").where("l.id", ">", id))]),
-      ])));
+    if (ended && keepsRecord) {
+      await q.run(q.k.updateTable("main.task_runs").set({ pass_record: null }).where("id", "=", id).where("pass_record", "is not", null).where(dropsRecord));
     }
-    // The run's journal serves only its own next job; a later try starts its stages afresh. A gate stage still open at an infra
-    // end stays (pruneStages takes it later): its push may have landed before the cut, and the task's next run finds it there
-    // (src/task/session.ts headMovedEnd).
     if (ended) {
       const rows = q.k.deleteFrom("main.task_run_stages").where("run_id", "=", id);
-      await q.run(end.end !== "infra" ? rows : rows.where((eb) => eb.not(eb.and([eb("stage", "like", `${GATE_STAGE_PREFIX}%`), eb("result", "is", null)]))));
+      await q.run(end.end !== "infra" ? rows : rows.where(keepsGate));
     }
     return ended;
   });
