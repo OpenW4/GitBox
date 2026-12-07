@@ -83,7 +83,7 @@ export async function discordRequest(db: Db, o: {
       logged.add(repo);
       o.log?.(`discord: write access of ${o.login} to ${repo} could not be read: ${why}`);
     }
-    return t("GitHub could not be asked; send it again shortly");
+    return t("the permission could not be checked; send it again shortly");
   };
   const result = await request(db, {
     actor: { login: o.login, githubId: null },
