@@ -416,21 +416,30 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
   await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(failed("withdrawing the calls"));
   if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(failed("clearing the replies"));
   if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
-  return await finish(db, task, run.id, task.state === "cancelled" ? { end: "cancelled", error: why } : { end: "infra", layer: "runner", error: why }, at);
+  const endAt = (state: Task["state"] | undefined): RunEnd => state === "cancelled" ? { end: "cancelled", error: why } : { end: "infra", layer: "runner", error: why };
+  // The task's state is read again in the end's write: a cancel since `task` was read (stopTasks leaves the open run to its
+  // job) still ends the run as cancelled.
+  return await finish(db, task, run.id, endAt(task.state), at, async () => endAt((await loadTask(db, task.id))?.state ?? task.state));
 }
 
 /**
  * Ends a run and applies its end to the item in one transaction, so the item is never working without a claimed run (I2).
  * When the reducer fails, the end
  * is written alone and its event is sent again by the next task step (the ended run of a running task). False when the
- * run had ended.
+ * run had ended. `again`, when given, decides the end once more inside the write, from what holds then (lose: the task's
+ * state); it never decides an implementation's pushed end.
  */
-async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
-  const event = endEvent(task, runId, end, at);
+async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
+  let end = given;
+  let event = endEvent(task, runId, end, at);
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   try {
     const wrote = await db.write(async () => {
+      if (again) {
+        end = await again();
+        event = endEvent(task, runId, end, at);
+      }
       const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
       if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event);
@@ -468,7 +477,7 @@ async function readMoved(db: Db, task: Task, end: RunEnd, at: string): Promise<v
 function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent {
   return end.end === "infra"
     ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error, ...(end.movedTo !== undefined && { movedTo: end.movedTo }) }
-    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
+    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId, ...(end.end === "cancelled" && { cancelled: true as const }) };
 }
 
 /**

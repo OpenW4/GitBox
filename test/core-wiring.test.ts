@@ -29,10 +29,11 @@ import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
 import type { KindModule } from "../src/task/contract.ts";
-import { TaskStoppedError } from "../src/task/session.ts";
+import { sessionDeps, TaskStoppedError } from "../src/task/session.ts";
 import { StoppedError } from "../src/agents/call.ts";
 import { loadEvalFacts } from "../src/data/eval/index.ts";
 import { detect } from "../src/eval/detect.ts";
+import { queryDb } from "../src/db/query-db.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -376,10 +377,10 @@ test("review runs cancelled during their try leave the next review's infra count
     const { db, item } = await startedPr(t);
     const reviewAt = async () => (await triesAt(db, item, HEAD, null)).review;
     const before = await reviewAt();
-    const open = async () => {
+    const open = async (callId: string | null = null) => {
       const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
       assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
-      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId, workspaceId: null, claimedAt: START });
       return { task, run };
     };
     const runs: number[] = [], tasks: number[] = [];
@@ -404,8 +405,23 @@ test("review runs cancelled during their try leave the next review's infra count
       runs.push(run.id);
       tasks.push(task.id);
     }
+    // Cancelled after the next job read the task, while it looks for the run's last call: the run still ends as cancelled.
+    {
+      const { task, run } = await open("999");
+      const earlierCall = async (d: Db) => {
+        assert.ok(await moveTask(d, task.id, ["running"], { state: "cancelled", at: START }));
+        return "ended" as const;
+      };
+      await taskStep(db, START, { now, session: { ...sessionDeps, earlierCall } }, { taskId: task.id });
+      runs.push(run.id);
+      tasks.push(task.id);
+    }
     for (const id of runs) assert.equal((await loadRun(db, id))?.end?.end, "cancelled", `run ${id}`);
     for (const id of tasks) assert.equal((await loadTask(db, id))?.state, "cancelled", `task ${id}`);
+    const q = queryDb(db);
+    const ended = await q.all(q.k.selectFrom("main.item_events").select("line").where("event_key", "in", runs.map((id) => `run-ended:${id}`)));
+    assert.equal(ended.length, runs.length, "each cancelled run writes its history line");
+    for (const e of ended) assert.match(e.line ?? "", /cancelled/, "the line says the task was cancelled");
     const after = await reviewAt();
     assert.deepEqual([after?.infra ?? 0, after?.infraBound ?? 0, after?.lastLayer], [before?.infra ?? 0, before?.infraBound ?? 0, before?.lastLayer], "cancelled runs count toward no infra failure");
     const since = Date.parse(START) - 3_600_000;

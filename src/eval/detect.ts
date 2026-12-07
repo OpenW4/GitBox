@@ -297,7 +297,7 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     const rows = all.filter((r) => !sourceSize(r));
     if (rows.length < L.taskRunsPerDay) continue;
     for (const r of rows) {
-      const end = r.endedAt === null ? "running" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
+      const end = r.endedAt === null ? "running" : r.endKind === "infra" && r.layer === CANCELLED_LAYER ? "cancelled" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
       collect(out, `retries:${r.kind}`, "retries", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId} try ${r.try}: ${end} (${rows.length} runs of this task in 24 h)`, ref: runRef(r) });
     }
   }
