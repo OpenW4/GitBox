@@ -277,8 +277,9 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * triage took out of the queue (failure.ts waitsForTriage) keeps the car waiting, and a moved car whose triage made a fix is rebuilt
  * with it before it starts (failure.ts rebuildWithTriageFix). A car whose tip is not in the git cache is built again at once on its
  * base (the same members on the same base give the same tip) and started, without counting a start try, once the base is in the
- * cache; the cars above it keep their PRs and runs. Only when that build gives another commit or fails, or the start still misses
- * the tip, are it and the cars above rebuilt. A base that cannot be had counts as a try. Otherwise the start is tried again after
+ * cache; the cars above it keep their PRs and runs. Only when a member left the queue (no start of the car would pass), that build
+ * gives another commit or fails, or the start still misses the tip, are it and the cars above rebuilt. A base that cannot be had
+ * counts as a try. Otherwise the start is tried again after
  * each CAR_PUBLISH_RETRY_MIN period, and after CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
  * repin, rebuild the cars one per old car; a moved car among them that waits for its triage is rebuilt in its place with its triage
  * kept (outside.ts rebuildUnder).
@@ -328,11 +329,13 @@ export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildO
     let why = fixedWhy(r.error);
     if (r.error === TIP_MISSING) {
       // Pushing again cannot bring the tip back; building the car again on the same base makes the same commit again, which it
-      // starts at, the cars above it left running. Only when that build gives another commit, or its start still misses the tip, are
-      // it and the cars above rebuilt (a moved car waiting for its triage kept in its place with its triage: outside.ts rebuildUnder).
+      // starts at, the cars above it left running. Only when a member left the queue, that build gives another commit, or its start
+      // still misses the tip, are it and the cars above rebuilt (a moved car waiting for its triage kept in its place with its
+      // triage: outside.ts rebuildUnder).
       const missing = await baseMissing(ctx, stackOf(train), idx);
       if (!missing) {
-        if (await buildAgain(ctx, car, rebuild)) {
+        // A car with a member that left cannot start: it goes to the rebuild, which drops that PR.
+        if (!gone.length && await buildAgain(ctx, car, rebuild)) {
           await ctx.git.keepCar(car.id, car.tip, train.cars.map((c) => c.id));
           ctx.log(`  ${car.branch}: ${TIP_MISSING}; built again at ${short(car.tip)}`);
           r = await ctx.ci.start(car);

@@ -147,7 +147,7 @@ test("a car whose tip stays missing from the git cache is rebuilt on its base at
   assert.deepEqual([...real.unknown.keys()], []);
   assert.ok(lost, "a car was built");
   const old: Car = lost;
-  assert.ok(started.filter((c) => c.id === old.id).length <= 3, "the next pass builds the car again and tries its start once, then rebuilds it instead of trying again");
+  assert.equal(started.filter((c) => c.id === old.id).length, 3, "the next pass tries the start, builds the car again and tries once more, then rebuilds it instead of trying again");
   assert.equal(after?.state, "superseded");
   assert.equal(after?.summary, TIP_MISSING);
   const rebuilt = started.find((c) => c.parentId === old.id);
