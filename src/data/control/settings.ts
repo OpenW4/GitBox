@@ -154,8 +154,8 @@ export const SETTINGS = {
   agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
-   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
-   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   * runs a cargo check, clippy, test or `fmt --check` on another node, from a snapshot of the working tree over that node's warm
+   * cache (src/build/workspace-move.ts, which also says what comes back of the files it writes into the tree). "off" keeps every such command waiting for the workspace's node. Read at each look.
    */
   workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /**

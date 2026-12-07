@@ -36,13 +36,20 @@
 //    into the workspace's call files (READ_SH, WRITE_SH: the start in the workspace pod's clock, the log as it grows, the
 //    duration, exit and kill), so the workspace's helper and the session's tool result read it as for an on-node build pod.
 //    The pod waits for that copy before it ends. A call the workspace already ended (killed there) is killed in the pod.
+//    Before the call's exit is copied, CHANGED_SH lists what the command changed in the moved pod's tree against its snapshot
+//    commit: a Cargo.lock cargo rewrote is copied back (LOCK_SH) when the workspace's Cargo.lock is still the snapshot's, and
+//    a note at the end of the call's log names the other files (`.snap.new` files, golden files a test wrote, ignored ones
+//    included), which stay on that node, so the session knows to run the command again on its own node to get them. The note
+//    is made once per call and kept on the moved pod's volume.
 //
-// Only cargo check, clippy, test, `nextest run` and `fmt --check` move (the moved pod carries cargo's state only); anything
-// that may write outside the target waits for the workspace's node, and so does every command while the setting
+// Only cargo check, clippy, test, `nextest run` and `fmt --check` move (the moved pod carries cargo's state only). Besides the
+// target they may write Cargo.lock and files in the tree, which step 4 brings back or names; anything else that may write
+// outside the target waits for the workspace's node, and so does every command while the setting
 // workspace_build_elsewhere is off, in a workspace without the CI layout, in a tree with submodules, and in a repository
 // without a usable warm version. The mover of a call runs in the job that made its build pod and tries a failed look again; one
 // that gives up, or a job that restarts, is followed by a new mover at the next look at the call, which resumes from the pods
 // it finds (the tree's arrival and the copied log are on the volumes, not in memory).
+import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
 import { loadEnvs } from "../data/build/index.ts";
@@ -76,8 +83,10 @@ export type MoveIo = { db: Db; api: KubeApi; workspaceId: number };
 
 // ---- which commands move ----------------------------------------------------------------------------------------
 
-// The cargo subcommands whose result is their output and exit status: they write only below the target dir and CARGO_HOME,
-// which is all the moved pod carries. Flags of them that write elsewhere.
+// The cargo subcommands whose result is their output and exit status: they write below the target dir and CARGO_HOME, which
+// is all the moved pod carries, and may also rewrite Cargo.lock or leave files in the tree (insta's `.snap.new`, golden files
+// a test writes); the relay copies Cargo.lock back when it can and names the others in the call's output (CHANGED_SH). Flags
+// of them that write elsewhere.
 const CARGO_READS = new Set(["check", "c", "clippy", "test", "t"]);
 const CARGO_WRITES = /^--(?:target-dir|fix|bless|out-dir|artifact-dir|allow-dirty|allow-staged|config)(?:=|$)/;
 // The env assignments a moved command may make: logging, output style, test threads and compiler flags. Any other one may
@@ -340,10 +349,10 @@ function commandWhy(ws: Word[]): "cargo" | null | string {
 }
 
 /**
- * Null when `command` only reads the tree: cargo check, clippy, test, `nextest run` or `fmt --check`, alone or with `cd`, env
+ * Null when `command` may move: cargo check, clippy, test, `nextest run` or `fmt --check`, alone or with `cd`, env
  * assignments, wrappers (`timeout`, `time`, `nice`, `command`, `env`) and read-only commands and filters; else why it waits for
- * the workspace's node. The only redirections allowed write no file: `2>&1`, `>&2`, to /dev/null and stdin from /dev/null.
- * When unsure, it waits.
+ * the workspace's node. Cargo may still write Cargo.lock and files in the tree, which the relay brings back or names. The only
+ * redirections allowed write no file: `2>&1`, `>&2`, to /dev/null and stdin from /dev/null. When unsure, it waits.
  */
 export function movableWhy(command: string): string | null {
   const toks = shellTokens(command);
@@ -383,6 +392,10 @@ echo "submodules $(git ls-files -s 2>/dev/null | grep -c '^160000')"`;
 const VOLUME_CARGO_HOME = "cache/cargo";
 /** In a moved pod's volume while an unpack runs: a cut-off one may leave a crate file short or a git database without all its objects. */
 const MOVED_PARTIAL = ".ws/cargo-partial";
+/** In a moved pod's volume: the sha256 of the Cargo.lock the working tree's copy brought, or `none`, written by RECEIVE_SH. */
+const MOVED_TREE_LOCK = ".ws/tree-lock";
+/** In a moved pod's volume: the note that ends the call's log, kept once made (endNote). */
+const MOVED_NOTE = ".ws/tree-note";
 
 /**
  * In the workspace pod (`$1` the volume's root, the rest paths below it to add; stdin the lines HAVE_SH printed): the working
@@ -466,19 +479,23 @@ export function lockWants(lock: string): string[] {
 
 /**
  * In the moved pod (`$1` the volume's root): empties what an interrupted copy left (the target stays), unpacks the stream with
- * every file's mtime new (MOVED_PARTIAL marks the unpack until it ends well, so a retry sends every crate again), and makes the tree a git repository of one commit, so build scripts and tests that call git work
- * (best effort: a failure there leaves the tree as it is).
+ * every file's mtime new (MOVED_PARTIAL marks the unpack until it ends well, so a retry sends every crate again), keeps the
+ * sha256 of the Cargo.lock that came (MOVED_TREE_LOCK), and makes the tree a git repository of one commit of every file that
+ * came (ignored ones the session's index tracks too), so build scripts and tests that call git work (best effort: a failure
+ * there leaves the tree as it is).
  */
 export const RECEIVE_SH = `set -e
 cd "$1"
 mkdir -p src ext .ws/tmp
 find src/ -mindepth 1 -maxdepth 1 ! -name target -exec rm -rf {} +
 find ext -mindepth 2 -maxdepth 2 -exec rm -rf {} +
+rm -f ${MOVED_TREE_LOCK} ${MOVED_NOTE}
 : >${MOVED_PARTIAL}
 tar -x -i -m -f - --no-same-owner --no-same-permissions --keep-directory-symlink
 rm -f ${MOVED_PARTIAL}
+if [ -f src/Cargo.lock ]; then sha256sum src/Cargo.lock | cut -d" " -f1 >${MOVED_TREE_LOCK}; else echo none >${MOVED_TREE_LOCK}; fi
 cd src/
-{ git init -q && echo /target >>.git/info/exclude && git add -A && git -c user.name=workspace -c user.email=workspace@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm snapshot; } >/dev/null 2>&1 || true`;
+{ git init -q && echo /target >>.git/info/exclude && git add -A -f -- . ':(exclude)target' && git -c user.name=workspace -c user.email=workspace@localhost -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -qm snapshot; } >/dev/null 2>&1 || true`;
 
 /**
  * In the moved pod: call `$2`'s state in calls dir `$1` and its log from byte `$3`, at most `$4` bytes. First line
@@ -520,6 +537,94 @@ if [ "$x" != - ]; then
   unlock; echo "size $(size) done"; exit 0
 fi
 echo "size $(size)"`;
+
+/**
+ * In the moved pod (`$1` the volume's root), once the command has ended: `lock <sha256 of src/Cargo.lock, or ->`, `was <what
+ * RECEIVE_SH kept: a sha256 or none, or - when it kept nothing>`, then `status ok` and git's porcelain status (NUL-separated,
+ * untracked and ignored files included, a wholly ignored directory as one entry, the target left out) of the tree against its
+ * snapshot commit, or `status none` when the tree has no such commit.
+ */
+export const CHANGED_SH = `cd "$1/src" || exit 2
+if [ -f Cargo.lock ]; then echo "lock $(sha256sum Cargo.lock | cut -d" " -f1)"; else echo "lock -"; fi
+if [ -s "$1/${MOVED_TREE_LOCK}" ]; then echo "was $(cat "$1/${MOVED_TREE_LOCK}")"; else echo "was -"; fi
+g() { git -c safe.directory='*' --no-optional-locks "$@"; }
+if ! g rev-parse -q --verify HEAD >/dev/null 2>&1; then echo "status none"; exit 0; fi
+echo "status ok"
+g status --porcelain=v1 -z --untracked-files=all --ignored=matching --no-renames -- . ':(exclude)target' || exit 3`;
+
+/**
+ * In the workspace pod: replaces Cargo.lock `$1` with stdin when it still hashes to `$2` (the snapshot's, `-` for no file),
+ * keeping its mode, through a file in the tree's .git (so one a killed shell leaves is not part of the tree) and a rename.
+ * Stdin must hash to `$3`, so a cut-off one never replaces it. The check and the rename hold the lock the helper's write and
+ * edit take for the file (in locks dir `$4`) and a flock on the file itself, which cargo takes; a writer that takes neither
+ * is not held off. Prints `lock copied` (also when it already holds stdin) or `lock changed` (left as it is).
+ */
+export const LOCK_SH = `f=$1; want=$2; new=$3; locks=$4; t=
+trap 'rm -f "$t"' EXIT
+trap 'exit 2' HUP INT PIPE TERM
+d=$(dirname "$f"); if [ -d "$d/.git" ]; then d=$d/.git; fi
+t=$(mktemp "$d/.Cargo.lock.XXXXXX") || exit 2
+cat >"$t" || exit 2
+h() { if [ -f "$1" ]; then sha256sum "$1" | cut -d" " -f1; else echo -; fi; }
+[ "$(h "$t")" = "$new" ] || { echo "the new Cargo.lock arrived incomplete" >&2; exit 2; }
+key=$(printf '%s' "$(readlink -f -- "$f")" | sha256sum | cut -d" " -f1)
+mkdir -p "$locks" && exec 9>"$locks/$key" && flock -w 30 9 || exit 2
+if [ -f "$f" ]; then exec 8<"$f" && flock -w 30 8 || exit 2; fi
+now=$(h "$f")
+if [ "$now" = "$new" ]; then echo "lock copied"; exit 0; fi
+if [ "$now" != "$want" ]; then echo "lock changed"; exit 0; fi
+if [ -f "$f" ]; then mode=$(stat -c %a "$f") && chmod "$mode" "$t" || exit 2; else chmod =rw "$t" || exit 2; fi
+mv -f "$t" "$f" || exit 2
+echo "lock copied"`;
+
+/**
+ * CHANGED_SH's answer: Cargo.lock's hash now (null for none), what it was when the tree came (its hash, "none", or null for
+ * unknown), and the changed paths (null when git could not tell).
+ */
+export type TreeChanges = { lock: string | null; was: string | null; files: string[] | null; more: boolean };
+
+/** Reads CHANGED_SH's output; `truncated` when it was cut, so its last entry may be partial. Null when it is not CHANGED_SH's. */
+export function parseTreeChanges(out: Buffer, truncated = false): TreeChanges | null {
+  const head = /^lock (\S+)\nwas (\S+)\nstatus (ok|none)\n?/.exec(out.subarray(0, 200).toString("latin1"));
+  if (!head) return null;
+  const hash = (v: string) => (/^[0-9a-f]{64}$/.test(v) ? v : null);
+  const base = { lock: hash(head[1]!), was: head[2] === "none" ? "none" : hash(head[2]!) };
+  if (head[3] === "none") return { ...base, files: null, more: false };
+  const entries = out.subarray(head[0].length).toString("utf8").split("\0");
+  // Each entry is `XY path`; what follows the last NUL is empty, or an entry cut off with the output.
+  entries.pop();
+  const files = entries.filter((e) => e.length > 3).map((e) => e.slice(3)).filter((p) => p !== "target" && !p.startsWith("target/"));
+  return { ...base, files, more: truncated };
+}
+
+/** What became of Cargo.lock when the moved command changed it: copied back, left since the workspace's changed, or why it could not be copied. */
+export type LockCopy = "copied" | "changed" | { failed: string };
+
+/** At most this many changed files are named in a note. */
+const NOTE_FILES = 20;
+
+/**
+ * The note that ends a moved call's log: the files the command changed in the tree on `node`, which stay there (Cargo.lock
+ * left out when `lock` says what became of it), and Cargo.lock's fate. `why`: why `files` is null. Empty when the command
+ * changed nothing there.
+ */
+export function treeChangeNote(o: { node: string; files: string[] | null; more: boolean; lock: LockCopy | null; why?: string | null }): string {
+  const files = (o.files ?? []).filter((f) => !(o.lock && f === "Cargo.lock"));
+  const lines: string[] = [];
+  const rerun = "run the command again with in_workspace to get them";
+  if (o.files === null) lines.push(`Which files it changed in the tree there could not be read${o.why ? ` (${o.why.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, " ").trim()})` : ""}: any it wrote there stay there; ${rerun}.`);
+  else if (files.length || o.more) {
+    const shown = files.slice(0, NOTE_FILES).map((f) => f.replace(/[\u0000-\u001f\u007f-\u009f]/g, "?"));
+    const rest = files.length - shown.length;
+    const tail = o.more ? " and more" : rest > 0 ? ` and ${rest} more` : "";
+    lines.push(`It changed these files in the tree there, which stay there and are not in the workspace: ${shown.join(", ")}${tail}; ${rerun}.`);
+  }
+  if (o.lock === "copied") lines.push("Cargo.lock: cargo's update was copied back to the workspace.");
+  else if (o.lock === "changed") lines.push("Cargo.lock: cargo's update was not copied back, since the workspace's Cargo.lock changed after the command's copy of the tree; run the command again with in_workspace to get it.");
+  else if (o.lock) lines.push(`Cargo.lock: cargo's update could not be copied back (${o.lock.failed}); run the command again with in_workspace to get it.`);
+  if (!lines.length) return "";
+  return `\n[autocraft] This command ran on ${o.node}, not on the workspace's node. ${lines.join(" ")}\n`;
+}
 
 // ---- the stream between two execs -----------------------------------------------------------------------------------
 
@@ -1157,12 +1262,17 @@ async function deleteCallPods(io: MoveIo, ns: string, n: number): Promise<void> 
   for (const p of await io.api.listPods(ns, buildSelector(io.workspaceId, n)).catch(() => [] as KPod[])) await io.api.deletePod(ns, p.metadata.name, { graceSec: 1 }).catch(() => {});
 }
 
-/** The Cargo.lock sha256 a moved pod's warm version was built from, as its warm-copy container checks it, or null when it differs from the tree's. */
-function sameLockOf(p: KPod): string | null {
+/** Env var `name` of a moved pod's warm-copy container. */
+function warmCopyEnv(p: KPod, name: string): string | undefined {
   const env = (p.spec?.initContainers as { name?: string; env?: { name: string; value?: string }[] }[] | undefined)?.find((c) => c.name === WARM_COPY_CONTAINER)?.env ?? [];
-  const v = (n: string) => env.find((e) => e.name === n)?.value;
-  return v("AUTOCRAFT_WARM_SAME_LOCK") === "1" ? v("AUTOCRAFT_WARM_CARGO_LOCK") ?? null : null;
+  return env.find((e) => e.name === name)?.value;
 }
+
+/** The sha256 the working tree's Cargo.lock had when moved pod `p` was made (its warm-copy container's), or null. */
+const podLockOf = (p: KPod): string | null => warmCopyEnv(p, "AUTOCRAFT_WARM_CARGO_LOCK") ?? null;
+
+/** The Cargo.lock sha256 a moved pod's warm version was built from, as its warm-copy container checks it, or null when it differs from the tree's. */
+const sameLockOf = (p: KPod): string | null => (warmCopyEnv(p, "AUTOCRAFT_WARM_SAME_LOCK") === "1" ? podLockOf(p) : null);
 
 /**
  * HAVE_SH's lines for moved pod `moved`: the crates and git commits the working tree's Cargo.lock needs that the pod's
@@ -1213,9 +1323,86 @@ async function sendTree(io: MoveIo, ns: string, pod: string, stdinFile: string |
 }
 
 /**
+ * After moved pod `moved`'s command ended: copies the Cargo.lock it rewrote back to the workspace when the workspace's is still
+ * the one the tree's copy brought (the pod's own record of the tree's lock when RECEIVE_SH kept none), and returns the note
+ * naming what it changed in the tree there (treeChangeNote). A failed read is named in the note with its reason, and what
+ * CHANGED_SH said before it failed or was cut off still counts: the call's end is copied all the same.
+ */
+async function treeNote(io: MoveIo, ns: string, moved: KPod): Promise<string> {
+  const node = moved.metadata.labels?.[MOVED_LABEL] ?? "another node";
+  const pod = moved.metadata.name;
+  let c: TreeChanges | null = null;
+  let why: string | null = null;
+  try {
+    const r = await execMoved(io, ns, pod, ["sh", "-c", CHANGED_SH, "changed", "/work"], { maxOut: 1024 * 1024, timeoutMs: 120_000 });
+    c = parseTreeChanges(r.stdout, r.truncated);
+    // A cut-off answer has no exit status: what came of it stands.
+    if (!r.truncated && r.exitCode !== 0) {
+      const said = cleanOutput(r.stderr).trim().slice(-200);
+      why = `${r.error ?? `exit ${r.exitCode}`}${said ? `: ${said}` : ""}`;
+      if (c) c = { ...c, files: null, more: false };
+    } else if (!c) why = "its answer could not be read";
+    else if (c.files === null) why = "the tree there has no snapshot commit";
+  } catch (e) {
+    why = errText(e);
+  }
+  if (!c) return treeChangeNote({ node, files: null, more: false, lock: null, why });
+  const base = c.was ?? podLockOf(moved);
+  let lock: LockCopy | null = null;
+  if (c.lock && base && c.lock !== base) {
+    try {
+      const got = await execMoved(io, ns, pod, ["sh", "-c", 'cat "$1"', "lock", "/work/src/Cargo.lock"], { maxOut: 32 * 1024 * 1024, timeoutMs: 60_000 });
+      if (got.exitCode !== 0 || got.truncated) throw new Error(`its Cargo.lock could not be read (${got.error ?? (got.truncated ? "too large" : `exit ${got.exitCode}`)})`);
+      const args = ["/work/src/Cargo.lock", base === "none" ? "-" : base, createHash("sha256").update(got.stdout).digest("hex"), "/work/.ws/locks"];
+      const put = await execInWorkspace(io.db, io.api, io.workspaceId, ["sh", "-c", LOCK_SH, "lock", ...args], { stdin: got.stdout, maxOut: 4096, timeoutMs: 90_000 });
+      const said = /^lock (copied|changed)$/m.exec(put.stdout.toString("utf8"))?.[1] as "copied" | "changed" | undefined;
+      if (put.exitCode !== 0 || !said) throw new Error(`the workspace's Cargo.lock could not be written (${put.error ?? `exit ${put.exitCode}`})`);
+      lock = said;
+    } catch (e) {
+      lock = { failed: errText(e) };
+    }
+  }
+  return treeChangeNote({ node, files: c.files, more: c.more, lock, why });
+}
+
+/** The notes made or being made in this process, by moved pod, oldest first. */
+const notes = new Map<string, Promise<Buffer>>();
+
+/**
+ * The bytes that end the log of moved pod `moved`'s call (treeNote's), made once per call, so Cargo.lock is not copied twice
+ * and every write of the call's end has the same note: a second relay of this process (a kill's finishMoved beside the mover)
+ * shares the first one's, and one after a restart reads the note kept on the pod's volume (MOVED_NOTE).
+ */
+function endNote(io: MoveIo, ns: string, moved: KPod): Promise<Buffer> {
+  const k = `${ns}/${moved.metadata.name}`;
+  let note = notes.get(k);
+  if (!note) {
+    note = keptNote(io, ns, moved);
+    notes.set(k, note);
+    note.catch(() => notes.delete(k));
+    if (notes.size > 1000) notes.delete(notes.keys().next().value!);
+  }
+  return note;
+}
+
+/** MOVED_NOTE of moved pod `moved`, or treeNote's, which is then kept there. Throws when the volume cannot be read. */
+async function keptNote(io: MoveIo, ns: string, moved: KPod): Promise<Buffer> {
+  const pod = moved.metadata.name;
+  const file = `/work/${MOVED_NOTE}`;
+  const r = await execMoved(io, ns, pod, ["sh", "-c", 'if [ -f "$1" ]; then echo yes; cat "$1"; else echo no; fi', "note", file]);
+  if (r.exitCode !== 0) throw new Error(`the moved pod's note could not be read (${r.error ?? `exit ${r.exitCode}`})`);
+  if (r.stdout.toString("utf8", 0, 4) === "yes\n") return r.stdout.subarray(4);
+  const note = Buffer.from(await treeNote(io, ns, moved));
+  // Not kept: this process still holds it.
+  await execMoved(io, ns, pod, ["sh", "-c", 'cat >"$1.tmp" && mv "$1.tmp" "$1"', "keep", file], { stdin: note }).catch(() => undefined);
+  return note;
+}
+
+/**
  * One copy of call `n`'s files from moved pod `moved` to the workspace: "waiting" while the pod has not started the call,
- * "copied" when new output was copied, "current" when there was none, "done" once the call's end is in the workspace. A call
- * the workspace already ended (killed there) is killed in the moved pod. Throws when a read or write fails.
+ * "copied" when new output was copied, "current" when there was none, "done" once the call's end is in the workspace. The
+ * call's end comes with treeNote's note, so the workspace's log may then be longer than the pod's. A call the workspace already
+ * ended (killed there) is killed in the moved pod. Throws when a read or write fails.
  */
 async function relayPass(io: MoveIo, ns: string, moved: KPod, n: number, st: Relay): Promise<"waiting" | "copied" | "current" | "done"> {
   const pod = moved.metadata.name;
@@ -1249,10 +1436,13 @@ async function relayPass(io: MoveIo, ns: string, moved: KPod, n: number, st: Rel
   if (start === "-") return "waiting";
   const bytes = r.stdout.subarray(nl + 1);
   if (bytes.length !== Number(take)) throw new Error("the moved pod's log came back short");
-  const last = exit !== "-" && off + bytes.length === Number(size);
+  // Past the pod's log, the workspace's holds some or all of the note: a write that appended and did not set the exit.
+  const last = exit !== "-" && off + bytes.length >= Number(size);
   const dur = last && /^\d+$/.test(end!) && /^\d+$/.test(start!) ? String(Math.max(0, Number(end) - Number(start))) : "0";
   const limit = String(buildCallOf(moved)?.limitSec ?? 0);
-  const w = await write(String(off), [host, limit, last ? exit! : "-", dur, killed!], bytes);
+  // What the command changed in the tree there goes into the log with its last bytes, before its exit.
+  const tail = last ? Buffer.concat([bytes, (await endNote(io, ns, moved)).subarray(Math.max(0, off - Number(size)))]) : bytes;
+  const w = await write(String(off), [host, limit, last ? exit! : "-", dur, killed!], tail);
   st.off = w.size;
   if (w.done) {
     if (!last) await kill();
