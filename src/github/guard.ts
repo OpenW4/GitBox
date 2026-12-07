@@ -9,10 +9,10 @@ import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
+import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
-import { AUTO_RULE, runsAs, TERMINAL_STATES } from "../item/contract.ts";
+import { AUTO_RULE, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
 import type { TaskKind } from "../task/contract.ts";
 import type { AskKind } from "./write.ts";
 import { repoOffText } from "../core/scope.ts";
@@ -148,7 +148,7 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head", limits 
 /**
  * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
  * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds), the merge train did not eject it
- * at that head as a culprit (an ejection not found wrong and not set aside, as the item core reads it), and it is still open there
+ * at that head as a culprit (an ejection not found wrong and not set aside at or after it, as the item core reads it), and it is still open there
  * on GitHub. It is made as the approver, or as the app for the automatic merge rule.
  */
 export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
@@ -156,9 +156,11 @@ export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Liv
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const queued = await queuedAt(db, ref);
   if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
-  // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or a person sets it aside.
+  // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
+  // later ejection at the same head holds it again.
   const key = `${name}@${head}`;
-  if ((await loadEjectionsAt(db, [{ ...ref, head }])).has(key) && !(await loadReleasedHeads(db, [ref])).has(key)) {
+  const ejection = (await loadEjectionsAt(db, [{ ...ref, head }])).get(key);
+  if (ejection && !ejectionReleased(await loadReleasedHeads(db, [ref]), key, ejection)) {
     return { refused: `${name}: ejected from a merge car at ${short(head)}` };
   }
   const moved = await liveAt(ref, head, live, "head", true);
@@ -245,20 +247,45 @@ export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promis
 }
 
 /**
+ * What guardCoreEffect reads: the core switch, the item's row and the repo's gate. The outbox reads them once for a round of
+ * due effects (src/effects/outbox.ts OutboxBatch) and its writers pass them on; `guardReads` reads them for one write.
+ */
+export type GuardReads = { core(): Promise<boolean>; itemRow(ref: Ref): Promise<ItemRow | null>; repoGate(repo: string): Promise<RepoGate> };
+
+/** The reads of one write: each read now, once; a read that failed is made again when asked again. */
+export function guardReads(db: Db): GuardReads {
+  const rows = new Map<string, Promise<ItemRow | null>>(), gates = new Map<string, Promise<RepoGate>>(), cores = new Map<string, Promise<boolean>>();
+  const once = <T>(m: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
+    const known = m.get(key);
+    if (known) return known;
+    const p = load();
+    m.set(key, p);
+    // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed read.
+    void p.catch(() => { if (m.get(key) === p) m.delete(key); });
+    return p;
+  };
+  return {
+    core: () => once(cores, "core", () => setting(db, SETTINGS.coreV2.name).then((v) => SETTINGS.coreV2.read(v) as boolean)),
+    itemRow: (ref) => once(rows, `${ref.repo}#${ref.number}`, () => loadItemRow(db, ref)),
+    repoGate: (repo) => once(gates, repo, () => repoGate(db, repo)),
+  };
+}
+
+/**
  * The item core's grants for an effect its reducer queued (src/effects/writers.ts): the core is on (setting core_v2) and the
  * item has an item core row. Work a person started, approved or commanded (a write made as a person) passes in a repo that is off; the automatic rule's work needs
  * the repo's switch and the global switch on, read now. Made as `as` (a close or a merge-related write made as the person),
- * else the app.
+ * else the app. `reads`: the outbox round's reads of these (GuardReads), else they are read now.
  */
-export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
+export async function guardCoreEffect(db: Db, ref: Ref, as: string | null, reads: GuardReads = guardReads(db)): Promise<{ item: GuardedItem; repo: GuardedRepo } | Refused> {
   const name = `${ref.repo}#${ref.number}`;
-  if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
-  const row = ref.number === 0 ? null : await loadItemRow(db, ref);
+  if (!(await reads.core())) return { refused: `${name}: the item core is off` };
+  const row = ref.number === 0 ? null : await reads.itemRow(ref);
   if (ref.number !== 0 && !row) return { refused: `${name}: not an item the item core holds` };
   // A write made as a person (`as`: the approver, or whoever gave the command, e.g. a close) is that person's work too.
   const person = [row?.started?.login, row?.approved?.login, as].some((l) => !!l && l !== AUTO_RULE);
   if (!person) {
-    const gate = await repoGate(db, ref.repo);
+    const gate = await reads.repoGate(ref.repo);
     if (!gate.pipelineOn) return { refused: `${name}: the pipeline is off` };
     if (!gate.on) return { refused: `${name}: the repo's switch is off` };
   }
@@ -274,8 +301,8 @@ export async function guardCoreEffect(db: Db, ref: Ref, as: string | null): Prom
  * that is not the item's (a placement finding's upstream) passes only while it is tracked, its switch and the global switch
  * let the pipeline's own writes through (guardRepo) and it has no quiet pull request; otherwise the filing is refused.
  */
-export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo: string): Promise<GuardedRepo | Refused> {
-  const g = await guardCoreEffect(db, ref, as);
+export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo: string, reads?: GuardReads): Promise<GuardedRepo | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
   if ("refused" in g) return g;
   if ((await loadQuiet(db, [`${ref.repo}#${ref.number}`])).size) return { refused: `${ref.repo}#${ref.number}: a quiet pull request files no follow-up` };
   if (repo === ref.repo) return g.repo;
@@ -285,8 +312,8 @@ export async function guardCoreFiling(db: Db, ref: Ref, as: string | null, repo:
 }
 
 /** The item core's grant for a run write of a PR at `head` (fork-run approval, a rerun of failed jobs): guardCoreEffect's rule. */
-export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, ref: Ref, kind: K, head: string, as: string | null): Promise<Guarded<K> | Refused> {
-  const g = await guardCoreEffect(db, ref, as);
+export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, ref: Ref, kind: K, head: string, as: string | null, reads?: GuardReads): Promise<Guarded<K> | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
   return "refused" in g ? g : make(ref, { kind } as Want<K>, head, g.item.as);
 }
 
@@ -295,8 +322,8 @@ export async function guardCoreRuns<K extends "approve-ci" | "cifix">(db: Db, re
  * it asked for (src/effects/writers.ts `dismiss-review`): guardCoreEffect's rule for the item, and a live read that the PR is still
  * open at `head`. Made as `as`, else the app.
  */
-export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Live, as: string | null): Promise<Guarded<"dismiss-review"> | Refused> {
-  const g = await guardCoreEffect(db, ref, as);
+export async function guardCoreDismiss(db: Db, ref: Ref, head: string, live: Live, as: string | null, reads?: GuardReads): Promise<Guarded<"dismiss-review"> | Refused> {
+  const g = await guardCoreEffect(db, ref, as, reads);
   if ("refused" in g) return g;
   return await liveAt(ref, head, live, "head", true) ?? make(ref, { kind: "dismiss-review" }, head, g.item.as);
 }

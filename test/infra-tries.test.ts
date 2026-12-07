@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { endRun, insertRun, insertTask, itemRunCost, markStop, moveTask, noteRun, runsOf, taskStops, triesAt } from "../src/data/task/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
-import { GIVEN_BACK, type RunEnd } from "../src/task/contract.ts";
+import { GIVEN_BACK, type RunEnd, type StoppedEnd } from "../src/task/contract.ts";
+import { retryRule } from "../src/task/retry.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -62,6 +63,43 @@ test("a progress stop stays pending across an infra end; the stop after one that
   assert.equal((await taskStops(db, task.id)).pending, null, "a stop after one that went on does not go on");
   // New code released the own faults after all of this; the newest try was the counted stop, so the own fault stays counted.
   assert.equal((await triesAt(db, item, "h1", null, at(10)))[`do:${task.id}`]?.work, 2);
+});
+
+test("a stop that went on and whose workspace a later run found gone counts as dropped, and the task's next stop goes on", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const key = `do:${task.id}` as const;
+  const begin = async (min: number) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    return (await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: "w1", claimedAt: at(min) })).id;
+  };
+  const finish = async (id: number, min: number, end: RunEnd) => {
+    await endRun(db, id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  const stop: StoppedEnd = { end: "stopped", limit: "idle", error: "no progress", note: "" };
+  const infra: RunEnd = { end: "infra", layer: "pod", error: "pod lost" };
+  await finish(await begin(1), 1, infra);
+  const first = await begin(2);
+  await finish(first, 2, stop);
+  // The run after the stop goes on from it and ends on infra.
+  const lost = await begin(3);
+  await markStop(db, first, true);
+  await finish(lost, 3, infra);
+  // The run after the backoff finds the stop's workspace gone and starts at the seed.
+  const next = await begin(4);
+  await markStop(db, first, false);
+  assert.deepEqual(await taskStops(db, task.id).then((s) => [s.pending, s.wentOn]), [null, 0], "the stop is no longer pending and did not go on");
+  const dropped = (await runsOf(db, task.id)).find((r) => r.id === first)?.end;
+  assert.ok(dropped?.end === "stopped" && dropped.wentOn === false, "the stop reads as dropped");
+  const before = (await triesAt(db, item, "h1", null))[key]!;
+  assert.equal(before.infraBound, 1, "the bound still starts after the stop a run had gone on from");
+  await endRun(db, next, stop, { at: at(4) });
+  const decision = retryRule(before, stop, at(4), (await taskStops(db, task.id, next)).wentOn, task.id);
+  assert.equal(decision.type, "continue", "the task's next stop goes on");
+  await moveTask(db, task.id, ["running"], { state: "queued", at: at(4) });
+  assert.equal((await taskStops(db, task.id)).pending?.id, next);
+  assert.equal((await triesAt(db, item, "h1", null))[key]?.work, 0, "no failed work try");
 });
 
 test("a turn that reported no cost is counted apart from the reported costs, for the run and the item", async () => {

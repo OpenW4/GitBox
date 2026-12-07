@@ -25,11 +25,32 @@ both("markEnded ends only running jobs, each with its own state and error, and c
   const [a, b, c] = await seedJobs(db, [{ state: "running" }, { state: "running" }, { state: "queued" }]);
   const q = queryDb(db);
   await q.run(q.k.updateTable("jobs").set({ progress: "half" }));
-  const n = await markEnded(db, [{ id: a!, state: "done", error: null, clearProgress: true }, { id: b!, state: "failed", error: "boom", clearProgress: false }, { id: c!, state: "failed", error: "x", clearProgress: true }]);
-  assert.equal(n, 2);
+  const ids = await markEnded(db, [{ id: a!, state: "done", error: null, clearProgress: true }, { id: b!, state: "failed", error: "boom", clearProgress: false }, { id: c!, state: "failed", error: "x", clearProgress: true }]);
+  assert.deepEqual(ids.sort((x, y) => x - y), [a, b]);
   const rows = await loadJobs(db, [a!, b!, c!]);
   assert.deepEqual([a!, b!, c!].map((id) => [rows.get(id)!.state, rows.get(id)!.error, rows.get(id)!.progress]), [["done", null, null], ["failed", "boom", "half"], ["queued", null, "half"]]);
   assert.equal(await markDeadlineStops(db, [{ id: b!, error: "late" }, { id: a!, error: "late" }]), 0, "ended jobs keep their error");
+  return null;
+});
+
+both("a guarded markResumed or markEnded changes a row only while it keeps the lease read: holder, claim number and, when read run out, its expiry", async (db) => {
+  const [r, e, x, free] = await seedJobs(db, [{ state: "running" }, { state: "running" }, { state: "running" }, { state: "running" }]);
+  const q = queryDb(db);
+  const past = new Date(Date.now() - 1000).toISOString(), later = new Date(Date.now() + 60_000).toISOString();
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-a:1", held_until: past, hold_epoch: 3 }).where("id", "in", [r!, e!]));
+  await q.run(q.k.updateTable("jobs").set({ held_by: "pod-a:1", held_until: later, hold_epoch: 3 }).where("id", "=", x!));
+  const lease = (hold_epoch: number, expired = true, held_by: string | null = "pod-a:1") => ({ held_by, hold_epoch, expired });
+  assert.deepEqual(await markResumed(db, [{ id: r!, kind: "crash", lease: lease(2) }]), [], "another claim number");
+  assert.deepEqual(await markResumed(db, [{ id: r!, kind: "crash", lease: lease(3, true, "pod-b:1") }]), [], "another holder");
+  assert.deepEqual(await markResumed(db, [{ id: r!, kind: "crash", lease: lease(3, true, null) }]), [], "a holder where none was read");
+  assert.deepEqual(await markEnded(db, [{ id: e!, state: "failed", error: "x", clearProgress: false, lease: lease(4) }]), []);
+  assert.deepEqual(await markEnded(db, [{ id: x!, state: "failed", error: "x", clearProgress: false, lease: lease(3) }]), [], "a lease read run out that runs again");
+  const kept = await loadJobs(db, [r!, e!, x!]);
+  assert.deepEqual([r!, e!, x!].map((id) => kept.get(id)!.state), ["running", "running", "running"]);
+  assert.deepEqual((await markResumed(db, [{ id: r!, kind: "crash", lease: lease(3) }, { id: free!, kind: "crash" }])).map((row) => row.id).sort((a, b) => a - b), [r, free], "a row without a guard is not held back");
+  assert.deepEqual((await markEnded(db, [{ id: e!, state: "failed", error: "x", clearProgress: false, lease: lease(3) }, { id: x!, state: "failed", error: "x", clearProgress: false, lease: lease(3, false) }])).sort((a, b) => a - b), [e, x]);
+  const rows = await loadJobs(db, [r!, e!, x!, free!]);
+  assert.deepEqual([r!, e!, x!, free!].map((id) => rows.get(id)!.state), ["queued", "failed", "failed", "queued"]);
   return null;
 });
 
