@@ -769,11 +769,11 @@ export type Tries = {
    */
   lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string };
   /**
-   * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop that
-   * went on; for a queued or running task its ends before `since` count too.
+   * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome, stop that
+   * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too.
    * `sameInfra`: the newest of them in a row with one error (infraErrorKey), with that key, how many, and the task of the newest.
    * A new task starts its own streak unless `carries`: that task ended at the bound, so the try after its question goes on with
-   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome or a stop that went on ends both.
+   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome, a stop that went on, or a stop counted as a failed work try ends both.
    */
   infraBound?: number;
   sameInfra?: { key: string; n: number; taskId: number; carries?: true };
