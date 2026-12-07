@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { View } from "../src/item/contract.ts";
+import { statusOf } from "../src/discord/results.ts";
+import type { ItemRow, View } from "../src/item/contract.ts";
+import { publicLine, stateSaid } from "../src/item/line.ts";
+import { labelOf } from "../src/item/view.ts";
 import { MARKER, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
+import type { Task } from "../src/task/contract.ts";
 
 const base: View = {
   item: { repo: "r", number: 7 }, kind: "pr", state: "waiting", label: "Waiting", line: "Waiting for CI.", headline: "Waiting for CI.", public: "Waiting for CI.", delayed: false, goal: "merge", fullReview: false,
@@ -41,6 +45,25 @@ test("the GitHub comment shows the state's public form, not its sentence or head
   assert.ok(waiting.startsWith("**Waiting.** Waiting to start."));
   assert.ok(!/mira|Task Runner|offline/.test(waiting));
   assert.match(statusText({ ...base, state: "merged", label: "Merged", line: "Merged.", headline: "Merged.", public: "Merged." }, o).line, /^\*\*Merged\.\*\*\n/);
+});
+
+test("a working item whose task no Task Runner has claimed, or whose call is held, does not pair Working with a waiting sentence", () => {
+  const row = { state: "working", goal: "merge", wait: null, parked: null, mergeStarted: null } as unknown as ItemRow;
+  const review = { kind: "review", scope: null } as unknown as Task;
+  const cases = [
+    stateSaid(row, { question: null, task: review, runner: null }),
+    stateSaid(row, { question: null, task: review, runner: "mira", held: "Waiting for mira's Task Runner (offline)" }),
+  ];
+  for (const s of cases) {
+    const shown = { state: "working" as const, label: labelOf(row), public: publicLine(s) };
+    const discord = statusOf(shown);
+    assert.match(discord, /^Working: /, s.line);
+    assert.doesNotMatch(discord, /^Working: Waiting/, s.line);
+    const comment = statusText({ ...base, ...shown, line: s.line, headline: s.head }, o).line;
+    assert.match(comment, /^\*\*Working\.\*\* /m, s.line);
+    assert.doesNotMatch(comment, /\*\*Working\.\*\* Waiting/, s.line);
+    assert.doesNotMatch(comment, /mira|Task Runner/, s.line);
+  }
 });
 
 
