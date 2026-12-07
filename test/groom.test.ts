@@ -243,6 +243,29 @@ test("a comment whose record was lost is not posted again", async () => {
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => r.acted), ["commented"]);
 });
 
+test("a partly comment on a later reference whose record was lost is not posted again", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", body: "Part of #5" });
+  const f = fake(w, () => ({ verdict: "partly", evidence: DONE.evidence, missing: ["A test"] }));
+  f.deps.now = () => new Date("2026-02-02T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 1);
+
+  await pr(w, 22, { state: "MERGED", closes: [5], mergedAt: "2026-01-03T00:00:00Z" });
+  f.deps.now = () => new Date("2026-02-03T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 2);
+  assert.match(f.comments[1]!.body, /#22/);
+  assert.doesNotMatch(f.comments[1]!.body, /#20/);
+
+  await w.db.prepare("UPDATE groom_refs SET acted = 'none', comment_url = NULL WHERE repo = 'app' AND number = 5 AND ref_key = 'pr:22'").run();
+  f.deps.now = () => new Date("2026-02-04T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 2, "the write layer knows the comment on #22");
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.key, r.acted]).sort(), [["pr:20", "commented"], ["pr:22", "commented"]]);
+});
+
 test("a comment GitHub keeps refusing is tried a few times, then left until a new reference", async () => {
   const w = await setup();
   await issue(w, 5);
