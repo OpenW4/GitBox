@@ -17,8 +17,8 @@
 //
 // A build pod that cannot start on the workspace's node (Unschedulable for a minute, or the node cordoned or not ready when the
 // command starts) may run on another node instead: workspace-move.ts copies a snapshot of the working tree into a pod pinned to
-// a node that holds the repository's warm cache and copies the call's files back, for commands that only read the tree.
-// AutoCraft picks that node because the warm cache's claim pins every pod that mounts it to its node. startBuildPod starts the
+// a node that holds the repository's warm cache and copies the call's files back (and a Cargo.lock cargo rewrote), for cargo
+// check, clippy, test and `fmt --check` commands. AutoCraft picks that node because the warm cache's claim pins every pod that mounts it to its node. startBuildPod starts the
 // watch of each pod it makes; the waits it names show in the call's progress like the waits for the workspace's node.
 import type { Db } from "../db/index.ts";
 import { envVar } from "../env.ts";
