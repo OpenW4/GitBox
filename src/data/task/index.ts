@@ -991,26 +991,30 @@ export async function newestRunOf(db: Db, taskId: number): Promise<{ id: number;
 }
 
 /**
- * Running tasks with no open run whose newest run ended before `endedBefore`, or that never had one: no executor ends them, and
- * no end the reducer applied moved them (the sweep corrects them, src/item/sweep.ts). Each with its item and its newest run.
+ * `stranded`: running tasks with no open run whose newest run ended before `endedBefore`, or that never had one: no executor ends
+ * them, and no end the reducer applied moved them (the sweep corrects them, src/item/sweep.ts). Each with its item and its newest
+ * run. `pendingEnd`: the ids of the running tasks whose newest run ended at or after `endedBefore`, whose own end may still apply
+ * (a later sweep corrects them once it has not); never one with an open run or with no run.
  */
-export async function strandedTasks(db: Db, endedBefore: string): Promise<{ taskId: number; item: ItemKey; runId: number | null }[]> {
+export async function strandedTasks(db: Db, endedBefore: string): Promise<{ stranded: { taskId: number; item: ItemKey; runId: number | null }[]; pendingEnd: Set<number> }> {
   const q = queryDb(db);
+  const pendingEnd = new Set<number>();
   const running = await q.all(q.k.selectFrom("main.tasks").select(["id", "repo", "number"]).where("state", "=", "running").orderBy("id"));
-  if (!running.length) return [];
+  if (!running.length) return { stranded: [], pendingEnd };
   const runs = await q.all(q.k.selectFrom("task_runs").select(["id", "task_id", "ended_at"]).where(kx.inList(db, "task_id", running.map((r) => Number(r.id)), "bigint")));
   const newest = new Map<number, { id: number; endedAt: string | null }>();
   for (const r of runs) {
     const id = Number(r.id), taskId = Number(r.task_id);
     if ((newest.get(taskId)?.id ?? -1) < id) newest.set(taskId, { id, endedAt: r.ended_at === null ? null : String(r.ended_at) });
   }
-  const out: { taskId: number; item: ItemKey; runId: number | null }[] = [];
+  const stranded: { taskId: number; item: ItemKey; runId: number | null }[] = [];
   for (const t of running) {
     const n = newest.get(Number(t.id));
-    if (n && (n.endedAt === null || n.endedAt >= endedBefore)) continue;
-    out.push({ taskId: Number(t.id), item: { repo: t.repo, number: Number(t.number) }, runId: n?.id ?? null });
+    if (n && n.endedAt === null) continue;
+    if (n && n.endedAt !== null && n.endedAt >= endedBefore) { pendingEnd.add(Number(t.id)); continue; }
+    stranded.push({ taskId: Number(t.id), item: { repo: t.repo, number: Number(t.number) }, runId: n?.id ?? null });
   }
-  return out;
+  return { stranded, pendingEnd };
 }
 export * from "./sessions.ts";
 export * from "./stops.ts";
