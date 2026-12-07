@@ -70,16 +70,20 @@ function refsOf(t: TaskRecord, inputs: Pick<ClaimInputs, "batches" | "repinMover
   return (inputs.repinMovers.get(t.id) ?? []).map((n) => `${t.repo}#${n}`);
 }
 
+type KubeSettings = ReturnType<typeof envSettings>;
+
+/** The environment's kubernetes settings, or null for another kind. Callers that test many tasks read it once and pass it to `claimable`. */
+export const kubeOf = (env: EnvRecord): KubeSettings | null => (env.kind === "kubernetes" ? envSettings(env) : null);
+
 /**
  * Whether the environment would take the task by the claim's own per-task rules: its requirements, the warm producer's and
  * private tasks' lanes, the crate mirror, the build switches and the task's scope. The warm build's interval and the environment's
  * room are not part of it: they change from pass to pass. False without reported capabilities. Pure: chooseTasks applies it to
  * every candidate, and the wait line counts the queued tasks some environment passes.
  */
-export function claimable(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config): boolean {
+export function claimable(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): boolean {
   const caps = env.capabilities;
   if (!caps) return false;
-  const kube = env.kind === "kubernetes" ? envSettings(env) : null;
   if (!satisfies(caps, t.requires)) return false;
   // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
   if (!!kube?.warmWriter !== (t.step === WARM_STEP)) return false;
@@ -116,12 +120,12 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
   const caps: Capabilities | null = env?.capabilities ?? null;
   if (!env || !env.enabled || !caps || env.pausedReason || !Number.isInteger(o.free) || o.free <= 0) return out;
   if (env.kind === "local-sandbox" && inputs.pendingUpdate !== null) return out;
-  const kube = env.kind === "kubernetes" ? envSettings(env) : null;
+  const kube = kubeOf(env);
   const room = Math.min(o.free, (o.fit ? env.operatorSlots : env.slots) - inputs.running);
   if (room <= 0) return out;
   for (const t of [...inputs.candidates].sort(byClaimOrder)) {
     if (out.picks.length >= room) break;
-    if (!claimable(env, t, inputs, o.config)) continue;
+    if (!claimable(env, t, inputs, o.config, kube)) continue;
     let plan: TaskStep[] = t.plan;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;

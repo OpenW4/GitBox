@@ -9,7 +9,7 @@ import { loadClaimInputs, loadEnvs, loadWorkspacePass, type ClaimInputs, type En
 import { loadPaceRooms, readConfig, SETTINGS, type Config } from "../data/control/index.ts";
 import { loadWaitRows } from "../data/sched/index.ts";
 import { envSettings, workspaceSlotsOf } from "../build/envs.ts";
-import { claimable, claimConfigKeys } from "../build/choose.ts";
+import { claimable, claimConfigKeys, kubeOf } from "../build/choose.ts";
 import { itemSessionOf, POD_STATES } from "../build/workspaces.ts";
 import { workspacePool } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
@@ -131,8 +131,8 @@ const takesBuilds = (e: EnvRecord): boolean => e.enabled && !e.pausedReason && !
  * take by the claim's per-task rules (src/build/choose.ts claimable): the tasks the wait line counts. Pure.
  */
 export function claimableBuilds(envs: readonly EnvRecord[], inputs: ClaimInputs, config: Config): TaskRecord[] {
-  const take = envs.filter(takesBuilds);
-  return inputs.candidates.filter((t) => take.some((e) => claimable(e, t, inputs, config)));
+  const take = envs.filter(takesBuilds).map((e) => ({ e, kube: kubeOf(e) }));
+  return inputs.candidates.filter((t) => take.some(({ e, kube }) => claimable(e, t, inputs, config, kube)));
 }
 
 /**
@@ -147,9 +147,9 @@ async function buildQueue(db: Db, envs: readonly EnvRecord[], nowMs: number): Pr
   return claimableBuilds(envs, inputs, config);
 }
 
-/** The build slots of the enabled environments that take builds (not the warm producer's), and the tasks they run. */
+/** The build slots of the environments that take builds (takesBuilds: enabled, not paused, with capabilities, not the warm producer), and the tasks they run. */
 function buildRoom(envs: readonly EnvRecord[]): BuildRoom | null {
-  const take = envs.filter((e) => e.enabled && !(e.kind === "kubernetes" && envSettings(e).warmWriter));
+  const take = envs.filter(takesBuilds);
   return take.length ? { slots: take.reduce((n, e) => n + e.slots, 0), running: take.reduce((n, e) => n + e.running, 0) } : null;
 }
 

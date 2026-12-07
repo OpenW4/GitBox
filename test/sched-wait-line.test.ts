@@ -81,7 +81,7 @@ test("a build task's place counts only the queued tasks some environment would t
   for (let seed = 1; seed <= 200; seed++) {
     const r = rng(seed);
     const { envs, inputs, config } = claimWorld(r);
-    // The oracle: what the claim itself would pick, given room for every candidate, on each environment that takes builds (the warm producer's builds are its own).
+    // The oracle: what the claim itself would pick, given room for every candidate, on each environment but the warm producer (its builds are its own); chooseTasks picks nothing on a disabled, paused or capability-less one.
     const taken = new Set<number>();
     for (const env of envs) {
       if (env.kind === "kubernetes" && (env.settings as { warmWriter: boolean }).warmWriter) continue;
