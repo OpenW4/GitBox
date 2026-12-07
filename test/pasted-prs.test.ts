@@ -48,6 +48,14 @@ test("a repo whose owner is not known matches no owner-qualified ref, but still 
   assert.equal(r.skipped.length, 2);
 });
 
+test("a short name that two of the given repos share is not guessed; owner/repo#N still picks one", () => {
+  const same = ["storytold/craft-libs", "other/craft-libs"];
+  const r = readPrs("craft-libs#5 other/craft-libs#5", same);
+  assert.deepEqual(r.prs, [{ repo: "other/craft-libs", number: 5 }]);
+  assert.equal(r.skipped.length, 1);
+  assert.ok(r.skipped[0]!.startsWith("craft-libs#5"));
+});
+
 test("PR number 0 is set apart, so the server does not refuse the whole request", () => {
   const r = readPrs("#0 https://github.com/storytold/photocraft/pull/0 #7", ["photocraft"], ownerOf);
   assert.deepEqual(r.prs, [{ repo: "photocraft", number: 7 }]);
