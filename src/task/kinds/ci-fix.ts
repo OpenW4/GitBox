@@ -136,7 +136,8 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
 /**
  * The session's change (`commit`, made on the merge `seed`) applied on the PR's `head` alone: a three-way merge with the seed as
  * base, committed with the head as its only parent. A change that does not apply there, or makes no difference there, fails
- * the try, and runCiFix ends it with a `fork-workflows` cannot: no edit of the session's tree changes what the head holds.
+ * the try, and runCiFix ends the try that failed on it with a `fork-workflows` cannot: no edit of the session's tree changes what
+ * the head holds.
  */
 export async function changeOnHead(git: Git, seed: string, commit: string, head: string, message: string, who: { name: string; email: string }): Promise<ReadChange> {
   const r = await git.git(["merge-tree", "--write-tree", "--name-only", "-z", `--merge-base=${seed}`, head, commit]);
@@ -168,7 +169,8 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
         const change = await w.readChange(d, ws, base, message);
         if (!change || !("commit" in change)) return change;
         const onHead = await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
-        // Every read sets it: a cut turn's note reads the change too, and the try goes on in the same tree, so only the read that ended the try counts.
+        // Every read sets it, a cut turn's note too, and a later end may read nothing: runCiFix makes the cannot only when the
+        // end's `why` is this text, so only the read that ended the try counts.
         failed.fails = "fails" in onHead ? onHead.fails : null;
         return onHead;
       },
@@ -296,7 +298,9 @@ async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Pr
   const onHead: { fails: string | null } = { fails: null };
   const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps, onHead));
   // The same seed and head would meet the same failure at a second try: the reducer carries the PR on AutoCraft's side or asks.
-  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails } };
+  // Only the end that failure caused (session.ts `failed(change.fails)`) becomes the cannot: a cut turn's note can leave the text
+  // set while the try ends later for a reason of its own, which is a plain failed end.
+  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null && end.why === onHead.fails) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails } };
   // A fix of the PR's own CI on such a branch records it as the head's landing refusal: that CI tested a default branch the branch
   // cannot take, so the PR goes on through a merge batch. A batch's failure is the PR's own on the current default branch.
   if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch || !task.headAtStart) return end;
