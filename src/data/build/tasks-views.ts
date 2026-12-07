@@ -12,6 +12,7 @@ import { loadArtifacts, loadLogTails } from "./artifacts.ts";
 import { privateStepExpr } from "./fragments.ts";
 import { byteLen, hasPatchExpr, idsIn, lastLogSteps, parseJson, refKey, TASK_COLUMNS, toTask, type TaskDbRow } from "./rows.ts";
 import { loadConfidentialReadyAt } from "./tasks-load.ts";
+import { runningSteps } from "../../build/plan-runs.ts"; // value import of a pure function (R13 exception)
 import { CONFIDENTIAL_WAIT, LOG_TAIL_BYTES, PRIVATE_STEPS, StatusError, TERMINAL } from "./types.ts";
 import type {
   BuildSummary, BuildTask, BuildTaskDetail, EnvTasks, IdSource, ItemShown, MemRow, PodRun, RefSource, Requires, SandboxEnv, TaskCard, TaskEvent, TaskFilter, TaskHistoryStat, TaskPage, TaskResult,
@@ -84,19 +85,25 @@ export async function loadTaskPage(db: Db, filter: TaskFilter, scope: ViewScope)
   return { tasks: (await decorate(db, page)).tasks, next: rows.length > limit ? String(page[page.length - 1]!.id) : null };
 }
 
-/** One task with artifacts, batch, shown item, and for staff the log tail and patch; null when it is missing, of a hidden repo or private to staff. */
+/** One task with artifacts, batch, shown item, the steps it runs now, and for staff the log tail and patch; null when it is missing, of a hidden repo or private to staff. */
 export async function loadTaskDetail(db: Db, id: number, scope: ViewScope): Promise<BuildTaskDetail | null> {
   const q = queryDb(db);
   const row = await q.get(pageSelect(db).where("t.id", "=", id).where((eb) => eb.and(visible(db, eb, scope, "t.repo", "t.step"))), { label: "build.loadTaskDetail" }) as PageRow | undefined;
   if (!row) return null;
-  const { tasks, extra } = await decorate(db, [row], scope.staff ? async () => ({
+  const open = OPEN.includes(row.state);
+  const staff = async () => ({
     tail: (await loadLogTails(db, [{ id }], { maxBytes: LOG_TAIL_BYTES })).get(id) ?? null,
     patch: (await q.get(q.k.selectFrom("build_tasks").select("patch").where("id", "=", id), { label: "build.loadTaskDetail" }))?.patch ?? null,
-  }) : undefined);
+  });
+  const { tasks, extra } = await decorate(db, [row], async () => {
+    const [logStep, more] = await Promise.all([open ? lastLogSteps(db, [id]).then((m) => m.get(id) ?? null) : Promise.resolve(null), scope.staff ? staff() : Promise.resolve(null)]);
+    return { logStep, staff: more };
+  });
   const t = tasks[0]!;
-  return scope.staff && extra
-    ? { ...t, logTail: extra.tail?.text ?? "", logBytes: extra.tail?.bytes ?? 0, logTruncated: extra.tail?.truncated ?? false, patch: extra.patch, canCancel: false }
-    : { ...t, logTail: null, logBytes: 0, logTruncated: false, patch: null, canCancel: false };
+  const running = open ? runningSteps(t.plan, t.results, extra.logStep).map((i) => t.plan[i]!.name) : [];
+  return extra.staff
+    ? { ...t, logTail: extra.staff.tail?.text ?? "", logBytes: extra.staff.tail?.bytes ?? 0, logTruncated: extra.staff.tail?.truncated ?? false, patch: extra.staff.patch, canCancel: false, runningSteps: running }
+    : { ...t, logTail: null, logBytes: 0, logTruncated: false, patch: null, canCancel: false, runningSteps: running };
 }
 
 /** Queued and running tasks and the slots left over all online enabled environments. 3 statements in one wave. */

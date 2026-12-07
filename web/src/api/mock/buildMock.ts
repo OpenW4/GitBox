@@ -5,6 +5,7 @@ import type { Api } from "../client";
 import type { ItemShown, BuildEnv, BuildFeatureName, BuildFeatures, BuildTask, PrBuildScope, BuildTaskDetail, TaskResult, TaskState, TaskStep, User } from "../types";
 import { NOW, REPOS } from "./fixtures";
 import { cachesMock } from "./cachesMock";
+import { runningSteps } from "../../../../src/build/plan-runs.ts";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
@@ -52,6 +53,17 @@ const PLAN: TaskStep[] = [
   { name: "test", cmd: ["cargo", "test", "--offline", "--lib"], network: "none", timeoutSec: 1800, artifacts: ["junit.xml"] },
   { name: "screenshot", cmd: ["sh", "-c", "./scripts/shot.sh"], network: "none", timeoutSec: 300, artifacts: ["shot-*.png"] },
 ];
+
+/** A Node repository's plan: its checks run at the same time after the fetch. */
+const PARALLEL_PLAN: TaskStep[] = [
+  { name: "fetch deps", cmd: ["pnpm", "install", "--frozen-lockfile"], network: "fetch", timeoutSec: 600 },
+  { name: "check", cmd: ["pnpm", "run", "check"], network: "none", timeoutSec: 900, parallel: "ci" },
+  { name: "test", cmd: ["pnpm", "run", "test"], network: "none", timeoutSec: 1800, parallel: "ci", cpuFromRequest: true },
+  { name: "test:pg", cmd: ["pnpm", "run", "test:pg:suite"], network: "none", timeoutSec: 1800, parallel: "ci", postgres: true },
+];
+
+/** The steps the mock task runs now; the mock has no log, so a sequential stage runs its first step without a result. */
+const runningOf = (t: BuildTask): string[] => (t.state === "running" || t.state === "claimed" ? runningSteps(t.plan, t.results, null).map((i) => t.plan[i]!.name) : []);
 
 const LOG = (t: BuildTask) => `[fetch deps] cargo fetch --locked
     Updating crates.io index
@@ -119,6 +131,7 @@ const TASKS: BuildTask[] = [
   make("queued", 2, { warm: { key: "main-3f9a2c1", role: "build" }, requires: { display: true, minMemGb: 64 } }), make("queued", 3, { patchBytes: PATCH.length }), make("queued", 7, { requires: { os: "macos" } }),
   make("running", 9, { envId: "build-a", envLabel: "Build server A", results: [{ step: "fetch deps", exitCode: 0, durationMs: 6_000, timedOut: false }] }),
   make("running", 14, { envId: "sandbox", envLabel: "Local sandbox", results: [] }),
+  make("running", 6, { envId: "cluster", envLabel: "Cluster pods", plan: PARALLEL_PLAN, results: [{ step: "fetch deps", exitCode: 0, durationMs: 21_000, timedOut: false }] }),
   make("claimed", 1, { envId: "sandbox", envLabel: "Local sandbox" }),
   make("queued", 5, { step: "fix-check", number: null, patchBytes: PATCH.length, summary: "Waiting for a confidential build environment." }),
   ...[25, 40, 64, 90, 130, 190, 260, 400, 520, 700, 900, 1300, 1700, 2200, 3000].map((m, i) => make(i % 5 === 3 ? "failed" : i === 6 ? "cancelled" : "done", m, i === 0 ? { patchBytes: PATCH.length } : {})),
@@ -128,7 +141,7 @@ const used = (e: string) => TASKS.filter((t) => t.envId === e && (t.state === "r
 for (const e of envs) {
   const on = TASKS.filter((t) => t.envId === e.id && (t.state === "running" || t.state === "claimed")).sort((a, b) => a.id - b.id);
   e.running = used(e.id);
-  e.tasks = on.map((t) => ({ id: t.id, step: t.step, repo: t.repo, number: t.number, current: t.plan.find((s) => !t.results.some((r) => r.step === s.name))?.name ?? null, startedAt: t.startedAt ?? t.claimedAt ?? iso(0) }));
+  e.tasks = on.map((t) => ({ id: t.id, step: t.step, repo: t.repo, number: t.number, runningSteps: runningOf(t), startedAt: t.startedAt ?? t.claimedAt ?? iso(0) }));
 }
 
 export function createBuildMock(me: User, changed: () => void): Pick<Api, "envs" | "tasks" | "buildFeatures"> {
@@ -209,7 +222,7 @@ export function createBuildMock(me: User, changed: () => void): Pick<Api, "envs"
         const t = TASKS.find((x) => x.id === taskId && visible(x));
         if (!t) throw new Error("no such task");
         const logged = t.state !== "queued";
-        const d: BuildTaskDetail = { ...t, logTail: logged ? LOG(t) : "", logBytes: logged ? LOG(t).length : 0, logTruncated: false, patch: t.patchBytes ? PATCH : null, canCancel: mayRunMock(me, t.repo) };
+        const d: BuildTaskDetail = { ...t, logTail: logged ? LOG(t) : "", logBytes: logged ? LOG(t).length : 0, logTruncated: false, patch: t.patchBytes ? PATCH : null, canCancel: mayRunMock(me, t.repo), runningSteps: runningOf(t) };
         return wait(d);
       },
       async cancel(taskId) {

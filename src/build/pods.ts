@@ -18,6 +18,8 @@ import { createHash } from "node:crypto";
 import type { Capabilities, KubeSettings, TaskStep } from "../../web/src/api/types.ts";
 export type { KubeSettings };
 import { BuildError } from "./envs.ts";
+import { parallelRuns } from "./plan-runs.ts";
+export { parallelRuns };
 import { slugOf } from "../owners.ts";
 import { CACHE_VERSION, MAX_WARM_COMMAND } from "../worker/gate.ts";
 import { checkoutsOf, isMount, MAX_CHECKOUTS, type CheckoutRef } from "../worker/ext-checkouts.ts";
@@ -227,21 +229,6 @@ export const PULL_REASONS = new Set(["ErrImagePull", "ImagePullBackOff", "Invali
 // ---- stages ------------------------------------------------------------------
 
 export type Group = { network: TaskStep["network"]; steps: number[] };
-
-/**
- * The parallel runs of a plan: each run of consecutive steps with the same `parallel` key and at least two steps, as plan
- * indexes in order (src/build/tasks.ts parsePlan accepts the key only on consecutive offline steps).
- */
-export function parallelRuns(plan: readonly { parallel?: string }[]): number[][] {
-  const out: number[][] = [];
-  plan.forEach((s, i) => {
-    if (!s.parallel) return;
-    const last = out[out.length - 1];
-    if (last && last[last.length - 1] === i - 1 && plan[i - 1]!.parallel === s.parallel) last.push(i);
-    else out.push([i]);
-  });
-  return out.filter((r) => r.length >= 2);
-}
 
 /**
  * Runs of consecutive steps with the same network mode; a parallel run (parallelRuns) ends its group, so the step after it
