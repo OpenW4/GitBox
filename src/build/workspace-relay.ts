@@ -88,25 +88,26 @@ export const STOPPED_STREAK = 3;
 /**
  * Whether the workspace stopped answering a model call whose tool calls, in order, are `rows`: its last STOPPED_STREAK calls
  * all failed in the workspace's infrastructure (the pod, the exec connection to it, or no job serving it; marked `infra` on the
- * row). Returns the last failure's text and the layer that failed: `cluster` when every one of them is marked so (their exec into
- * the pod never started: the cluster's exec), else `workspace`; null when the workspace did not stop.
+ * row). Returns the last failure's text and the layer that failed, null when the workspace did not stop. The layer is always
+ * `workspace`, also when every one of the calls' execs into the pod never started (rows marked `layer: "cluster"`): that layer's
+ * check runs a command in the pod, so it sees an exec outage that the cluster's check (listing pods, an access review) passes.
  */
-export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" | "cluster" } | null {
+export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" } | null {
   if (rows.length < STOPPED_STREAK) return null;
   const tail = rows.slice(-STOPPED_STREAK).map((r) => {
     try {
-      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown; layer?: unknown };
-      return o.infra === true && typeof o.text === "string" ? { text: o.text, cluster: o.layer === "cluster" } : null;
+      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
+      return o.infra === true && typeof o.text === "string" ? o.text : null;
     } catch {
       return null;
     }
   });
   if (!tail.every((t) => t !== null)) return null;
-  return { text: tail.at(-1)!.text, layer: tail.every((t) => t.cluster) ? "cluster" : "workspace" };
+  return { text: tail.at(-1)!, layer: "workspace" };
 }
 
 /** workspaceStopped over the tool calls that model call `callId`'s own leases made in workspace `workspaceId`. */
-export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" | "cluster" } | null> {
+export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" } | null> {
   return workspaceStopped((await loadWorkspaceCallSince(db, workspaceId, callId, OWN_CALLS, { own: true })).stats);
 }
 

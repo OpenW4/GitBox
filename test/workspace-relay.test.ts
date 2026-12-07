@@ -309,11 +309,11 @@ describe("workspace relay", async () => {
     await waiting;
   });
 
-  test("a streak of tool calls whose exec never started is the cluster's failure, one with any other infrastructure failure the workspace's", () => {
+  test("a streak of infrastructure failures is the workspace's failure, also when every call's exec never started", () => {
     const row = (result: object) => ({ result: JSON.stringify(result) });
     const start = row({ text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
     const pod = row({ text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
-    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "cluster");
+    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "workspace");
     assert.equal(workspaceStopped([...Array.from({ length: STOPPED_STREAK - 1 }, () => start), pod])?.layer, "workspace");
   });
 

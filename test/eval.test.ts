@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
-import { loadEvalCauses, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
+import { loadEvalCauses, loadEvalFacts, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
 import { detect, type RunnerWaitFact } from "../src/eval/detect.ts";
 import { runEvalFiling } from "../src/eval/file.ts";
 import { checkGroom, loadGroomFacts } from "../src/eval/groom.ts";
@@ -17,6 +17,7 @@ import { dryRunEval, runEval, type EvalDeps } from "../src/eval/run.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import { exec as realExec, Git, type Exec } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -128,13 +129,14 @@ test("posted text carries no known login (bare, mentioned, in code or a path), h
   assert.ok(text.includes("a Task Runner owner") && text.includes("src/core/answer.ts:40"));
 });
 
-test("a build is slow only when it is both long and well over its own repo and step's median", () => {
+test("a build is slow only when it is both long and well over its own repo, step and plan's median", () => {
   const M = 60_000;
   let id = 0;
-  // A build of `min` minutes that ended `agoH` hours before NOW.
-  const build = (repo: string, step: string, min: number, agoH = 1): EvalFacts["builds"][number] => {
+  const PLAIN = ["fetch deps", "check", "test"], PG = ["fetch deps", "check", "test", "test:pg:ci"];
+  // A build of `min` minutes that ended `agoH` hours before NOW, with the planned steps `plan`.
+  const build = (repo: string, step: string, min: number, agoH = 1, plan = PLAIN): EvalFacts["builds"][number] => {
     const end = NOW - agoH * H;
-    return { id: ++id, step, repo, number: null, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), steps: [{ step: "test", durationMs: (min - 2) * M }] };
+    return { id: ++id, step, repo, number: null, state: "done", queuedAt: iso(end - min * M), claimedAt: iso(end - min * M + M), endedAt: iso(end), plan, steps: [{ step: "test", durationMs: (min - 2) * M }] };
   };
   const builds = [
     // Usual builds of 10 to 16 minutes, the 16-minute one within its median's range; one of 40 minutes.
@@ -147,10 +149,62 @@ test("a build is slow only when it is both long and well over its own repo and s
     build("tool", "ci", 5, 30), build("tool", "ci", 60),
     // Slow, but it ended before the last 24 hours.
     build("app", "ci", 50, 30),
+    // Builds that also run test:pg:ci take longer than the plain ones; pooled with them, all would be over 1.5 times the median.
+    build("svc", "ci", 10, 30), build("svc", "ci", 11, 50), build("svc", "ci", 12), build("svc", "ci", 10, 70), build("svc", "ci", 11, 90),
+    build("svc", "ci", 30, 2, PG), build("svc", "ci", 32, 3, PG), build("svc", "ci", 34, 4, PG),
+    // Slow for its own plan, which lists the same steps in another order.
+    build("svc", "ci", 60, 1, [...PG].reverse()),
   ];
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds, taskRuns: [], firstCalls: [], podPhases: [] };
   const slow = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "ci-slow").flatMap((g) => g.evidence.map((e) => e.id));
-  assert.deepEqual(slow, [`build:${builds[4]!.id}`]);
+  assert.deepEqual(slow.sort(), [`build:${builds[4]!.id}`, `build:${builds.at(-1)!.id}`].sort());
+});
+
+test("the eval facts carry the planned step names of every build in the window, and step times only of the recent ones", async () => {
+  const w = current = await (await world()).repo();
+  const now = Date.now(), DAY = 24 * H, q = queryDb(w.db);
+  const add = async (plan: string[], state: string, endedAgo: number | null) => Number((await q.get(q.k.insertInto("build_tasks").values({
+    step: "autocraft-ci", repo: "app", head_sha: "a".repeat(40), requires: "{}", state, queued_at: iso(now - 4 * DAY), claimed_at: iso(now - 4 * DAY),
+    ended_at: endedAgo === null ? null : iso(now - endedAgo), results: JSON.stringify([{ step: "check", exitCode: 0, durationMs: 5, timedOut: false }]),
+    plan: JSON.stringify(plan.map((name) => ({ name, cmd: ["pnpm", "run", name], network: "none", timeoutSec: 600 }))),
+  }).returning("id")))!.id);
+  const old = await add(["fetch deps", "check", "test:pg:ci"], "done", 3 * DAY);
+  const live = await add(["fetch deps", "test"], "running", null);
+  const gone = await add(["fetch deps", "test"], "done", 9 * DAY);
+  const facts = await loadEvalFacts(w.db, { sinceMs: now - DAY, mergedSinceMs: now - 7 * DAY, buildsSinceMs: now - 7 * DAY });
+  const byId = new Map(facts.builds.map((b) => [b.id, b]));
+  assert.deepEqual(byId.get(old)?.plan, ["check", "fetch deps", "test:pg:ci"]);
+  assert.equal(byId.get(old)?.steps, null, "a build that ended before sinceMs has no step times");
+  assert.deepEqual(byId.get(live)?.plan, ["fetch deps", "test"]);
+  assert.ok(!byId.has(gone), "a build that ended before the window is not read");
+});
+
+test("a resumed workspace pod is timed from when it was made, a workspace's first pod from the claim", () => {
+  const M = 60_000, S = 1000;
+  const claimed = NOW - 3 * H;
+  const phases: EvalFacts["podPhases"] = [];
+  // One workspace pod: made at `made`, scheduled `schedS` seconds later and ready `readyS` seconds after it was made.
+  const pod = (ws: number, name: string, made: number, schedS: number, readyS: number) => {
+    const row = (phase: string, at: number) => ({ kind: "workspace" as const, refId: ws, pod: name, podCreatedAt: iso(made), stage: null, phase, startedAt: iso(at), endedAt: null });
+    phases.push(row("created", made), row("scheduled", made + schedS * S), row("ready", made + readyS * S));
+  };
+  // A: its first pod was up before the claim; it resumed 40 minutes after the claim and was ready 20 s later.
+  pod(1, "ws-1-a", claimed - H, 5, 30);
+  pod(1, "ws-1-b", claimed + 40 * M, 5, 20);
+  // B: resumed 30 minutes after the claim and waited 10 minutes for a node.
+  pod(2, "ws-2-a", claimed - H, 5, 30);
+  pod(2, "ws-2-b", claimed + 30 * M, 600, 630);
+  // C: its first pod was made 10 minutes after the claim and was ready quickly.
+  pod(3, "ws-3-a", claimed + 10 * M, 5, 20);
+  const run = (id: number, workspaceId: number): EvalFacts["taskRuns"][number] => ({
+    id, taskId: id, kind: "ci-fix", repo: "app", number: id, try: 1, claimedAt: iso(claimed), endedAt: iso(claimed + 2 * H), endKind: "done", outcome: "pushed",
+    layer: null, error: null, workspaceId, firstCallId: null, taskState: "done",
+  });
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [run(11, 1), run(12, 2), run(13, 3)], firstCalls: [], podPhases: phases };
+  const evidence = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "pod-start-slow").flatMap((g) => g.evidence);
+  assert.deepEqual(evidence.map((e) => e.id).sort(), ["run:12", "run:13"]);
+  assert.match(evidence.find((e) => e.id === "run:12")!.note, /resumed pod/);
+  assert.doesNotMatch(evidence.find((e) => e.id === "run:13")!.note, /resumed pod/);
 });
 
 test("a task's start gap leaves out the queue wait for a busy Task Runner", () => {
@@ -158,7 +212,7 @@ test("a task's start gap leaves out the queue wait for a busy Task Runner", () =
   const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
   // A conflict task run whose workspace was seeded at `ready`, and its first call.
   const run = (id: number, ready: number, call: Omit<EvalFacts["firstCalls"][number], "id">) => {
-    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id });
+    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id, taskState: "running" });
     facts.firstCalls.push({ id: 100 + id, ...call });
     facts.podPhases.push(
       { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "created", startedAt: iso(ready - 2 * M), endedAt: null },
@@ -198,6 +252,8 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   const issue = (number: number, title: string) => ({ repo: "app", number, kind: "issue", state: "OPEN", title, body: "b", author: BOT, created_at: iso(NOW - 10 * D), updated_at: iso(NOW - D), labels: JSON.stringify(["autocraft-eval"]) });
   await db.run(db.k.insertInto("items").values([
     issue(10, "Fix-up calls wait while a Task Runner idles"), issue(11, "Review calls wait while a Task Runner idles"), issue(12, "Main CI poll fails"), issue(13, "Fix tasks retry"), issue(15, "Quiet poll fails"),
+    // Issues a person commented on after the last sync: the mirror holds no comment on them, the live read does.
+    issue(16, "Other calls wait while a Task Runner idles"), issue(17, "Other poll fails"),
     // A person's eval-labelled issue is not AutoCraft's: never touched.
     { ...issue(14, "Someone's own issue"), author: "dana" },
     // PR 30 closes issue 12 and was merged before the second deploy; PR 31 mentions issue 13.
@@ -213,15 +269,17 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
     // Quiet since 4 days, with the deploy of 2 days ago since: closes with no pull request.
     groomCause("quiet:poll", NOW - 4 * D, 15),
     groomCause("running-jobs-wait-on-calls", NOW - H, null),
+    groomCause("queued-call:other", NOW - 3 * H, 16), groomCause("quiet:other", NOW - 4 * D, 17),
   ]);
 
   const actions: GroomAction[] = [
-    { action: "consolidate", canonical: 10, duplicates: [11], reason: "Both wait on the same claim rule." },
+    { action: "consolidate", canonical: 10, duplicates: [11, 16], reason: "Both wait on the same claim rule." },
     { action: "close-fixed", issue: 12, pr: 30, reason: "Pull request 30 fixed the poll." },
     { action: "comment", cause: "running-jobs-wait-on-calls", issue: 10, reason: "The jobs wait on the same refused claims." },
     { action: "close-fixed", issue: 13, pr: 31, reason: "Pull request 31 should have fixed it." },
     { action: "close-fixed", issue: 14, pr: null, reason: "Quiet." },
     { action: "close-fixed", issue: 15, pr: null, reason: "No evidence for days, and a deploy since." },
+    { action: "close-fixed", issue: 17, pr: null, reason: "No evidence for days, and a deploy since." },
   ];
   const asked: number[][] = [];
   const gh: { args: string[]; input: string }[] = [];
@@ -234,7 +292,10 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   const querier = {
     spent: 0, remaining: 5000,
     async query(query: string, vars: Record<string, unknown>) {
-      if (query.includes("issueOrPullRequest")) return { repository: { issueOrPullRequest: { __typename: "Issue", id: `I_${String(vars.n)}`, state: "OPEN" } } };
+      if (query.includes("issueOrPullRequest")) {
+        const comments = vars.n === 16 || vars.n === 17 ? { totalCount: 1, nodes: [{ author: { login: "dana" } }] } : { totalCount: 0, nodes: [] };
+        return { repository: { issueOrPullRequest: { __typename: "Issue", id: `I_${String(vars.n)}`, state: "OPEN", comments } } };
+      }
       if (query.includes("closeIssue")) closes.push(vars as { id: string });
       return {};
     },
@@ -246,7 +307,7 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   };
   const s = await runEval(db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps);
 
-  assert.deepEqual(asked, [[10, 11, 12, 13, 15]], "the call sees only AutoCraft's own open eval issues");
+  assert.deepEqual(asked, [[10, 11, 12, 13, 15, 16, 17]], "the call sees only AutoCraft's own open eval issues");
   const causes = await loadEvalCauses(db);
   const commentsOn = (n: number) => gh.filter((c) => c.args[0] === "issue" && c.args[1] === "comment" && c.args[2] === String(n)).map((c) => c.input);
 
@@ -273,6 +334,13 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   // Fresh evidence after the deploy refuses the close, and the person's issue is out of scope.
   assert.ok(!closes.some((c) => c.id === "I_13" || c.id === "I_14"));
   assert.deepEqual([commentsOn(13).length, commentsOn(14).length], [0, 0]);
+
+  // A person's comment since the last sync, seen only by the live read, stops the close as fixed and the close as a duplicate:
+  // neither issue gets a comment, and the duplicate's cause stays on it.
+  assert.ok(!closes.some((c) => c.id === "I_16" || c.id === "I_17"));
+  assert.deepEqual([commentsOn(16).length, commentsOn(17).length], [0, 0]);
+  assert.equal(causes.get("queued-call:other")!.issueNumber, 16);
+  assert.ok(!commentsOn(10).some((t) => t.includes("queued-call:other")), "the canonical issue does not list a cause that stayed");
   assert.ok(s.grooming && s.grooming.refused >= 2 && s.grooming.closed === 2 && s.grooming.consolidated === 1 && s.grooming.linked === 1);
 });
 

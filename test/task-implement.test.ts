@@ -7,8 +7,8 @@ import type { By, Facts, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { ensureItemRow, eventLines, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { handLate, handOver, prText } from "../src/task/kinds/implement.ts";
 import { reviewFacts } from "../src/item/facts.ts";
-import type { ReduceDeps } from "../src/item/reduce.ts";
-import type { RunEnd } from "../src/task/contract.ts";
+import { applyIntent, type ReduceDeps } from "../src/item/reduce.ts";
+import type { RunEnd, Task } from "../src/task/contract.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -142,6 +142,38 @@ test("the run's end hands the PR the instructions that came after the push's han
     assert.equal((await eventLines(db, PR)).length, lines);
     const unknown: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", openedPr: PR.number } };
     assert.equal(await handLate(db, ISSUE, unknown, T1, { reduce }), unknown, "a run that did not record what it was given hands nothing");
+  } finally {
+    await db.close();
+  }
+});
+
+test("the run's end hands the PR a new instruction even when a part the push handed was dropped since", async () => {
+  const part = (n: number, title: string) => ({ n, title, source: "person" as const, blocking: false, state: "planned" as const });
+  const planned = (row: ItemRow | null) => (row?.parts ?? []).filter((p) => p.state === "planned" && p.source === "person").map((p) => p.title);
+  const db = await world({ goal: "merge", started: mira, approved: ola, parts: [part(1, "Export at 2x scale"), part(2, "Keep the alpha channel")] });
+  try {
+    const handed = await handOver(db, ISSUE, PR.number, T1, { reduce, given: [1] });
+    assert.deepEqual(handed, [2]);
+    const issue = await loadItemRow(db, ISSUE);
+    assert.ok(issue);
+    const parts = [...issue.parts.map((p) => (p.n === 2 ? { ...p, state: "dropped" as const } : p)), part(3, "Name the file after the layer")];
+    assert.ok(await writeItemRow(db, { ...issue, parts }, issue.version));
+    const end: RunEnd = { end: "outcome", outcome: "pushed", pushedHead: "abc0001", result: { summary: "Add PNG export", openedPr: PR.number, fixedParts: [1], handedParts: handed } };
+    const ended = await handLate(db, ISSUE, end, T1, { reduce });
+    assert.ok(ended.end === "outcome" && ended.outcome === "pushed");
+    assert.deepEqual(ended.result.handedParts, [3], "the end names the part the PR now plans, not the dropped one");
+    assert.ok(planned(await loadItemRow(db, PR)).includes("Name the file after the layer"));
+
+    // The run's end marks the issue's parts.
+    const task: Task = {
+      id: 77, item: ISSUE, kind: "implement", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "fff0000",
+      state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+    };
+    const row = await loadItemRow(db, ISSUE);
+    assert.ok(row);
+    const after = applyIntent(row, { item: ISSUE, at: T1, kind: "run-ended", taskId: task.id, runId: 1 }, { facts: null, task, end: ended }).row;
+    assert.equal(after.parts.find((p) => p.n === 3)?.handedTo, PR.number, "the issue shows the new part as handed to the PR");
+    assert.equal(after.parts.find((p) => p.n === 2)?.handedTo, undefined, "the dropped part is not marked handed");
   } finally {
     await db.close();
   }
