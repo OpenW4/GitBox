@@ -344,7 +344,8 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
         throw x instanceof InfraError ? x : new InfraError("github", `${itemId(item)}: ${main} could not be fetched: ${x instanceof Error ? x.message : String(x)}`);
       }
       const base = await git.git(["merge-base", mainHead, head]);
-      if (base.code === 1 && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
+      // A merge-base killed at its time limit also exits 1 with no output: it reaches the infra error below, not this one.
+      if (base.code === 1 && !base.signal && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
       if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${oneLine(base.stderr) || `exit code ${base.code}`}`);
       const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
       if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
