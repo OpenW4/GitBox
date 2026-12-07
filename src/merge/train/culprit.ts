@@ -37,7 +37,7 @@ export type CulpritCalls = {
   asked?: (db: Db, callId: number) => Promise<number[] | null>;
 };
 
-/** The call is queued for the item core's effects step, not for the job that queues it: the job ends with its pass and the call outlives it. */
+/** The call is queued for the item core's merge step, not for the job that queues it: the job ends with its pass and the call outlives it. */
 async function queueCulprit(db: Db, ask: CulpritAsk): Promise<number> {
   await ensurePrompts(db);
   const p = claudePromptOf(CULPRIT_PROMPT);
@@ -48,7 +48,7 @@ async function queueCulprit(db: Db, ask: CulpritAsk): Promise<number> {
   const args = claudeArgs(CULPRIT_PROMPT, model, false, undefined, parts.system);
   return await runners.enqueueCall(db, {
     promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, askedModel: model, items, level: await callLevel(db, items[0]!),
-    maxAttempts: p.limits.attempts, job: { jobId: null, step: "effects", stage: 6, cls: callQueue(CULPRIT_PROMPT).cls, repo: ask.repo },
+    maxAttempts: p.limits.attempts, job: { jobId: null, step: "merge", stage: 6, cls: callQueue(CULPRIT_PROMPT).cls, repo: ask.repo },
     bundle: {
       promptId: CULPRIT_PROMPT, promptVersion: parts.version, tier, effort: p.effort, timeoutSeconds: p.limits.timeoutSeconds, maxTurns: null,
       stdin: parts.stdin, system: parts.system, mounts: [], mcpServers: [], keepSession: false,

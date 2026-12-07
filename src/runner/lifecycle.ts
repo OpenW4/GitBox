@@ -12,6 +12,7 @@ import { PARKED_EXIT } from "./park.ts";
 import { NEWER_STATE_EXIT } from "./saved-state.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 import { mayTakeOver } from "../build/holder.ts";
+import { jobClaimLock } from "../db/fence.ts";
 
 /** Error text of jobs a runner stop or restart ended without resuming them (resumeJob), but for RUNNER_CRASH_LIMIT's; the autopilot does not count them as failures. */
 export { RUNNER_STOPPED } from "../data/jobs/index.ts";
@@ -109,11 +110,15 @@ export async function cancelJob(db: Db, id: number, by: string): Promise<void> {
  * (or, after an unclean stop, MAX_RESUMES crash resumes), or it is a command-line run (`requested_by` cli: its process belongs to
  * the command, which records its end). A job a command only queues (CLI_QUEUE_BY) runs under the runner like any other, so it resumes.
  * Neither does a job with a `lease` that another process has taken since that lease was read (markResumed).
+ * On Postgres it first takes each job's fence lock exclusive (src/db/fence.ts jobClaimLock): it waits for the fenced writes of the
+ * stopped run under way, and the writes that run starts after it are refused.
  */
 export async function resumeJobs(db: Db, rows: { id: number; kind: ResumeKind; lease?: LeaseGuard }[], why: string): Promise<Set<number>> {
   if (!rows.length) return new Set();
   const kinds = new Map(rows.map((r) => [r.id, r.kind]));
   const resumed = await jobsWrite(db, async () => {
+    // Each job's fence lock exclusive, in ascending id order, so two take-backs of overlapping jobs do not deadlock.
+    if (db.dialect === "postgres") await jobsBatch(db, [...new Set(rows.map((r) => r.id))].sort((a, b) => a - b).map((id) => jobClaimLock(db, id)));
     const got = await markResumed(db, rows);
     if (got.length) {
       // A handover is no stop: the run ended by itself, so its open agent runs say that.

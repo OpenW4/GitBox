@@ -6,13 +6,13 @@
 // it (mayHaveSent), and returns what it finds instead of writing again.
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
-import { effectMarker, mayHaveSent, type EffectWriters } from "./outbox.ts";
+import { effectMarker, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
-import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, liveOf, type Live } from "../github/guard.ts";
+import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
 import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
@@ -72,15 +72,21 @@ function failed(what: string, r: ExecResult): Error {
   return status !== null && status >= 400 && status < 500 && status !== 429 ? new Error(why) : new InfraError("github", why);
 }
 
-async function grants(db: Db, e: Effect) {
-  const g = await guardCoreEffect(db, e.item, e.as);
+/**
+ * What a writer's grant and its own look at the item read: the outbox round's reads (OutboxBatch.reads), else this write's,
+ * each once (guardReads).
+ */
+const readsOf = (db: Db, batch?: OutboxBatch): GuardReads => batch?.reads ?? guardReads(db);
+
+async function grants(db: Db, e: Effect, reads: GuardReads) {
+  const g = await guardCoreEffect(db, e.item, e.as, reads);
   if ("refused" in g) throw new Error(g.refused);
   return g;
 }
 
-/** Whether the item is a pull request, from the core's row (the mirror's when the row is gone). */
-async function isPr(db: Db, item: ItemKey): Promise<boolean> {
-  const row = await loadItemRow(db, item);
+/** Whether the item is a pull request, from the core's row as the grant read it (the mirror's when the row is gone). */
+async function isPr(db: Db, item: ItemKey, reads: GuardReads): Promise<boolean> {
+  const row = await reads.itemRow(item);
   if (row) return row.kind === "pr";
   return (await loadItems(db, [item], "ref")).get(itemId(item))?.kind === "pr";
 }
@@ -104,13 +110,13 @@ async function postedComment(d: WriterDeps, item: ItemKey, row: EffectRow): Prom
 }
 
 /** Posts `body` on the item; `body` carries the row's marker (effectMarker), by which a resend finds the comment instead. */
-async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow): Promise<{ url: string | null }> {
-  const g = await grants(db, e);
+async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow, reads: GuardReads): Promise<{ url: string | null }> {
+  const g = await grants(db, e, reads);
   if (mayHaveSent(row)) {
     const found = await postedComment(d, e.item, row);
     if (found) return found;
   }
-  const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item) }, note, body, { effect: row.id });
+  const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, note, body, { effect: row.id });
   if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
   return { url: r.stdout.trim().split("\n").pop() ?? null };
 }
@@ -130,8 +136,8 @@ async function waitingRuns(db: Db, d: WriterDeps, item: ItemKey, head: string): 
 }
 
 /** Approves the fork's runs waiting at the head. A refusal of the identity is stored (RUNS_DENIED), which the facts read as `forkApprovalRefused`. */
-async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: EffectRow): Promise<unknown> {
-  const g = await guardCoreRuns(db, e.item, "approve-ci", e.head, e.as);
+async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const g = await guardCoreRuns(db, e.item, "approve-ci", e.head, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const { runs, failed: before } = await waitingRuns(db, d, e.item, e.head);
   const done: number[] = [], left: WaitingRun[] = [];
@@ -151,8 +157,8 @@ async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: Ef
   return { approved: done, ...(denied && { denied: true }) };
 }
 
-async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: EffectRow): Promise<unknown> {
-  const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as);
+async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const rerun: string[] = [];
   for (const id of e.runIds) {
@@ -175,8 +181,8 @@ async function rerunFailed(db: Db, d: WriterDeps, e: Of<"rerun-failed">, row: Ef
  * so a send the retry series repeats does not restart it twice); a run still being cancelled is a failure the retry series
  * sends again. In such a repo a workflow read GitHub refuses does not fail the send once the AutoCraft CI run restarted.
  */
-async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: EffectRow): Promise<RestartResult> {
-  const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as);
+async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: EffectRow, batch?: OutboxBatch): Promise<RestartResult> {
+  const g = await guardCoreRuns(db, e.item, "cifix", e.head, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const ours = (await ciRepos(db)).has(e.item.repo);
   const r = await ghRestartRuns({ db, login: ACTOR }, d.exec, g, { effect: row.id });
@@ -192,13 +198,14 @@ async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: Effect
   return { ...workflows, runs: workflows.runs + 1, ciRun: ci.id, ours: true };
 }
 
-async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Promise<unknown> {
-  const g = await grants(db, e);
+async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const reads = readsOf(db, batch);
+  const g = await grants(db, e, reads);
   const q = d.querier();
   const live = await readLive(q, e.item.repo, e.item.number);
   if (!live) throw new InfraError("github", `${itemId(e.item)}: GitHub returned no such item`);
   if (live.state !== "OPEN") return { skipped: `already ${live.state.toLowerCase()}` };
-  if (e.comment) await comment(db, d, e, `${e.comment}\n\n${effectMarker(row)}`, { by: "fixed-operator" }, "core-close-comment", row);
+  if (e.comment) await comment(db, d, e, `${e.comment}\n\n${effectMarker(row)}`, { by: "fixed-operator" }, "core-close-comment", row, reads);
   let how: CloseHow = e.reason === "completed" ? "COMPLETED" : "NOT_PLANNED";
   if (e.reason === "duplicate" && e.duplicateOf) {
     const kept = await readLive(q, e.duplicateOf.repo, e.duplicateOf.number);
@@ -208,8 +215,8 @@ async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Pro
   return { closed: true };
 }
 
-async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: EffectRow): Promise<unknown> {
-  const g = await grants(db, e);
+async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const g = await grants(db, e, readsOf(db, batch));
   const pr = (await loadItems(db, [e.item], "pr")).get(itemId(e.item));
   const remote = e.remote ?? (pr?.head_repo && /^[^/]+\/[^/]+$/.test(pr.head_repo) ? pr.head_repo : slugOf(e.item.repo));
   const r = await ghDeleteOwnBranch({ db, login: ACTOR }, g.repo, d.exec, { repo: e.item.repo, remote, branch: e.branch }, { effect: row.id });
@@ -228,8 +235,8 @@ export type FiledFollowUp = { number: number; url: string; repo: string; comment
  * follow-up as a comment instead of a new issue (for COMPARE_MAX_MS at most; then it is filed). A new issue gets the follow-up
  * label, made once per repo and job; when the label cannot be made the repo's issues of the job are filed without it.
  */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<FiledFollowUp> {
-  const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo);
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp> {
+  const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
   if (mayHaveSent(row)) {
@@ -283,20 +290,20 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
  * in the channel the request named (src/discord/reply-v2.ts) through the bot's REST client; without a bot configured the
  * write fails with its reason.
  */
-async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow): Promise<unknown> {
-  if (e.via === "github") return await comment(db, d, e, e.body, { by: "fixed" }, "core-reply", row);
+async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  if (e.via === "github") return await comment(db, d, e, e.body, { by: "fixed" }, "core-reply", row, readsOf(db, batch));
   if (e.via === "dashboard" || e.via === "agent") return { shown: "in the item's conversation" };
   const rest = d.discord();
   if (!rest) throw new Error("a reply on Discord is not sent: no Discord bot is configured in this process");
   return await discordReplyWriter(rest, d.discordKeys())(db, e);
 }
 
-async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow): Promise<unknown> {
-  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row);
+async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row, readsOf(db, batch));
 }
 
-async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: EffectRow): Promise<unknown> {
-  const g = await grants(db, e);
+async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const g = await grants(db, e, readsOf(db, batch));
   const r = await ghEditComment({ db, login: ACTOR }, g.item, d.exec, "core-comment-edit", { repo: e.item.repo, number: e.item.number, commentId: e.commentId }, { by: "fixed" }, e.body, { effect: row.id });
   if (r.code !== 0) throw failed(`${itemId(e.item)}: comment ${e.commentId} was not edited`, r);
   return { edited: e.commentId };
@@ -318,13 +325,13 @@ async function notify(db: Db, d: WriterDeps, e: Of<"notify">): Promise<unknown> 
  * person, read from the item's row when sent: an item that moved back since is left as it is. An instance whose GitHub
  * writes have no user account (the app alone) assigns nobody.
  */
-async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: EffectRow): Promise<unknown> {
+async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const it = await loadItemRow(db, e.item);
   if (!it) return { skipped: "the item core holds no row" };
   if (e.assign ? !worked(it) : !forPerson(it)) return { skipped: `the item is ${it.state} now` };
   const me = await pipelineMe((line) => console.log(line), d.exec);
   if (!me) return { skipped: "no user account to assign" };
-  const g = await grants(db, e);
+  const g = await grants(db, e, readsOf(db, batch));
   const q = d.querier();
   const w = { db, login: ACTOR };
   const { repo, number } = e.item;
@@ -339,7 +346,7 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
  * head or closed, is skipped, since the dismissal holds only for the code the proof read. Then under the core's grant at that head,
  * as the app; the message mentions the reviewer.
  */
-async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow): Promise<unknown> {
+async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const { repo, number } = e.item;
   const q = d.querier();
   const read = await readGate(db, q, repo, number, (line) => console.log(line), new Date().toISOString());
@@ -349,7 +356,7 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
   const live = (d.live ?? ((x: Db) => liveOf(x, q)))(db);
   const now = await live(repo, number);
   if (!now || now.state !== "OPEN" || now.head !== e.head) return { skipped: now ? `the pull request is ${now.state === "OPEN" ? `at ${now.head.slice(0, 7)}, not ${e.head.slice(0, 7)}` : now.state.toLowerCase()}` : "GitHub returned no such pull request" };
-  const g = await guardCoreDismiss(db, e.item, e.head, live, e.as);
+  const g = await guardCoreDismiss(db, e.item, e.head, live, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const out = await ghDismissReview({ db, login: ACTOR }, g, q, live, { repo, number, reviewId: e.reviewId, head: e.head, message: e.body }, { by: "model", kind: "review dismissal", model: null }, { effect: row.id });
   if ("refused" in out) return { skipped: out.refused };
@@ -362,8 +369,8 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
  * where no edit's text is in the body, is skipped; an edit whose text is gone is left out (named in the result) and the rest is made;
  * an edit made already sends nothing.
  */
-async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row: EffectRow): Promise<unknown> {
-  const g = await grants(db, e);
+async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const g = await grants(db, e, readsOf(db, batch));
   const out = await ghEditOwnPr({ db, login: ACTOR }, g.item, d.exec, { repo: e.item.repo, number: e.item.number, ...(e.title && { title: e.title }), edits: e.edits }, { effect: row.id, parts: e.parts });
   if ("refused" in out) return { skipped: out.refused };
   if ("unchanged" in out) return { unchanged: out.unchanged };
@@ -376,8 +383,8 @@ const labelledRepos = scoped(() => new Set<string>());
 const unlabelledRepos = scoped(() => new Set<string>());
 
 /**
- * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the effects step runs the merge pass
- * instead).
+ * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the merge step claims them and runs the
+ * merge pass instead).
  */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;
@@ -412,23 +419,23 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
   };
   return {
-    comment: (db, e, row) => comment(db, d, e, e.body, noteOf(e), "core-comment", row),
-    "comment-edit": (db, e, row) => editComment(db, d, e, row),
+    comment: (db, e, row, batch) => comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch)),
+    "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
-    "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec: d.exec, ...(batch && { batch }) }),
-    reply: (db, e, row) => reply(db, d, e, row),
-    "approve-runs": (db, e, row) => approveRuns(db, d, e, row),
-    "rerun-failed": (db, e, row) => rerunFailed(db, d, e, row),
-    "restart-ci": (db, e, row) => restartCi(db, d, e, row),
+    "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),
+    reply: (db, e, row, batch) => reply(db, d, e, row, batch),
+    "approve-runs": (db, e, row, batch) => approveRuns(db, d, e, row, batch),
+    "rerun-failed": (db, e, row, batch) => rerunFailed(db, d, e, row, batch),
+    "restart-ci": (db, e, row, batch) => restartCi(db, d, e, row, batch),
     "build-check": async (db, e) => ({ task: await queueBuildCheck(db, e.item, e.head) }),
-    close: (db, e, row) => close(db, d, e, row),
-    "delete-branch": (db, e, row) => deleteBranch(db, d, e, row),
-    "open-issue": (db, e, row) => openIssue(db, d, e, row),
-    "ask-author": (db, e, row) => askAuthor(db, d, e, row),
+    close: (db, e, row, batch) => close(db, d, e, row, batch),
+    "delete-branch": (db, e, row, batch) => deleteBranch(db, d, e, row, batch),
+    "open-issue": (db, e, row, batch) => openIssue(db, d, e, row, batch),
+    "ask-author": (db, e, row, batch) => askAuthor(db, d, e, row, batch),
     notify: (db, e) => notify(db, d, e),
-    assignment: (db, e, row) => assignment(db, d, e, row),
-    "dismiss-review": (db, e, row) => dismissReview(db, d, e, row),
-    "pr-description": (db, e, row) => prDescription(db, d, e, row),
+    assignment: (db, e, row, batch) => assignment(db, d, e, row, batch),
+    "dismiss-review": (db, e, row, batch) => dismissReview(db, d, e, row, batch),
+    "pr-description": (db, e, row, batch) => prDescription(db, d, e, row, batch),
     ...redMainWriters(),
     ...carryWriters(),
   };

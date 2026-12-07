@@ -11,7 +11,7 @@ import { expectFlat } from "../helpers/query-count.ts";
 import {
   CI_WAIT_CAP_MS, advanceOrgHighWater, advanceRepoHighWater, clearRepoFailures, finishSyncRun, hasSyncRequests, loadDecidingHeads, loadLastSyncEnd, loadLatestMainHeads, loadMainCi, loadMainCiAt, loadRepoErrors, loadRepos,
   loadSyncPlan, loadSyncRequests, loadSyncRuns, loadSyncState, markReposRead, markReposReconciled, markReposSyncedByError, purgeRepoMirror, queueSyncRequests, recordRepoFailures,
-  removeSyncRequests, requestReadsAfter, saveMainHeads, saveRepoList, saveSyncState, startSyncRun, countItemsByRepo,
+  removeSyncRequests, requestReadsAfter, saveMainHeads, loadRecheckMainHeads, saveRepoList, saveSyncState, startSyncRun, countItemsByRepo,
 } from "../../src/data/mirror/index.ts";
 
 const T0 = "2026-01-01T00:00:00Z";
@@ -242,6 +242,39 @@ both("main CI: state change time moves only with the state, and only the newest 
   const latest = await loadLatestMainHeads(db, ["b"]);
   assert.equal(latest.get("b")!.head_sha, "s1");
   assert.equal(latest.has("a"), false);
+});
+
+both("main CI: a head read again updates its own row's readings, keeps updated_at and never adds a row", async (db) => {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "a" }]));
+  await saveMainHeads(db, [head("a", "s1", "red", T0)], T0);
+  await saveMainHeads(db, [head("a", "s1", "running", T0)], T1);
+  await saveMainHeads(db, [head("a", "s2", "running", T1)], T1);
+  const before = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  const saved = await saveMainHeads(db, [{ ...head("a", "s1", "running", T0), checks: "[1]" }, head("a", "gone", "green", T0)], T2, { reread: true });
+  assert.deepEqual([...saved.keys()], ["a@s1"], "a head without a stored row is not stored");
+  let s1 = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  assert.deepEqual([s1.checks, s1.state_changed_at, s1.settled_state, s1.updated_at], ["[1]", before.state_changed_at, "red", before.updated_at], "same state: only the readings change");
+  await saveMainHeads(db, [head("a", "s1", "superseded", T0)], T2, { reread: true });
+  s1 = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  assert.deepEqual([s1.state, s1.state_changed_at, s1.settled_state, s1.updated_at], ["superseded", T2, "red", before.updated_at], "a new state moves its change time and keeps the last result");
+  await saveMainHeads(db, [head("a", "s1", "green", T0)], T2, { reread: true });
+  assert.equal((await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!.settled_state, "green");
+  assert.equal((await loadMainCi(db)).get("a")!.length, 2);
+  assert.equal((await loadLatestMainHeads(db, ["a"])).get("a")!.head_sha, "s2", "the tip stays the head the latest poll read");
+});
+
+both("main CI: heads to read again leave out the tip and skipped heads, which take no place", async (db) => {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "a" }]));
+  await saveMainHeads(db, ["s1", "s2", "s3", "s4", "tip"].map((s, i) => head("a", s, "running", `2026-01-0${i + 1}T00:00:00.000Z`)), T0);
+  const shas = async (skip?: Set<string>) => (await loadRecheckMainHeads(db, [{ repo: "a", sha: "tip" }], "2000-01-01T00:00:00.000Z", 2, skip)).map((h) => h.head_sha);
+  const all = await shas();
+  assert.equal(all.length, 2);
+  assert.equal(all.includes("tip"), false);
+  const next = await shas(new Set([`a@${all[0]}`]));
+  assert.equal(next.length, 2);
+  assert.equal(next.includes(all[0]!), false, "a skipped head is left out and the next one takes its place");
 });
 
 // ---- statement counts -----------------------------------------------------------------------------------------------
