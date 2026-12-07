@@ -203,6 +203,8 @@ const CI_TIME_HEADS = 20;
 export async function loadMainCiTimes(db: Db): Promise<Map<string, number[]>> {
   const q = queryDb(db);
   const ranked = q.k.selectFrom("main.main_ci as m").where("m.state", "in", SETTLED).whereRef("m.state_changed_at", ">", "m.first_seen_at")
+    // Not the heads a re-read settled: their state_changed_at (after updated_at) is when the poll asked again, not when CI ended.
+    .whereRef("m.state_changed_at", "<=", "m.updated_at")
     .select((eb) => ["m.repo", "m.first_seen_at", "m.state_changed_at", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.first_seen_at", "desc")).as("rn")]);
   const rows = await q.all(q.k.selectFrom(ranked.as("t")).select(["t.repo", "t.first_seen_at", "t.state_changed_at"]).where("t.rn", "<=", CI_TIME_HEADS), { label: "mirror.loadMainCiTimes" });
   const out = new Map<string, number[]>();
