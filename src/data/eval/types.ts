@@ -1,7 +1,7 @@
 // Rows of the self-evaluation (eval): what the detectors read and the stored causes.
 
 export type EvalCauseState = "new" | "investigated" | "filing" | "filed" | "declined";
-export type EvalVerdict = "defect" | "not-defect" | "failed";
+export type EvalVerdict = "defect" | "not-defect" | "detector-wrong" | "failed";
 
 /**
  * One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`,

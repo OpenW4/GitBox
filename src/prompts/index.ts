@@ -833,7 +833,7 @@ const EVAL_INVESTIGATE: ClaudePrompt = {
   id: "eval.investigate",
   stage: "Post-merge review (self-evaluation)",
   runner: "claude",
-  purpose: "Investigates one pattern the hourly self-evaluation found in AutoCraft's own records (a stall, a loop, a repeated failure, a cost outlier) by reading the AutoCraft source: the cause with path:line evidence, whether it is a real defect, its severity and the proposed fix. A real defect becomes one issue on the eval repo.",
+  purpose: "Investigates one pattern the hourly self-evaluation found in AutoCraft's own records (a stall, a loop, a repeated failure, a cost outlier) by reading the AutoCraft source at the default branch head, first checking whether a commit since the last evidence already fixed it: the cause with path:line evidence, whether it is a real defect or the detector misreads its records (detector_wrong), its severity and the proposed fix. A real defect becomes one issue on the eval repo; the causes a detector misreads are filed once per detector.",
   models: ["opus"],
   effort: "high",
   taskBudget: OPUS_REVIEW_TASK_BUDGET,
