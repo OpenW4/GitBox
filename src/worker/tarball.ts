@@ -39,12 +39,14 @@ export class TarError extends Error {}
  * Another try gets the same answer, unlike a download that failed or came back cut short.
  */
 export class SourceRefused extends TarError {}
+/** A source refused for its size: the tarball is over the download cap, or its tree over the unpacked limit. */
+export class SourceTooLarge extends SourceRefused {}
 /**
  * A tree over its unpack limit `limitBytes`: `bytes` of file data counted when the unpack stopped (a lower bound of the tree's
  * size). The tar's pax and long-name records count toward the limit but not toward `bytes`, which is at or under the limit when
  * they made the difference. Its message is the plain refusal; sourceFailure words it with the size, the limit and the setting.
  */
-export class SourceOverLimit extends SourceRefused {
+export class SourceOverLimit extends SourceTooLarge {
   readonly bytes: number;
   readonly limitBytes: number;
   constructor(bytes: number, limitBytes: number) {
@@ -346,12 +348,12 @@ export async function downloadAndExtract(url: string, dest: string, maxBytes: nu
   if (res.status === 404 || res.status === 410) throw new SourceRefused(`${SOURCE_MISSING} (HTTP ${res.status})`);
   if (!res.ok || !res.body) throw new TarError(`source download failed: HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new SourceRefused("source tarball too large");
+  if (declared > maxBytes) throw new SourceTooLarge("source tarball too large");
   let got = 0;
   const capped = (async function* () {
     for await (const c of Readable.fromWeb(res.body as never) as AsyncIterable<Buffer>) {
       got += c.length;
-      if (got > maxBytes) throw new SourceRefused("source tarball too large");
+      if (got > maxBytes) throw new SourceTooLarge("source tarball too large");
       yield c;
     }
   })();

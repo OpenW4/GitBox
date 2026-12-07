@@ -222,8 +222,26 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
  * `placement`: code the PR adds or changes that belongs upstream; such a finding never blocks.
  */
 /** `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list. */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement };
-export type FollowUp = { title: string; body: string };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; severity?: Severity };
+/**
+ * Work a task found beside its own, filed as a follow-up issue after the merge: `file` and `line` say where (the issue's
+ * Location), `severity` how much it matters (a low one is noted on the item, not filed).
+ */
+export type FollowUp = { title: string; body: string; file?: string; line?: number; severity?: Severity };
+
+/**
+ * How much a non-blocking finding or a follow-up matters, as the session says. Low misses the filing bar: it is noted on the item
+ * page and never filed as an issue. A finding or follow-up without one counts as medium.
+ */
+export const SEVERITIES = ["high", "medium", "low"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+/** A severity word read loosely (case and spaces aside); undefined for anything else. */
+export function severityOf(v: unknown): Severity | undefined {
+  if (typeof v !== "string") return undefined;
+  const w = v.trim().toLowerCase();
+  return (SEVERITIES as readonly string[]).includes(w) ? (w as Severity) : undefined;
+}
 
 /** One find-and-replace in a pull request's description: `old` is text of the current body, `new` its replacement. */
 export type DescriptionEdit = { old: string; new: string };

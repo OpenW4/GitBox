@@ -27,6 +27,7 @@ import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
+import type { RunEnd } from "../src/task/contract.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -109,6 +110,57 @@ test("a run whose end was written but whose event was lost still ends its task",
     assert.equal((await loadTask(db, task.id))?.state, "running");
     await taskStep(db, START, {}, { taskId: task.id });
     assert.notEqual((await loadTask(db, task.id))?.state, "running");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a late instruction reaches the PR when the run's end and the issue's reduce fail to write together", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db } = await startedPr(t);
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const issue = { repo: "app", number: 5 };
+    const pr = { repo: "app", number: 9 };
+    await q.run(q.k.insertInto("main.items").values([
+      { repo: "app", number: issue.number, kind: "issue", state: "OPEN", title: "Export to PNG", author: "rae", created_at: START, updated_at: START },
+      { repo: "app", number: pr.number, kind: "pr", state: "OPEN", title: "Add PNG export", author: "autocraft", additions: 5, deletions: 0, head_oid: HEAD, head_ref: "png", head_repo: `${TEST_OWNER}/app`, base_ref: "main", created_at: START, updated_at: START },
+    ]));
+    const part = (n: number, title: string) => ({ n, title, source: "person" as const, blocking: false, state: "planned" as const });
+    const late = part(2, "Keep the alpha channel");
+    const by = { login: "maint", at: START, via: "github" as const };
+    const row = await ensureItemRow(db, issue, "issue", START);
+    assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, parts: [part(1, "Export at 2x scale"), late] }, row.version));
+    const task = await insertTask(db, { item: issue, kind: "implement", scope: null, pushes: true, instruction: "", trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+
+    // The first write after the run (the end with the issue's reduce) fails once its work is done, so all of it rolls back.
+    let armed = false, failed = 0;
+    const flaky = new Proxy(db, {
+      get: (target, k) => {
+        if (k === "write" && armed) {
+          armed = false;
+          return async (fn: () => Promise<unknown>, opts?: unknown) => target.write(async () => { await fn(); failed++; throw new Error("the write failed"); }, opts as never);
+        }
+        const v: unknown = Reflect.get(target, k);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const { KINDS } = await import("../src/task/kinds/index.ts");
+    const implement = { ...KINDS.implement, run: async (): Promise<RunEnd> => {
+      armed = true;
+      return { end: "outcome", outcome: "pushed", pushedHead: HEAD, result: { summary: "Add PNG export", openedPr: pr.number, fixedParts: [1] } };
+    } };
+    await taskStep(flaky, START, { kinds: { implement } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
+
+    assert.equal(failed, 1, "the combined write failed");
+    const planned = (await loadItemRow(db, pr))?.parts.filter((p) => p.source === "person" && p.state === "planned").map((p) => p.title);
+    assert.deepEqual(planned, [late.title], "the PR plans the instruction that came after the push");
+    const after = await loadItemRow(db, issue);
+    assert.equal(after?.parts.find((p) => p.n === late.n)?.handedTo, pr.number, "the issue marks it handed to the PR");
+    assert.notEqual((await loadTask(db, task.id))?.state, "running", "the run's end applied");
   } finally {
     await t.close();
   }

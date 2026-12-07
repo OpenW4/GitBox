@@ -41,6 +41,12 @@ export const sourceTooLargeText = (repo: string, sha: string, bytes: number, lim
 /** Whether an error text (a failed workspace's) is a source size refusal (sourceTooLargeText). */
 export const isSourceTooLargeText = (text: string): boolean => /, over the [\d.]+ MiB source size limit \(setting source_max_mib/.test(text);
 
+/**
+ * Whether a build task's source refusal (SourceRefusal.detail) is a size refusal against the repo's limit (the worker's archive and
+ * tarball caps), which clears once the limit covers the source, not a refusal of the tree for good.
+ */
+export const isSourceSizeRefusal = (detail: string): boolean => /\btoo large\b/i.test(detail);
+
 /** The repo's source size limit: its own `source_max_mib:<repo>`, else the instance's `source_max_mib`. */
 export async function sourceLimit(db: Db, repo: string): Promise<SourceLimit> {
   const own = settingKey(REPO_SETTINGS.sourceMaxMib.name, repo);

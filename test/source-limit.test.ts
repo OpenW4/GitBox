@@ -173,6 +173,24 @@ test("a gate build task refused under the repo's setting ends on the source's si
   assert.equal(endOf(worker.summary).end, "infra");
 });
 
+test("a standalone worker's refusal under its own maxSourceMb names the setting; one under the task's limit does not", async () => {
+  const tree = join(dir, "worker-tree", "app-1");
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(join(tree, "blob.bin"), Buffer.alloc(1.5 * 1024 ** 2, 7));
+  const tgz = execFileSync("tar", ["-czf", "-", "-C", join(dir, "worker-tree"), "app-1"]);
+  const fetchImpl = (async () => new Response(tgz)) as unknown as typeof fetch;
+  const sink = { log: async () => {}, artifact: async () => {} };
+  const run = async (name: string, maxSourceMb: number | undefined, sourceMaxBytes: number) => {
+    const cfg = parseWorkerConfig({ coordinatorUrl: "https://c.example", keyFile: "/k", workDir: join(dir, "worker", name, "w"), ...(maxSourceMb !== undefined && { maxSourceMb }) });
+    const task: WorkerTask = { id: 1, repo: REPO, headSha: "a".repeat(40), baseSha: null, requires: {}, plan: [], sourceUrl: "https://codeload.github.com/acme/big-app/tar.gz/x", sourceMaxBytes };
+    return (await executeTask(cfg, task, sink, new AbortController().signal, { fetchImpl })).summary;
+  };
+  const own = await run("own", 1, 4 * 1024 ** 2);
+  assert.ok(own.startsWith("source refused:") && own.includes("maxSourceMb"), own);
+  const repo = await run("repo", undefined, 1024 ** 2);
+  assert.ok(repo.startsWith("source refused:") && !repo.includes("maxSourceMb"), repo);
+});
+
 test("a run whose seed is over the limit ends on the source's size at the task's head, not as an infra failure or a fault", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
