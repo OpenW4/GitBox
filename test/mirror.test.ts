@@ -171,6 +171,32 @@ test("a poll slower than its time budget stops with its cursor saved, and the ch
   assert.equal((await db.all(db.k.selectFrom("items").select("number"))).length, all.length);
 });
 
+test("a chore that never ends stops at the run's deadline, and the chores after it run or are skipped by name", async (t) => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const lines: string[] = [];
+  t.mock.method(console, "log", (...a: unknown[]) => { lines.push(a.map(String).join(" ")); });
+  const stuck: string[] = [];
+  let nextRan = false;
+  const deadline = Date.now() + 300;
+  await syncPass(db, fakeClient([]), opts, {
+    reason: async () => null, stuck, deadline, floorMs: 100,
+    chores: [{ name: "slow", run: () => new Promise<void>(() => {}) }, { name: "next", run: async () => { nextRan = true; } }],
+  });
+  assert.ok(Date.now() < deadline + 1000, "the run ends at its deadline, not at the chore limit");
+  assert.deepEqual(stuck, ["slow"]);
+  assert.ok(nextRan || lines.some((l) => l.startsWith("next: skipped")), "the next chore ran or was logged as skipped");
+  assert.ok(!stuck.includes("next"), "a skipped chore is not stuck");
+});
+
+test("the deps chore runs before the activity chore", async () => {
+  const { syncChores } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const names = syncChores(db, fakeClient([]), { remaining: 0 }, async () => {}).map((c) => c.name);
+  assert.ok(names.includes("activity") && names.indexOf("deps") >= 0);
+  assert.ok(names.indexOf("deps") < names.indexOf("activity"));
+});
+
 test("a catch-up cut at the budget after a finished poll is reported as the catch-up, not as a stopped poll", async () => {
   const { syncPass } = await import("../src/mirror.ts");
   const { db } = await scratch();
