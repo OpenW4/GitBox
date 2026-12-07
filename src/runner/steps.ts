@@ -3,8 +3,10 @@
 // it. Adding a step means adding one entry to STEPS (and the module its `run`
 // imports); the dashboard, the API, the autopilot and the runner pick it up from here.
 //
-// Params are only enums, tracked repo names, bounded integers and run ids:
-// nothing a person types can reach a model's prompt or a shell.
+// Params are only enums, tracked repo names, bounded integers, run ids, commit
+// ids and GitHub logins (a commit id or login that fails its pattern is left
+// out; a login only routes a job): nothing a person types can reach a model's
+// prompt or a shell.
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { envVar } from "../env.ts";

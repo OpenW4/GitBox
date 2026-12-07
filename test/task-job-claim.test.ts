@@ -68,7 +68,21 @@ test("a task job claims its task on the schedule's login with statements that do
   }, 3, 12);
   await expectFlat(async (size) => {
     const { w, task, login } = await setup(size);
-    await taskStep(w.db, later(11), { kinds: { fix } }, { taskId: task, login, job: { id: 1, resumes: 0 } }).catch(parked);
-    return { db: w.db, run: async () => assert.equal(await taskStep(w.db, later(22), { kinds: { fix } }, { taskId: task, job: { id: 1, resumes: 1 } }).catch(parked), "parked") };
+    assert.equal(await taskStep(w.db, later(11), { kinds: { fix } }, { taskId: task, login, job: { id: 1, resumes: 0 } }).catch(parked), "parked");
+    assert.equal((await loadTask(w.db, task))?.state, "running", "claimed before the resume");
+    return {
+      db: w.db,
+      run: async () => {
+        // The queue read every routing pass starts with (queuedRouteCands), by its call site.
+        const queueReads: string[] = [];
+        const stop = w.db.observe((e) => { if (e.kind === "query" && /\bqueuedRouteCands\b/.test(e.site)) queueReads.push(e.site); }, { sites: true });
+        try {
+          assert.equal(await taskStep(w.db, later(22), { kinds: { fix } }, { taskId: task, job: { id: 1, resumes: 1 } }).catch(parked), "parked");
+        } finally {
+          stop();
+        }
+        assert.deepEqual(queueReads, [], "the resume reads no queue");
+      },
+    };
   }, 3, 12);
 });
