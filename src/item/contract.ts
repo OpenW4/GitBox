@@ -1144,7 +1144,8 @@ type FactsBase = {
  * item's state as the mirror has it (`unknown`: the mirror does not have it). A person's autorepin is held by its own task
  * (`repins`). `atHead`: a manifest link was read at the item's current head (a text link always is). `repinRan`: an automatic
  * autorepin of that PR ended on this item. `neededBy`: the open items with goal merge, not parked, that have a link to this
- * item they did not ignore; `neededByPeople`: their starters and approvers. `depsUnread`: the PR head's manifests are not read
+ * item they did not ignore (a manifest link of a head that only inherits its pins, pinsInherited, does not count);
+ * `neededByPeople`: their starters and approvers. `depsUnread`: the PR head's manifests are not read
  * yet (src/deps/policy.ts readsDeps), so a pin on an open PR may still be unknown; `depsGaveUp`: their reads failed through
  * the infra retry series (depsReadState), and the PR goes on without them. `cycle`: a chain of PRs with goal merge that wait
  * on each other through this one (the chain from this item to the one that waits on it); `asks`: this item is the one the
