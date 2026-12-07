@@ -15,7 +15,7 @@ import { waitLineText, type WaitRecord } from "../sched/wait-line.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { queueOf, type MergeQueue } from "../merge/adapter.ts";
-import { commandsText, delayed, headline, publicLine, stateSaid } from "./line.ts";
+import { delayed, headline, publicLine, stateSaid, yesText } from "./line.ts";
 
 /** The task a row shows: a running one first, the pushing one before read-only ones, else the oldest queued. */
 function shownTask(tasks: Task[]): Task | null {
@@ -195,7 +195,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       answeredBy: answered?.actor ?? null,
     },
     question: question ? {
-      id: question.id, askedAt: question.askedAt, kind: question.kind, text: question.text, yesRuns: yes, yesLine: commandsText(yes), options: question.options,
+      id: question.id, askedAt: question.askedAt, kind: question.kind, text: question.text, yesRuns: yes, yesLine: yesText(question), options: question.options,
       ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
     } : null,
     parts: row.parts,

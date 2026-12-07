@@ -724,6 +724,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["job_workers", "over_since", "TEXT"],
   // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
   ["item_state", "head_left", "TEXT"],
+  // The pull request head a Discord thread's post showed (src/discord/results.ts); '' for an issue or a post before the column.
+  ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
 ];
 
 const STATE_INDEXES = [

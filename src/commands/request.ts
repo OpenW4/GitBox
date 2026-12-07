@@ -869,8 +869,8 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   if (!ok.ok) return { ok: false, code: "not-applicable", line: ok.line };
   const question = open;
   const head = facts.kind === "pr" ? facts.github.head : null;
-  // The head the person saw is the one a start accepts and records (By.head); a surface that gives none (Discord, an agent)
-  // accepts the head in the facts and records none.
+  // The head the person saw is the one a start accepts and records (By.head); a request that gives none accepts and records the
+  // head in the facts.
   const seen = facts.kind === "pr" ? req.head ?? null : null;
   const applied = applyCommands(row, commands, by, {
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,

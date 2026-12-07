@@ -40,9 +40,10 @@ export type By = {
   at: string;
   via: Via;
   /**
-   * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head they saw). A person's
-   * later start or approval moves it; a `do`, an answer that approves nothing and AutoCraft's own pushes never do. A carry needs it
-   * at the carried head (src/item/reduce.ts carries).
+   * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head their surface showed,
+   * else the head in the facts the start accepted). A person's later start or approval moves it, and so does a yes to a question
+   * that offers to carry the PR (the question's head); a `do`, another answer that approves nothing and AutoCraft's own pushes never
+   * do. A carry needs it at the carried head (src/item/reduce.ts carries).
    */
   head?: string;
 };
@@ -478,9 +479,11 @@ export type Cause =
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
-   * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked.
+   * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked. `carry`: on a `fork-workflows` or
+   * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
+   * accepts the refused head, which carrying needs; the question recommends it.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer; carry?: true };
 
 export type QuestionOption = { label: string; commands: Command[] };
 

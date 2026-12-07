@@ -10,7 +10,7 @@ import { forgetVerifyRows } from "../data/discord/index.ts";
 import { forgetLink, loginOf, mayCommand, redeemLinkCode } from "./links.ts";
 import { t } from "../i18n/index.ts";
 import type { ReadDeps } from "../commands/read.ts";
-import { settle } from "./context.ts";
+import { commandHead, settle } from "./context.ts";
 import { followOf, threadTarget } from "./threads.ts";
 import { prepareDo } from "./do.ts";
 import { discordRequest } from "./request-v2.ts";
@@ -239,7 +239,10 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
       if (settled.kind === "ask") return void (await call.edit({ content: settled.line }));
       d = settled.d;
     }
-    const shown = await discordRequest(db, { login, text: d.text, items: d.named.length ? [] : thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, replyLater: false, ...(deps.read ? { read: deps.read } : {}) });
+    const items = d.named.length ? [] : thread?.items ?? [];
+    // On one item the thread posted about, the head that post showed is the one the person saw.
+    const head = await commandHead(db, thread, d.named.length ? d.named : items);
+    const shown = await discordRequest(db, { login, text: d.text, items, messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, replyLater: false, head, ...(deps.read ? { read: deps.read } : {}) });
     await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") });
   });
   ix.command("autocraft help", null, async (call) => {

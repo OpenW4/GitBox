@@ -35,7 +35,7 @@ import { askedQuestion, describe, parse } from "../commands/parse.ts";
 import type { ItemRef, Parsed } from "../commands/parsed.ts";
 import type { ReadDeps } from "../commands/read.ts";
 import { commandOf } from "../commands/vocab.ts";
-import { bareNumbers, repliedItems, settle } from "./context.ts";
+import { bareNumbers, commandHead, repliedItems, settle } from "./context.ts";
 import { prepareDo, type DoText } from "./do.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { statusReply } from "./commands.ts";
@@ -197,7 +197,9 @@ export class AtCommands {
     // The text as the conversation settled it (a bare number written out as repo#n); the items it acts on when it names none.
     const items = d.named.length ? [] : replied.length ? replied : d.context;
     const where = (await dc.loadWatchedChannels(db, [m.channel_id])).get(m.channel_id);
-    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
+    // On one item the thread posted about, the head that post showed is the one the person saw.
+    const head = await commandHead(db, here, d.named.length ? d.named : items);
+    const shown = named(d, await discordRequest(db, { login, text: d.text, items, messageId: m.id, guildId: m.guild_id ?? where?.guildId ?? null, channelId: m.channel_id, replyLater: true, author: keys.hash("author", userId), head, ...(this.#d.read ? { read: this.#d.read } : {}), ...(this.#d.permission ? { permission: this.#d.permission } : {}) }));
     if (shown.readOnly) {
       // A question is answered by a reply to its message, where it was asked: no thread, nothing to follow.
       const content = (await publicShown(db, shown)).join("\n").slice(0, 1990) || t("Nothing ran.");

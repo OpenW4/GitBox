@@ -54,6 +54,11 @@ export function commandsText(commands: Command[]): string {
   return commands.length ? commands.map(commandText).join(", then ") : "nothing";
 }
 
+/** What a yes to the question does: carrying the PR for a refused push that offers it (Cause `cannot` `carry`), else its recommendation. */
+export function yesText(question: Pick<Question, "recommendation" | "cause">): string {
+  return question.cause.kind === "cannot" && question.cause.carry ? t("carry it to a pull request of AutoCraft's own") : commandsText(question.recommendation);
+}
+
 /**
  * A state sentence, its headline and its public form. `line` names the state, its details and what ends it; `head` is its first
  * clause without the details (the runner, counts in parentheses, what ends the wait). `pub` is what public surfaces (Discord, the
@@ -477,7 +482,7 @@ export function questionLine(question: Question, locale?: string): string {
 }
 
 function questionSaid(question: Question): Draft {
-  const yes = commandsText(question.recommendation);
+  const yes = yesText(question);
   const ends = t("ends when a maintainer answers.");
   const text = oneLine(question.text);
   const head = { text: plain(text), yes: plain(yes) };

@@ -6,7 +6,7 @@ import { loadDuplicatesOf } from "../../../data/triage/index.ts";
 import { markNotesRead } from "../../../data/item/index.ts";
 import { loadHoldStatus } from "../../../data/intake/index.ts";
 import { talkFor } from "../../../runner/core-route.ts";
-import { commandsText } from "../../../item/line.ts";
+import { yesText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
 import type { ItemKey, Question } from "../../../item/contract.ts";
 import { HttpError } from "../../server/util.ts";
@@ -24,7 +24,7 @@ export const endText = (e: import("../../../task/contract.ts").RunEnd | null): s
 
 export function questionOf(q: Question): ItemQuestionShape {
   return {
-    id: q.id, kind: q.kind, text: q.text, yesRuns: q.recommendation, yesLine: commandsText(q.recommendation), options: q.options, state: q.state, askedAt: q.askedAt,
+    id: q.id, kind: q.kind, text: q.text, yesRuns: q.recommendation, yesLine: yesText(q), options: q.options, state: q.state, askedAt: q.askedAt,
     answeredBy: q.answer?.by.login ?? null, answerText: q.answer?.text ?? null, withdrawnWhy: q.withdrawn?.why ?? null,
   };
 }
