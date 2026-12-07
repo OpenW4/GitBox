@@ -14,7 +14,7 @@ import { loadLatestMainHeads, loadRepos } from "../data/mirror/index.ts";
 import { StoppedError } from "../agents/call.ts";
 import { isFenced } from "../db/fence.ts";
 import { envSettings } from "../build/envs.ts";
-import { FETCH_CALL_MS, mirrorDown, runMirrorPod } from "../build/workspace-fetch.ts";
+import { mirrorDown, runMirrorPod } from "../build/workspace-fetch.ts";
 import { CALL_GRACE_MS, MAX_CALL_OUTPUT } from "../build/workspaces.ts";
 import { slugsOf } from "../deps/policy.ts";
 import type { DepPin } from "../deps/reader.ts";
@@ -25,10 +25,18 @@ export const UPSTREAM_DIR = "/work/deps";
 /** Commits of the default branch fetched when no pinned commit could be, so the history has no date to start at. */
 export const UPSTREAM_DEPTH = 200;
 /**
- * The clones' time in the pod, well inside its deadline: the session starts only after them, so a slow mirror holds it up at
- * most this long. The upstreams are cloned at once, each within it.
+ * The clones' time in the script inside the pod, well inside the pod's deadline. The upstreams are cloned at once, each within it.
+ * The session starts only after the clone pod ends, so it waits for the whole pod, at most UPSTREAM_WAIT_MS. That wait counts
+ * from before an earlier clone pod is removed, so when removal or the pod's start is slow it can end before the script's time.
  */
 export const UPSTREAM_TOTAL_SEC = 180;
+/**
+ * The most the session waits for the clone pod, counted from before an earlier clone pod is removed: the script's
+ * UPSTREAM_TOTAL_SEC and 90 s for that removal, the pod's start and the mirror wait. Those can take longer than 90 s together (the
+ * removal up to 60 s, the start up to FETCH_START_MS, the mirror wait up to 30 s), and then the wait ends before the script's own
+ * time is up. Past it the pod is deleted and the session starts without the clones, told they are missing.
+ */
+export const UPSTREAM_WAIT_MS = UPSTREAM_TOTAL_SEC * 1000 + 90_000;
 /** The clone pod's name suffix: one per workspace, so a restarted job replaces an earlier clone pod (runMirrorPod `stable`). */
 export const UPSTREAM_POD = "deps";
 const STAGE = "/tmp/upstreams";
@@ -229,9 +237,9 @@ export async function cloneUpstreams(env: WorkspaceEnv, w: WorkspaceRow): Promis
     await env.stop?.();
     row = (await addWorkspaceCalls(db, [{
       workspace_id: w.id, n: null, tool: UPSTREAM_CLONE_TOOL, args: JSON.stringify({ upstreams: specs } satisfies CloneArgs), state: "running", result: null, created_at: iso(), started_at: iso(),
-      deadline_at: new Date(now() + FETCH_CALL_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
+      deadline_at: new Date(now() + UPSTREAM_WAIT_MS + CALL_GRACE_MS).toISOString(), finished_at: null, run_id: null,
     }]))[0]!;
-    const r = await runMirrorPod(db, env.api, w.id, row, upstreamCommand(specs), { now, stable: UPSTREAM_POD });
+    const r = await runMirrorPod(db, env.api, w.id, row, upstreamCommand(specs), { now, stable: UPSTREAM_POD, limitMs: UPSTREAM_WAIT_MS });
     const problem = "text" in r ? r.text
       : r.pod.status?.phase === "Succeeded" ? null
       : mirrorDown(r.pod) ? "the crate mirror did not accept connections within 30 s"
