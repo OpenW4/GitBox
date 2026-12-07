@@ -250,6 +250,31 @@ describe("next() on a pull request", () => {
     assert.ok(fresh.type === "wait" && fresh.effects.some((e) => e.kind === "ask-author"));
   });
 
+  test("a car base an earlier conflict task found takes no resolution starts no conflict task: the maintainers are asked once, then the PR waits in the queue", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const refused = { reason: "does not merge onto fff6666", canClear: true, at: "2026-11-29T09:40:00.000Z", conflict: { main: "fff6666", commit: null } };
+    const found = { base: "fff6666", why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules", taskId: 61, asked: false };
+    const at = (unbuildable: typeof found | null, o: { refusedOnto?: string; head?: string; defaultHead?: string } = {}) => pr({
+      row: approved(), review: covered,
+      github: { ...pr().github, ...(o.head ? { head: o.head } : {}), defaultHead: o.defaultHead ?? "m1" },
+      merge: { ...pr().merge, refused: { ...refused, conflict: { main: o.refusedOnto ?? "fff6666", commit: null } }, unbuildable },
+    });
+    const ask = decide(at(found));
+    assert.ok(ask.type === "ask" && ask.ask.kind === "cannot" && ask.ask.cause.kind === "cannot" && ask.ask.cause.rule === "base-unbuildable", ask.why);
+    assert.equal(ask.ask.cause.base, "fff6666");
+    assert.match(ask.ask.text, /symlink to an absolute path/);
+    const held = decide(at({ ...found, asked: true }));
+    assert.ok(held.type === "merge" && /fff6666/.test(held.why), `asked once: the PR waits in the queue (${held.type}: ${held.why})`);
+    const other = decide(at({ ...found, base: "ddd4444" }));
+    assert.ok(other.type === "start-task" && other.task.kind === "conflict" && other.task.trigger.base === "fff6666", "another base's finding holds nothing");
+
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, kind: ask.ask.kind, text: ask.ask.text, recommendation: [], cause: ask.ask.cause } as unknown as Question;
+    assert.equal(causeHolds(q, at(found)), true, "it holds while the head, that base and the default branch's head stay");
+    assert.equal(causeHolds(q, at(found, { refusedOnto: "ddd4444" })), false, "the queue's base moved");
+    assert.equal(causeHolds(q, at(found, { head: "bbb2222" })), false, "the head moved");
+    assert.equal(causeHolds(q, at(found, { defaultHead: "m2" })), false, "the default branch moved");
+  });
+
   test("a PR's package-sources question, the default branch's sources, ends when the default branch's head moves", () => {
     const at = (defaultHead: string) => pr({ row: approved(), github: { ...pr().github, defaultHead } });
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
@@ -1226,6 +1251,23 @@ describe("next() on a pull request", () => {
     assert.notEqual(upstream(row(), { github: { ...pr().github, draft: true } }).type, "ask", "a draft is not asked");
     const hidden = decide(pr({ item: up, row: row({ item: up }), links: { ...links, hidden: [REPO] } }));
     assert.ok(hidden.type === "ask" && !hidden.ask.text.includes("widget"), "a private repo's PR is not named");
+  });
+
+  test("the needed-by question on an unstarted upstream PR stays open when someone else pushes a new head", () => {
+    const up = { repo: "acme/lib", number: 12 };
+    const links = { waitsOn: [], neededBy: [{ repo: REPO, number: 7 }], neededByPeople: ["mira"], depsUnread: false };
+    const at = (o: Partial<PrFacts> = {}) => pr({ item: up, row: row({ item: up }), links, ...o });
+    const asked = decide(at());
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "recommendation" && !!asked.ask.cause.neededBy, JSON.stringify(asked));
+    const q: Question = JSON.parse(JSON.stringify({ id: 9, item: up, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" }));
+    const moved = at({ github: { ...pr().github, head: "bbb2222" }, review: { ...pr().review, headAccepted: false } });
+    assert.ok(causeHolds(q, { ...moved, question: q }), "a new head does not end it");
+    const held = decide({ ...moved, question: q });
+    assert.ok(held.type === "done" && held.state === "asking", JSON.stringify(held));
+    const rebuilt = decide(moved);
+    assert.ok(rebuilt.type === "ask" && sameQuestion(q, rebuilt.ask), "built again at the new head it is the same question");
+    assert.ok(!causeHolds(q, { ...moved, row: approved({ item: up }), question: q }), "a start ends it");
+    assert.ok(!causeHolds(q, { ...moved, links: { ...links, neededBy: [{ repo: REPO, number: 8 }] }, question: q }), "another set of waiting PRs ends it");
   });
 
   test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {

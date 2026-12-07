@@ -5,7 +5,7 @@ import type { Db } from "../db/index.ts";
 import { loadEvalFacts, loadMonitorFacts, type EvalEvidence, type EvalFacts, type MonitorFacts } from "../data/eval/index.ts";
 import type { MonitorEvidence, MonitorFinding, MonitorTrain, MonitorUnread } from "../dash/api/v2/shapes.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import { DETECTOR_RULES, dur, HOUR, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
+import { DETECTOR_RULES, dur, HOUR, withDetail, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
 import { detectAll, redSince } from "./detect-monitor.ts";
 
 /** Where the detectors' inputs beside the stored rows come from: the health checks and the tasks that wait for a Task Runner. */
@@ -136,7 +136,10 @@ export type MonitorOptions = {
   repo?: string | null;
   /** Only findings last seen at or after this time. */
   sinceMs?: number | null;
-  /** Operators and maintainers: findings tied to no repo (health), rate drops and Task Runner waits are shown to them only. */
+  /**
+   * Operators and maintainers: findings tied to no repo (health), rate drops and Task Runner waits are shown to them only, and so is
+   * the raw error text of evidence (its `detail`), joined to its note.
+   */
   staff: boolean;
   /** Quiet pull requests as `repo#number`, whose records a reader without internals does not get; ignored for staff (empty for them). */
   quiet?: ReadonlySet<string>;
@@ -171,7 +174,7 @@ export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) =
       key: g.key, detector: g.detector, rule, summary: `${evidence.length} piece${evidence.length === 1 ? "" : "s"} of evidence: ${rule}`,
       impact: Math.round(Math.max(1, blocked.size) * (ageMs / HOUR) * 10) / 10, blocked: [...blocked.values()].slice(0, BLOCKED_SHOWN), blockedCount: blocked.size, ageMs,
       firstSeen: oldest, lastSeen, count: evidence.length,
-      evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: e.note, ref: e.ref ?? null, link: linkOf(e) })),
+      evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: o.staff ? withDetail(e).note : e.note, ref: e.ref ?? null, link: linkOf(e) })),
       link: linkOf(evidence[0]!), folded: [],
       all: blocked, marks: new Set([g.key, ...(g.marks ?? [])]), causes: g.causes ?? [],
     });
@@ -236,7 +239,8 @@ const refList = (xs: readonly string[], more: number): string => `${xs.join(", "
  * The report's lines for an agent, compact: what could not be read; each finding with its key, impact, items blocked, age and how
  * often it was seen, the items it blocks, and each distinct evidence note once with its count and items; the findings folded under
  * it one line each with their key and counts and only the items not listed above, no evidence; then the train lines. The rule,
- * summary, evidence ids, links and times stay in the JSON report.
+ * summary, evidence ids, links and times stay in the JSON report. The notes are the reader's, as findProblems gives them: raw error
+ * text for staff only.
  */
 export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }, nowMs: number): string[] {
   const ago = (t: string | null): string => (t === null ? "never" : `${dur(nowMs - Date.parse(t))} ago`);

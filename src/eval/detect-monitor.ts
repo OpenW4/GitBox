@@ -324,7 +324,8 @@ function repeatedAsks(out: Out, m: MonitorFacts): void {
       const ref = { repo: q.repo, number: q.number };
       out.add(`asks:${q.kind}:${hash8(`${q.taskKind ?? ""}\u0000${causeOf(q)}`)}`, "repeated-asks", {
         id: `question:${q.id}`, at: q.askedAt, ref,
-        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h): ${(q.taskError ?? q.text).slice(0, 200)}`,
+        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h)${q.taskError !== null ? "" : `: ${q.text.slice(0, 200)}`}`,
+        ...(q.taskError !== null && { detail: q.taskError.slice(0, 200) }),
       }, { blocked: [ref], causes });
     }
   }
@@ -368,7 +369,7 @@ function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): voi
     if (rows.length < L.infraPerLayer || !hour.some((r) => r.endKind === "outcome" && !failing.has(r.taskId))) continue;
     for (const r of rows) {
       const ref = { repo: r.repo, number: r.number };
-      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally): ${(r.error ?? "").slice(0, 200)}` }, { blocked: [ref] });
+      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally)`, detail: (r.error ?? "").slice(0, 200) }, { blocked: [ref] });
     }
   }
 }
