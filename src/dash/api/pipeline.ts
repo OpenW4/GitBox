@@ -71,8 +71,8 @@ function wireParams(s: StepDef, repos: string[]): StepParam[] {
       case "repo": return [{ ...base, kind: "repo", options: repos }];
       case "int": return [{ ...base, kind: "int", min: p.min, max: p.max, default: p.default }];
       case "run-id": return [{ ...base, kind: "run-id", default: p.default }];
-      // A commit id is set by the planner, never typed in the form.
-      case "sha": return [];
+      // A commit id and a login are set by the planner, never typed in the form.
+      case "sha": case "login": return [];
     }
   });
 }
@@ -240,7 +240,7 @@ export async function resetLimit(db: Db, req: Req) {
   return pipelineState(db, req);
 }
 
-/** An operator acknowledges the deadline stops of a step, which clears their warning in the header. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step, which clears their warning in the header; an eval held by one is queued again. */
 export async function ackStepDeadline(db: Db, req: Req) {
   requireOperator(req);
   const step = req.params.step!;

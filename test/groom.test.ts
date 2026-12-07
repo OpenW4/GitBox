@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { NoTakerError } from "../src/agents/call.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadGroomMarks, loadGroomRefs, loadReposWithDueRefs, loadReposWithNewMerges, saveGroomMark } from "../src/data/groom/index.ts";
 import type { Exec } from "../src/github/git.ts";
@@ -14,6 +15,7 @@ import { runGroom, type GroomDeps } from "../src/groom/index.ts";
 import type { GroomInput, GroomReply } from "../src/groom/prompt.ts";
 import { GROOM_MAX_FAILURES } from "../src/groom/schedule.ts";
 import type { Querier } from "../src/mirror.ts";
+import { leaseSkipKeys, UNITS_RAN } from "../src/runner/leases.ts";
 import { OPERATOR, T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -212,6 +214,24 @@ test("a failed confirm call counts against its issue only; the other issues are 
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[1, null]]);
 });
 
+test("a check no Task Runner takes waits without a count, and its pool unit is not counted as ran", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+  f.deps.confirm = async () => { throw new NoTakerError("no Task Runner takes groom.confirm"); };
+  // Outside a job the counts are the process's, which other tests move too: the count must not grow with this run.
+  const unitsRan = () => Number(leaseSkipKeys().find((k) => k.startsWith(UNITS_RAN))?.slice(UNITS_RAN.length) ?? 0);
+  const before = unitsRan();
+
+  const s = await run(w, f);
+  assert.equal(unitsRan(), before);
+  assert.deepEqual([s.waiting, s.checked, s.noAnswer], [1, 0, 0]);
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[0, null]]);
+  assert.equal(f.comments.length, 0);
+  assert.deepEqual(w.gh.writesOf("close"), []);
+});
+
 test("a reference whose diff cannot be read is not judged; the check is made again", async () => {
   const w = await setup();
   await issue(w, 5);
@@ -241,6 +261,29 @@ test("a comment whose record was lost is not posted again", async () => {
   await run(w, f);
   assert.equal(f.comments.length, 1, "the write layer knows the comment");
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => r.acted), ["commented"]);
+});
+
+test("a partly comment on a later reference whose record was lost is not posted again", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", body: "Part of #5" });
+  const f = fake(w, () => ({ verdict: "partly", evidence: DONE.evidence, missing: ["A test"] }));
+  f.deps.now = () => new Date("2026-02-02T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 1);
+
+  await pr(w, 22, { state: "MERGED", closes: [5], mergedAt: "2026-01-03T00:00:00Z" });
+  f.deps.now = () => new Date("2026-02-03T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 2);
+  assert.match(f.comments[1]!.body, /#22/);
+  assert.doesNotMatch(f.comments[1]!.body, /#20/);
+
+  await w.db.prepare("UPDATE groom_refs SET acted = 'none', comment_url = NULL WHERE repo = 'app' AND number = 5 AND ref_key = 'pr:22'").run();
+  f.deps.now = () => new Date("2026-02-04T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 2, "the write layer knows the comment on #22");
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.key, r.acted]).sort(), [["pr:20", "commented"], ["pr:22", "commented"]]);
 });
 
 test("a comment GitHub keeps refusing is tried a few times, then left until a new reference", async () => {
@@ -323,4 +366,54 @@ test("a commit found on an earlier sweep keeps its title when a new reference as
   await pr(w, 22, { state: "MERGED", closes: [5], mergedAt: "2026-01-03T00:00:00Z" });
   await run(w, f);
   assert.deepEqual(f.asked[1]!.references.map((r) => r.title).sort(), ["PR 22", "Return None on empty"]);
+});
+
+test("on the sweep, a follow-up whose Location file changed on the default branch after it was filed is a candidate; a later change asks again", async () => {
+  const w = await setup();
+  const located = "Follow-up to #3.\n\nrow() returns the first row of an empty table.\n\nLocation: `src/table.rs:12`";
+  await issue(w, 5);
+  await issue(w, 6);
+  await issue(w, 7, { author: "someone" });
+  for (const n of [5, 6, 7]) await w.db.prepare("UPDATE items SET body = ? WHERE repo = 'app' AND number = ?").run(n === 6 ? located.replace("table.rs", "grid.rs") : located, n);
+  let newest = SHA_ON;
+  const read: string[] = [];
+  const gh: GhRead = async (args) => {
+    const path = args[1] ?? "";
+    if (!path.includes("/commits?")) return { code: 1, out: "", err: "no reads" };
+    read.push(path);
+    assert.ok(path.includes(`since=${encodeURIComponent(T0)}`), "only commits since the issue was filed");
+    return { code: 0, out: path.includes(encodeURIComponent("src/table.rs")) ? `${newest}\t2026-01-10T00:00:00Z\tReturn None on empty\n` : "", err: "" };
+  };
+  let verdict: GroomReply = { verdict: "not-done", evidence: [], missing: [] };
+  const f = fake(w, () => verdict, { gh });
+
+  await run(w, f, true);
+  assert.equal(read.length, 2, "the two own follow-ups' files are read; a person's issue is not");
+  assert.deepEqual(f.asked.map((i) => [i.ref, i.references.map((r) => [r.ref, r.kind])]), [["app#5", [[SHA_ON, "change of the Location file"]]]], "a file with no change since is no candidate");
+  assert.deepEqual(w.gh.writesOf("close"), []);
+
+  await run(w, f, true);
+  assert.equal(f.asked.length, 1, "the same change is not checked twice");
+
+  newest = SHA_OFF;
+  verdict = DONE;
+  await run(w, f, true);
+  assert.deepEqual(f.asked[1]!.references.map((r) => r.ref).sort(), [SHA_ON, SHA_OFF].sort(), "a later change is a new reference, checked with the earlier one");
+  assert.deepEqual(w.gh.writesOf("close").map((x) => x.number), [5], "the defect is gone: closed as completed");
+  assert.ok(!f.comments.at(-1)!.body.includes(SHA_OFF.slice(0, 12)), "the newest change of the file is not credited with the work");
+});
+
+test("a change of the Location file by a pull request that is already a reference adds no second reference", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await w.db.prepare("UPDATE items SET body = ? WHERE repo = 'app' AND number = 5").run("Follow-up to #3.\n\nLocation: `src/table.rs:12`");
+  await pr(w, 20, { state: "MERGED", body: "Part of #5" });
+  const gh: GhRead = async (args) => {
+    const path = args[1] ?? "";
+    if (path.includes("/commits?")) return { code: 0, out: `${SHA_ON}\t2026-01-10T00:00:00Z\tReturn None on empty\n`, err: "" };
+    return path.endsWith(`/commits/${SHA_ON}/pulls`) ? { code: 0, out: "20\n", err: "" } : { code: 1, out: "", err: "no reads" };
+  };
+  const f = fake(w, () => ({ verdict: "not-done", evidence: [], missing: [] }), { gh });
+  await run(w, f, true);
+  assert.deepEqual(f.asked[0]!.references.map((r) => r.ref), ["#20"]);
 });

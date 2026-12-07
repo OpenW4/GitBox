@@ -13,7 +13,7 @@ import { REPO_PATH } from "../sandbox/command.ts";
 import type { Db } from "../db/index.ts";
 import { guardRepo, type By, type GuardedRepo } from "../github/guard.ts";
 import { ownLoginTest } from "../github/identity.ts";
-import { readLive } from "../github/live.ts";
+import { readLive, readLiveIssue } from "../github/live.ts";
 import { closeItem, duplicateClose, ghComment, ghEditIssue, type Writer } from "../github/write.ts";
 import type { Exec } from "../github/git.ts";
 import type { Querier } from "../mirror.ts";
@@ -328,6 +328,7 @@ export async function runEvalGrooming(db: Db, o: { repo: string; by: By; runId: 
   const ctx = await draftCtx(db);
   const w: Writer = { db, login: ACTOR };
   const q = deps.querier?.();
+  const own = await ownLoginTest(db, o.repo);
   const note = { by: "model" as const, kind: "comment", model };
   const comment = async (n: number, text: string, details: Record<string, unknown>): Promise<void> => {
     const r = await ghComment(w, g, deps.exec, "eval-comment", { repo: o.repo, number: n, pr: false }, note, text, { ...details, groom: o.runId });
@@ -335,7 +336,7 @@ export async function runEvalGrooming(db: Db, o: { repo: string; by: By; runId: 
   };
   for (const a of [...check.kept].sort((x, y) => ORDER[x.action] - ORDER[y.action])) {
     try {
-      const done = await perform(db, a, { g, w, exec: deps.exec, q, ctx, facts, nowIso, repo: o.repo, comment, model }, log);
+      const done = await perform(db, a, { g, w, exec: deps.exec, q, own, ctx, facts, nowIso, repo: o.repo, comment, model }, log);
       if (done) {
         if (a.action === "comment") s.linked++;
         else if (a.action === "consolidate") s.consolidated += done;
@@ -352,13 +353,27 @@ export async function runEvalGrooming(db: Db, o: { repo: string; by: By; runId: 
   return s;
 }
 
-type Ctx = { g: GuardedRepo; w: Writer; exec: Exec; q: Querier | undefined; ctx: DraftCtx; facts: GroomFacts; nowIso: string; repo: string; model: string; comment: (n: number, text: string, details: Record<string, unknown>) => Promise<void> };
+type Ctx = { g: GuardedRepo; w: Writer; exec: Exec; q: Querier | undefined; own: (login: string | null) => boolean; ctx: DraftCtx; facts: GroomFacts; nowIso: string; repo: string; model: string; comment: (n: number, text: string, details: Record<string, unknown>) => Promise<void> };
 
 /** An open issue's node id from a live read, or null when it is not open any more. */
 async function liveOpen(x: Ctx, n: number): Promise<string | null> {
   if (!x.q) throw new Error("no GitHub client for the live read");
   const live = await readLive(x.q, x.repo, n);
   return live && live.type === "Issue" && live.state === "OPEN" ? live.id : null;
+}
+
+/**
+ * Whether an issue may close now, from a live read with its latest comments: its node id, or why not (it is not open any more, or
+ * a person commented on it). The mirror's personCommented misses a comment posted since the last sync; here a comment whose author
+ * is not ours, has no login (a deleted account) or lies beyond the comments read counts as a person's.
+ */
+async function liveClosable(x: Ctx, n: number): Promise<{ id: string } | { skip: "closed" | "person" }> {
+  if (!x.q) throw new Error("no GitHub client for the live read");
+  const live = await readLiveIssue(x.q, x.repo, n);
+  if (!live || live.state !== "OPEN") return { skip: "closed" };
+  // More comments than were read (over the last 100, or an answer without them) may hold a person's.
+  if (live.total > live.authors.length || live.authors.some((a) => !x.own(a))) return { skip: "person" };
+  return { id: live.id };
 }
 
 /** Posts one kept action; returns how many it did (0: nothing to do any more), or throws. */
@@ -381,13 +396,19 @@ async function perform(db: Db, a: KeptAction, x: Ctx, log: (l: string) => void):
   if (a.action === "consolidate") {
     const kept = await liveOpen(x, a.canonical);
     if (!kept) { log(`  grooming: issue ${a.canonical} is not open any more; no duplicate closes`); return 0; }
-    // Each duplicate is read live first: one a person closed since the last sync keeps its causes, and is not listed.
+    // Each duplicate is read live first, with its comments: one a person closed, or commented on, since the last sync keeps its
+    // causes and gets no comment, and is not listed.
     const open = new Map<number, string>();
+    let commented = false;
     for (const d of a.duplicates) {
-      const id = await liveOpen(x, d);
-      if (id) open.set(d, id);
+      const r = await liveClosable(x, d);
+      if ("id" in r) open.set(d, r.id);
+      else if (r.skip === "person") {
+        commented = true;
+        log(`  grooming: a person commented on issue ${d} since the last sync; it is not closed as a duplicate of issue ${a.canonical}`);
+      }
     }
-    if (!open.size) { log(`  grooming: no duplicate of issue ${a.canonical} is open any more`); return 0; }
+    if (!open.size) { log(`  grooming: no duplicate of issue ${a.canonical} is ${commented ? "left to close" : "open any more"}`); return 0; }
     const dups = a.duplicates.filter((d) => open.has(d));
     // The causes move first, so a stop before the closes can never end them as declined.
     const moved = dups.flatMap((d) => x.facts.issues.get(d)!.causes.map((c) => c.key));
@@ -406,8 +427,14 @@ async function perform(db: Db, a: KeptAction, x: Ctx, log: (l: string) => void):
     return closed;
   }
   if (a.action === "close-fixed") {
-    const id = await liveOpen(x, a.issue);
-    if (!id) return 0;
+    // A live read with the comments first: an issue closed since the last sync is left as it is, and one a person commented on
+    // since then is not closed.
+    const r = await liveClosable(x, a.issue);
+    if (!("id" in r)) {
+      if (r.skip === "person") log(`  grooming: a person commented on issue ${a.issue} since the last sync; it is not closed`);
+      return 0;
+    }
+    const id = r.id;
     const keys = x.facts.issues.get(a.issue)!.causes.map((c) => c.key);
     await x.comment(a.issue, (texts as { text: string }[])[0]!.text, { causes: keys, fixed: a.pr ?? "quiet" });
     await closeItem(x.w, x.g, x.q!, { repo: x.repo, number: a.issue, id, pr: false }, { causes: keys, rule: "eval-groom", why: a.reason, ...(a.pr !== null && { pr: a.pr }), deploy: a.by.deployAt }, "COMPLETED");

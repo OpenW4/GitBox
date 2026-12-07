@@ -1,5 +1,6 @@
 // Fake pipeline steps for the runner and API tests (AUTOCRAFT_EXTRA_STEPS).
 // They call no model and touch nothing outside the test database.
+import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
 import type { StepDef } from "../src/runner/steps.ts";
@@ -56,11 +57,11 @@ export const steps: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { jobItem } = await import("../src/runner/job-items.ts");
-      await ctx.handled(1);
+      ctx.handled(1);
       await sleep(300);
       // The first count was written at once; these wait in memory.
-      await ctx.handled(3);
-      await ctx.acted(2);
+      ctx.handled(3);
+      ctx.acted(2);
       await jobItem(ctx.db, "app", 3, "handled before the stop", ctx.log);
       await sleep(600_000);
       return "slept";
@@ -78,7 +79,7 @@ export const steps: StepDef[] = [
       let done = 0;
       while (done < units && !await ctx.timeUp()) {
         await sleep(50);
-        await ctx.handled(++done);
+        ctx.handled(++done);
       }
       return `${done} of ${units} units, ${units - done} left`;
     },
@@ -204,6 +205,46 @@ export const steps: StepDef[] = [
       };
       for (let k = 1; k <= Number(ctx.params.n); k += 2) await Promise.all([post(k, 0), post(k + 1, 150)]);
       return `${failed} failed`;
+    },
+  },
+  {
+    name: "test-stubborn",
+    title: "Stubborn child",
+    description: "Test step: starts a child process that ignores SIGTERM, logs its pid and returns without waiting for it.",
+    stage: 2,
+    requires: "operator",
+    params: [],
+    run: async (ctx) => {
+      const child = spawn("sh", ["-c", "trap '' TERM; while :; do sleep 1; done"], { stdio: "ignore" });
+      ctx.log(`stubborn child ${child.pid}`);
+      return "stubborn child left running";
+    },
+  },
+  {
+    name: "test-after-commit",
+    title: "After-commit work",
+    description:
+      "Test step: returns at once from a write whose after-commit work runs in the background. `lands`: that work waits for a token_usage row `go-<job>`, then writes `after-commit-<job>`; `never`: it never ends.",
+    stage: 2,
+    requires: "operator",
+    params: [{ name: "mode", label: "Mode", kind: "enum", options: ["lands", "never"], default: "lands" }],
+    run: async (ctx) => {
+      const id = ctx.job.id;
+      const q = queryDb(ctx.db);
+      await ctx.db.write(async () => {
+        await q.prepare("UPDATE jobs SET progress = 'after-commit queued' WHERE id = ?").run(id);
+        ctx.db.afterCommit(async () => {
+          if (ctx.params.mode === "never") return await new Promise<never>(() => {});
+          for (let end = Date.now() + 60_000; Date.now() < end; await sleep(50)) {
+            if (!await q.prepare("SELECT 1 AS one FROM token_usage WHERE agent = ?").get(`go-${id}`)) continue;
+            const t = new Date().toISOString();
+            await q.prepare(`INSERT INTO token_usage (run_id, agent, stage, model, items, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, started_at, ended_at, cost_usd)
+              VALUES ('test-run', ?, 'test', 'fake', 1, 0, 0, 0, 0, ?, ?, 0)`).run(`after-commit-${id}`, t, t);
+            return;
+          }
+        });
+      }, { afterCommit: "background" });
+      return "after-commit work left running";
     },
   },
 ];
