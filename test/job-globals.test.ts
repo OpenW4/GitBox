@@ -216,6 +216,8 @@ const ALLOWED: Record<string, string> = {
   "sandbox/checkout.ts:inflight": KEYED,
   "sandbox/checkout.ts:held": PROCESS,
   "sandbox/checkout.ts:sizes": CACHE,
+  "sandbox/checkout.ts:pruning": PROCESS,
+  "sandbox/checkout.ts:prunedAt": PROCESS,
   "sandbox/repo-docs.ts:heads": CACHE,
   "task/journal.ts:current": ALS,
   "transcripts/index.ts:sealer": SETUP,
