@@ -1474,9 +1474,10 @@ export function syncRunMode(mode: string, o: { stopped?: boolean; catchupStopped
 }
 
 /**
- * A run's row read back (syncRunMode): "stopped" when its poll stopped at the time budget, "finished" when the poll read
- * everything (a cut-short catch-up included), null for a run that did not poll under a budget (no poll due, `--full` or
- * `--repo`) or has no mode (failed or still running).
+ * A run's row read back (syncRunMode): "stopped" when its poll stopped at the time budget, "finished" when it did not (a
+ * cut-short catch-up included; a poll that left a repo unread or had a failed repo is "finished" too, though it writes no
+ * `polled_at`), null for a run that did not poll under a budget (no poll due, `--full` or `--repo`) or has no mode (failed or
+ * still running).
  */
 export function pollRunState(mode: string | null): "stopped" | "finished" | null {
   if (mode === null || mode === NO_POLL_MODE || mode.endsWith(NO_BUDGET)) return null;

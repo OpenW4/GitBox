@@ -22,7 +22,7 @@ import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAI
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { freshWorker, JOB_WORKER_FRESH_MS } from "./data/jobs/index.ts";
-import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
@@ -47,7 +47,7 @@ export const THRESHOLDS = {
   syncStaleMs: 10 * 60_000,
   /** Consecutive failed sync runs that make a failure of the run itself. */
   syncFailStreak: 3,
-  /** Polls in a row that stopped at their time budget (pollRunState), not counting runs with no poll or no budget: the poll keeps falling behind. */
+  /** Polls in a row that stopped at their time budget (pollRunState), not counting runs with no poll, no budget or that failed: the poll keeps falling behind. */
   pollStoppedStreak: 3,
   /** With tracked repos, a poll finishes at least every BACKSTOP_MS; past three of those, polls keep stopping or leaving a repo unread. */
   pollStaleMs: 3 * BACKSTOP_MS,
@@ -311,8 +311,10 @@ const clock = (at: string): string => `${new Date(at).toISOString().slice(11, 16
 
 /**
  * The sync's warning when its polls keep falling behind: the last pollStoppedStreak runs that polled under a time budget
- * all stopped at it (src/mirror.ts pollRunState; no-poll and unbudgeted runs are passed over), or, with tracked repos,
- * polled_at (the last finished poll) is older than pollStaleMs. Null when neither holds.
+ * all stopped at it (src/mirror.ts pollRunState; no-poll, unbudgeted and failed runs are passed over), or, with tracked repos,
+ * polled_at (the last finished poll; the oldest run kept while it was never written) is older than pollStaleMs. Null when
+ * neither holds. A run that failed (it has no mode) is passed over as well: it neither extends nor breaks a streak.
+ * The runs are the newest SYNC_RUN_WINDOW: a streak that fills them is reported as "At least N".
  */
 function pollBehind(nowMs: number, f: HealthFacts): Check | null {
   const polls = f.syncRuns.flatMap((r) => {
@@ -325,9 +327,12 @@ function pollBehind(nowMs: number, f: HealthFacts): Check | null {
   let since: string | null = null;
   if (stopped >= THRESHOLDS.pollStoppedStreak) {
     since = polls[stopped - 1]!.at;
-    parts.push(`${stopped} polls in a row stopped at the time budget, since ${clock(since)}`);
+    // A streak that reaches the oldest row of a full window may be longer: the count and its start are then lower bounds.
+    const cut = finished === -1 && f.syncRuns.length >= SYNC_RUN_WINDOW;
+    parts.push(`${cut ? "At least " : ""}${stopped} polls in a row stopped at the time budget, since ${clock(since)}${cut ? " or earlier" : ""}`);
   }
-  const polled = f.syncState.polled_at, at = polled ? Date.parse(polled) : NaN;
+  // A polled_at never written (every poll since the first run left a repo unread or failed) counts from the oldest run kept.
+  const polled = f.syncState.polled_at ?? f.firstSyncRunAt, at = polled ? Date.parse(polled) : NaN;
   if (f.tracked.size && !Number.isNaN(at) && nowMs - at > THRESHOLDS.pollStaleMs) {
     since ??= polled;
     parts.push(`No poll has finished in ${minutes(nowMs - at)} (since ${clock(polled!)})`);
