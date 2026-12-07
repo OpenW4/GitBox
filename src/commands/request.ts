@@ -37,7 +37,7 @@ import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import { itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
 import { COMMAND_TEXT_MAX, type CommandPart, type Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
@@ -357,8 +357,7 @@ export function plannedIssue(f: Facts): boolean {
 
 /** A planned issue whose open question is its plan's (next.ts planAsk): after a plan, free text is feedback on it. */
 export function planAsked(f: Facts): boolean {
-  const q = f.question?.state === "open" ? f.question : null;
-  return plannedIssue(f) && q?.cause.kind === "recommendation" && q.cause.plan !== undefined;
+  return plannedIssue(f) && planQuestion(f.question);
 }
 
 /**

@@ -545,6 +545,13 @@ export type Ask = { kind: QuestionKind; text: string; recommendation: Command[];
 export const proposalOf = (q: Question | null | undefined): { from: string; via?: Via } | null =>
   q && q.state === "open" && q.cause.kind === "recommendation" ? q.cause.proposal ?? null : null;
 
+/**
+ * An open question that asks about a plan (next.ts planAsk): on a planned issue (request.ts planAsked) text that is no command
+ * answers it as a change to the plan.
+ */
+export const planQuestion = (q: Question | null | undefined): boolean =>
+  !!q && q.state === "open" && q.cause.kind === "recommendation" && q.cause.plan !== undefined;
+
 // ---- the item row (2.1, 8.1) ----------------------------------------------------------------------------------------------
 
 /** A failing test or failure location, the key red-main comparisons use (design 4.3): never a check name. */
@@ -1509,8 +1516,10 @@ export type View = {
   /**
    * `offGithub`: the router's proposal of a message sent on another surface, whose text quotes that message: it stays off the
    * public GitHub status comment. `carries`: a yes carries the PR (Cause `cannot` `carry`), so `yesRuns` is empty and `yesLine` says the carry.
+   * `planFeedback`: the question of a planned issue's plan (`planned` and planQuestion): text that is no command changes the
+   * plan at once, with no model reading it.
    */
-  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true } | null;
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true; planFeedback?: true } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**

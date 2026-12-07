@@ -1,7 +1,7 @@
 // view(item): everything a surface shows (design 8.3). Status comment, Discord, MCP get_item and the dashboard render it. T1.9.
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
-import { itemId, proposalOf } from "./contract.ts";
+import { itemId, planQuestion, proposalOf } from "./contract.ts";
 import type { Break, Task } from "../task/contract.ts";
 import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
 import { latestBreaks, liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
@@ -179,6 +179,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
   const current = currentPlan(o.planTasks ?? []);
   const inv = newestInvestigation(o.planTasks ?? []);
   const open = row.state !== "merged" && row.state !== "closed";
+  const planned = row.kind === "issue" && open && row.goal !== null && current !== null && row.prNumber === null;
   return {
     item: row.item,
     kind: row.kind,
@@ -202,6 +203,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       id: question.id, askedAt: question.askedAt, kind: question.kind, text: question.text, yesRuns: yes, yesLine: yesText(question), options: question.options,
       ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
       ...(question.cause.kind === "cannot" && question.cause.carry ? { carries: true as const } : {}),
+      ...(planned && planQuestion(question) ? { planFeedback: true as const } : {}),
     } : null,
     parts: row.parts,
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
@@ -209,7 +211,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     wait: o.wait ?? null,
     link: o.link,
     plan: last ? { rev: last.rev, head: last.head, plan: last.plan, current: current?.taskId === last.taskId } : null,
-    planned: row.kind === "issue" && open && row.goal !== null && current !== null && row.prNumber === null,
+    planned,
     investigation: inv ? { taskId: inv.taskId, head: o.planTasks?.find((x) => x.id === inv.taskId)?.headAtStart ?? null, investigation: inv.investigation } : null,
     breaks: row.kind === "pr" && o.breaks?.length ? o.breaks : null,
     history: history.map((h) => ({ at: h.at, kind: h.kind, actor: h.actor, line: h.line })),
