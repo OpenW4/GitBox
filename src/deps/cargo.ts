@@ -47,6 +47,15 @@ const howOf = (f: Fields): Pick<DepPin, "how" | "ref"> =>
 
 type Found = { repo: string; how: DepPin["how"]; ref: string | null; crate: string; patch: boolean };
 
+/**
+ * Where a header's parts name a dependency table (or, one part on, a crate's table in it): first, after `workspace` or after
+ * `target.X`; -1 for any other table, such as a `dependencies` table in package or workspace metadata.
+ */
+function depTableAt(parts: readonly string[]): number {
+  const at = parts[0] === "workspace" ? 1 : parts[0] === "target" ? 2 : 0;
+  return DEP_TABLES.has(parts[at] ?? "") && parts.length <= at + 2 ? at : -1;
+}
+
 /** The GitHub git dependencies a Cargo.toml declares, with the crate name each is known by. */
 export function manifestPins(text: string): Found[] {
   const out: Found[] = [];
@@ -67,9 +76,9 @@ export function manifestPins(text: string): Found[] {
     if (header) {
       close();
       const parts = headerParts(header[1]!);
-      const depAt = parts.findIndex((p) => DEP_TABLES.has(p));
+      const depAt = depTableAt(parts);
       // [dependencies], [target.X.dependencies], [workspace.dependencies]; one part more names a crate's own table.
-      if (depAt >= 0 && depAt >= parts.length - 2) section = { kind: "deps", crate: parts[depAt + 1] ?? null };
+      if (depAt >= 0) section = { kind: "deps", crate: parts[depAt + 1] ?? null };
       else if (parts[0] === "patch" && parts.length >= 2 && parts.length <= 3) section = { kind: "patch", crate: parts[2] ?? null };
       else section = null;
       if (section?.crate) open = { crate: section.crate, patch: section.kind === "patch", text: "" };
@@ -175,8 +184,8 @@ function rewriteRevs(text: string, pick: (repo: string) => string | null): strin
     if (header) {
       closeTable();
       const parts = headerParts(header[1]!);
-      const depAt = parts.findIndex((p) => DEP_TABLES.has(p));
-      const deps = depAt >= 0 && depAt >= parts.length - 2;
+      const depAt = depTableAt(parts);
+      const deps = depAt >= 0;
       const patch = parts[0] === "patch" && parts.length >= 2 && parts.length <= 3;
       const crate = deps ? parts[depAt + 1] : patch ? parts[2] : undefined;
       inDeps = (deps || patch) && !crate;

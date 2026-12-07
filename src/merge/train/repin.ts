@@ -127,7 +127,8 @@ async function pinPathsChanged(git: BatchGit, from: string, to: string, reader: 
   return changed.filter((p) => reader.files.includes(p) || reader.repin!.manifest(p));
 }
 
-const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? "?"))].sort();
+/** The commits `pins` build `slug` at; a pin with no known commit (a short `rev` with no lockfile) stands as `?<ref>`, so a change of it shows. */
+const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
 
 /**
  * What the repin of a car moves: per reader with a repin, per tracked upstream that the base and the members that change its pin

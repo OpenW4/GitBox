@@ -483,6 +483,9 @@ git = "https://github.com/acme/lib.git"
 
 [patch."https://github.com/acme/lib"]
 lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
+
+[package.metadata.dependencies]
+lib-docs = { git = "https://github.com/acme/lib", rev = "${OLD}" }
 `;
   const moved = setCargoRev(toml, "acme/lib", NEW);
   assert.equal(moved.split(NEW).length - 1, 3, "the inline pin, the crate table's pin (git after rev) and the patch");

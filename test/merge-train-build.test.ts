@@ -153,11 +153,7 @@ both("a pin conflict in a member crate's manifest, with no lockfile, is repinned
   };
   const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
   const car = built.cars[0]!;
-  if (built.unresolved.some((u) => u.number === 2)) {
-    assert.ok(!car.merged.some((m) => m.number === 2), "#2 goes to conflict resolution, not into the car");
-    return;
-  }
-  assert.ok(car.merged.some((m) => m.number === 2), "#2 is in the car or waits for a resolution");
+  assert.deepEqual(car.merged.map((m) => m.number), [1, 2], "the pin conflict does not keep #2 out of the car");
   assert.ok(car.held, "the car waits for its repin");
   const done = await advanceRepin(env, car.tip);
   assert.equal(done.kind, "done");
@@ -183,6 +179,23 @@ both("a conflicting `rev` outside the dependency tables is not taken from the ca
   assert.deepEqual(built.unresolved.map((u) => u.number), [2], "#2 waits for a conflict resolution");
   assert.equal(await file(car.tip, "Cargo.toml"), manifest("b"), "the car keeps #1's value");
   assert.equal(queued.length, 0, "no repin");
+});
+
+both("a conflicting short `rev` with no lockfile cannot be repinned: the PR goes to conflict resolution", async ({ db }) => {
+  const { git, commit } = await repo();
+  const { up, ups: [u1, u2, u3] } = await upstream();
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev.slice(0, 8)}" }\n`;
+  const main = await commit([], { "Cargo.toml": manifest(u1) });
+  const a = await commit([main], { "Cargo.toml": manifest(u2) });
+  const b = await commit([main], { "Cargo.toml": manifest(u3) });
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async () => 41, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  assert.deepEqual(built.cars[0]!.merged.map((m) => m.number), [1], "#2's pin is not replaced by #1's");
+  assert.deepEqual(built.unresolved.map((u) => u.number), [2], "#2 waits for a conflict resolution");
 });
 
 both("an upstream whose history cannot be read leaves its pins a plain git merge and does not stop the car build", async ({ db }) => {
