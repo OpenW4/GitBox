@@ -15,7 +15,7 @@
 // build pods, so workspaces can wait behind a steady build queue. Under either capacity, with node and quota reads, a parallel
 // run's summed request is capped to what a node and the quota hold, by the last good read while reads fail (capBounds). A task
 // that does not fit (the first is the head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
-// room is held, before any environment claims, in each pass in which its environment claims, so the tasks behind it in claim order
+// room is held (unless no schedulable node could take it even when empty), before any environment claims, in each pass in which its environment claims, so the tasks behind it in claim order
 // are claimed only beside it, by every environment that shares the view, until it starts. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
@@ -155,7 +155,8 @@ export type CapView = {
   /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
   cpuUse: Map<string, number> | null;
   /**
-   * The queued tasks whose room `cap` holds this pass (the head of an environment's queue, Capacity.hold), each held once: the
+   * The queued tasks whose room `cap` holds this pass (the head of an environment's queue, Capacity.hold), each held once (none when no
+   * schedulable node could ever take it, so nothing is held): the
    * request held, the node it was held on and the task's priority (its place in claim order). A claim checks a task with its own
    * held room given back and, when it does not fit beside them, the room held for the tasks behind it (fitsHeld).
    */
@@ -431,10 +432,11 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       } : undefined;
       // The head's room, once it has waited build_head_reserve_minutes: held in the view, once per pass, so no environment that
       // shares it claims a task behind it that would take that room. The head step (holdHead) has usually held it already.
-      const hold = async (t: FitTask): Promise<void> => {
-        if (!view || "error" in view) return;
-        if (waiting?.id === t.id) waiting.held = true;
-        await holdRoom(ctx, view, t);
+      const hold = async (t: FitTask): Promise<boolean> => {
+        if (!view || "error" in view) return false;
+        const held = await holdRoom(ctx, view, t);
+        if (held && waiting?.id === t.id) waiting.held = true;
+        return held;
       };
       if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
       // One at a time: a claim that cannot start goes back to the queue before the next is taken.
@@ -544,11 +546,17 @@ function requestFor(c: EnvCtx, t: FitTask): Promise<Res> {
   return r;
 }
 
-/** Holds the task's room in the view (Capacity.hold), once per pass whichever environment asks (CapView.held). */
-async function holdRoom(c: EnvCtx, view: ReadView, t: FitTask): Promise<void> {
+/**
+ * Holds the task's room in the view (Capacity.hold), once per pass whichever environment asks (CapView.held). Whether room is
+ * held: false when no schedulable node could take the task even when empty, which takes nothing, so nothing is recorded to give back.
+ */
+async function holdRoom(c: EnvCtx, view: ReadView, t: FitTask): Promise<boolean> {
   const res = await requestFor(c, t);
-  if (view.held.has(t.id)) return;
-  view.held.set(t.id, { res, node: view.cap.hold(res), priority: t.priority });
+  if (view.held.has(t.id)) return true;
+  const node = view.cap.hold(res);
+  if (node === null) return false;
+  view.held.set(t.id, { res, node, priority: t.priority });
+  return true;
 }
 
 /** Holds the room of `holds` in the view again, after a check gave it back (fitsHeld). */
