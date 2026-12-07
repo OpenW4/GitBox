@@ -301,3 +301,29 @@ test("a stop that went on stays so when a later run marks the same stop dropped"
   await t.close();
   assert.equal(tries.infraBound, 1, "the bound counts only the end after the stop that went on");
 });
+
+test("a proof-only retry of a review takeover goes on with the streak of the takeover task that ended at the infra bound, and no other takeover does", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const reviews = [{ id: "r1", login: "mira" }] as never;
+  const clock = "2026-12-05T08:00:00.000Z";
+  const spec = (takeover: NonNullable<Task["trigger"]["takeover"]>) => ({ item, kind: "do" as const, scope: "push" as const, pushes: true, instruction: null, trigger: { preset: "takeover" as const, takeover }, requestedBy: null, headAtStart: HEAD });
+  const first = await insertTask(db, spec({ reviews, clock }), NOW);
+  const error = "GitHub answered 502 Bad Gateway";
+  let at = 0;
+  for (let i = 0; i < INFRA_SAME_MAX; i++) {
+    const run = await insertRun(db, { taskId: first.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+    await endRun(db, run.id, { end: "infra", layer: "github", error }, { at: minute(++at) });
+  }
+  await moveTask(db, first.id, ["queued"], { state: "done", at: minute(at), outcome: "failed", result: { summary: "asked", cannot: { rule: "infra-repeats", detail: "x", layer: "github" } } as never });
+  const proof = { taskId: first.id, commit: HEAD, points: ["one"] };
+  const retry = await insertTask(db, spec({ reviews, clock, proof }), minute(at));
+  await moveTask(db, retry.id, ["queued"], { state: "cancelled", at: minute(at) });
+  const other = await insertTask(db, spec({ reviews, clock: "2026-12-05T09:00:00.000Z", proof }), minute(at));
+  const tries = await triesAt(db, item, HEAD, null);
+  await t.close();
+  const carried = tries[`do:${retry.id}`]!;
+  assert.ok(carried.sameInfra?.n === INFRA_SAME_MAX && carried.sameInfra.carries === true && carried.infraBound === INFRA_SAME_MAX, "the retry starts with the bound's streak");
+  assert.equal(retryRule(carried, { end: "infra", layer: "github", error }, NOW, 0, retry.id).type, "cannot", "the same error ends the retry after its one more try");
+  assert.equal(tries[`do:${other.id}`]!.sameInfra, undefined, "a takeover of other reviews' clock starts its own");
+});
