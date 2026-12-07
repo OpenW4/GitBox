@@ -10,12 +10,13 @@ import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { loadTrain, openBurst, recordEjections, saveMainMark, updateCars } from "../src/data/merge/train.ts";
-import { insertTask } from "../src/data/task/index.ts";
+import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { land, planLanding } from "../src/merge/train/land.ts";
 import { handleOutside, isOutsidePush, stranded } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
-import { leftQueue } from "../src/merge/train/pass.ts";
-import { CAR_FIX_NOTE } from "../src/merge/train/ci.ts";
+import { leftQueue, repinFailed, startPending } from "../src/merge/train/pass.ts";
+import { CAR_FIX_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
+import { CAR_PUBLISH_TRIES } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import type { BuildInput } from "../src/merge/train/build.ts";
 import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
@@ -510,6 +511,130 @@ test("a green packed car with a member that left does not cancel the moved car's
   assert.equal(top.fixAt, cars[2]!.fixAt);
   assert.deepEqual(after.cars.slice(0, -1).flatMap((c) => c.members.map((x) => x.number)).sort(), [2, 3]);
   await w.db.close();
+});
+
+test("a PR that left a car below a moved car whose triage ended, or that ran and waits for a triage of its own, is left in its car", async () => {
+  for (const kind of ["ended", "own"] as const) {
+    const w = await world();
+    const { cars, waiting, heads, task } = await movedTrain(w);
+    const m = cars[2]!;
+    if (kind === "ended") {
+      // The fix is made and PR 5 is not back in the queue yet: the start step rebuilds the moved car with it once it is.
+      await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "pushed" });
+    } else {
+      // The moved car ran and failed: its triage was asked for itself, and the cars above it are paused for it.
+      await moveTask(w.db, task.id, ["queued"], { state: "done", at: T0, outcome: "replied" });
+      const own = await insertTask(w.db, { item: { repo: REPO, number: 5 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: m.id, tip: m.tip, base: m.base, prs: [4, 5] } }, requestedBy: null, headAtStart: heads.get(5)! }, T0);
+      await updateCars(w.db, REPO, [{ id: m.id, at: T0, set: { state: "open", fixTask: own.id, pr: { number: 903, url: "https://github.com/storytold/app/pull/903" }, fork: "storytold/app", prAt: T0 } }]);
+    }
+    await hold(w.db, 1);
+    const { ci, calls } = fakeCi();
+    const events: MergeEvent[] = [];
+    const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"] };
+    const train = await loadTrain(w.db, REPO);
+    const after = await leftQueue(ctx, train, { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
+    assert.deepEqual(after, train, `${kind}: no car is rebuilt`);
+    assert.deepEqual(calls, [], kind);
+    assert.deepEqual(events, [], kind);
+    await w.db.close();
+  }
+});
+
+test("a repin that holds the rebuilt moved car keeps its wait note", async () => {
+  const w = await world();
+  const { cars, waiting, heads, summary } = await movedTrain(w);
+  await hold(w.db, 1);
+  const { ci } = fakeCi();
+  const events: MergeEvent[] = [];
+  const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"] };
+  const build = buildOf(w);
+  const held = async (git: unknown, input: BuildInput) => ({ ...await build(git, input), ...(input.prs.some((p) => p.number === 5) ? { held: "its repin waits" } : {}) });
+  const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: held as never, who: { name: "t", email: "t@example.com" } });
+  const top = after.cars.at(-1)!;
+  assert.notEqual(top.id, cars[2]!.id);
+  assert.deepEqual(top.members.map((x) => x.number), [4, 5]);
+  assert.equal(top.summary, summary, "it still reads as waiting for its triage");
+  assert.ok(!events.some((e) => e.kind === "car-fix-ended"));
+  await w.db.close();
+});
+
+/** The moved train with car B not started yet: a start `refused` refuses fails, any other car starts. */
+async function unstartedB(w: W, refused: (car: Car) => { ok: false; error: string } | null) {
+  const t = await movedTrain(w);
+  await updateCars(w.db, REPO, [{ id: t.cars[1]!.id, at: T0, set: { state: "checking", pr: null, prAt: null, fork: null } }]);
+  const { ci, calls } = fakeCi();
+  const start: CarCi["start"] = async (car) => refused(car) ?? await ci.start(car);
+  return { ...t, ci: { ...ci, start }, calls };
+}
+
+/** The moved car rebuilt with its triage: its PRs, carry and wait, with the old moved car as its parent. */
+function keptTriage(top: Car, m: Car, summary: string) {
+  assert.deepEqual(top.members.map((x) => x.number), [4, 5]);
+  assert.notEqual(top.id, m.id);
+  assert.equal(top.moved, true);
+  assert.equal(top.fixAt, m.fixAt);
+  assert.equal(top.fixTask, m.fixTask);
+  assert.equal(top.summary, summary);
+  assert.equal(top.parentId, m.id);
+  assert.equal(top.state, "checking", "it waits for its triage's PR to start");
+}
+
+test("a car below a moved car waiting for its triage whose tip is not in the cache is rebuilt as it was, with the moved car's triage kept", async () => {
+  const w = await world();
+  const { cars, waiting, heads, ci, summary } = await unstartedB(w, (car) => (car.id === cars[1]!.id ? { ok: false, error: TIP_MISSING } : null));
+  const events: MergeEvent[] = [];
+  const ctx = { ...ctxOf(w, waiting, heads, ci, events), params: { layer: 4, runs: 4, ciMs: 3_600_000 } as PassCtx["params"] };
+  const after = await startPending(ctx, await loadTrain(w.db, REPO), { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
+  assert.ok(!events.some((e) => e.kind === "left-car" || e.kind === "car-fix-ended"), "no PR leaves, and the triage goes on");
+  assert.deepEqual(after.cars.map((c) => c.members.map((x) => x.number)), [[1, 2], [3], [4, 5]], "rebuilt one car per old car, the waiting PRs left out");
+  assert.equal(after.cars[0]!.id, cars[0]!.id, "the car below is not rebuilt");
+  assert.equal(after.cars[1]!.base, cars[1]!.base);
+  assert.equal(after.cars[1]!.parentId, cars[1]!.id);
+  assert.equal(after.cars[2]!.base, after.cars[1]!.tip);
+  keptTriage(after.cars[2]!, cars[2]!, summary);
+  await w.db.close();
+});
+
+test("a car below a moved car waiting for its triage whose start tries ran out ends, and the moved car is rebuilt on its base with its triage kept", async () => {
+  const w = await world();
+  const { cars, waiting, heads, ci, summary } = await unstartedB(w, (car) => (car.id === cars[1]!.id ? { ok: false, error: "GitHub refused the push" } : null));
+  await updateCars(w.db, REPO, [{ id: cars[1]!.id, at: T0, set: { summary: `CI not started (start try ${CAR_PUBLISH_TRIES - 1}): GitHub refused the push` } }]);
+  const events: MergeEvent[] = [];
+  const later = new Date(Date.parse(T0) + 60 * 60_000);
+  const ctx = { ...ctxOf(w, waiting, heads, ci, events), now: later, params: { layer: 4, runs: 4, ciMs: 3_600_000 } as PassCtx["params"] };
+  const after = await startPending(ctx, await loadTrain(w.db, REPO), { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
+  assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [3], "the ended car's PR goes back to the queue");
+  assert.ok(!events.some((e) => e.kind === "car-fix-ended"), "the triage goes on");
+  assert.deepEqual(after.cars.map((c) => c.members.map((x) => x.number)), [[1, 2], [4, 5]], "no waiting PR is packed under the moved car");
+  assert.equal(after.cars[1]!.base, cars[1]!.base, "on the ended car's base");
+  keptTriage(after.cars[1]!, cars[2]!, summary);
+  await w.db.close();
+});
+
+test("a failed repin below a moved car waiting for its triage keeps the triage; one that drops the triaged PR ends it and the wait", async () => {
+  const plan = { targets: [{ ecosystem: "cargo", upstream: "libs", slug: "acme/libs", commit: "c".repeat(40), crates: ["libs"] }], movers: [3, 5] };
+  for (const at of [1, 2]) {
+    const w = await world();
+    const { cars, waiting, heads, task, summary } = await movedTrain(w);
+    const { ci } = fakeCi();
+    const events: MergeEvent[] = [];
+    const ctx = { ...ctxOf(w, waiting, heads, ci, events), params: { layer: 4, runs: 4, ciMs: 3_600_000 } as PassCtx["params"] };
+    const after = await repinFailed(ctx, await loadTrain(w.db, REPO), at, cars[at]!, { kind: "failed", why: "its lockfile rebuild failed", plan, failures: 1 }, { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
+    if (at === 1) {
+      assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [3]);
+      assert.ok(!events.some((e) => e.kind === "car-fix-ended"), "the triage goes on");
+      assert.deepEqual(after.cars.map((c) => c.members.map((x) => x.number)), [[1, 2], [4, 5]], "rebuilt one car per old car, the waiting PRs left out");
+      keptTriage(after.cars[1]!, cars[2]!, summary);
+    } else {
+      assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [5]);
+      assert.deepEqual(events.filter((e) => e.kind === "car-fix-ended").map((e) => e.item.number), [5], "the triaged PR left: its triage ends");
+      const top = after.cars.at(-1)!;
+      assert.deepEqual(top.members.map((x) => x.number), [4]);
+      assert.equal(top.fixTask, task.id);
+      assert.ok(!top.summary?.startsWith(CAR_FIX_NOTE), "it no longer reads as waiting for its triage");
+    }
+    await w.db.close();
+  }
 });
 
 test("a landing refuses a car with a held member, held after the pass read its queue", async () => {

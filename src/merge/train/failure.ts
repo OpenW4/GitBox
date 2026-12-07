@@ -49,7 +49,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { movedOnTop, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { movedFrom, movedOnTop, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -189,10 +189,10 @@ async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): P
  * it, each from its own old car (`parentId`), so the red car the PRs were ejected from is the parent or a car below it.
  */
 async function lineageOf(ctx: PassCtx, car: Car): Promise<Ejection[]> {
-  // A moved car (moveRed) holds the PRs of the red car it moved: it has that car's lineage.
-  let from: Car | undefined = car;
-  for (let steps = 0; from?.moved && from.parentId !== null && steps < 64; steps++) from = (await loadCars(ctx.db, [from.parentId])).get(from.parentId);
-  if (!from || from.parentId === null) return [];
+  // A moved car (moveRed) holds the PRs of the red car it moved: it has that car's lineage, however often it was rebuilt meanwhile
+  // (a moved car it could not be traced back from has none).
+  const from = await movedFrom(ctx.db, car);
+  if (from.moved || from.parentId === null) return [];
   const open = await loadEjections(ctx.db, ctx.repo, { open: true });
   if (!open.length) return [];
   let id: number | null = from.parentId;
@@ -924,12 +924,7 @@ export const redHoldMs = (ciMs: number): number => Math.max(RED_HOLD_MIN_MS, 2 *
  * until its fresh CI fails.
  */
 async function redSince(ctx: PassCtx, car: Car): Promise<string> {
-  let from = car;
-  for (let steps = 0; from.moved && from.parentId !== null && steps < 64; steps++) {
-    const up = (await loadCars(ctx.db, [from.parentId])).get(from.parentId);
-    if (!up) break;
-    from = up;
-  }
+  const from = await movedFrom(ctx.db, car);
   return from.firstFailedAt ?? from.updatedAt;
 }
 const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.getTime() < Date.parse(await redSince(ctx, car)) + redHoldMs(ctx.params.ciMs);

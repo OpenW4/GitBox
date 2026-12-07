@@ -236,13 +236,14 @@ const heldForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NO
  * Members that left the merge queue (held, released, closed, pushed to, or anything else that ends their `merge`): the lowest car
  * holding a member no longer queued at its car head is rebuilt without it, and the cars above are repacked, as after an ejection;
  * each PR that left gets its `left-car`. A car whose CI started is no exception: a held PR never stays in a car that can land.
- * A car that waits for its model triage, or is paused for one, and every car above it are left to the failure step: the triaged PR is
- * out of the queue while its CI fix task runs, and the triage's verdict, the paused cars' resumption or the landing's guard handles
- * them. A car below a moved car waiting for its triage (outside.ts triageMoved) that lost a member is rebuilt without it all the
- * same: the cars from it up are repacked and the moved car is rebuilt on top of them with its triage kept (outside.ts rebuildUnder),
- * so no PR waits in a car with one that left. A car below a triage car that did not move, or below a paused car, that lost a member
- * is left until the triage ends, since rebuilding it would close the car above it with the triage waiting. Cars of one are the
- * landing's own. Returns the train after.
+ * The lowest car that waits for its model triage, or is paused for one, and every car above it are left to the failure step and the
+ * start step: the triaged PR is out of the queue while its CI fix task runs, and the triage's verdict, the paused cars' resumption or
+ * the landing's guard handles them. So is a car below it that lost a member, until the triage ends, since rebuilding it would close
+ * the car above it with the triage waiting; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
+ * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
+ * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
+ * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
+ * Returns the train after.
  */
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
@@ -256,7 +257,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
     // An unstarted moved car with a triage task that lost one PR is the start step's: its triage may have taken the PR out of the queue.
     if (car.moved && car.fixTask !== null && car.state === "checking" && !car.pr && gone.length === 1) continue;
     const text = `${gone.map((m) => `#${m.number}`).join(", ")} left the merge queue`;
-    if (stop >= 0 && !triageMoved(stack[stop]!)) {
+    if (stop >= 0 && !(await triageMoved(ctx, stack[stop]!))) {
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
       return train;
     }
@@ -275,10 +276,10 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
  * (the same members on the same base give the same tip), without counting a start try, once the base is in the cache; a base that
  * cannot be had counts as a try. Otherwise the start is tried again after each CAR_PUBLISH_RETRY_MIN period, and after
  * CAR_PUBLISH_TRIES the car ends, its PRs go back to the queue and the cars above are rebuilt. These rebuilds, and that of a failed
- * repin, under a moved car waiting for its triage repack the cars and rebuild the moved car on top with its triage kept
- * (outside.ts rebuildUnder).
+ * repin, rebuild the cars one per old car; a moved car among them that waits for its triage is rebuilt in its place with its triage
+ * kept (outside.ts rebuildUnder).
  */
-async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
+export async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
   const stop = stackOf(train).findIndex(heldForTriage);
   for (const [idx, stacked] of stackOf(train).entries()) {
@@ -319,7 +320,8 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     }
     let why = fixedWhy(r.error);
     if (r.error === TIP_MISSING) {
-      // Pushing again cannot bring the tip back; a rebuild on the same base makes the same commit again.
+      // Pushing again cannot bring the tip back; a rebuild on the same base makes the same commit again (the cars above it too, a
+      // moved car waiting for its triage kept in its place with its triage: outside.ts rebuildUnder).
       const missing = await baseMissing(ctx, stackOf(train), idx);
       if (!missing) return await rebuildUnder(ctx, train, idx, car.base, { text: TIP_MISSING, cause: "silent" }, rebuild);
       why = `${TIP_MISSING}, and ${missing}`;
@@ -398,7 +400,8 @@ async function readCars(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Pr
     if (r.state === "none") {
       const v = silentCar(car, ctx.params.ciMs, ctx.now);
       if (v.kind === "wait") { await note(ctx, car, v.note); continue; }
-      if (v.kind === "rebuild") return { train: await rebuildFrom(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings };
+      // A moved car above it that waits for its triage is rebuilt in its place with its triage kept (outside.ts rebuildUnder).
+      if (v.kind === "rebuild") return { train: await rebuildUnder(ctx, train, idx, car.base, { text: v.note, cause: "silent" }, { ...rebuild, silent: true }), readings };
       const first = { runId: 0, job: v.note, at: ctx.now.toISOString() };
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at: first.at, set: { summary: v.note, firstFailedAt: car.firstFailedAt ?? first.at, failedJob: v.note }, onlyIf: ACTIVE_BATCH }]);
       r = { ...r, state: "failed", first, ended: true };
