@@ -247,16 +247,19 @@ const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOU
 const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
 
 /**
- * Whether a given-back run counts as a failure of its step: the designed hand-off retries the task at once on whichever runner can
- * take it (src/task/retry.ts), so it counts only when the task's next run was not claimed within the first infra backoff
- * (INFRA_BACKOFF_MS) of its end, judged once that time has passed, or when it is one of giveBacksInRow or more give-backs of the
- * task in a row (with no other end between them). A give-back does not raise the task's try count, so the runs are in claim order,
- * not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
+ * Whether a given-back run counts as a failure of its step. The designed hand-off re-queues the task at once (src/task/retry.ts),
+ * and its next run is claimed once a runner has room and a workspace slot is free, which on a busy day can take minutes; so how
+ * soon it was claimed says nothing. A give-back with a later run of the same task does not count, however late that run was
+ * claimed; one with no later run does not count while the task is queued (its retry waits for room) or cancelled (it was stopped
+ * before a next run). Only a give-back with no later run whose task is done or running counts, once the first infra backoff
+ * (INFRA_BACKOFF_MS) has passed since its end: the call did not go on. A give-back also counts when it is one of giveBacksInRow
+ * or more give-backs of the task in a row (with no other end between them), whatever its retries did. A give-back does not raise
+ * the task's try count, so the runs are in claim order, not try order. `runs`: the task's runs by claim (claimedAt, then id);
+ * `i`: the index of the run in them.
  */
 function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
-  const end = Date.parse(runs[i]!.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
-  const next = runs[i + 1];
-  if (next ? Date.parse(next.claimedAt) - end > slack : now - end > slack) return true;
+  const run = runs[i]!, end = Date.parse(run.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
+  if (!runs[i + 1] && (run.taskState === "done" || run.taskState === "running") && now - end > slack) return true;
   let from = i, to = i;
   while (from > 0 && givenBack(runs[from - 1]!)) from--;
   while (to < runs.length - 1 && givenBack(runs[to + 1]!)) to++;
@@ -266,7 +269,8 @@ function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
 /**
  * step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task
  * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: a burst of give-backs whose tries went on
- * elsewhere is no failure. A run that ended because its task was cancelled, or at the source size limit, is none either.
+ * elsewhere is no failure, nor is one whose retry still waits for runner room or a workspace slot, or whose task was cancelled
+ * before a next run. A run that ended because its task was cancelled, or at the source size limit, is none either.
  */
 function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: number): void {
   const L = EVAL_LIMITS;

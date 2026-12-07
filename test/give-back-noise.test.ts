@@ -26,9 +26,9 @@ function runsOf() {
   let id = 0;
   const runs: Run[] = [];
   const run = (taskId: number, n: number, claimed: number, o: Partial<Run>): void => {
-    runs.push({ id: ++id, taskId, kind: "review", repo: "app", number: 100 + taskId, try: n, claimedAt: iso(claimed), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: null, firstCallId: null, ...o });
+    runs.push({ id: ++id, taskId, kind: "review", repo: "app", number: 100 + taskId, try: n, claimedAt: iso(claimed), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done", ...o });
   };
-  const back = (taskId: number, n: number, end: number): void => run(taskId, n, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: backErr });
+  const back = (taskId: number, n: number, end: number, o: Partial<Run> = {}): void => run(taskId, n, end - 10 * M, { endedAt: iso(end), endKind: "infra", layer: "runner", error: backErr, ...o });
   return { runs, run, back };
 }
 
@@ -75,14 +75,29 @@ test("step-failing and retries: runs that ended on a source over its size limit 
   assert.deepEqual(groups.map((g) => g.key), [], "source-size ends raise no group");
 });
 
-test("step-failing: a give-back whose next try did not start within the infra backoff counts, once that time has passed", () => {
-  const late = runsOf();
-  // Three tasks given back once each: one retried only after the backoff, two never retried, all long ago.
-  late.back(1, 1, NOW - 2 * H);
-  late.run(1, 1, NOW - 2 * H + INFRA_BACKOFF_MS[0]! + M, {});
-  late.back(2, 1, NOW - 2 * H + M);
-  late.back(3, 1, NOW - 2 * H + 2 * M);
-  assert.equal(stepFailing(late.runs).length, 1, "give-backs whose tries did not go on are reported");
+test("step-failing (autocraft#1038): a give-back counts only when its task ended without running again, once the infra backoff has passed", () => {
+  // Three tasks given back once each, whose retries waited for runner room or a workspace slot well past the backoff, then ran and ended done.
+  const waited = runsOf();
+  for (let t = 1; t <= 3; t++) {
+    const end = NOW - 2 * H + t * M;
+    waited.back(t, 1, end);
+    waited.run(t, 1, end + INFRA_BACKOFF_MS[0]! + 7 * M, { endedAt: iso(end + 40 * M), endKind: "outcome", outcome: "done" });
+  }
+  assert.deepEqual(stepFailing(waited.runs), [], "give-backs whose retries waited for room and then ran are no step failure");
+
+  // Three give-backs long ago with no next run, of tasks still queued (their retries wait for room) or cancelled before one.
+  const pending = runsOf();
+  pending.back(1, 1, NOW - 2 * H, { taskState: "queued" });
+  pending.back(2, 1, NOW - 2 * H + M, { taskState: "queued" });
+  pending.back(3, 1, NOW - 2 * H + 2 * M, { taskState: "cancelled" });
+  assert.deepEqual(stepFailing(pending.runs), [], "give-backs of tasks still queued or cancelled are no step failure");
+
+  // Three give-backs long ago with no next run, of tasks that are done or running: the calls did not go on.
+  const lost = runsOf();
+  lost.back(1, 1, NOW - 2 * H);
+  lost.back(2, 1, NOW - 2 * H + M);
+  lost.back(3, 1, NOW - 2 * H + 2 * M, { taskState: "running" });
+  assert.equal(stepFailing(lost.runs).length, 1, "give-backs whose tasks ended without running again are reported");
 
   // The same three, but the latest ended just now: its retry may still start, so it does not count yet.
   const fresh = runsOf();
