@@ -104,7 +104,11 @@ async function serve(): Promise<void> {
   }
   if (lease.epoch) setFence({ role: "runner", epoch: lease.epoch });
   leading = true;
-  const stalls = watchStalls((l) => console.error(`runner: ${l}`));
+  // The watchdog sends the diagnostic report's signal once per block only when Node was started to take it (--report-on-signal,
+  // as the container's entrypoint does): without that, SIGUSR2 would end the process.
+  const reportSignal = process.report.reportOnSignal ? process.report.signal as NodeJS.Signals : null;
+  const stalls = watchStalls((l) => console.error(`runner: ${l}`), { watchdog: { prefix: "runner: ", reportSignal } });
+  console.log(`runner: event loop watchdog on; ${reportSignal ? `a block over 5 s also writes a diagnostic report (${reportSignal})` : "no diagnostic report on a block (start Node with --report-on-signal for one)"}`);
 
   // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
   standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));
@@ -180,7 +184,8 @@ async function serve(): Promise<void> {
   stalls.step("the pipeline");
   // The in-process worker starts once the runner's recover has run, so it claims nothing that recover still reads; its stop gives
   // its jobs back (park, or resume as after a stop) before the database closes.
-  let workerDone: Promise<void> | null = null;
+  // Widened by hand: it is assigned in the serve callback, which TypeScript does not see, so it would narrow it to null.
+  let workerDone = null as Promise<void> | null;
   const stopJobStalls = worker ? watchJobStalls(() => [...worker.host.running.keys()].map(String)) : null;
   try {
     await runner.serve(ac.signal, Number(envVar("RUNNER_POLL_MS")) || 2000, () => {

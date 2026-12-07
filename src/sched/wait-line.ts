@@ -99,7 +99,10 @@ export function callRecord(c: QueuedCall, room: WaitRoom | null, nowMs: number):
 /** The build slots of the environments that take builds: their slots and the tasks they run. */
 export type BuildRoom = { slots: number; running: number };
 
-/** An item's first queued build task (its PR's) in the build claim's order (byClaimOrder), against the environments' slots. */
+/**
+ * An item's first queued build task (its PR's) in the build claim's order (byClaimOrder), against the environments' slots. `tasks`:
+ * the queued tasks some environment would take (src/sched/wait-read.ts claimableBuilds), so place and total count only those.
+ */
 export function buildRecord(tasks: readonly WaitBuildTask[], item: ItemKey, room: BuildRoom | null): WaitRecord | null {
   const p = placeOf([...tasks].sort(byClaimOrder), sameItem(item));
   return p && {
