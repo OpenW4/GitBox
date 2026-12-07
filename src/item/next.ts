@@ -360,6 +360,11 @@ export function nextPr(f: PrFacts): Next {
     // When GitHub calls the PR conflicting, any unclean update starts the fix, whatever default head it fetched (the poll may not
     // have read it yet); the base check applies only when GitHub does not say conflicting.
     const uncleanUpdate = f.merge.mergeable === "conflicting" ? !!f.tries.update?.unclean : unclean;
+    // A clean merge the gate refused at lint: the conflict task gets the lint problems in its trigger, never in its instruction
+    // (the gate reads that as a person's words, and the problems are the merged tree's untrusted output). When GitHub calls the PR
+    // conflicting, git no longer merges it cleanly: that is a conflict of files, whatever lint refused before.
+    const lint = uncleanUpdate && f.merge.mergeable !== "conflicting" ? f.tries.update?.unclean : undefined;
+    if (lint?.problems?.length) return start(f, "conflict", null, { lintRefused: { base: lint.base, problems: lint.problems } }, "The default branch merges cleanly, but the merged tree fails the lint checks");
     if ((f.tries.update?.work ?? 0) > 0 || uncleanUpdate) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }

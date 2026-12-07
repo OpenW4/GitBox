@@ -158,6 +158,12 @@ export type TaskTrigger = {
    */
   base?: string;
   /**
+   * `conflict` next() started for an update whose clean merge of the default branch at `base` the gate refused at lint
+   * (TaskResult.unclean `problems`): the lint problems of that merged tree, which the session fixes. They are untrusted output of
+   * the merged tree, so they travel here and never in the instruction, which the gate reads as a person's words.
+   */
+  lintRefused?: { base: string; problems: string[] };
+  /**
    * `update` next() started after a CI fix found the failure not the PR's (check 17): the default branch's head the mirror read
    * then. One such update runs per PR head and default-branch head.
    */
@@ -383,8 +389,11 @@ export type TaskResult = {
   /**
    * `update` (nothing-to-do): the default branch at `base` does not merge cleanly into the head (conflicts in `files`), whatever
    * GitHub's mergeability says. That moves the item on to `conflict` (Tries.unclean), so the end is no try without progress.
+   * `problems`: the merge is clean (`files` is empty), but the gate refused the merged tree at lint (a semantic conflict: the
+   * PR's change and the default branch's do not fit together); each is `path[:line]: detail`, or the detail alone when the
+   * problem names no path, each detail cut to LINT_DETAIL_MAX; the first LINT_PROBLEMS_MAX, then one entry that counts the rest.
    */
-  unclean?: { base: string; files: string[] };
+  unclean?: { base: string; files: string[]; problems?: string[] };
   /**
    * `update`, `conflict` (nothing-to-do), `ci-fix`: this try found that the PR's branch cannot take the default branch's merge from
    * AutoCraft, and recorded it as the head's landing refusal (src/data/landing): the PR goes on through a merge batch. That moves

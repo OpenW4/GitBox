@@ -849,8 +849,11 @@ export type Tries = {
    * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
    * cannot start another. `from`: the default head the mirror had read when next() started the update (TaskTrigger.notOurs.main);
    * the update may have fetched a newer one, so check 13 also counts the end while the stored default head is still `from`.
+   * `problems`: the merge was clean but the gate refused the merged tree at lint (TaskResult.unclean `problems`); check 13 passes
+   * them to the conflict task (TaskTrigger.lintRefused) while GitHub does not call the PR conflicting. A conflict started for them
+   * ends this only once it pushed, found the default branch merged or found the branch cannot take the merge (src/data/task triesOfRows), so a session that changed nothing counts toward the conflict's tries.
    */
-  unclean?: { taskId: number; base: string; from?: string };
+  unclean?: { taskId: number; base: string; from?: string; problems?: string[] };
 };
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
