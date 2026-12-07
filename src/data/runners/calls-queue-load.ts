@@ -1,7 +1,7 @@
 // The queue read behind `loadQueue` and the claim (not exported by index.ts).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { indexedBy, inList, literal } from "../../db/kx.ts";
+import { indexedBy, inList, jsonBool, literal } from "../../db/kx.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { loadRunningCounts } from "../inference/index.ts";
 import { cachedQueue, callRepos, keepParsed, laneOf, parsedOf, queueSignature, storeQueue, type Parsed } from "./calls-shared.ts";
@@ -30,7 +30,9 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
       // The texts that never change, only for calls not parsed before.
       .select((eb) => [eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("items")).end().as("items"), eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("repos")).end().as("repos"),
         // A workspace session's call: the workspace it uses is bound to it in the transaction that queued it (src/build/workspace-call.ts).
-        eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.case().when(eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))).then(1).else(0).end()).end().as("workspace")])
+        eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.case().when(eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))).then(1).else(0).end()).end().as("workspace"),
+        // A turn of an item session: its stored bundle's itemSession (src/task/session.ts turnCallRequest).
+        eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(jsonBool(db, eb.ref("bundle"), "$.itemSession")).end().as("item_session")])
       .where("state", "=", literal("queued"))),
     loadRunningCounts(db, now),
   ]));
@@ -40,7 +42,7 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
     let p = known.get(id);
     if (!p) {
       const refs = JSON.parse(r.items!) as ItemRef[];
-      p = { refs, repos: callRepos({ repos: r.repos, refs, repo: r.repo }), workspace: Number(r.workspace) === 1 };
+      p = { refs, repos: callRepos({ repos: r.repos, refs, repo: r.repo }), workspace: Number(r.workspace) === 1, itemSession: Number(r.item_session) === 1 };
     }
     seen.set(id, p);
     return {
@@ -48,7 +50,7 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
       timeoutMs: Number(r.timeout_ms), refs: p.refs, repos: p.repos, releasedBy: r.released_by?.toLowerCase() ?? null, releasedToken: r.released_token == null ? null : Number(r.released_token), releasedAt: r.released_at, releaseWaitMs: r.release_wait_ms == null ? null : Number(r.release_wait_ms),
       forLogin: r.for_login?.toLowerCase() ?? null, boundSlot: Number(r.bound_slot) === 1, fallbackLogin: r.fallback_login?.toLowerCase() ?? null, lane: laneOf(r), refusedToken: r.refused_token == null ? null : Number(r.refused_token), pickedBy: r.picked_by?.toLowerCase() ?? null, pickedAt: r.picked_at, pickUntil: r.pick_until,
       askedModel: r.asked_model, queuedMs: Number(r.queued_ms), queuedSince: r.queued_since, error: r.error, level: Number(r.level), jobId: r.job_id, since: Number(r.since),
-      cls: Number(r.cls), repo: r.repo, workspace: p.workspace,
+      cls: Number(r.cls), repo: r.repo, workspace: p.workspace, itemSession: p.itemSession,
     };
   });
   keepParsed(db, seen);

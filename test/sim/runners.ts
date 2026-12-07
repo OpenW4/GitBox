@@ -8,7 +8,7 @@ import { taskChoiceOf } from "../../src/remote/my-tasks.ts";
 
 const CORE_TASK_CHOICES = ["review", "fixup", "fix", "postmerge"];
 import type { EarlierCall, SessionDeps, TurnReply, TurnRequest } from "../../src/task/session.ts";
-import { TURN_QUEUE_WAIT_MS } from "../../src/task/session.ts";
+import { TURN_QUEUE_WAIT_MS } from "../../src/remote/view.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";

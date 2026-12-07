@@ -26,7 +26,7 @@ import { ensurePrompts } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
-import { canWriteOf, freeSlotsOf, freshReady, heldUntil, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
+import { canWriteOf, freeSlotsOf, freshReady, heldUntil, holdKeeps, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
@@ -925,7 +925,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
     const holds = why === "login-refresh" || why === "quota-held";
-    const end = holds && until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs ? until : null;
+    const end = holds && holdKeeps(until, nowMs, queuedMs, holdMs) ? until : null;
     kept = end;
     if (end !== null) {
       // The wait for its end is no give-back wait: one starts only once the end has passed.

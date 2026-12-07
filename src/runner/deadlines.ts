@@ -3,7 +3,8 @@
 // the deadline is the larger of the two, so a job is never stopped while the code would still let it work.
 import { GROOM_MAX_CHECKS } from "../groom/schedule.ts";
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
-import { TRY_TURNS_MAX, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
+import { TRY_TURNS_MAX } from "../task/session.ts";
+import { TURN_QUEUE_WAIT_MS } from "../remote/view.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 

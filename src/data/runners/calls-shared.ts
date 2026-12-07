@@ -208,7 +208,7 @@ export function callRepos(c: { repos: string | null; refs: readonly { repo: stri
 }
 
 /** The parsed texts of queued calls by id; they never change. */
-export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; workspace: boolean };
+export type Parsed = { refs: import("./types.ts").QueuedCall["refs"]; repos: string[]; workspace: boolean; itemSession: boolean };
 const parsedCalls = new WeakMap<Db, Map<number, Parsed>>();
 export const parsedOf = (db: Db): ReadonlyMap<number, Parsed> => parsedCalls.get(db) ?? new Map();
 export const keepParsed = (db: Db, m: Map<number, Parsed>): void => void parsedCalls.set(db, m);
