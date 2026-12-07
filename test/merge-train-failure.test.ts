@@ -193,8 +193,11 @@ test("a car whose repin failed is rebuilt without the PRs that moved the pins, a
     });
     const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tip3", below: null, root: "main1", members: [member(2), member(3)], state: "checking" }], AT, "test");
     const w = worldOf(db, [waiting(2), waiting(3)]);
-    await repinFailed(w.ctx, await loadTrain(db, REPO), 0, car!, { kind: "failed", why: "its lockfile rebuild failed", plan, failures: 3 }, REBUILD);
+    const held = await repinFailed(w.ctx, await loadTrain(db, REPO), 0, car!, { kind: "failed", why: "its lockfile rebuild failed", plan, failures: 3 }, REBUILD);
     assert.ok(!w.events.some((e) => e.kind === "refused"), "while a question about the upstream is open, no other PR is asked");
+    assert.ok(!w.events.some((e) => e.kind === "left-car"), "and none goes back to the queue to be packed and fail again");
+    assert.deepEqual(held.cars.flatMap((c) => c.members.map((m) => m.number)), [2, 3], "the car keeps its PRs");
+    assert.match((await loadTrain(db, REPO)).cars.find((c) => c.id === car!.id)?.summary ?? "", /asked about libs already: the car waits for the answer/, "and waits, with the question named");
   } finally {
     await db.close();
   }
