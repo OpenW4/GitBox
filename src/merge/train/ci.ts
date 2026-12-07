@@ -62,6 +62,8 @@ export const TIP_MISSING = "the car's tip is not in the git cache";
 export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model session triages it in a workspace";
 /** The summary start of a car whose CI was cancelled while a car below it is red (failure.ts pauseAbove); it is rebuilt after. */
 export const PAUSED_NOTE = "its CI was cancelled while a car below it is red";
+/** Whether the car waits for its model triage or is paused for one: the triaged PR is out of the queue while its CI fix task runs. */
+export const heldForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NOTE) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
 /** The summary of a car a required check never reports on: the repository's checks, not a PR, hold it. */
 export const UNREPORTED_NOTE = "a required check never reports on merge cars; the car waits for the repository's checks";
 /** The job a no-CI repo's tip build fails as (FirstFailure.job, prefix). */

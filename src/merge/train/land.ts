@@ -13,7 +13,8 @@ import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
-import { rebuildUnder, stackOf } from "./outside.ts";
+import { heldForTriage } from "./ci.ts";
+import { rebuildUnder, stackOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
@@ -103,6 +104,16 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   const cars = plan.kind === "car" ? stack.slice(0, top + 1) : [];
   const members: CarMember[] = plan.kind === "car" ? cars.flatMap((c) => c.members) : [{ number: plan.item.number, head: plan.head, resolved: false }];
   const tip = plan.kind === "car" ? plan.tip : plan.head;
+  // The lowest car waiting for its triage, or paused for one. A car below it whose member the landing refuses is left in its car
+  // until the triage ends, as pass.ts leftQueue leaves it: rebuilding it would close the triage car. Not under an unstarted moved car
+  // whose triage still runs (outside.ts triageMoved), which rebuildUnder rebuilds on top with its triage kept. `from` indexes `cars`,
+  // the bottom of the stack.
+  const held = stack.findIndex(heldForTriage);
+  const keptForTriage = async (from: number, text: string): Promise<boolean> => {
+    if (held <= from || (await triageMoved(ctx, stack[held]!))) return false;
+    ctx.log(`  ${cars[from]!.branch}: ${text}; left in its car until the triage of ${stack[held]!.branch} ends`);
+    return true;
+  };
   if (ctx.dryRun) {
     for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch fast-forwards from ${short(plan.expected)} to ${short(tip)}` });
     return train;
@@ -113,10 +124,12 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     ctx.log(`  ${repo}: not landed: ${g.refused}`);
     // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it; under a
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
-    // as when the next pass finds the member gone (pass.ts leftQueue).
+    // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car waiting for its triage, or paused for
+    // one, its car is left as it is until the triage ends (keptForTriage).
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
+    if (await keptForTriage(from, `${repo}#${g.number} left the train`)) return train;
     return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 
@@ -157,7 +170,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       }
       if (reviews.unread.length) return train;
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
-      // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder).
+      // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
+      // waiting for its triage, the car is left as it is until the triage ends.
+      if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} left the train`)) return train;
       return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
