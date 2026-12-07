@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -120,6 +120,8 @@ export type Part = {
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
+  /** How much a non-blocking finding matters, as the review said (none: medium); a low one is never filed as a follow-up. */
+  severity?: Severity;
   /** The task whose result listed it. */
   taskId?: number;
   state: PartState;
@@ -204,6 +206,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * settle bound ends and the item goes on with the stored checks; the same timer re-plans it then. `stuck`: required checks, and
  * jobs in a workflow run where another job failed, that stayed pending past that bound (CiFacts.stuck), for which the head's
  * workflow runs are restarted. `restart`: the head's workflow runs were cancelled and rerun once because none reported.
+ * `spent`: the restart found no run or reran none, and a person answered its question: nothing more is restarted at the head.
  * `build`: the repo has no CI, and the check is AutoCraft's build and test of the head (design Q5). `main` (ref `main:<repo>`): the
  * head's failing `checks` are the default branch's, red at `sha` (CiFacts.onDefault); a `main-ci` or `main-moved` event re-checks it. `redMainPr`:
  * the repo's red-main PR is open or opening. `close` (ref `queue:<repo>`): what the merge train's close rule waits for before a car
@@ -211,7 +214,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  * bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started); `pr`: the car's integration PR once open.
  */
 export type CiWait = WaitBase<"ci", {
-  head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; build?: true;
+  head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; spent?: true; build?: true;
   main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
@@ -338,6 +341,11 @@ export function ciReportBoundMs(medianMs: number | null | undefined): number {
   return Math.max(CI_REPORT_MIN_MS, 2 * (medianMs ?? 0));
 }
 
+/** A restart that found no run or reran none, in a repo whose CI AutoCraft does not run. */
+export function fruitlessRestart(last: NonNullable<NonNullable<CiFacts["restart"]>["last"]>): boolean {
+  return last.state === "done" && (last.runs === 0 || last.rerun === 0) && !last.ours;
+}
+
 /**
  * No check reported at the head (design 5.1): a reading at the head with no check, held pending with no check, or with checks
  * that were all skipped, which is what GitHub shows where no workflow ran (a conflicting PR runs none). A head with no reading
@@ -449,7 +457,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * a CI fix found nothing to change (Tries `undiagnosed`): AutoCraft cannot tell whose failure it is. `detail` is the sorted
  * failing checks, the question's key: it holds across default-branch moves and AutoCraft's own updates while they still fail.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources";
+/**
+ * `lint-timeout`: a step of the gate's lint task hit its time cap at the pod's base, and an earlier lint task of the item at the
+ * same base did too (src/task/build-check.ts): another try stops the same way. `detail` names the step, the cap and the tasks. A
+ * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "lint-timeout";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -462,7 +475,8 @@ export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default
 export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
-   * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6); its `head` is null, so a start, the PR
+   * becoming a draft or another set of waiting items ends it, not a push. `plan`: the plan task whose plan an issue's
    * question shows (`review and plan`); a newer plan or a review after it ends it. `proposal`: the chat router's reading of an
    * unclear message from `from` (a ProposalEvent), sent on surface `via` (absent on proposals stored before it was kept: not GitHub);
    * a newer message from them, the head moving, a hold or the item ending ends it.
@@ -663,6 +677,13 @@ export type ItemRow = {
   requests: TaskSpec[];
   /** Set exactly while next() returns `merge`: the merge queue is these rows (`queueOf`, src/merge/adapter.ts). */
   mergeQueued: MergeQueued | null;
+  /**
+   * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
+   * merge limit) or for its pins not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
+   * Any other result clears it. Absent or null: none.
+   */
+  mergePaused?: MergeQueued | null;
   /** From MergeEvent `merge-started` until its result, a head move, or the facts finding the call lost (I2). */
   mergeStarted: MergeStarted | null;
   /** From MergeEvent `refused` or `needs-resolution` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
@@ -926,9 +947,11 @@ export type CiFacts = {
   /**
    * The `restart-ci` effects sent at this head (design 5.1): how many (the next one's key), and the newest one the outbox did
    * not skip (an item asking or parked skips it): pending, done with the runs it found and those it reran, or failed for good.
-   * `at`: when it settled, or was added while pending. Null for none.
+   * `at`: when it settled, or was added while pending. `ours`: the repo's CI is run by AutoCraft (RestartResult.ours), so another
+   * restart can rerun its run even after one that reran nothing. `answered`: a person answered the head's ci-silent question after
+   * this restart, set only on a `fruitlessRestart`. Null for none.
    */
-  restart?: { sent: number; last: { state: "pending" | "done" | "failed"; at: string; runs: number | null; rerun: number | null; error: string | null } | null } | null;
+  restart?: { sent: number; last: { state: "pending" | "done" | "failed"; at: string; runs: number | null; rerun: number | null; error: string | null; ours?: true; answered?: true } | null } | null;
   /**
    * A repo with no CI, an item with goal merge, and no GitHub check at the head (design Q5): AutoCraft's build and test of the
    * head, which `state` and the failing check read in place of GitHub's checks. Absent otherwise.

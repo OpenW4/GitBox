@@ -5,6 +5,7 @@
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { loadCars, openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { loadTask } from "../../data/task/index.ts";
+import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
@@ -185,6 +186,15 @@ export async function rebuildUnder(ctx: PassCtx, train: Train, from: number, bas
     return await rebuildFrom(ctx, train, from, base, why, { ...o, pack, onTop: { members, car, source } });
   }
   return await rebuildFrom(ctx, train, from, base, why, o);
+}
+
+/**
+ * The members held out of the queue only by a merge pause or unread pins at their car heads, in the pass's snapshot (PassCtx.paused)
+ * or as read now: a pause may start during the pass.
+ */
+export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
+  const now = await mergePausedRows(ctx.db, ctx.repo);
+  return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
 }
 
 /**

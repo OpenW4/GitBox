@@ -25,7 +25,7 @@ export const EVAL_LIMITS = {
   callsPerMergeFactor: 3,
   ciSlowMinMs: 15 * MIN,
   ciSlowFactor: 1.5,
-  /** Builds of the same repo and step in the 7 days that the median needs. */
+  /** Builds of the same repo, step and plan in the 7 days that the median needs. */
   ciSlowMinBuilds: 3,
   podStartMs: 3 * MIN,
   taskStartGapMs: 2 * MIN,
@@ -221,14 +221,17 @@ function startWaits(p: Pod): { name: string; ms: number }[] {
   });
 }
 
-/** How one pod came up after `from` (the claim): made, scheduled, sandbox, each container's wait and run, and ready. */
-function podLine(p: Pod, from: number): string {
-  const parts = [`pod made ${dur(p.createdAt - from)} after the claim`];
+/**
+ * How one pod came up after `from` (the claim, or for a resumed workspace pod its own creation, named by `origin`): made,
+ * scheduled, sandbox, each container's wait and run, and ready.
+ */
+function podLine(p: Pod, from: number, origin = "the claim"): string {
+  const parts = from === p.createdAt ? [] : [`pod made ${dur(p.createdAt - from)} after ${origin}`];
   if (p.scheduled !== null) parts.push(`scheduled ${dur(p.scheduled - p.createdAt)} later`);
   if (p.sandbox !== null && p.scheduled !== null) parts.push(`sandbox ${dur(p.sandbox - p.scheduled)} later`);
   const waits = startWaits(p);
   p.containers.forEach((c, i) => parts.push(`${c.name}: waited ${dur(waits[i]!.ms)} (image pull and setup)${c.end !== null ? `, ran ${dur(c.end - c.start)}` : ""}`));
-  if (p.ready !== null) parts.push(`ready ${dur(p.ready - from)} after the claim`);
+  if (p.ready !== null) parts.push(`ready ${dur(p.ready - from)} after ${origin}`);
   return parts.join("; ");
 }
 
@@ -300,13 +303,16 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
   }
 }
 
-/** Build tasks over 15 minutes and 1.5 times their repo and step's 7-day median, with where the time went. */
+/**
+ * Build tasks over 15 minutes and 1.5 times the 7-day median of the builds of their repo and step with the same plan (the same set
+ * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went.
+ */
 function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS, day = now - 24 * HOUR;
   const ran = f.builds.filter((b) => (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
   const total = (b: (typeof ran)[number]): number => Date.parse(b.endedAt!) - Date.parse(b.queuedAt);
   const phases = phasesBy(f, "build");
-  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}`)) {
+  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}\u0000${[...new Set(b.plan)].sort().join("\u0001")}`)) {
     if (rows.length < L.ciSlowMinBuilds) continue;
     const med = median(rows.map(total));
     for (const b of rows) {
@@ -324,14 +330,20 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       } else parts.push("no pod phases recorded");
       if (b.steps?.length) parts.push(`steps: ${[...b.steps].sort((x, y) => y.durationMs - x.durationMs).slice(0, 8).map((s) => `${s.step} ${dur(s.durationMs)}`).join(", ")}`);
       collect(out, `ci-slow:${b.step}`, "ci-slow", {
-        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds): ${parts.join("; ")}`.slice(0, 600),
+        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds of the same plan): ${parts.join("; ")}`.slice(0, 600),
         ...(b.number && { ref: { repo: b.repo, number: b.number } }),
       });
     }
   }
 }
 
-/** Build pods (a task's first pod) and workspace pods (made after the run's claim) up more than 3 minutes after the claim. */
+/**
+ * Pods up more than 3 minutes late: a build task's first pod, timed from the claim, and the workspace pods made between a run's
+ * claim and its end. A workspace's first recorded pod is timed from the claim, so a wait for a slot before it stays visible; a later
+ * pod is the workspace resumed after a park (a gate build or a queued call, which task-start-gap measures) and is timed from its
+ * own creation. A wait for a slot before a resumed pod is not measured: pod phases do not record when the workspace was requested,
+ * so it cannot be told apart from the park and queue waits. A run is flagged once, with its slowest pod.
+ */
 function podStartSlow(out: Map<string, Group>, f: Facts): void {
   const L = EVAL_LIMITS;
   const builds = phasesBy(f, "build"), workspaces = phasesBy(f, "workspace");
@@ -349,10 +361,20 @@ function podStartSlow(out: Map<string, Group>, f: Facts): void {
   for (const r of f.taskRuns) {
     if (r.workspaceId === null) continue;
     const claimed = Date.parse(r.claimedAt), ended = r.endedAt === null ? Infinity : Date.parse(r.endedAt);
-    const pod = podsOf(phasesOf(workspaces, r.workspaceId)).find((p) => p.createdAt >= claimed && p.createdAt <= ended);
-    const up = pod ? upAt(pod) : null;
-    if (!pod || up === null || up - claimed <= L.podStartMs) continue;
-    collect(out, `pod-start:workspace:${r.kind}`, "pod-start-slow", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId}, workspace ${r.workspaceId}: pod up ${dur(up - claimed)} after the claim: ${podLine(pod, claimed)}`.slice(0, 600), ref: runRef(r) });
+    const all = podsOf(phasesOf(workspaces, r.workspaceId));
+    let slow: { pod: Pod; ms: number; resumed: boolean } | null = null;
+    for (const [i, pod] of all.entries()) {
+      const up = upAt(pod);
+      if (pod.createdAt < claimed || pod.createdAt > ended || up === null) continue;
+      const resumed = i > 0, ms = up - (resumed ? pod.createdAt : claimed);
+      if (ms > L.podStartMs && (slow === null || ms > slow.ms)) slow = { pod, ms, resumed };
+    }
+    if (slow === null) continue;
+    const { pod, ms, resumed } = slow;
+    const what = resumed
+      ? `resumed pod up ${dur(ms)} after it was made (made ${dur(pod.createdAt - claimed)} after the claim): ${podLine(pod, pod.createdAt, "it was made")}`
+      : `pod up ${dur(ms)} after the claim: ${podLine(pod, claimed)}`;
+    collect(out, `pod-start:workspace:${r.kind}`, "pod-start-slow", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId}, workspace ${r.workspaceId}: ${what}`.slice(0, 600), ref: runRef(r) });
   }
 }
 
