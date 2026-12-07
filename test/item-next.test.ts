@@ -858,12 +858,28 @@ describe("next() on a pull request", () => {
     const open = await decideAt(app5);
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
     assert.equal(decide(pr({ row: row({ goal: "review", started: MIRA }), links: await linksOf(app5) })).type, "start-task", "a review goal gets its review now");
+    // The upstream PR nobody started is recommended to the people of the PR that waits on it.
+    const lib12 = { repo: "lib", number: 12 };
+    await ensureItemRow(db, lib12, "pr", NOW);
+    const upstreamAsk = async () => decide(pr({ item: lib12, row: row({ item: lib12 }), links: await linksOf(lib12) }));
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [app5], "the dependant whose files are unread waits on the upstream PR");
+    const asks = await upstreamAsk();
+    assert.ok(asks.type === "ask" && asks.ask.cause.kind === "recommendation" && !!asks.ask.cause.neededBy, JSON.stringify(asks));
 
     // The same pin on a head whose complete file list touches no manifest is inherited from its base: no wait, no autorepin.
     await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
       UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
     assert.deepEqual((await linksOf(app5))?.waitsOn, [], "an inherited pin on an open upstream PR waits on nothing");
     assert.equal((await decideAt(app5)).type, "merge", "the PR does not wait on the upstream PR");
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [], "nothing waits on the upstream PR through an inherited pin");
+    assert.notEqual((await upstreamAsk()).type, "ask", "the upstream PR is not recommended for an inherited pin");
+    // Once the head changes its manifest, the pin is its own again: it waits on the upstream PR, which is recommended again.
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'Cargo.toml', 1, 1, 'MODIFIED');
+      UPDATE items SET changed_files = 2 WHERE repo = 'app' AND number = 5`);
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [app5], "a head that changes its manifest waits on the upstream PR again");
+    assert.equal((await upstreamAsk()).type, "ask", "the upstream PR is recommended again");
+    await db.script(`DELETE FROM pr_files WHERE repo = 'app' AND number = 5 AND path = 'Cargo.toml';
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for an inherited pin");
     await db.script(`UPDATE items SET state = 'OPEN' WHERE repo = 'lib' AND number = 12;
