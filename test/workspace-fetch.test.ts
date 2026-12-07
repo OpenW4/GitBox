@@ -17,6 +17,7 @@ import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/works
 import { NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { holderId } from "../src/build/holder.ts";
 import { markCalls } from "../src/data/build/index.ts";
+import { FencedError, isFenced } from "../src/db/fence.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -283,13 +284,37 @@ test("a reseed does not wait for a seed fetch whose job exited: its fetch pod is
   assert.equal(ended.state, "failed");
   assert.match(ended.result ?? "", /exited before the workspace was reseeded/);
 
-  // A row this live process holds still holds the wait.
-  const held = await seedRow(id, holderId());
+  // A row that names this process's own holder id but runs no fetch here was left by an earlier process with the same pid.
+  const stale = await seedRow(id, holderId());
+  const stalePod = fakePod(id, stale);
+  assert.equal(await seedFetchSettled(db, id, { api, pollMs: 5 }), false, "the reseed does not wait for it");
+  assert.equal(kube.live.has(stalePod), false, "its fetch pod is deleted");
+  assert.equal((await rowOf(stale)).state, "failed");
+
+  // Rows a live job holds still hold the wait: a fetch this process runs, and one another live process on this machine runs.
+  const mine = await workspace("mirrored");
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const slow = Object.create(api) as KubeApi;
+  slow.createPod = async () => {
+    await gate;
+    throw new Error("no room on any node");
+  };
+  const ownRow = await startSeedFetch(db, slow, (await getWorkspace(db, mine))!, "/work/src");
   let settled = false;
+  const ownWait = seedFetchSettled(db, mine, { api, pollMs: 5 }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "this process's own fetch holds the reseed");
+  assert.equal((await rowOf(ownRow)).state, "running");
+  release();
+  assert.equal(await ownWait, true);
+  const live = await seedRow(id, holderId(process.ppid));
+  settled = false;
   const wait = seedFetchSettled(db, id, { api, pollMs: 5 }).finally(() => { settled = true; });
   await polls();
   assert.equal(settled, false, "a live job's fetch holds the reseed");
-  await markCalls(db, [{ id: held, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  assert.equal((await rowOf(live)).state, "running");
+  await markCalls(db, [{ id: live, set: { state: "done", finished_at: new Date().toISOString() } }]);
   assert.equal(await wait, true);
 
   // A Node workspace's orphan row holds the wait while an offline install still runs in the workspace pod.
@@ -312,6 +337,71 @@ test("a reseed does not wait for a seed fetch whose job exited: its fetch pod is
   installing = false;
   assert.equal(await nodeWait, true);
   assert.equal((await rowOf(nodeOrphan)).state, "failed", "once the install has ended, the row is failed");
+
+  // Another process takes the row over while it is being released: its row is left running, and its fetch pod is not touched.
+  const taken = await workspace("plain");
+  await moveWorkspace(db, taken, ["ready"], "ready", { toolchain: "node-24" });
+  const takenRow = await seedRow(taken, holderId(deadPid));
+  const takeover = Object.create(api) as KubeApi;
+  takeover.exec = async () => {
+    await markCalls(db, [{ id: takenRow, set: { held_by: "another-machine:1" } }]);
+    return { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false };
+  };
+  settled = false;
+  const takenWait = seedFetchSettled(db, taken, { api: takeover, pollMs: 5 }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "the row another process took over holds the reseed");
+  const after = await rowOf(takenRow);
+  assert.equal(after.state, "running", "the release does not fail a row it no longer holds");
+  await markCalls(db, [{ id: takenRow, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  assert.equal(await takenWait, true);
+
+  // A Node workspace that is not ready has no pod to check: the row keeps the wait, and the log says why.
+  const parked = await workspace("plain");
+  await moveWorkspace(db, parked, ["ready"], "parked", { toolchain: "node-24" });
+  const parkedRow = await seedRow(parked, holderId(deadPid));
+  const said: string[] = [];
+  settled = false;
+  const parkedWait = seedFetchSettled(db, parked, { api: probing, pollMs: 5, log: (l) => said.push(l) }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "a row in a workspace with no pod to check holds the reseed");
+  assert.equal((await rowOf(parkedRow)).state, "running");
+  assert.equal(said.length, 1, "the reason is logged once, however often the row is read");
+  assert.match(said[0]!, new RegExp(`row ${parkedRow}.*parked`));
+  await markCalls(db, [{ id: parkedRow, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  assert.equal(await parkedWait, true);
+
+  // A failed pod delete keeps the wait and is logged once; when it works again the row is released.
+  const flaky = await workspace("mirrored");
+  const flakyRow = await seedRow(flaky, holderId(deadPid));
+  const flakyPod = fakePod(flaky, flakyRow);
+  let broken = true;
+  const deleting = Object.create(api) as KubeApi;
+  deleting.deletePod = async (ns, name) => {
+    if (broken) throw new Error("pods is forbidden");
+    await api.deletePod(ns, name);
+  };
+  const flakyLog: string[] = [];
+  settled = false;
+  const flakyWait = seedFetchSettled(db, flaky, { api: deleting, pollMs: 5, log: (l) => flakyLog.push(l) }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "a pod that cannot be deleted keeps the wait");
+  assert.equal((await rowOf(flakyRow)).state, "running");
+  assert.equal(flakyLog.length, 1);
+  assert.match(flakyLog[0]!, /pods is forbidden/);
+  broken = false;
+  assert.equal(await flakyWait, true);
+  assert.equal(kube.live.has(flakyPod), false);
+  assert.equal((await rowOf(flakyRow)).state, "failed");
+
+  // A fenced error is not swallowed: the process has lost its lease.
+  const fenced = await workspace("mirrored");
+  const fencedRow = await seedRow(fenced, holderId(deadPid));
+  fakePod(fenced, fencedRow);
+  const fencing = Object.create(api) as KubeApi;
+  fencing.deletePod = async () => { throw new FencedError("another copy took over"); };
+  await assert.rejects(seedFetchSettled(db, fenced, { api: fencing, pollMs: 5 }), isFenced);
+  await markCalls(db, [{ id: fencedRow, set: { state: "done", finished_at: new Date().toISOString() } }]);
 });
 
 test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {
