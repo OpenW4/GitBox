@@ -484,9 +484,9 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
   if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
-  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted and nobody is asked (the reading's
-  // checks-changed event and the wait's re-check plan it again).
-  if (ci.state === "unread") return githubWait(f, { what: "mirror", head, reason: `CI at ${short(head)} is not read yet` }, `The checks at ${short(head)} are not read yet`);
+  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the read, and
+  // asks a person only once the report bound passed with none (unreadCi).
+  if (ci.state === "unread") return unreadCi(f);
   if (ci.state === "pending" || ci.state === "unreported") {
     if (noCheckReported(ci)) return unreported(f);
     return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
@@ -1012,6 +1012,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // While a reading at the head shows no check: until a check reports there (or AutoCraft's own build takes its place), the
         // head moves, or the reading is missing (an unread head is not one where CI never started).
         case "ci-silent": return f.github.head === c.head && noCheckReported(f.ci);
+        // While the checks at the head stay unread: any reading at the head, or a new head, ends it.
+        case "ci-unread": return f.github.head === c.head && f.ci.state === "unread";
         // Until the stuck checks end or start again (CiFacts.stuck), or the head moves.
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
@@ -1644,6 +1646,37 @@ function unreported(f: PrFacts): Next {
   if (sent) return silent(f, `no check reported within ${minutes} minutes after its workflow runs were restarted`);
   const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
   return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(f.now) + bound) }), [restart], `No check reported at ${short(head)} within ${minutes} minutes: cancel and rerun its workflow runs once`);
+}
+
+/**
+ * Check 15 while the checks at the head are not read (CiFacts `unread`): nothing is known of its CI, so nothing is restarted. The
+ * item waits `github` on the mirror for the report bound (as `unreported`) counted from when the head was seen, or from a person's
+ * answer or command after it (`triesSince`), so a yes waits one more bound; the wait's `until` re-plans it then. Past the bound a
+ * person is asked `cannot` (ci-unread), naming the repo's last failed CI read when there is one. A reading at the head or a new
+ * head ends it. Without `seenAt` no bound applies and the item only waits.
+ */
+function unreadCi(f: PrFacts): Next {
+  const ci = f.ci, head = f.github.head, at = short(head);
+  const reason = `CI at ${at} is not read yet`;
+  if (!ci.seenAt) return githubWait(f, { what: "mirror", head, reason }, `The checks at ${at} are not read yet`);
+  const bound = ciReportBoundMs(ci.medianMs);
+  const minutes = Math.round(bound / 60_000);
+  const answered = f.row.triesSince;
+  const from = Math.max(Date.parse(ci.seenAt), answered !== null ? Date.parse(answered) : -Infinity);
+  const due = from + bound;
+  if (Date.parse(f.now) < due) {
+    return githubWait(f, { what: "mirror", head, reason, until: iso(due) }, `The checks at ${at} are not read yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
+  }
+  const error = ci.readError ? `: the last read of the repo's checks failed with ${oneLineText(ci.readError)}` : "";
+  const what = `The checks at ${at} could not be read from GitHub within ${minutes} minutes`;
+  const text = `${what}${error}. AutoCraft knows nothing of CI at this head, so it neither restarts nor merges it. Look at the pull request and the repository on GitHub (does it still exist, can the app read it), then reply yes to wait ${minutes} minutes more; a reading at the head or a new head ends this.`;
+  return { type: "ask", ask: cannotAsk(f, "ci-unread", text, [], ci.readError ?? reason), why: `${what}${error}` };
+}
+
+/** `s` on one line, at most 300 characters. */
+function oneLineText(s: string): string {
+  const line = s.replace(/\s+/g, " ").trim();
+  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
 }
 
 /**

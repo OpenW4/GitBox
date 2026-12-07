@@ -345,7 +345,9 @@ function waitDraft(wait: Wait): Draft {
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
           return shown(said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own")));
         }
-        case "mirror": return said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
+        case "mirror": return d.until
+          ? said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives, or at {until} when a person is asked.", { until: when(d.until) }), t("Waiting for the mirror to catch up with GitHub"))
+          : said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {
           const commit = d.pin?.commit.slice(0, 7) ?? "";
@@ -477,6 +479,7 @@ function cannotWhy(rule: string | null): string {
     case "ci-stuck": return t("A check at this head stays pending");
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "ci-undiagnosed": return t("A failing check has no readable log");
+    case "ci-unread": return t("The checks at this head could not be read");
     case "diff-unread": return t("The diff at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
@@ -517,7 +520,8 @@ export function delayed(wait: Wait, now: string, ciMedianMs: number | null): boo
   if (bound === null || bound === "follows-item") return false;
   const nowMs = Date.parse(now);
   if (bound === "until") {
-    const until = "until" in wait && typeof wait.until === "string" ? Date.parse(wait.until) : NaN;
+    const at = "until" in wait ? wait.until : wait.kind === "github" ? wait.detail.until : undefined;
+    const until = typeof at === "string" ? Date.parse(at) : NaN;
     return Number.isFinite(until) && nowMs >= until;
   }
   const elapsed = nowMs - Date.parse(wait.since);
