@@ -301,8 +301,10 @@ export type BuildLine = {
   /** The line passed its time limit and the runner is killing it, so a resumed build reports `timed out`, not `killed`. */
   limitHit?: true;
   /**
-   * When the line's start call returned (ISO), or, for a command the pod still had after a restart, its start row's start: its
-   * wait and time limit count from here, also when a restarted runner follows the line. Progress saved before this field has none.
+   * When the line's start call returned (ISO), or, for a command the pod still had after a restart, when an earlier runner's
+   * call settled its start row (the row's start when none did). The reported wait, and the run time where the pod's status gives
+   * none, count from here, also when a restarted runner follows the line; the time limit does not: it counts from the command's
+   * own start. Progress saved before this field has none.
    */
   calledAt?: string;
 };
@@ -681,35 +683,37 @@ export class AgentWorkspaceServer {
 
   /**
    * Runs one build line to its end or its time limit; `from` is when its start call returned (ms), or, for a command the pod
-   * still had after a restart, its start row's start, and is saved on the line as `calledAt`. With `resume` (an earlier runner
-   * started the line before it restarted), a line with a recorded call is followed through that call, from its saved `calledAt`
-   * (from its row's start for progress saved before that field); one without hands its start row (`prior`) back to the session,
-   * which answers or re-attaches it, or starts the command on that row when the pod never received it, and goes from that start.
+   * still had after a restart, when its start row was settled (the row's start when it was not), and is saved on the line as
+   * `calledAt`. With `resume` (an earlier runner started the line before it restarted), a line with a recorded call is followed
+   * through that call, from its saved `calledAt` (from when its row was settled for progress saved before that field); one
+   * without hands its start row (`prior`) back to the session, which answers or re-attaches it, or starts the command on that
+   * row when the pod never received it, and goes from that start.
    * While its command has not started (it waits for a slot of the agent build share or for cluster room), the line's progress
    * names the wait, looked at every WAIT_LOOK_SEC, and the time limit counts from the command's start: a wait in line never
    * times a line out. An ended line's seconds are the run time the pod reports for its command, where its status gives one.
    */
   async #line(r: Row, l: BuildLine, limitMs: number, save: () => Promise<void>, resume: boolean, prior?: WorkspaceCallRow): Promise<{ state: BuildLineState; exitCode: number | null; error?: string; from: number; seconds?: number }> {
     let from = Date.now();
-    const startedOf = (row: { started_at: string | null } | undefined): number => {
-      const at = row?.started_at ? Date.parse(row.started_at) : NaN;
+    // The session settles a start row when its start call returns; a row not settled has only its start.
+    const calledOf = (row: { started_at: string | null; finished_at: string | null } | undefined): number => {
+      const at = Date.parse(row?.finished_at ?? row?.started_at ?? "");
       return Number.isFinite(at) ? at : Date.now();
     };
     let call = l.call;
     if (resume && call !== null) {
-      // The start row's own start is before the start call's wait (resuming a parked workspace, the seed's fetch), so it is only the fallback.
+      // The start row's own start is before the start call's wait (resuming a parked workspace, the seed's fetch), so older progress goes from when the row was settled.
       const saved = l.calledAt ? Date.parse(l.calledAt) : NaN;
-      from = Number.isFinite(saved) ? saved : startedOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
+      from = Number.isFinite(saved) ? saved : calledOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
     } else {
       const args = lineStart(l);
       const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id) } : await this.#sub(r, "shell", args);
       if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text, from };
       // The line goes from after the session's start call (it may resume a parked workspace and wait for the seed's fetch), and,
-      // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's start.
+      // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's earlier time.
       from = Date.now();
       if (prior && prior.n !== null) {
         const after = (await loadToolCalls(this.db, r.workspace_id, { id: prior.id }))[0];
-        if (after?.n != null && Number(after.n) === Number(prior.n)) from = startedOf(prior);
+        if (after?.n != null && Number(after.n) === Number(prior.n)) from = calledOf(prior);
       }
       l.call = call = start.id;
       l.calledAt = new Date(from).toISOString();
