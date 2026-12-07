@@ -47,7 +47,7 @@ export function standingLines(s: ItemStanding | null | undefined): string[] {
   if (!s) return [];
   const out: string[] = [];
   const approved = s.approved && person(s.approved.login) ? s.approved : null;
-  if (approved) out.push(`${approved.login} approved this item for merge on ${approved.at.slice(0, 10)}. Blocking findings are fixed before the merge; everything else becomes a follow-up issue. Do not ask whether to merge.`);
+  if (approved) out.push(`${approved.login} approved this item for merge on ${approved.at.slice(0, 10)}. Blocking findings are fixed before the merge and nothing else holds it; a finding left unfixed becomes a follow-up issue only when it meets the filing bar and its severity is not low. Do not ask whether to merge.`);
   const settled = approved ?? (s.started && person(s.started.login) && s.goal !== null && s.goal !== "review" ? s.started : null);
   if (settled) out.push(`${settled.login} settled that this change belongs in the project. Do not ask about its scope or whether it is wanted, and do not recommend closing it for scope: judge the code only.`);
   return out;

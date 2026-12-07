@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import type { AdminSession, NewOauthState, NewSession, OauthState, Role, Sealed, SessionRow } from "./types.ts";
 
 const DAY = 86_400_000;
@@ -103,13 +104,16 @@ export async function endAllSessions(db: Db): Promise<number> {
   return Number((await q.run(q.k.deleteFrom("sessions"))).changes);
 }
 
-/** Deletes expired sessions and OAuth states; one `db.write`. */
+/**
+ * Deletes expired sessions and OAuth states; one `rows` write: the deletes need no other row and are safe to run again, so it
+ * takes no writer lock and does not meet the pipeline's serializable writes. retryRows runs it again after a deadlock.
+ */
 export async function pruneExpired(db: Db, now: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => db.write(async () => {
     await q.run(q.k.deleteFrom("sessions").where((eb) => eb.or([eb("expires_at", "<=", iso(now)), eb("created_at", "<=", iso(now - SESSION_MAX))])));
     await q.run(q.k.deleteFrom("oauth_states").where("created_at", "<=", iso(now - OAUTH_STATE_TTL)));
-  });
+  }, { rows: true }));
 }
 
 /** Inserts a state. */

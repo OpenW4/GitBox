@@ -308,14 +308,16 @@ export async function handOver(db: Db, issue: ItemKey, pr: number, at: string, o
 /**
  * An implement run's end with the hand-over made once more, for the instructions that came after the push's hand-over read the
  * issue and before this end: the caller holds the issue's and the PR's locks, so no instruction comes between this read and the
- * end that marks the parts. The result's `handedParts` then names the parts of both hand-overs. A run that pushed no PR, or whose
- * given parts are not known (`fixedParts` absent), ends as it was.
+ * end that marks the parts. The result's `handedParts` is then this hand-over's list: the push's parts that are still planned and
+ * the ones that came later (a part dropped since leaves it). It stays as it was when this hand-over hands nothing or names the
+ * same parts. A run that pushed no PR, or whose given parts are not known (`fixedParts` absent), ends as it was.
  */
 export async function handLate(db: Db, issue: ItemKey, end: RunEnd, at: string, o: { reduce?: Partial<ReduceDeps> } = {}): Promise<RunEnd> {
   if (end.end !== "outcome" || end.outcome !== "pushed") return end;
   const { openedPr, fixedParts } = end.result;
   if (openedPr === undefined || !fixedParts) return end;
   const handed = await handOver(db, issue, openedPr, at, { ...o, given: fixedParts });
-  if (!handed.length || handed.length === (end.result.handedParts?.length ?? 0)) return end;
+  const before = new Set(end.result.handedParts ?? []);
+  if (!handed.length || (handed.length === before.size && handed.every((n) => before.has(n)))) return end;
   return { ...end, result: { ...end.result, handedParts: handed } };
 }

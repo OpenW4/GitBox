@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { retryRows } from "../../db/rows.ts";
 import type { Login, LoginState, McpCaller, McpTokenRow, NewRunnerLogin, NewToken, Role, RunnerLoginRow, RunnerTokenRow, TokenScopes } from "./types.ts";
 
 const DAY = 86_400_000;
@@ -153,13 +154,17 @@ export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null
   return { ...row, role: row.role as Role };
 }
 
-/** Deletes expired tokens and runner logins an hour past expiry; one `db.write`. */
+/**
+ * Deletes expired tokens and runner logins an hour past expiry; one `rows` write: the deletes need no other row and are safe to
+ * run again, so it takes no writer lock and does not meet the pipeline's serializable writes. retryRows runs it again after a
+ * deadlock.
+ */
 export async function pruneTokens(db: Db, now: number): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => {
+  await retryRows(db, () => db.write(async () => {
     await q.run(q.k.deleteFrom("mcp_tokens").where("expires_at", "<=", iso(now)));
     await q.run(q.k.deleteFrom("runner_logins").where("expires_at", "<=", now - LOGIN_KEEP_MS));
-  });
+  }, { rows: true }));
 }
 
 /** Addresses of the pending runner logins (null where none was recorded); their number is the total pending. */
