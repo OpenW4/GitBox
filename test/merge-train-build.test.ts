@@ -218,6 +218,40 @@ both("an upstream whose history cannot be read leaves its pins a plain git merge
   assert.ok(!built.cars.some((c) => c.held), "the car does not wait for a repin");
 });
 
+both("a PR that goes car-side only once an uncovered one is put aside is put aside in turn, and the car still builds", async ({ db }) => {
+  const { git, commit } = await repo();
+  // The upstream's default branch u1 then u2 then u3, and x on u1 off that branch: a pin at x is not the repin's to move.
+  const up = new Git(exec, mkdtempSync(join(SCRATCH, "train-upstream-")), "libs");
+  await up.init();
+  let n = 0;
+  const upCommit = async (parent: string, content: string): Promise<string> => {
+    const from = parent ? (await up.must(["rev-parse", `${parent}^{tree}`])).trim() : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const t = await up.withFiles(from, [{ path: "lib.rs", mode: "100644", content }], join(up.dir, `index-${++n}`));
+    const date = `${1_700_000_000 + n} +0000`;
+    return (await up.must(["commit-tree", t, ...(parent ? ["-p", parent] : []), "-m", `u${n}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
+  };
+  const u1 = await upCommit("", "// 1\n");
+  const u2 = await upCommit(u1, "// 2\n");
+  const u3 = await upCommit(u2, "// 3\n");
+  const x = await upCommit(u1, "// x\n");
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "libs",\n]\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1), "src/l.rs": "L\n" });
+  const a = await commit([main], { "Cargo.toml": manifest(x), "Cargo.lock": lock(x) });
+  // #2 and #3 conflict on a line that is not a pin: with #2 in, #3 is put aside; with #2 put aside, #3 conflicts only on its pin.
+  const b = await commit([main], { "Cargo.toml": manifest(u2), "Cargo.lock": lock(u2), "src/l.rs": "L-B\n" });
+  const c = await commit([main], { "Cargo.toml": manifest(u3), "Cargo.lock": lock(u3), "src/l.rs": "L-C\n" });
+
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async () => 41, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }, { number: 3, head: c }]] });
+  assert.deepEqual(built.cars.map((car) => car.merged.map((m) => m.number)), [[1]], "the car holds #1");
+  assert.deepEqual(built.unresolved.map((u) => u.number).sort(), [2, 3], "#2 and #3 merge through the conflict path");
+});
+
 both("a pin on an upstream commit the upstream cache lacks gets no repin target: the car is built and the pin merges as plain git", async ({ db }) => {
   const { git, commit, file } = await repo();
   const { up, ups: [u1, , u3] } = await upstream();

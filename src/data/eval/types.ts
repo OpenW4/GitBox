@@ -44,10 +44,10 @@ export type EvalFacts = {
   audit: { rowid: number; at: string; action: string; target: string | null; error: string | null }[];
   merged: { repo: string; number: number; mergedAt: string; calls: number; costUsd: number; byPrompt: Record<string, number> }[];
   /**
-   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `steps` (each plan step's
-   * reported time) only for those that ended since `sinceMs`.
+   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `plan` (the names of the steps
+   * the task planned, sorted) for each of them, `steps` (each plan step's reported time) only for those that ended since `sinceMs`.
    */
-  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; steps: { step: string; durationMs: number }[] | null }[];
+  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; plan: string[]; steps: { step: string; durationMs: number }[] | null }[];
   /**
    * Item core task runs claimed since `sinceMs`, with their task's kind and item; `taskState` is the task's state now (queued,
    * running, done or cancelled), not when the run ended; `firstCallId` is the run's first model call.
