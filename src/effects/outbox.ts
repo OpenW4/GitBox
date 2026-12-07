@@ -2,9 +2,11 @@
 import type { Db } from "../db/index.ts";
 import { claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
 import { atomically, retryRows } from "../db/rows.ts";
-import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
+import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
-import { setting, SETTINGS } from "../data/control/index.ts";
+import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
+import { guardReads, type GuardReads } from "../github/guard.ts";
+import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type HeldWrites, type WriteBudget } from "../github/write.ts";
 import { followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
@@ -13,30 +15,52 @@ import { markChecksRerun } from "../data/mirror/index.ts";
 import { itemDomain } from "../db/domains.ts";
 
 /**
- * What one outbox run shares with the writers it calls for one read of due rows: those rows, and `memo`, which runs a load once
- * for them under its key (a load that fails is run again by the next writer that asks). A writer reads what must be current for its own write
- * itself; a shared load is for what the run's rows need alike.
+ * What one outbox run shares with the writers it calls for one read of due rows (a round): those rows, and `memo`, which runs a
+ * load once for them under its key (a load that fails is run again by the next writer that asks). A writer reads what must be
+ * current for its own write itself; a shared load is for what the run's rows need alike. `reads`: what the item core's grant
+ * reads (src/github/guard.ts guardCoreEffect), once for the round: the core switch, the rows' item rows and their repos' gates.
+ * `budget`: the round's GitHub write budget (src/github/write.ts writeBudget).
  */
-export type OutboxBatch = { rows: readonly EffectRow[]; memo<T>(key: string, load: () => Promise<T>): Promise<T> };
+export type OutboxBatch = { rows: readonly EffectRow[]; memo<T>(key: string, load: () => Promise<T>): Promise<T>; reads?: GuardReads; budget?: WriteBudget };
 
 export type EffectSender = (db: Db, row: EffectRow, batch?: OutboxBatch) => Promise<EffectOutcome>;
 
-/** The batch of one read of due rows. */
-export function outboxBatch(rows: readonly EffectRow[]): OutboxBatch {
+/**
+ * The batch of one read of due rows. With `db`, its guard reads and write budget: `core`, the core switch as the run read it
+ * just before (else it is read once for the round).
+ */
+export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boolean } = {}): OutboxBatch {
   const loads = new Map<string, Promise<unknown>>();
-  return {
-    rows,
-    memo<T>(key: string, load: () => Promise<T>): Promise<T> {
-      const known = loads.get(key);
-      if (known) return known as Promise<T>;
-      const p = load();
-      loads.set(key, p);
-      // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed load.
-      void p.catch(() => { if (loads.get(key) === p) loads.delete(key); });
-      return p;
-    },
+  const memo = <T>(key: string, load: () => Promise<T>): Promise<T> => {
+    const known = loads.get(key);
+    if (known) return known as Promise<T>;
+    const p = load();
+    loads.set(key, p);
+    // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed load.
+    void p.catch(() => { if (loads.get(key) === p) loads.delete(key); });
+    return p;
   };
+  if (!db) return { rows, memo };
+  const items = [...new Map(rows.map((r) => [itemId(r.effect.item), r.effect.item])).values()];
+  const repos = [...new Set(rows.map((r) => r.effect.item.repo))];
+  // A read of something the round's rows do not name (none of the core's writers asks one) is made on its own.
+  const one = guardReads(db);
+  const reads: GuardReads = {
+    core: () => (o.core !== undefined ? Promise.resolve(o.core) : memo("guard:core", () => one.core())),
+    itemRow: async (ref) => (items.some((i) => i.repo === ref.repo && i.number === ref.number)
+      ? (await memo("guard:items", () => loadItemRows(db, items))).get(itemId(ref)) ?? null
+      : await one.itemRow(ref)),
+    repoGate: async (repo) => (repos.includes(repo)
+      ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, pipelineOn: false, mainFix: false }
+      : await one.repoGate(repo)),
+  };
+  return { rows, memo, reads, budget: writeBudget(db, rows.filter((r) => POSTS.includes(r.effect.kind)).map(postedOn)) };
 }
+
+/** Kinds whose writes may create content on GitHub, the writes the budget paces: the round books a slot for each. */
+const POSTS: readonly EffectKind[] = ["comment", "reply", "ask-author", "close", "open-issue", "status-comment", "open-red-main-pr", "carry-pr"];
+/** The audit target whose owner the row's content is paced under. */
+const postedOn = (r: EffectRow): string => (r.effect.kind === "open-issue" && r.effect.repo ? r.effect.repo : itemId(r.effect.item));
 
 /** Adds effects to the outbox (inside the reducer's transaction); an effect whose key is there already is not added again. */
 export async function enqueue(db: Db, effects: Effect[], at: string): Promise<number[]> {
@@ -92,6 +116,8 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   };
   // Rows this run has had: one it tried and left pending, or gave back, waits for the next run.
   const had = new Set<number>();
+  // The core switch the run read just now holds for its first round; each later round reads it once.
+  let core: boolean | undefined = true;
   while (!over()) {
     // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
     const waiting = new Set<string>();
@@ -100,7 +126,8 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       return !waiting.has(itemId(r.effect.item));
     });
     if (!due.length) break;
-    const batch = outboxBatch(due);
+    const batch = outboxBatch(due, db, { core });
+    core = undefined;
     const items = new Map<string, EffectRow[]>();
     for (const r of due) {
       had.add(r.id);
@@ -111,15 +138,20 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
     let next = 0;
     // A failure stops the other workers taking new items; the run ends once those they have are done, with the first failure.
     let failure: { e: unknown } | undefined;
-    await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
-      while (!failure && next < queue.length && !over()) {
-        try {
-          await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out);
-        } catch (e) {
-          failure ??= { e };
+    try {
+      await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
+        while (!failure && next < queue.length && !over()) {
+          try {
+            await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch.budget);
+          } catch (e) {
+            failure ??= { e };
+          }
         }
-      }
-    }));
+      }));
+    } finally {
+      // The round's writes count through their own audit rows now.
+      await batch.budget?.release().catch((e) => console.error(`core: the outbox round's write budget was not released: ${e instanceof Error ? e.message : String(e)}`));
+    }
     if (failure) throw failure.e;
     // Items no worker took before the time was over: never claimed.
     out.left += queue.slice(next).reduce((n, rows) => n + rows.length, 0);
@@ -132,7 +164,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
  * run holds that one) is given back, and so is the rest once the run's time is over (`stop`), or an ordered kind (ORDERED_KINDS)
  * after an older one of its kind that stayed pending.
  */
-async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally): Promise<void> {
+async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, budget?: WriteBudget): Promise<void> {
   const leaseUntil = new Date(Date.parse(at) + EFFECT_LEASE_MS).toISOString();
   const claimed = await claimEffects(db, rows.map((r) => r.id), at, leaseUntil);
   const gap = rows.findIndex((r) => !claimed.has(r.id));
@@ -152,7 +184,7 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
           continue;
         }
       }
-      if (!(await sendOne(db, row, now, send, out)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
+      if (!(await sendOne(db, row, now, send, out, budget)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
     }
   } finally {
     // A row given back is due again at once, as if never claimed; one the release misses is due when its lease ends. After a
@@ -171,8 +203,10 @@ export const FOLLOW_UP_CAPPED_RESEND = "over the daily follow-up cap, after an e
 /**
  * Sends one claimed effect and settles it. True when it ended done or failed; false when it stays pending. A follow-up issue
  * over the repo's daily cap (followUpCapHold) is not sent: it stays pending until the cap is asked again, with no try counted.
+ * The send runs with its context (src/github/write.ts EffectSend): whether an earlier send may have reached GitHub, the round's
+ * write budget, and the writes it made, whose audit rows are finished in the write that settles it.
  */
-async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally): Promise<boolean> {
+async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, budget?: WriteBudget): Promise<boolean> {
   if (row.effect.kind === "open-issue") {
     const until = await followUpCapHold(db, row, now);
     if (until !== null) {
@@ -183,16 +217,27 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
     // The cap lets a held row go: from here its send may reach GitHub, so a claim lost during it is looked up.
     if (row.error === FOLLOW_UP_CAPPED) await clearEffectError(db, row.id);
   }
+  const held: HeldWrites = [];
+  try {
+    return await sendHeld(db, row, now, send, out, { mayHaveSent: mayHaveSent(row), ...(budget && { budget }), held });
+  } finally {
+    // A send whose settle did not run, or failed, records its writes on their own.
+    if (held.length) await flushHeld(db, held).catch((e) => console.error(`core: the writes of effect ${row.id} were not recorded: ${e instanceof Error ? e.message : String(e)}`));
+  }
+}
+
+async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally, ctx: { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites }): Promise<boolean> {
+  const writes = ctx.held;
   let outcome: EffectOutcome;
   try {
-    outcome = await send(db, row);
+    outcome = await withEffectSend(ctx, () => send(db, row));
   } catch (e) {
     // GitHub's write budget or rate limit held it back: no try counted, pending until the limit frees, and the limit named
     // for the items whose next step waits on it (src/item/next.ts pacedHold).
     const paced = pacedBy(e, Date.parse(now));
     if (paced) {
       const nextAt = new Date(paced.until).toISOString();
-      if (await settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } })) {
+      if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt, error: paced.reason, result: { paced: { ref: paced.ref, reason: paced.reason } } }))) {
         out.paced++;
         // The item's step reads the limit now: its wait names it instead of the step it holds back.
         if (!wasPaced(row)) await recheckHeld(db, row, now);
@@ -211,7 +256,7 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
     }
   }
   if (outcome.ok) {
-    if (await settleDone(db, row, now, outcome.result ?? null)) {
+    if (await settleDone(db, row, now, outcome.result ?? null, writes)) {
       out.sent++;
       // A write the limit held went through: the limit freed, so every item waiting on it is re-checked.
       const held = pacedResultOf(row.result);
@@ -223,7 +268,7 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
   const tries = row.tries + 1;
   if (outcome.retry && tries <= EFFECT_BACKOFF_MS.length) {
     const nextAt = new Date(Date.parse(now) + EFFECT_BACKOFF_MS[tries - 1]).toISOString();
-    if (await settleEffect(db, row.id, { state: "pending", tries, nextAt, error, ...(wasPaced(row) ? { result: null } : {}) })) {
+    if (await settleWith(db, writes, 1, () => settleEffect(db, row.id, { state: "pending", tries, nextAt, error, ...(wasPaced(row) ? { result: null } : {}) }))) {
       out.retried++;
       if (wasPaced(row)) await recheckHeld(db, row, now);
     }
@@ -231,11 +276,13 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
   }
   // The history line and a carry's end commit with the settle, under the item's domain.
   const failed = await db.write(async () => {
+    await writeHeld(db, writes);
     if (!(await settleEffect(db, row.id, { state: "failed", tries, doneAt: now, error }))) return false;
     await recordEffectFailed(db, row, error, now);
     if (row.effect.kind === "carry-pr") await carryFailed(db, row.effect, error, now);
     return true;
   }, { locks: [itemDomain(row.effect.item)] });
+  releaseHeld(writes);
   if (failed) {
     out.failed++;
     if (wasPaced(row)) await recheckHeld(db, row, now);
@@ -246,19 +293,34 @@ async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, 
 const wasPaced = (row: EffectRow): boolean => pacedResultOf(row.result) !== null;
 
 /**
- * Settles a claimed effect as done. A rerun of failed runs is also marked on the PR's stored checks, in the same write: the
- * first checks read after it is a change of the PR even when GitHub shows the same reading (src/github/pr-checks.ts), which
- * ends the rerun in flight (src/item/facts.ts ciEffects).
+ * Runs `settle`, a write of `statements` statements, together with the held writes' audit rows (src/github/write.ts writeHeld),
+ * in one write; then they leave the writes in flight.
  */
-async function settleDone(db: Db, row: EffectRow, now: string, result: unknown): Promise<boolean> {
+async function settleWith<T>(db: Db, held: HeldWrites, statements: number, settle: () => Promise<T>): Promise<T> {
+  // A lone settleEffect is a write of its own.
+  if (statements + held.length <= 1) return await settle();
+  const r = await retryRows(db, () => atomically(db, statements + held.length, async () => {
+    await writeHeld(db, held);
+    return await settle();
+  }));
+  releaseHeld(held);
+  return r;
+}
+
+/**
+ * Settles a claimed effect as done, with the audit rows of the writes its send made (`held`). A rerun of failed runs is also
+ * marked on the PR's stored checks, in the same write: the first checks read after it is a change of the PR even when GitHub
+ * shows the same reading (src/github/pr-checks.ts), which ends the rerun in flight (src/item/facts.ts ciEffects).
+ */
+async function settleDone(db: Db, row: EffectRow, now: string, result: unknown, held: HeldWrites = []): Promise<boolean> {
   const done = (): Promise<boolean> => settleEffect(db, row.id, { state: "done", tries: row.tries, doneAt: now, result });
-  if (row.effect.kind !== "rerun-failed") return await done();
+  if (row.effect.kind !== "rerun-failed") return await settleWith(db, held, 1, done);
   const { item, head } = row.effect;
-  return await retryRows(db, () => atomically(db, 2, async () => {
+  return await settleWith(db, held, 2, async () => {
     if (!(await done())) return false;
     await markChecksRerun(db, item, head, now);
     return true;
-  }));
+  });
 }
 
 /**

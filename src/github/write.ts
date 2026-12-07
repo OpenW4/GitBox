@@ -25,11 +25,12 @@ import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
 import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
 import { resumedRun } from "../runner/resuming.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, SECONDARY_LIMIT } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -186,13 +187,120 @@ export async function pipelineWriteWaits(db: Db, action: string, repos: readonly
 export const budgetLine = (at: number): string => `GitHub write budget: retry at ${new Date(at).toISOString().slice(11, 16)} UTC`;
 /** When a paced write may be tried again (ms). */
 export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
+/**
+ * The pacing budget of one round of outbox sends (src/effects/outbox.ts): per key, the writes booked at once by reservePace, at
+ * the key's first paced write of the round, for as many of the round's `targets` (the audit targets of the writes it expects)
+ * as fall under the key. A write that takes a slot is audited without a pacing check of its own; one that finds none left takes
+ * the usual way (beginWrite). A booking is used only inside the minute window it counts in for every other writer. `release`
+ * deletes the bookings once the round is over: the writes made on them count through their own audit rows.
+ */
+export type WriteBudget = {
+  take(pace: WritePace, now: number): Promise<boolean>;
+  /** GitHub answered a write of the key with its secondary rate limit: the round makes no more writes of it on its booking. */
+  spoil(pace: { identity: string; owner: string }): void;
+  release(): Promise<void>;
+};
+
+/** How long a booking is used: well inside the minute window, after which other writers no longer count it. */
+const BOOKING_MS = 45_000;
+/** The latest booking time per key in this process, so two rounds never book a key at the same time (releasePace deletes by it). */
+const bookedAt = new Map<string, number>();
+
+export function writeBudget(db: Db, targets: readonly string[]): WriteBudget {
+  type Booking = { at: string; reserved: number; bulk: number; used: number };
+  const keys = new Map<string, Promise<Booking | null>>();
+  const spoiled = new Set<string>();
+  const made: { pace: { identity: string; owner: string }; at: string }[] = [];
+  const book = async (pace: WritePace, now: number): Promise<Booking | null> => {
+    const key = `${pace.identity}\t${pace.owner}`;
+    const t = Math.max(now, (bookedAt.get(key) ?? 0) + 1);
+    bookedAt.set(key, t);
+    const at = new Date(t).toISOString();
+    const want = targets.filter((x) => paceOwner(pace.identity, x) === pace.owner).length;
+    try {
+      const r = await reservePace(db, pace, want, at);
+      if (r.reserved) made.push({ pace: { identity: pace.identity, owner: pace.owner }, at });
+      return { at, ...r, used: 0 };
+    } catch (e) {
+      // The write goes the usual way, which reports the failure if it lasts.
+      console.error(`github: no write budget booked for ${pace.identity} on ${pace.owner || "all owners"}: ${oneLine(String((e as Error).message ?? e))}`);
+      return null;
+    }
+  };
+  return {
+    async take(pace, now) {
+      const key = `${pace.identity}\t${pace.owner}`;
+      if (spoiled.has(key)) return false;
+      let known = keys.get(key);
+      let b = known ? await known : null;
+      // None yet, or too old to use: booked again. A booking that failed is not tried again this round.
+      if (!known || (b && now - Date.parse(b.at) >= BOOKING_MS)) {
+        known = book(pace, now);
+        keys.set(key, known);
+        b = await known;
+      }
+      if (!b || spoiled.has(key) || b.used >= (pace.bulk ? b.bulk : b.reserved)) return false;
+      b.used++;
+      return true;
+    },
+    spoil(pace) {
+      spoiled.add(`${pace.identity}\t${pace.owner}`);
+    },
+    async release() {
+      const all = made.splice(0);
+      keys.clear();
+      for (const m of all) await releasePace(db, m.pace, m.at);
+    },
+  };
+}
+
+/**
+ * What the outbox gives the writes of one effect's send (withEffectSend): whether an earlier send of it may have reached GitHub
+ * (src/effects/outbox.ts mayHaveSent; when not, no write looks for an earlier run's), the round's pacing budget, and `held`:
+ * the final details of the writes the send made, which the outbox records in the write that settles the effect (writeHeld).
+ */
+export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites };
+/** Writes finished but not yet recorded: each stays in flight (stopWrites waits for it) until releaseHeld. */
+export type HeldWrites = { id: number; details: Details }[];
+
+const sending = new AsyncLocalStorage<EffectSend>();
+
+/** Runs one effect's send with its context (EffectSend). */
+export const withEffectSend = <T>(ctx: EffectSend, fn: () => Promise<T>): Promise<T> => sending.run(ctx, fn);
+
+/** Records the held writes' final details, inside the caller's transaction: one statement each. releaseHeld follows once it commits. */
+export async function writeHeld(db: Db, held: HeldWrites): Promise<void> {
+  for (const h of held) await finishWrite(db, h.id, h.details);
+}
+
+/** The held writes are recorded: they leave the writes in flight. */
+export function releaseHeld(held: HeldWrites): void {
+  for (const h of held.splice(0)) untrack(h.id);
+}
+
+/** Records the held writes on their own (a send that ended without its settle), then releases them. */
+export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
+  try {
+    await writeHeld(db, held);
+  } finally {
+    releaseHeld(held);
+  }
+}
+
 /** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the key's lock); else how long to wait before the window frees. */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
   const identity = String(details.identity ?? "");
   const owner = paceOwner(identity, target, ownerArg);
   const unpaced = !CONTENT_ACTIONS.has(action);
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
-  const r = await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
+  const at = new Date(now).toISOString();
+  // A slot of the outbox round's booking: the key's budget was checked when it was booked.
+  const budget = sending.getStore()?.budget;
+  if (pace && budget && await budget.take(pace, now)) {
+    const r = await beginWrite(w.db, { at, login: w.login, action, target, details: { ...details, paceOwner: owner }, pace: null });
+    return "id" in r ? { id: r.id, paceOwner: owner } : r;
+  }
+  const r = await beginWrite(w.db, { at, login: w.login, action, target, details, pace });
   // An unpaced write keeps its key so a secondary-limit failure can still pause it (finish).
   return "id" in r && unpaced && !identity.startsWith("user:") ? { ...r, paceOwner: owner, unpaced } : r;
 }
@@ -288,14 +396,20 @@ async function begin(w: Writer, action: string, target: string, details: Details
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = clock();
+  // An effect's send parked here records the writes it made before (held, EffectSend) first, so they leave the writes in flight.
+  const held = sending.getStore()?.held;
+  const cleanup = async (): Promise<void> => {
+    if (held) await flushHeld(w.db, held);
+    await beforePark?.();
+  };
   for (;;) {
-    if (g.stoppedWhy !== null) return await park(beforePark);
+    if (g.stoppedWhy !== null) return await park(cleanup);
     const now = clock();
     const r = await tryBegin(w, action, target, details, now, owner);
     if ("id" in r) {
       // Checked and tracked in one turn of the event loop: stopWrites either waits for this write, or it is not made.
       const id = r.id;
-      if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
+      if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await cleanup(); });
       track(id, r.paceOwner, r.unpaced);
       return id;
     }
@@ -304,15 +418,29 @@ async function begin(w: Writer, action: string, target: string, details: Details
   }
 }
 
-/** Marks the row done or failed. `owes`: the caller may record what the write did next (false for all but the last row of a batch). */
+/**
+ * Marks the row done or failed. `owes`: the caller may record what the write did next (false for all but the last row of a batch).
+ * In an effect's send (EffectSend) the final details are held for the outbox's settle, which records them, and the write stays in
+ * flight until then.
+ */
 async function finish(w: Writer, id: number, details: Details, error?: string, owes = true): Promise<void> {
   const d = error === undefined ? { ...details, state: "done" } : { ...details, state: "failed", error };
   // The pacing key's owner, set by begin(), stays on the row.
   const g = gate();
   const f = g.inFlight.get(id);
   const owner = f && (!f.unpaced || (error !== undefined && SECONDARY_LIMIT.test(error))) ? f.owner : null;
+  const final = owner === null ? d : { ...d, paceOwner: owner };
+  const send = sending.getStore();
+  if (send) {
+    if (owner !== null && error !== undefined && SECONDARY_LIMIT.test(error)) send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+    // Not tracked (a write begun outside this send): recorded now.
+    if (f) {
+      send.held.push({ id, details: final });
+      return;
+    }
+  }
   try {
-    await finishWrite(w.db, id, owner === null ? d : { ...d, paceOwner: owner });
+    await finishWrite(w.db, id, final);
   } finally {
     if (owes) g.owed++;
     untrack(id);
@@ -383,7 +511,8 @@ async function madeBefore(w: Writer, action: string, target: string, once: Pick<
  */
 async function started<T>(w: Writer, identity: string, action: string, target: string, details0: Details, once?: Once<T>, owner?: string): Promise<{ was: T } | { id: number; details: Details }> {
   let repeats: number | undefined;
-  if (once) {
+  // An effect no earlier send can have reached GitHub with (EffectSend) has no earlier write to look for.
+  if (once && sending.getStore()?.mayHaveSent !== false) {
     const before = await madeBefore(w, action, target, once);
     if (before && "done" in before) {
       console.log(`${action} on ${target}: made by an earlier run, not made again`);

@@ -139,6 +139,8 @@ const ALLOWED: Record<string, string> = {
   "github/unsent.ts:unsent": KEYED,
   "github/webhooks.ts:notedAt": PROCESS,
   "github/write.ts:earlier": CACHE,
+  "github/write.ts:sending": ALS,
+  "github/write.ts:bookedAt": PROCESS,
   "health-checks.ts:cached": CACHE,
   "i18n/index.ts:tables": CACHE,
   "i18n/index.ts:active": SYNC,

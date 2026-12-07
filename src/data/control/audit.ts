@@ -255,17 +255,51 @@ export async function loadPaceWaits(db: Db, keys: PaceKey[], now: number): Promi
   return out;
 }
 
-/** How many writes other than bulk ones each key may start now (paceRoom), keyed `identity\towner`. */
-export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, number>> {
-  const out = new Map<string, number>();
+/** How many writes each key may start now (paceRoom), keyed `identity\towner`: `room` for writes other than bulk ones, `bulkRoom` for bulk ones. */
+async function paceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, { room: number; bulkRoom: number }>> {
+  const out = new Map<string, { room: number; bulkRoom: number }>();
   if (!keys.length) return out;
   const by = new Map<string, Awaited<ReturnType<typeof paceRows>>>();
   for (const r of await paceRows(db, keys, now)) {
     const k = `${r.identity}\t${r.owner}`;
     (by.get(k) ?? by.set(k, []).get(k)!).push(r);
   }
-  for (const k of keys) out.set(`${k.identity}\t${k.owner}`, paceRoom(by.get(`${k.identity}\t${k.owner}`) ?? [], false, now).room);
+  for (const k of keys) {
+    const rows = by.get(`${k.identity}\t${k.owner}`) ?? [];
+    out.set(`${k.identity}\t${k.owner}`, { room: paceRoom(rows, false, now).room, bulkRoom: paceRoom(rows, true, now).room });
+  }
   return out;
+}
+
+/** How many writes other than bulk ones each key may start now (paceRoom), keyed `identity\towner`. */
+export async function loadPaceRooms(db: Db, keys: readonly { identity: string; owner: string }[], now: number): Promise<Map<string, number>> {
+  return new Map([...await paceRooms(db, keys, now)].map(([k, r]) => [k, r.room]));
+}
+
+/**
+ * Books up to `want` writes of one key at `at` at once, under the key's domain like beginWrite: as many as the key's room
+ * (loadPaceRooms) lets start now, recorded in `write_pace` (one insert), where every other writer counts them. Older records
+ * are dropped, as beginPacedWrite does. `reserved`: the writes booked; `bulk`: how many of them a bulk write may use. The
+ * writes made on it are audited without a pacing check of their own (beginWrite with `pace: null` and the key's `paceOwner`);
+ * releasePace deletes the booking once they are, as their audit rows count from then on.
+ */
+export async function reservePace(db: Db, pace: { identity: string; owner: string }, want: number, at: string): Promise<{ reserved: number; bulk: number }> {
+  const q = queryDb(db);
+  return await paceWrite(db, pace, async () => {
+    const now = Date.parse(at);
+    const rooms = (await paceRooms(db, [pace], now)).get(`${pace.identity}\t${pace.owner}`) ?? { room: 0, bulkRoom: 0 };
+    const reserved = Math.max(0, Math.min(rooms.room, want));
+    if (!reserved) return { reserved, bulk: 0 };
+    await q.run(q.k.deleteFrom("write_pace").where("at", "<", new Date(now - PACE_WINDOW_MS).toISOString()));
+    await q.run(q.k.insertInto("write_pace").values(Array.from({ length: reserved }, () => ({ at, identity: pace.identity, owner: pace.owner }))));
+    return { reserved, bulk: Math.min(rooms.bulkRoom, reserved) };
+  });
+}
+
+/** Deletes a booking reservePace made at `at`. */
+export async function releasePace(db: Db, pace: { identity: string; owner: string }, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.deleteFrom("write_pace").where("identity", "=", pace.identity).where("owner", "=", pace.owner).where("at", "=", at));
 }
 
 /** A resumed job's earlier successful and unfinished write rows (those with a `writeKey`), newest first, by `action\ttarget`. */
