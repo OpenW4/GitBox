@@ -878,6 +878,19 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
   return { awaiting: a.runs.length > 0, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
 }
 
+/**
+ * The repo-wide reads of the facts that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): the
+ * repo rows, the optional checks, the repo pins, and the no-CI signal while it names no repo (a repo's first stored checks end
+ * it, and the pass stores checks itself). The switches, trips and limits, the core's health, the own logins and the GitHub
+ * identity are read at every event, as outside a pass.
+ */
+const shared = {
+  repoRows: (db: Db, repos: string[]) => sharedRead(db, `repos|${reposKey(repos)}`, () => loadRepos(db, { names: repos })),
+  optionalChecks: (db: Db) => sharedRead(db, "optional-checks", () => optionalChecksOf(db)),
+  noCi: (db: Db, repos: string[]) => sharedRead(db, `no-ci|${reposKey(repos)}`, () => reposWithNoCi(db, repos), (none) => none.size === 0),
+  repoDeps: (db: Db, repos: string[]) => sharedRead(db, `repo-deps|${reposKey(repos)}`, () => loadRepoDeps(db, { repos })),
+};
+
 /** The most earlier red default-branch heads `fromDefault` compares a PR's failures with, newest first. */
 const FROM_DEFAULT_HEADS = 10;
 const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "optional"].includes(h.state) ? h.state : h.settled_state);
@@ -897,24 +910,6 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
  * be read, or that `later` defers past the transaction, counts as holding an earlier red head (a car tests the PR, while a ci-fix
  * cannot fix the default branch's failure) and not as holding the current one, except for `newer`, which needs it read.
  */
-/**
- * The repo- and instance-wide reads of the facts that the events of one merge pass share (src/item/pass-reads.ts): the tracked
- * repos, the repo rows, the optional checks and no-CI signals, the trips, the limits, the repo pins, the core's health and the own
- * logins. None of them changes through a pass's own events; outside a pass each reads the database as before.
- */
-const shared = {
-  tracked: (db: Db, repos: string[]) => sharedRead(db, `tracked|${reposKey(repos)}`, () => loadTrackedRepos(db, repos)),
-  repoRows: (db: Db, repos: string[]) => sharedRead(db, `repos|${reposKey(repos)}`, () => loadRepos(db, { names: repos })),
-  optionalChecks: (db: Db) => sharedRead(db, "optional-checks", () => optionalChecksOf(db)),
-  noCi: (db: Db, repos: string[]) => sharedRead(db, `no-ci|${reposKey(repos)}`, () => reposWithNoCi(db, repos)),
-  trips: (db: Db) => sharedRead(db, "trips|active", () => loadTrips(db, { active: true })),
-  mergeLimits: (db: Db) => sharedRead(db, "limits|merge", () => loadStageLimits(db, MERGE_LIMIT_DEFAULTS)),
-  repoDeps: (db: Db, repos: string[]) => sharedRead(db, `repo-deps|${reposKey(repos)}`, () => loadRepoDeps(db, { repos })),
-  coreHealth: (db: Db) => sharedRead(db, "core-health", () => loadCoreHealth(db)),
-  identity: (db: Db) => sharedRead(db, "github-identity", () => githubIdentity(db)),
-  ownLogins: (db: Db) => sharedRead(db, "own-logins", () => loadOwnLogins(db)),
-};
-
 /** What fromDefault reads once per repo in one load: the stored default-branch heads and the red-main state. */
 type RepoReads = { heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState> };
 
@@ -1385,11 +1380,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
 
-  // Wave 1: the rows and what every item reads. The repo- and instance-wide reads are read once per merge pass (`shared`,
-  // src/item/pass-reads.ts).
+  // Wave 1: the rows and what every item reads. The repo-wide reads `shared` names are read once per merge pass
+  // (src/item/pass-reads.ts).
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
-    loadItemRows(db, uniq), shared.tracked(db, repoNames), shared.repoRows(db, repoNames), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), shared.optionalChecks(db), shared.noCi(db, repoNames), shared.trips(db), shared.mergeLimits(db), readConfig(db, ["pipeline_enabled", "pipeline_login", SETTINGS.sourceMaxMib.name, ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r), settingKey(REPO_SETTINGS.sourceMaxMib.name, r)])]),
+    loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), shared.repoRows(db, repoNames), loadLatestMainHeads(db, repoNames),
+    liveTasksMany(db, uniq), shared.optionalChecks(db), shared.noCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", SETTINGS.sourceMaxMib.name, ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r), settingKey(REPO_SETTINGS.sourceMaxMib.name, r)])]),
     loadLinks(db, uniq), shared.repoDeps(db, repoNames),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1475,7 +1470,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
   // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
-  const coreHealth = await shared.coreHealth(db);
+  const coreHealth = await loadCoreHealth(db);
   const releasedAt = coreHealth.releasedAt ?? null;
   const layerChecks = coreHealth.layers;
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
@@ -1500,10 +1495,10 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     workspacePool(db, envs, nowMs),
     loadLanding(db, prHeads),
-    prKeys.length ? shared.identity(db) : Promise.resolve(null),
+    prKeys.length ? githubIdentity(db) : Promise.resolve(null),
     loadEjectionsAt(db, prHeads),
     loadReleasedHeads(db, prKeys),
-    prKeys.length ? shared.ownLogins(db) : Promise.resolve(new Set<string>()),
+    prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
   const ours = new Set([...selfLogins].map(plainLogin));
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).

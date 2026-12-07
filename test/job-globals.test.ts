@@ -171,6 +171,7 @@ const ALLOWED: Record<string, string> = {
   "merge/required-checks.ts:memo": CACHE,
   "merge/train/pass.ts:singleTried": PROCESS,
   "merge/train/pass.ts:placeTold": PROCESS,
+  "merge/train/pass.ts:placeFrom": PROCESS,
   "merge/train/pass.ts:dryTold": PROCESS,
   "merge/train/repin.ts:repinEnvs": KEYED,
   "merge/train/risk.ts:staleMemo": CACHE,

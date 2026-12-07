@@ -118,9 +118,10 @@ try {
   for (const h of [db, remote]) h.observe((e) => { if (e.kind === "query") trips.push({ sql: e.sql.replace(/\s+/g, " "), site: e.site, ms: e.ms }); }, { sites: true });
   /**
    * Runs the unit `runs` times (after `warm` unmeasured ones) and prints the median time and the round trips of its last run; with
-   * `per`, the number of things (events) its last run handled, also its statements per thing.
+   * `per`, the events its last run handled and the statements of those events alone (metered around each), also their statements
+   * per event, or that it measured none.
    */
-  const unit = async (label: string, run: (i: number) => Promise<unknown>, o: { runs?: number; warm?: number; before?: () => Promise<void> | void; per?: () => number } = {}): Promise<void> => {
+  const unit = async (label: string, run: (i: number) => Promise<unknown>, o: { runs?: number; warm?: number; before?: () => Promise<void> | void; per?: () => { events: number; statements: number } } = {}): Promise<void> => {
     if (only && !label.includes(only)) return;
     const ms: number[] = [];
     let statements = 0, trip = 0;
@@ -140,8 +141,9 @@ try {
       dumps[label] = value.value === undefined ? undefined : plain(value.value);
     }
     ms.sort((a, b) => a - b);
-    const per = o.per?.() ?? 0;
-    console.log(`${label.padEnd(34)} ${String(Math.round(ms[Math.floor(ms.length / 2)]!)).padStart(6)} ms ${String(trip).padStart(4)} trips on the path, ${String(trips.length).padStart(4)} in all, ${String(statements).padStart(4)} statements${per ? `, ${(statements / per).toFixed(1)} per event (${per} events)` : ""}`);
+    const per = o.per?.();
+    const perText = !per ? "" : per.events ? `, ${(per.statements / per.events).toFixed(1)} per event (${per.events} events, ${per.statements} statements)` : ", no events: nothing measured per event";
+    console.log(`${label.padEnd(34)} ${String(Math.round(ms[Math.floor(ms.length / 2)]!)).padStart(6)} ms ${String(trip).padStart(4)} trips on the path, ${String(trips.length).padStart(4)} in all, ${String(statements).padStart(4)} statements${perText}`);
     if (showSql) for (const t of trips) console.log(`    ${String(Math.round(t.ms)).padStart(4)} ms  ${t.sql.slice(0, 150)}  <- ${t.site.replace(/file:\S*?\/src\//g, "src/").slice(0, 240)}`);
   };
   console.log(`delay ${delayMs} ms each way, median`);
@@ -269,8 +271,8 @@ try {
   // ---- the effects job's merge events ----
   // MERGE_PRS started PRs queued in one repo, all in one open car, and a merge pass that tells each of them, through effectsStep's
   // apply as the train does, that it joined the car and its place (minutes left moving each run), and every fourth that it left
-  // the car: the reducer's cost of each merge event. No write is due and nothing reads GitHub; the step runs in a settings
-  // snapshot, as a job runs it.
+  // the car. The whole step is measured as every unit is, and each event's apply on its own: the reducer's cost of each merge event.
+  // No write is due and nothing reads GitHub; the step runs in a settings snapshot, as a job runs it.
   if (!only || "effects job with merge events".includes(only)) {
     const MERGE_PRS = 12, mergeRepo = repos[2]!;
     const { effectsStep } = await import("../src/runner/core-steps.ts");
@@ -284,12 +286,15 @@ try {
     await insertAll(seedDb, "item_state", numbers.map((n) => ({ repo: mergeRepo, number: n, kind: "pr", state: "waiting", goal: "merge", started_by: "mt1", started_at: iso(50), started_via: "dashboard",
       approved_by: "mt1", approved_at: iso(50), accepted_head: headOf(n), wait_kind: "ci", wait_ref: `queue:${mergeRepo}`, wait_since: iso(40), merge_head: headOf(n), merge_mode: "batch", merge_queued_at: iso(40), updated_at: iso(40) })));
     const [car] = await openBurst(seedDb, [{ repo: mergeRepo, base: "base0", tip: "tip0", below: null, root: "base0", state: "checking", members: numbers.map((n) => ({ number: n, head: headOf(n), resolved: false })) }], iso(30), `bench:${mergeRepo}`);
-    let round = 0, applied = 0;
+    let round = 0, applied = 0, eventStatements = 0;
     const merge: MergeAdapter = {
       run: async (_db, repo, _job, apply) => {
         if (repo !== mergeRepo || !apply || !car) return { events: [], batches: [] };
         round++;
-        const told = async (e: MergeEvent): Promise<void> => { applied++; await apply(e); };
+        const told = async (e: MergeEvent): Promise<void> => {
+          applied++;
+          eventStatements += (await db.meter(() => apply(e))).stats.statements;
+        };
         for (const [k, number] of numbers.entries()) {
           const item = { repo, number }, head = headOf(number);
           await told({ kind: "joined-car", item, head, car: car.id, place: { in: "car", car: car.id, index: 1, of: 1, minutesLeft: null } });
@@ -299,8 +304,12 @@ try {
         return { events: [], batches: [] };
       },
     };
-    await unit("effects job with merge events", () => quiet(() => withConfig(db, () => effectsStep(db, new Date().toISOString(), { querier: null, merge, send: async () => ({ ok: true, result: null }) }), { watchWrites: true })),
-      { before: () => { applied = 0; }, per: () => applied, runs: 3 });
+    // Without a car the fake pass tells nothing, so there would be nothing to measure.
+    if (!car) console.log(`${"effects job with merge events".padEnd(34)} not measured: the bench's car could not be opened`);
+    else {
+      await unit("effects job with merge events", () => quiet(() => withConfig(db, () => effectsStep(db, new Date().toISOString(), { querier: null, merge, send: async () => ({ ok: true, result: null }) }), { watchWrites: true })),
+        { before: () => { applied = 0; eventStatements = 0; }, per: () => ({ events: applied, statements: eventStatements }), runs: 3 });
+    }
   }
 
   // ---- classify ----

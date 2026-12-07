@@ -13,13 +13,11 @@ export interface FlatUnit {
 export interface FlatOptions {
   /** Statements each effect may add (default 2: the guard read before it and the write after it). */
   perEffect?: number;
-  /** Statements each unit of size may add (default 0): a fixed cost per item where each one's own reads and writes are the unit. */
-  perSize?: number;
 }
 
 /**
  * Runs `unit(small)` and `unit(large)` inside `db.meter` and asserts that the large run's statements, less `perEffect`
- * for each effect it counted and `perSize` for each unit of its size, are no more than the small run's on the same terms. `unit(size)` prepares its data outside
+ * for each effect it counted, are no more than the small run's on the same terms. `unit(size)` prepares its data outside
  * the meter and should give both sizes the same starting state (a fresh database, or the same warm caches). Returns the
  * two counts for further relations.
  */
@@ -45,11 +43,10 @@ export async function expectFlat(unit: (size: number) => Promise<FlatUnit>, smal
   const { texts: after, ...b } = await measure(large);
   const grown = (): string => [...after].map(([t, n]) => [t, n - (before.get(t) ?? 0)] as const).filter(([, d]) => d > 0).sort((x, y) => y[1] - x[1])
     .slice(0, 12).map(([t, d]) => `\n  +${d} ${t}`).join("");
-  const perSize = opts.perSize ?? 0;
-  const net = (s: DbStats, size: number): number => s.statements - perEffect * s.effects - perSize * size;
+  const net = (s: DbStats): number => s.statements - perEffect * s.effects;
   assert.ok(
-    net(b, large) <= net(a, small),
-    `statements grow with size: ${b.statements} at size ${large} (${b.effects} effects) against ${a.statements} at size ${small} (${a.effects} effects), allowing ${perEffect} per effect and ${perSize} per unit of size; sent more often:${grown()}`,
+    net(b) <= net(a),
+    `statements grow with size: ${b.statements} at size ${large} (${b.effects} effects) against ${a.statements} at size ${small} (${a.effects} effects), allowing ${perEffect} per effect; sent more often:${grown()}`,
   );
   return { small: a, large: b };
 }

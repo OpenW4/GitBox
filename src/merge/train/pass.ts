@@ -46,9 +46,10 @@ export type PassOptions = {
    */
   paused?: ReadonlyMap<number, string>;
   /**
-   * True once the job's time is up (StepContext.timeUp). Asked after the landing: a true answer builds no car and tells no place
-   * (steps 5 and 6), and in step 6 before each place: once true, the places not told wait for the next pass, which tells them.
-   * Steps 1–4 always finish once started, as they write car rows together with their events.
+   * True once the job's time is up (StepContext.timeUp). Asked in step 6 before each new place after the first: once true, the
+   * places not told wait for the next pass, which starts telling at the first of them (placeFrom), and the pass has `left`.
+   * Steps 1–5 always finish once started: they write car rows together with their events, and every pass that starts builds
+   * the queue's next car, however late in the job.
    */
   timeUp?: () => Promise<boolean>;
 };
@@ -70,8 +71,9 @@ const errorOf = (e: unknown): string => oneLine(String((e as Error)?.message ?? 
 
 /**
  * One pass over `repo` with its queue in rank order (`queueOf`, src/merge/adapter.ts). Every queued PR comes out of it in a car or
- * with the close rule's wait (`car-place`), so none waits without a named reason. `deps` replaces GitHub, git and the clock (the
- * simulator passes its own `ci` and `exec`).
+ * with the close rule's wait (`car-place`), so none waits without a named reason, except when the job's time runs out while it
+ * tells the places (`o.timeUp`): the PRs not told yet keep their last place until the next pass tells them, and the result has
+ * `left`. `deps` replaces GitHub, git and the clock (the simulator passes its own `ci` and `exec`).
  */
 export async function trainPass(db: Db, repo: string, queued: readonly Waiting[], o: PassOptions = {}, deps?: TrainDeps): Promise<TrainPassResult> {
   const d = deps ?? await defaultTrainDeps();
@@ -156,13 +158,6 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
     }
   }
-  // The job's time is up: no car is built and no place told; the queue stays for the next pass, which does both.
-  if (o.timeUp && (await o.timeUp())) {
-    log(`merge ${repo}: the job's time is up; the queue's next car and places wait for the next pass`);
-    if (dryRun) return { events, cars: [] };
-    await sweepQuietly(ctx, train);
-    return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
-  }
   // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed.
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
@@ -190,19 +185,28 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   if (dryRun) return { events, cars: [] };
   await sweepQuietly(ctx, train);
   // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait. Once the job's time is up the places
-  // not told yet wait for the next pass (placeNew marks only those told).
+  // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
+  // at least one, so the whole queue is told however late each job's passes run.
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
-  for (const w of queue) {
-    if (gone.has(`${w.item.number}@${w.head}`)) continue;
+  const toTell = queue.flatMap((w, at) => {
     const place = places.get(w.item.number);
-    if (!place) continue;
-    if (o.timeUp && (await o.timeUp())) {
-      log(`merge ${repo}: the job's time is up; the places not told yet wait for the next pass`);
+    return place && !gone.has(`${w.item.number}@${w.head}`) && placeIsNew(repo, w.item.number, w.head, place) ? [{ w, at, place }] : [];
+  });
+  const from = placeFrom.get(repo);
+  const fromAt = from === undefined ? -1 : queue.findIndex((w) => w.item.number === from);
+  const start = Math.max(0, toTell.findIndex((t) => t.at >= fromAt));
+  let left = false;
+  for (const [i, { w, place }] of [...toTell.slice(start), ...toTell.slice(0, start)].entries()) {
+    if (i > 0 && o.timeUp && (await o.timeUp())) {
+      log(`merge ${repo}: the job's time is up; ${toTell.length - i} places not told yet wait for the next pass`);
+      placeFrom.set(repo, w.item.number);
+      left = true;
       break;
     }
     await emit({ kind: "car-place", item: w.item, head: w.head, place });
   }
-  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+  if (!left) placeFrom.delete(repo);
+  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}) };
 }
 
 /** The sweep of ended cars. Cleanup only: a failure here never undoes or hides what the pass did. */
@@ -631,12 +635,24 @@ async function carChanges(db: Db, repo: string, before: Train, after: Train): Pr
 
 /** The last place told per PR in this process (`<repo>#<n>` → head and place), so a pass repeats none. */
 const placeTold = new Map<string, string>();
+const placeKey = (repo: string, number: number, head: string, place: CarPlace): [string, string] => [`${repo}#${number}`, `${head} ${JSON.stringify(place)}`];
+/** Whether the place differs from the last one told for the PR, without marking it told. */
+function placeIsNew(repo: string, number: number, head: string, place: CarPlace): boolean {
+  const [k, v] = placeKey(repo, number, head, place);
+  return placeTold.get(k) !== v;
+}
 function placeNew(repo: string, number: number, head: string, place: CarPlace): boolean {
-  const k = `${repo}#${number}`, v = `${head} ${JSON.stringify(place)}`;
+  const [k, v] = placeKey(repo, number, head, place);
   if (placeTold.get(k) === v) return false;
   placeTold.set(k, v);
   return true;
 }
+
+/**
+ * Per repo, the PR whose place a pass cut short by the job's time did not tell first: the next pass starts telling there, so a
+ * queue whose top places change every pass cannot keep its tail untold.
+ */
+const placeFrom = new Map<string, number>();
 
 /** The last `dry-run` line told per PR in this process, so a dry pass that repeats the last one adds nothing to the item's history. */
 const dryTold = new Map<string, string>();
@@ -650,6 +666,7 @@ function dryLineNew(repo: string, e: Extract<MergeEvent, { kind: "dry-run" }>): 
 /** Forgets what this process told the core (tests and the simulator run several worlds in one process). */
 export function forgetTold(): void {
   placeTold.clear();
+  placeFrom.clear();
   dryTold.clear();
   singleTried.clear();
   forgetStale();

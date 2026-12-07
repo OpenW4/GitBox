@@ -71,7 +71,9 @@ export type StepOptions = {
   log?: (line: string) => void;
   /**
    * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
-   * further write or merge pass and leaves them to the next job, and the sweep step re-runs no further item.
+   * further write or merge pass, a merge pass already running starts no further round and tells no further place after its first
+   * (src/merge/train/pass.ts), and the CI read sends no further query after its first; what is left goes to the next job. The
+   * sweep step re-runs no further item.
    */
   timeUp?: () => Promise<boolean>;
 };
@@ -511,8 +513,9 @@ export async function taskWork(db: Db, now: string): Promise<Task[]> {
  * re-checks. A repo whose CI read or merge pass fails is logged and listed on health until that pass succeeds there
  * (src/runner/core-pass-faults.ts); the other repos and the status comments go on. Once `o.timeUp` is true no further write is
  * sent, each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still start), a pass
- * already running stops between rounds, before building cars and between the places it tells (src/merge/train/pass.ts), and
- * the CI read reads no further query batch: what is left stays due, so the next job carries on, and nothing is sent twice.
+ * already running starts no further round and, once it has built its car, tells no further place after its first
+ * (src/merge/train/pass.ts), and the CI read sends no further query batch: what is left stays due, so the next job carries on,
+ * and nothing is sent twice. A pass or read cut short so keeps its repo's stored fault until one reaches the end.
  */
 export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -548,7 +551,7 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   let did = queued + sent.sent + sent.failed + sent.retried;
   const faults = await loadPassFaults(db, marks);
   const passes: { pass: PassKind; repo: string; error: string }[] = [];
-  // Repos whose CI read stopped at the time limit before all of it: their stored faults stay until a read reaches them.
+  // Repos whose CI read or merge pass stopped at the time limit before all of it: their stored faults stay until one reaches them.
   const unread: { pass: PassKind; repo: string }[] = [];
   const ran = new Set<PassKind>(["merge"]);
   const querier = deps?.querier !== undefined ? deps.querier : deps?.send ? null : undefined;
@@ -577,13 +580,14 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   // The repos' passes run side by side (owner, 11-26: no per-repo serialisation), MERGE_PASSES_AT_ONCE at a time, so a slow batch
   // publish or git fetch in one repo does not hold the others; each repo's own lease keeps one pass per repo (src/merge/adapter.ts).
   // The events of one pass share the facts' repo-wide reads (src/item/pass-reads.ts), and a pass whose time is up stops at its
-  // next clean point (between rounds, before building cars, between places told), leaving the rest of its queue due.
+  // next clean point (between rounds, between places told), leaving the rest of its queue due.
   let stopped: StoppedError | null = null;
   const passOf = async (repo: string): Promise<void> => {
     try {
       await withSharedReads(db, async () => {
         const pass = await merge.run(db, repo, job, apply, timeUp ? { timeUp } : {});
         did += pass.events.length + pass.batches.length;
+        if (pass.left) unread.push({ pass: "merge", repo });
         for (const e of pass.events) touch(e.item);
         await emitPass(db, pass, clock());
       });
@@ -630,8 +634,8 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
 
 /**
  * Stores the passes that failed, and clears the stored failures of the passes that ran in this job and did not fail on their
- * repo: they succeeded there, or the repo had nothing left for them. A repo the pass left unread (`unread`: its time was up)
- * keeps its stored failure.
+ * repo: they succeeded there, or the repo had nothing left for them. A repo the pass did not finish (`unread`: its time was
+ * up) keeps its stored failure.
  */
 async function notePasses(db: Db, known: Awaited<ReturnType<typeof loadPassFaults>>, failed: readonly { pass: PassKind; repo: string; error: string }[], ran: ReadonlySet<PassKind>, at: string, unread: readonly { pass: PassKind; repo: string }[] = []): Promise<void> {
   for (const p of failed) await recordPassFault(db, { pass: p.pass, repo: p.repo, at, error: p.error });

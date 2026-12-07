@@ -115,16 +115,22 @@ export function checksField(repo: string, numbers: number[], owner: string = own
 
 type Part = { repo: string; numbers: number[]; field: Field };
 
+/** When a due PR's checks were last read: never counts as the longest ago. */
+const readAt = (r: { fetchedAt?: string | null }): number => (r.fetchedAt == null ? -Infinity : Date.parse(r.fetchedAt));
+
 /**
- * The queries of one CI read: each repo's due PRs in parts of at most CHECKS_PER_QUERY, packed in repo order into queries of at
- * most CHECKS_PER_QUERY PRs, so most minutes need one query whatever the number of repos. A repo whose field cannot be built
- * (no known owner) comes back in `failed`.
+ * The queries of one CI read: each repo's due PRs in parts of at most CHECKS_PER_QUERY, packed into queries of at most
+ * CHECKS_PER_QUERY PRs, so most minutes need one query whatever the number of repos. The repos come in the order of their
+ * oldest due reading, then by name: a read cut short at time-up (readCi) leaves the repos it did not reach first for the next
+ * one, so no repo waits behind the same first query job after job. A repo whose field cannot be built (no known owner) comes
+ * back in `failed`.
  */
-export function readPlan(due: ReadonlyMap<string, readonly { number: number }[]>): { queries: Part[][]; failed: Map<string, string> } {
+export function readPlan(due: ReadonlyMap<string, readonly { number: number; fetchedAt?: string | null }[]>): { queries: Part[][]; failed: Map<string, string> } {
   const queries: Part[][] = [];
   const failed = new Map<string, string>();
   let size = CHECKS_PER_QUERY;
-  for (const [repo, rows] of [...due].sort(([a], [b]) => a.localeCompare(b))) {
+  const oldest = new Map([...due].map(([repo, rows]) => [repo, Math.min(...rows.map(readAt))]));
+  for (const [repo, rows] of [...due].sort(([a], [b]) => oldest.get(a)! - oldest.get(b)! || a.localeCompare(b))) {
     const numbers = rows.map((r) => r.number);
     for (let i = 0; i < numbers.length; i += CHECKS_PER_QUERY) {
       const part = numbers.slice(i, i + CHECKS_PER_QUERY);
@@ -154,8 +160,9 @@ function addError(failed: Map<string, string>, repo: string, error: string): voi
  * `querier` is called only when a PR is due. A PR whose mergeable state stayed unknown for READS_BEFORE_REQUEST reads is
  * requested once per head through `rest` (src/merge/mergeable.ts; null: never): an answer is read back with its checks, and no
  * answer marks it stuck and emits `mergeable-changed` (unknown), so next() takes it up.
- * `o.timeUp` is asked before each query after the first: once true no further query is sent, what was read is stored and followed
- * up as above, and each repo with a part not read comes back with `left` (and no error of its own); its PRs stay due.
+ * `o.timeUp` is asked before each query after the first: once true, or once asking it fails, no further query is sent, what was
+ * read is stored and followed up as above, and each repo with a part not read comes back with `left` (and no error of its own);
+ * its PRs stay due, and readPlan puts it first in the next read.
  */
 export async function readCi(db: Db, querier: () => Querier, now: string, log: (line: string) => void = () => {}, rest: RestRead | null = restMergeable, o: { timeUp?: () => Promise<boolean> } = {}): Promise<CiReadPass[]> {
   const due = await ciReadDue(db, now);
@@ -165,8 +172,17 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
   const read = new Map<string, PrChecks[]>();
   const left = new Set<string>();
   let sent = queries.length;
+  // A time check that fails counts as time up: what was read is still stored, and the rest waits for the next job.
+  const timeUp = async (): Promise<boolean> => {
+    try {
+      return !!o.timeUp && (await o.timeUp());
+    } catch (e) {
+      log(`CI read: the job's time could not be read (${e instanceof Error ? e.message : String(e)}); the rest waits for the next job`);
+      return true;
+    }
+  };
   for (const [i, parts] of queries.entries()) {
-    if (i > 0 && o.timeUp && (await o.timeUp())) {
+    if (i > 0 && (await timeUp())) {
       sent = i;
       for (const p of queries.slice(i).flat()) left.add(p.repo);
       log(`CI read: ${queries.length - i} of ${queries.length} queries left for the next job (time is up)`);
