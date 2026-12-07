@@ -17,6 +17,8 @@ export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type ExtraRead, type PartRead } from "./facts-context.ts";
 export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
+/** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
+export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";

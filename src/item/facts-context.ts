@@ -11,8 +11,7 @@
 // does (src/data/runners/snapshot-cache.ts). Inside any transaction, a read one too, it is read afresh. A session that ends or
 // goes live can so be seen up to KEEP_MS late outside one; a claim of a slot checks again inside its write.
 import type { Db } from "../db/index.ts";
-import type { ColumnRead } from "../db/kx.ts";
-import { CONTEXT_PARTS, readFactsContext, type ContextPart, type PartRead } from "../data/item/index.ts";
+import { CONTEXT_PARTS, readFactsContext, type ColumnRead, type ContextPart, type PartRead } from "../data/item/index.ts";
 import { configOf, stageLimitsOf, trackedReposOf, tripsOf, type Config, type LimitRow, type StageDefaults, type TrackedRepo, type TripRow } from "../data/control/index.ts";
 import { countMerges } from "../data/merge/index.ts";
 import { onSnapshotDrop, routeColumns } from "../data/runners/index.ts";
@@ -111,9 +110,10 @@ export type FactsContext = {
 /**
  * Kept reads a facts load reads in its context statement: `route` (loadRouteView) and `envs` (the enabled environments), at
  * `nowMs`, and the rows of `pool` (the workspace slot use, which workspacePool maps with the environments the load uses). Each is
- * read only when keptRead would read it: what is kept for it is older than KEEP_MS, or a counter of its topics moved.
+ * read only when keptRead would read it: what is kept for it is older than KEEP_MS, or a counter of its topics moved; those
+ * `fresh` names are read always.
  */
-export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: boolean };
+export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: boolean; /** Read whatever is kept for them. */ fresh?: readonly KeptRead[] };
 
 /**
  * The context of one facts load: one statement, which reads the parts whose topics moved since they were kept (all of them the
@@ -186,7 +186,7 @@ type Fold = { what: KeptRead; extra: ExtraRead[]; decode: (rows: Record<string, 
 async function foldReads(db: Db, st: State, inTx: boolean, fold: ContextFold): Promise<Fold[]> {
   const wall = Date.now(), out: Fold[] = [];
   const unlessOf = (what: KeptRead): Record<string, number> | undefined => {
-    const k = inTx ? undefined : st.kept.get(what);
+    const k = inTx || fold.fresh?.includes(what) ? undefined : st.kept.get(what);
     return k && wall - k.at < KEEP_MS && Math.abs(fold.nowMs - k.nowMs) < KEEP_MS ? k.seqs : undefined;
   };
   const extraOf = (what: KeptRead, cols: Record<string, ExtraRead["col"]>): ExtraRead[] => {

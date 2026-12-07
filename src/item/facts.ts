@@ -16,7 +16,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { addFactsRows, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
+import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesAt, triesAtMany, triesOfMany } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
@@ -127,7 +127,19 @@ export type FactsDeps = {
    * Off unless AUTOCRAFT_FACTS_ONE_QUERY is 1.
    */
   oneQuery?: boolean;
+  /**
+   * With `oneQuery`: columns the caller reads in the load's statement (`carry`, given back as Gathered.withRead), and the kept
+   * reads the statement reads afresh (`fresh`) whatever is kept, given back too. A task job's claim reads its candidate, the
+   * routing view and the environments with its item's facts this way.
+   */
+  with?: WithRead;
 };
+
+/** FactsDeps.with. */
+export type WithRead = { carry: Readonly<Record<string, ColumnRead>>; fresh: readonly ("route" | "envs")[] };
+
+/** What a WithRead read: each carried column's value as the statement gave it, and the fresh routing view and environments (null when not asked for). */
+export type WithRows = { rows: Record<string, unknown>; route: RouteView | null; envs: EnvRecord[] | null };
 
 let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
@@ -1698,7 +1710,7 @@ const recording = (got: ReadonlyMap<string, unknown>, needs: Map<string, Need>):
  */
 export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps, ahead?: AheadView): Promise<{ g: Gathered; facts: Map<string, Facts> } | null> {
   const repoReads = loadCache(db);
-  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, { ...deps.kept, ...(ahead ? { ahead } : {}) });
+  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, { ...deps.kept, ...(ahead ? { ahead } : {}) }, deps.oneQuery ? deps.with : undefined);
   if (!g) return null;
   // A stored reading of a holding review without its id or submission time (one stored before they were kept) gets a live read
   // after the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
@@ -1858,7 +1870,7 @@ function carriedRows(keys: readonly ItemKey[], carried: Readonly<Record<string, 
   return out;
 }
 
-async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}) {
+async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}, withRead?: WithRead) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
@@ -1870,16 +1882,24 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const unless = <T>(read: () => Promise<T>): Promise<T | null> => (oneQuery ? Promise.resolve(null) : read());
   // The runner routing view, the environments and the workspace slot use, where waves 2 and 3 read them as kept reads, come in
   // the context statement.
-  const fold = { nowMs, route: !given.ahead && !given.view && !cachedAhead(db, nowMs), envs: !given.envs, pool: !given.pool };
+  const fresh = new Set(withRead?.fresh ?? []);
+  const fold = { nowMs, route: fresh.has("route") || (!given.ahead && !given.view && !cachedAhead(db, nowMs)), envs: fresh.has("envs") || !given.envs, pool: !given.pool, fresh: [...fresh] };
+  const withCarry = Object.fromEntries(Object.entries(withRead?.carry ?? {}).map(([name, col]) => [`with_${name}`, col]));
   // Up to FACTS_CHUNK items, the context statement carries their rows (factsColumns): the load is one statement.
   const carried = oneQuery && uniq.length <= FACTS_CHUNK;
   const [many, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
     oneQuery && !carried ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
     unless(() => loadItemRows(db, uniq)),
-    loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) }, fold, ...(carried ? { carry: factsColumns(db, uniq, { taskWindow: TASK_WINDOW }) } : {}) }),
+    loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) }, fold, carry: { ...(carried ? factsColumns(db, uniq, { taskWindow: TASK_WINDOW }) : {}), ...withCarry } }),
     unless(() => loadLatestMainHeads(db, repoNames)), unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
   ]));
   const one = many ?? (carried ? carriedRows(uniq, ctx.carried) : null);
+  // What the caller read in the statement (FactsDeps.with): its columns, and the kept reads read afresh.
+  const withOut: WithRows | null = !withRead ? null : {
+    rows: Object.fromEntries(Object.keys(withRead.carry).map((name) => [name, ctx.carried[`with_${name}`]])),
+    route: fresh.has("route") ? (await ctx.folded.route?.value as RouteView | undefined) ?? null : null,
+    envs: fresh.has("envs") ? (await ctx.folded.envs?.value as EnvRecord[] | undefined) ?? null : null,
+  };
   const rows = one?.rows ?? rows0!, latestMain = one?.latestMain ?? latestMain0!, live = one?.live ?? live0!, links = one?.links ?? links0!;
   // reposWithNoCi of the statement's signals: a repo whose CI is AutoCraft's own has CI.
   const noCi = noCi0 ?? new Set([...one!.ciSignals].filter(([r, s]) => s.noCi && ctx.config.repo(r).ci !== "autocraft").map(([r]) => r));
@@ -2044,6 +2064,8 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
     /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
     round,
+    /** What the caller read in the load's statement (FactsDeps.with); null without it. */
+    withRead: withOut,
     /** The conditional reads, by needKey. */
     later: new Map<string, unknown>(),
   };

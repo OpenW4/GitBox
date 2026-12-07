@@ -38,12 +38,12 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun, taskJobRows } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, routeOn, routeRunnable, slotBudgetOf, type RouteView, type SlotBudget } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, queuedCandsOf, routeOn, routeRunnable, slotBudgetOf, type RouteView, type SlotBudget } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -297,7 +297,7 @@ async function poolCands<C extends { task: Task }>(db: Db, cands: readonly C[], 
  * when absent), each whose hold is still the runner wait on facts read now (the routing may reuse an answer some seconds old).
  * Harness tasks are claimed by the reducer itself.
  */
-async function claimable(db: Db, now: string, only?: number): Promise<{ task: Task; login: string; pre: Preload | null }[]> {
+async function claimable(db: Db, now: string, only?: number): Promise<Claimable[]> {
   const { routes, fresh } = await routedTasks(db, now);
   const routed = [...routes.values()].filter(({ task }) => only === undefined || task.id === only);
   if (!routed.length) return [];
@@ -315,9 +315,15 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * (queuedCands: no backoff, no switch pausing it, a pushing task's item working or waiting for a runner), `login` still a route
  * for it with room (routeOn: its settings or its user's part in the item, its runners' readiness, models and free slots less the
  * runs bound to it), and its hold the runner wait on facts read now (a pause, an infra or pod wait or an upstream holds it).
- * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass.
+ * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass. `known`: the
+ * task as the job read it, whose item lets the whole check be one statement (claimRead).
  */
-async function claimableOn(db: Db, now: string, taskId: number, login: string): Promise<{ task: Task; login: string; pre: Preload | null }[]> {
+async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null): Promise<Claimable[]> {
+  // With the facts statement, the task's item known: one statement (claimRead).
+  if (known) {
+    const read = await claimRead(db, now, known, login);
+    if (read) return read;
+  }
   const [cand] = await queuedCands(db, now, { taskId });
   if (!cand) return [];
   const view = await loadRouteView(db, Date.parse(now));
@@ -327,6 +333,33 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string): 
   const f = (await factsOf(db, [cand.task.item], now, view)).get(itemId(cand.task.item));
   const hold = f?.facts ? queuedHold(cand.task, f.facts) : null;
   return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: f?.pre ?? null }] : [];
+}
+
+/** A task a job may claim, on `login`, with the facts load the claim's reduce reads (`pre`) and, read with it, the environments. */
+type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRecord[] };
+
+/**
+ * claimableOn in one statement: the facts of `task`'s item (preloadFactsMany), with the task's candidate row (queuedRouteCands),
+ * the routing view and the environments read afresh in the same statement; the tracked repos and the pipeline switch come from
+ * the facts' context, the quiet pull requests from the facts. Null without the facts statement or when the read fails: the
+ * caller reads as claimableOn does.
+ */
+async function claimRead(db: Db, now: string, task: Task, login: string): Promise<Claimable[] | null> {
+  const loaded = await preloadFactsMany(db, [task.item], now, { deps: { with: { carry: { cand: queuedRouteCandsQuery(db, { taskId: task.id }) }, fresh: ["route", "envs"] } } })
+    .catch((e: unknown) => {
+      console.error(`core: claim read of task ${task.id} failed: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    });
+  if (!loaded) return null;
+  const g = loaded.pre.g;
+  if (!g?.withRead?.route) return [];
+  const [cand] = queuedCandsOf(queuedRouteCandsOfColumn(g.withRead.rows.cand), now, g.tracked, g.cfg.pipelineEnabled, g.quiet);
+  if (!cand) return [];
+  const route = routeOn(g.withRead.route, cand, login);
+  if (!route) return [];
+  const f = loaded.facts.get(itemId(task.item));
+  const hold = f ? queuedHold(cand.task, f) : null;
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: loaded.pre, ...(g.withRead.envs ? { envs: g.withRead.envs } : {}) }] : [];
 }
 
 /**
@@ -391,14 +424,14 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   const own = o.taskId;
   const claims = own === undefined ? await claimable(db, now)
     : work.some(({ task }) => task.id === own) ? []
-    : o.login !== undefined ? await claimableOn(db, now, own, o.login)
+    : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own))
     : (await taskOf(own))?.state === "queued" ? await claimable(db, now, own) : [];
-  for (const { task: routed, login, pre } of claims) {
+  for (const { task: routed, login, pre, envs } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
-    const task = await loadTask(db, routed.id);
+    const task = await taskOf(routed.id);
     if (!task) continue;
     try {
-      const claimed = await claim(db, task, login, clock(), pre);
+      const claimed = await claim(db, task, login, clock(), pre, envs);
       if (claimed) work.push(claimed);
     } catch (e) {
       log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: not claimed: ${e instanceof Error ? e.message : String(e)}`);
@@ -445,12 +478,12 @@ async function openCallLeft(db: Db, run: TaskRun, deps: Partial<CoreDeps> | unde
  * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
  * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait. The
  * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
- * wait only for each other's slot check and take. The environments are read before it, as no claim changes them, and so is
- * what the claim's reduce reads outside the item's rows (prepareStep).
+ * wait only for each other's slot check and take. The environments are read before it, as no claim changes them (`read`: as the
+ * claim's check read them just before, claimRead), and so is what the claim's reduce reads outside the item's rows (prepareStep).
  */
-export async function claim(db: Db, task: Task, login: string, at: string, given?: Preload | null): Promise<{ task: Task; run: TaskRun } | null> {
+export async function claim(db: Db, task: Task, login: string, at: string, given?: Preload | null, read?: EnvRecord[]): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
-  const envs = await sessionEnvironments(db, Date.parse(at));
+  const envs = read ?? await sessionEnvironments(db, Date.parse(at));
   const pre = await prepared(db, task.item, at, given);
   const run = await db.write(async () => {
     full = false;

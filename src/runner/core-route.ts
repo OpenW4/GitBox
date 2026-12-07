@@ -19,7 +19,7 @@ import { runnerDenialsOf } from "../data/access/index.ts";
 import { countQueuedInteractive, loadRunnerSnapshot, readRouteRows, snapshotFrom, type RouteNeeds, noteDrops, noteRoomSeen, STATUS_FRESH_MS, type CoolRunner, type UserSettings } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
-import { queuedRouteCands, runLanesOf } from "../data/task/index.ts";
+import { queuedRouteCands, runLanesOf, type QueuedRouteCand } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { configOf, heldSettings, loadTrackedRepos, readConfig } from "../data/control/index.ts";
 import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
@@ -791,17 +791,39 @@ export type RouteCand = { task: Task; row: RouteRow; /** A quiet pull request's.
  * (asksElsewhere). `taskId`: only that task, when it is queued.
  */
 export async function queuedCands(db: Db, now: string, o: { taskId?: number } = {}): Promise<RouteCand[]> {
-  const queued = (await queuedRouteCands(db, o)).filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
+  const queued = routable(await queuedRouteCands(db, o), now);
   if (!queued.length) return [];
   const [tracked, cfg] = await db.together(() => Promise.all([loadTrackedRepos(db), readConfig(db, ["pipeline_enabled"])]));
-  const switchedOff = (task: Task, row: RouteRow): boolean =>
-    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!cfg.pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
-  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")));
-  cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
-  const asks = [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
+  const cands = switchedOn(queued, tracked, cfg.pipelineEnabled);
+  const asks = quietAsks(cands);
   const quiet = asks.length ? await loadQuiet(db, asks) : new Set<string>();
   return cands.map((c) => ({ ...c, quiet: quiet.has(itemId(c.task.item)) }));
 }
+
+/**
+ * queuedCands over rows read beside other reads (queuedRouteCandsFrom), the tracked repos and the pipeline switch, and the quiet
+ * pull requests among the items of quietAsks. Pure.
+ */
+export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, tracked: ReadonlyMap<string, { on: boolean }>, pipelineEnabled: boolean, quiet: ReadonlySet<string>): RouteCand[] {
+  const cands = switchedOn(routable(queued, now), tracked, pipelineEnabled), asks = new Set(quietAsks(cands));
+  return cands.map((c) => ({ ...c, quiet: asks.has(itemId(c.task.item)) && quiet.has(itemId(c.task.item)) }));
+}
+
+/** The queued model tasks out of their backoff. */
+const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteCand[] =>
+  queued.filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
+
+/** Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, heaviest item first, then the oldest task. */
+function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, { on: boolean }>, pipelineEnabled: boolean): QueuedRouteCand[] {
+  const switchedOff = (task: Task, row: RouteRow): boolean =>
+    automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
+  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")));
+  return cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
+}
+
+/** The items whose quiet state their candidates' routes read: a read-only `do` on a pull request. */
+const quietAsks = (cands: readonly QueuedRouteCand[]): string[] =>
+  [...new Set(cands.flatMap(({ task, row }) => (task.kind === "do" && !task.pushes && row.kind === "pr" ? [itemId(task.item)] : [])))];
 
 /**
  * The routing view as an item's facts read it: one routing pass over the queued tasks whose item works or waits for a runner as

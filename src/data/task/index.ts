@@ -115,16 +115,32 @@ export async function queuedTasks(db: Db, o?: { repo?: string; kinds?: TaskKind[
  * `sched`: what the scheduler's score reads beside them: the item's rank score (item_rank; null: none) and whether the task's session
  * is live and holds a workspace. `taskId`: only that task, when it is queued.
  */
-export async function queuedRouteCands(db: Db, o: { taskId?: number } = {}): Promise<{ task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } }[]> {
+export async function queuedRouteCands(db: Db, o: { taskId?: number } = {}): Promise<QueuedRouteCand[]> {
+  return queuedRouteCandsFrom(await queryDb(db).all(queuedRouteCandsQuery(db, o)));
+}
+
+export type QueuedRouteCand = { task: Task; row: RouteRow; sched: { rank: number | null; kept: boolean } };
+
+/** queuedRouteCands' statement, for a statement that reads it beside its own (queuedRouteCandsFrom decodes its rows). */
+export function queuedRouteCandsQuery(db: Db, o: { taskId?: number } = {}) {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
+  return q.k.selectFrom("tasks as t").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "t.repo").onRef("s.number", "=", "t.number"))
     .leftJoin("item_rank as r", (j) => j.onRef("r.repo", "=", "t.repo").onRef("r.number", "=", "t.number"))
     .leftJoin("item_sessions as ss", (j) => j.onRef("ss.id", "=", "t.session_id").on("ss.state", "=", "live").on("ss.workspace_id", "is not", null))
     .select(["t.id", "t.repo", "t.number", "t.kind", "t.scope", "t.pushes", "t.trigger", "t.requested_by", "t.requested_via", "t.head_at_start", "t.state", "t.outcome",
       "t.pushed_head", "t.tries", "t.infra_failures", "t.not_before", "t.session_id", "t.created_at", "t.ended_at",
       "s.kind as item_kind", "s.state as item_state", "s.goal", "s.weight", "s.wait_kind", "s.red_main", "s.started_by", "s.started_at", "s.started_via", "s.approved_by", "s.approved_at", "s.approved_via",
       "r.score as rank", "ss.id as kept"])
-    .where("t.state", "=", "queued").$if(o.taskId !== undefined, (qb) => qb.where("t.id", "=", o.taskId!)).orderBy("t.created_at").orderBy("t.id"));
+    .where("t.state", "=", "queued").$if(o.taskId !== undefined, (qb) => qb.where("t.id", "=", o.taskId!)).orderBy("t.created_at").orderBy("t.id");
+}
+
+/** The candidates of queuedRouteCandsQuery read as another statement's column (kx.readColumns). */
+export function queuedRouteCandsOfColumn(v: unknown): QueuedRouteCand[] {
+  return queuedRouteCandsFrom(kx.columnRows(v) ?? []);
+}
+
+/** The candidates of queuedRouteCandsQuery's rows. */
+export function queuedRouteCandsFrom(rows: readonly Record<string, unknown>[]): QueuedRouteCand[] {
   const by = (login: string | null, at: string | null, via: string | null): By | null => (login === null || at === null ? null : { login, at, via: (via ?? "github") as Via });
   return rows.map((r) => ({
     task: taskOf({ ...(r as unknown as TaskDbRow), instruction: null, result: null }),
