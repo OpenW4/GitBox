@@ -48,7 +48,7 @@ export type JobHostOptions = {
   holder?: string;
   /** In-process jobs: how long an ended job's leftover work may run on before `onStuck` (default SETTLE_MS). */
   settleMs?: number;
-  /** In-process jobs: a job's ended work still runs `settleMs` after its end. */
+  /** In-process jobs: a job's ended work still runs `settleMs` after its end (its kill or cut, or its outcome stored while its step still ran). */
   onStuck?: (id: number) => void;
 };
 
@@ -282,7 +282,8 @@ export class JobHost {
       proc = { pid: started.pid, mode, term: () => pool.stop(id), kill: () => pool.kill(id), abandon: () => {} };
     } else if (mode === "inproc") {
       // The job's end is recorded once: at its run's end, or at a kill, which cuts its scope (its database and GitHub access
-      // throw from then on) and does not wait for its step, which may never yield.
+      // throw from then on) and does not wait for its step, which may never yield. The cut also starts the settle watch (job-run.ts),
+      // so a step that never yields still reaches `onStuck` after `settleMs`.
       let once = false;
       const end = (e: PoolEnd): void => { if (!once) { once = true; ended(e); } };
       const run = section("inproc-start", () => runScopedJob({ db: this.db, id, lease: { holder: this.holder, epoch }, logPath, deadlineMin, step: stepName, ...(this.o.settleMs !== undefined && { settleMs: this.o.settleMs }), onStuck: (j) => this.o.onStuck?.(j) }));

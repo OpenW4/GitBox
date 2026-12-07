@@ -1614,7 +1614,7 @@ function stepOfRow(row: ItemsRow): StepValue | null {
   if (t) {
     switch (t.kind) {
       case "implement": return "implement";
-      case "review": return t.scope === "full" || t.scope === "issue" || t.scope === "investigate" ? "review" : t.scope === "delta" || t.scope === "final" ? "review-again" : null;
+      case "review": return t.scope === "full" || t.scope === "issue" || t.scope === "investigate" ? "review" : t.scope === "delta" || t.scope === "final" || t.scope === "pre-merge" || t.scope === "fix-check" ? "review-again" : null;
       case "fix": case "do": return "fix-up";
       case "update": return "update";
       case "ci-fix": case "conflict": return "fix-ci";
