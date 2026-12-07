@@ -437,10 +437,15 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
         e.unclean = { taskId: Number(t.id), base: result.unclean.base };
         // The default head the poll had stored when the update started: the mirror may not have read `base` yet.
         if (trigger.notOurs?.main) e.unclean.from = trigger.notOurs.main;
+        if (result.unclean.problems?.length) e.unclean.problems = result.unclean.problems;
       }
       else delete e.unclean;
     }
-    if (t.kind === "conflict" && t.state === "done" && t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
+    // A conflict that did not fail ends the unclean update's hold. One started for a lint refusal ends it only once it pushed or
+    // found the default branch merged: a session that changed nothing leaves the problems in place, so it counts toward the
+    // conflict's tries instead of sending the PR back to an update that fails at lint again.
+    const conflictEnded = t.outcome !== "failed" && (!trigger.lintRefused || t.outcome === "pushed" || !!result?.mergedDefault);
+    if (t.kind === "conflict" && t.state === "done" && conflictEnded && out.update?.unclean) delete out.update.unclean;
     const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);
     if (notOurs) (e.notOurs ??= []).push({ taskId: Number(t.id), tests: trigger.failingTests ?? [] });
     const stalled = t.state === "done" && !notOurs && endsWithoutProgress(shape, t.outcome as Task["outcome"], result);

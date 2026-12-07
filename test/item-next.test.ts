@@ -863,6 +863,25 @@ describe("next() on a pull request", () => {
     assert.ok(moved.type !== "ask" && !(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
   });
 
+  test("an update whose clean merge the lint checks refused starts a conflict with the lint problems while the default branch stays at that head", () => {
+    const problem = "test/mcp-command-busy.test.ts:13: TS2741: Property 'commandItems' is missing";
+    const facts = (defaultHead: string, conflictWork = 0) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead },
+      tries: {
+        update: { head: "aaa1111", since: null, work: 0, infra: 0, unclean: { taskId: 60, base: "fff0000", problems: [problem] } },
+        ...(conflictWork ? { conflict: { head: "aaa1111", since: null, work: conflictWork, infra: 0, lastTaskId: 62 } } : {}),
+      },
+    });
+    const n = decide(facts("fff0000"));
+    assert.ok(n.type === "start-task" && n.task.kind === "conflict", JSON.stringify(n));
+    assert.deepEqual(n.task.trigger.lintRefused, { base: "fff0000", problems: [problem] }, "the conflict task gets the lint problems");
+    assert.equal(n.task.instruction, null, "never as a person's instruction");
+    const moved = decide(facts("eee9999"));
+    assert.ok(!(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
+    const twice = decide(facts("fff0000", 2));
+    assert.ok(twice.type === "ask" && twice.ask.cause.kind === "failed-twice" && twice.ask.cause.task === "conflict", JSON.stringify(twice));
+  });
+
   test("an unclean update a not-ours CI fix started counts as a conflict while the stored default head lags the one it fetched", () => {
     // next() updated the branch for main at m1 after a CI fix found the failure not the PR's; the update fetched main at m2 and
     // could not merge it cleanly, while GitHub does not call the PR conflicting and the poll still stores m1.

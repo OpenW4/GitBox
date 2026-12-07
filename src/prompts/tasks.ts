@@ -373,7 +373,7 @@ ${FOLLOW_UPS}${GUIDED}`,
 const CONFLICT = turn({
   id: "task.conflict",
   stage: "Item work",
-  purpose: "Resolves the conflicts of the merge of the default branch into a pull request, which AutoCraft made with the markers in place, so the pull request's own change stays the same; the resolved tree is pushed as the merge commit.",
+  purpose: "Resolves the conflicts of the merge of the default branch into a pull request, which AutoCraft made with the markers in place, so the pull request's own change stays the same, or fixes the lint problems of a clean merge whose tree fails the checks; the resolved tree is pushed as the merge commit.",
   models: ["sonnet"],
   effort: "high",
   locks: [["output", "Report `pushed` when the merge is resolved."]],
@@ -384,6 +384,8 @@ Resolve every conflict so that the pull request's own change is the same as befo
 - A generated file (a lock file, generated code) is rewritten by running its generator, not merged by hand.
 - Change nothing the merge does not need: no fixes, refactors or formatting outside the resolution.
 - Build and run the tests in the shell where you can, and fix what the resolution broke.
+
+When the task says the merge is clean but its tree fails the lint checks, there are no markers: the default branch changed code the pull request uses. Adapt the pull request's code to those changes so the listed problems pass, and change nothing else.
 
 Report \`pushed\` when the merge is resolved. When it cannot be resolved without changing what the pull request does, report \`needs-decision\` with \`"question": {"text": "...", "options": [{"label": "..."}]}\` (the text asks the question in full with the choices in words; the option you recommend comes first), or \`failed\` with why. An option's label is the instruction the resolution follows when the maintainer chooses it: the task runs again with it. The maintainer may also answer in their own words, and the task runs again with their answer.
 
