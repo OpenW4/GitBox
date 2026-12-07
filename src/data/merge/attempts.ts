@@ -33,12 +33,17 @@ export async function listMerges(db: Db, f: { refs?: KeySource; repo?: string; s
 /** How many distinct PRs merged since `f.since`: one aggregate statement over the merged rows (index merges_merged_at). */
 export async function countMerges(db: Db, f: { since: string; repos?: string[] }): Promise<number> {
   if (f.repos && f.repos.length === 0) return 0;
+  const row = await queryDb(db).get(countMergesQuery(db, f));
+  return Number(row?.n ?? 0);
+}
+
+/** countMerges's statement, one row `n`, for a reader that runs it inside a larger one. */
+export function countMergesQuery(db: Db, f: { since: string; repos?: string[] }) {
   const q = queryDb(db);
   const merged = q.k.selectFrom("merges as m").select(["m.repo", "m.number"]).distinct()
     .where("m.outcome", "=", kx.literal("merged")).where("m.at", ">=", f.since)
     .$if(!!f.repos, (s) => s.where(kx.inList(db, "m.repo", f.repos!)));
-  const row = await q.get(q.k.selectFrom(merged.as("d")).select((eb) => eb.fn.countAll<number>().as("n")));
-  return Number(row?.n ?? 0);
+  return q.k.selectFrom(merged.as("d")).select((eb) => eb.fn.countAll<number>().as("n"));
 }
 
 /**
