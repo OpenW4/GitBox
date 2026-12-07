@@ -138,7 +138,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
           bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
-          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null,
+          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null, item_session: c.bundle.itemSession ? 1 : 0,
           repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
         };
       });
@@ -340,6 +340,15 @@ export async function markCallersSeen(db: Db, ids: number[], now: number): Promi
   if (!ids.length) return;
   const q = queryDb(db);
   await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ seen_at: now }).where(inList(db, "id", ids, "bigint"))));
+}
+
+/**
+ * Stamps `room_seen_at` on the queued call `id` unless it holds one (a requeue clears it, a claim in between leaves it empty): a give-back check's first look that found the call's bound login able
+ * to take it or not full (src/runner/core-route.ts giveBackCheck). Takes only its row lock, as markCallersSeen.
+ */
+export async function noteRoomSeen(db: Db, id: number, now: number): Promise<void> {
+  const q = queryDb(db);
+  await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: now }).where("id", "=", id).where("state", "=", "queued").where("room_seen_at", "is", null)));
 }
 
 /**

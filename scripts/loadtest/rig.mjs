@@ -81,11 +81,11 @@ export class Rig {
       src.close();
     }
     // The ledger: what the fake harnesses report.
-    this.ledgerServer = createServer(async (req, res) => {
+    this.ledgerServer = createServer((req, res) => void (async () => {
       const chunks = []; for await (const c of req) chunks.push(c);
       try { const m = JSON.parse(Buffer.concat(chunks).toString()); const l = this.ledger.get(m.nonce) ?? []; l.push(m); this.ledger.set(m.nonce, l); } catch { /* ignore */ }
       res.writeHead(200).end("ok");
-    });
+    })());
     await new Promise((r) => this.ledgerServer.listen(this.ledgerPort, "127.0.0.1", r));
     this.proxyLog = join(this.dir, "proxy.jsonl");
     writeFileSync(this.proxyLog, "");
@@ -249,7 +249,7 @@ export class Rig {
   }
   startJobEmulator() {
     if (this.jobTimer) return;
-    this.jobTimer = setInterval(async () => {
+    this.jobTimer = setInterval(() => void (async () => {
       try {
         const now = Date.now();
         // What each polling caller does every 3 s (src/remote/calls.ts pollCall): touch seen_at, end lost leases.
@@ -257,7 +257,7 @@ export class Rig {
         this.cache.calls.expireLeases(this.db, now);
         await this.collectDone();
       } catch (e) { this.note(`job emulator: ${e.message}`); }
-    }, Math.max(250, this.sc(3000)));
+    })(), Math.max(250, this.sc(3000)));
   }
   /** Queues a follow-up for every finished call that kept its session. */
   async collectDone() {

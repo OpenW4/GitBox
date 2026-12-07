@@ -70,7 +70,9 @@ export type Waiting = {
 
 /**
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
- * `ci-red`: its own CI is red at the head; `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
+ * `ci-red`: its own CI is red at the head with a failure that is new against the default branch's current head, or that cannot be
+ * compared (a failing set unread, a stored read that names no failure or lacks a check that is red now, or a failure known only by
+ * its check's name); `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
  * branch AutoCraft cannot update; `review`: the newest code review at the head left changed files unread, or the newest stored review at the head has doubts it did not settle. `text`: one public-safe line.
  */
 export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
@@ -440,6 +442,12 @@ export type PassCtx = {
   queue: readonly Waiting[];
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
+  /**
+   * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
+   * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
+   * unstarted; one whose CI had started keeps running. Absent: none.
+   */
+  paused?: ReadonlyMap<number, string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;
