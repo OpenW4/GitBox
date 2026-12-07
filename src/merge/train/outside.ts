@@ -295,7 +295,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const alone = aloneOf(ctx.queue, built.merged) ?? (same && !inQueue ? l.parent.alone : null);
     cars.push({
       repo, base: tip, tip: built.tip, below: below?.id ?? null, root, parentId: l.parent.id, state: "checking", ...(o.silent && !l.carry ? { silentRebuilt: true } : {}), ...l.carry,
-      // A repin's hold does not replace the wait note of a car that waits for its triage (pass.ts heldForTriage reads it); its
+      // A repin's hold does not replace the wait note of a car that waits for its triage (ci.ts heldForTriage reads it); its
       // start step (pass.ts startPending) reads the repin from its tip.
       ...(built.held && !l.carry?.summary?.startsWith(CAR_FIX_NOTE) ? { summary: built.held } : {}),
       members: built.merged.map((m) => ({ number: m.number, head: m.head, resolved: m.resolved })), carFixes: fixesOf(built.merged), alone,
