@@ -1,0 +1,88 @@
+// The statement budget of loading item facts: loadFactsMany at 1, 16 and 100 PRs with the rows a day's work leaves them
+// (tasks with runs, effects, checks, commits, comments, files, questions; some red heads), and one reducer step that writes.
+// The bounds are the measured counts with a small margin: work that makes the load cheaper lowers them.
+import assert from "node:assert/strict";
+import { afterEach, test } from "node:test";
+import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
+import { installFactsDeps, loadFactsMany } from "../src/item/facts.ts";
+import { reduceItem } from "../src/item/reduce.ts";
+import type { DbStats } from "../src/db/index.ts";
+import { CHECK, T0, T1, world, type World } from "./world-db.ts";
+
+const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toISOString();
+
+/** Upper bounds on the statements, by items loaded; the reducer step's under `step`. */
+const BUDGET = { 1: 62, 16: 68, 100: 104, step: 138 } as const;
+
+let current: World[] = [];
+afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
+
+/**
+ * Tracked repo "app" with open PRs 1..n, approved for merge, each by its own author: three commits, two comments, five changed
+ * files, a done review and a failed CI fix with two runs at its head, a pending comment effect and a done rerun, and on every
+ * other PR an open question. Every fifth PR's head is red.
+ */
+async function setup(n: number): Promise<World> {
+  const w = await (await world()).repo();
+  current.push(w);
+  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  for (let i = 1; i <= n; i++) {
+    const head = `${i}`.padEnd(40, "a"), author = `dev${i}`, red = i % 5 === 0;
+    await w.pr(i, { head, author, ci: red ? "failure" : "success" });
+    await run("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?", i);
+    await run("UPDATE pr_checks SET checks = ? WHERE repo = 'app' AND number = ?", JSON.stringify([
+      { name: CHECK, state: red ? "failure" : "success", status: "completed", conclusion: red ? "failure" : "success", run: 100 + i },
+      { name: "lint", state: "success", status: "completed", conclusion: "success", run: 200 + i },
+      { name: "docs", state: "success", status: "completed", conclusion: "success", run: 300 + i },
+    ]), i);
+    await run(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
+      VALUES ('app', ?, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`, i, T0, head, T0);
+    for (const [c, oid] of [`${i}`.padEnd(40, "c"), `${i}`.padEnd(40, "d"), head].entries()) {
+      await run("INSERT INTO pr_commits (repo, number, oid, committed_at, author, first_seen_at) VALUES ('app', ?, ?, ?, ?, ?)", i, oid, at(c), author, at(c));
+    }
+    await run("INSERT INTO comments (repo, number, id, kind, author, created_at, body) VALUES ('app', ?, ?, 'comment', ?, ?, 'Ready.')", i, `C_${i}_a`, author, at(3));
+    await run("INSERT INTO comments (repo, number, id, kind, author, created_at, body) VALUES ('app', ?, ?, 'comment', 'other', ?, 'Looks fine.')", i, `C_${i}_o`, at(4));
+    for (let f = 0; f < 5; f++) {
+      await run("INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', ?, ?, ?, 3, 1, 'MODIFIED')", i, head, `src/mod${f}.rs`);
+    }
+    await run(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+      VALUES ('app', ?, 'review', 'full', 0, '{}', ?, 'done', 'replied', ?, ?)`, i, head, at(5), at(6));
+    const fix = Number(((await w.db.prepare(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, tries, created_at, ended_at)
+      VALUES ('app', ?, 'ci-fix', 1, '{}', ?, 'done', 'failed', 1, ?, ?) RETURNING id`).get(i, head, at(6), at(8))) as { id: number | string }).id);
+    await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, ended_at, end_kind, outcome, turns, cost) VALUES (?, 1, 'op', ?, ?, 'outcome', 'failed', 1, 0)", fix, at(6), at(7));
+    await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, ended_at, end_kind, layer, error, turns, cost) VALUES (?, 2, 'op', ?, ?, 'infra', 'pod', 'no pod', 0, 0)", fix, at(7), at(8));
+    await run("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at) VALUES ('app', ?, 'comment', '{}', 'pending', ?, ?)", i, at(9), at(9));
+    await run("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at, done_at) VALUES ('app', ?, 'rerun-failed', ?, 'done', ?, ?, ?)",
+      i, JSON.stringify({ kind: "rerun-failed", item: { repo: "app", number: i }, head }), at(9), at(9), at(10));
+    if (i % 2 === 0) {
+      await run("INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, inbox, state) VALUES ('app', ?, 'decision', 'Merge?', '[]', '{}', ?, '[]', 'open')", i, at(11));
+    }
+  }
+  return w;
+}
+
+const keys = (n: number): ItemKey[] => Array.from({ length: n }, (_, i) => ({ repo: "app", number: i + 1 }));
+const shown = (s: DbStats): string => `${s.statements} statements${s.roundTrips ? `, ${s.roundTrips} round trips` : ""}`;
+
+for (const k of [1, 16, 100] as const) {
+  test(`loading the facts of ${k} PR${k > 1 ? "s" : ""} stays within its statement budget`, async () => {
+    const w = await setup(k);
+    const { value, stats } = await w.db.meter(() => loadFactsMany(w.db, keys(k), T1));
+    assert.equal(value.size, k, "every PR has facts");
+    console.log(`facts of ${k}: ${shown(stats)}`);
+    assert.ok(stats.statements <= BUDGET[k], `facts of ${k}: ${stats.statements} statements, budget ${BUDGET[k]}`);
+  });
+}
+
+test("a reducer step that writes stays within its statement budget", async () => {
+  const w = await setup(3);
+  // PR 4 is idle: a merge command starts it.
+  await w.pr(4, { head: "4".padEnd(40, "a") });
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 4, 'pr', 'idle', ?)").run(T0);
+  const event: ItemEvent = { item: { repo: "app", number: 4 }, at: T1, key: "comment:cost-1", kind: "command", by: { login: "op", at: T1, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" };
+  const { value, stats } = await w.db.meter(() => reduceItem(w.db, event, { emit: async () => {} }));
+  assert.ok(value.changed, "the command changed the item");
+  console.log(`reducer step: ${shown(stats)}`);
+  assert.ok(stats.statements <= BUDGET.step, `reducer step: ${stats.statements} statements, budget ${BUDGET.step}`);
+});

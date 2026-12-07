@@ -10,8 +10,11 @@ import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts"
 import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
 import { anyOpenMergeCheck, clearMergeCheckUnseen, landedCarTips, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
-import { enqueue, type OutboxBatch } from "../effects/outbox.ts";
-import { pendingEffectItems } from "../data/effects/index.ts";
+import { enqueue } from "../effects/outbox.ts";
+import { pendingEffects } from "../data/effects/index.ts";
+import { loadItemRow } from "../data/item/index.ts";
+import { loadHeldLeaseKeys } from "../data/jobs/index.ts";
+import { queueLease } from "../runner/leases.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { AUTO_RULE, itemId, MERGE_CHECK_NAME, type ItemKey, type View } from "../item/contract.ts";
 import { views } from "../item/view.ts";
@@ -96,7 +99,7 @@ const reopenText = (): string => t("Not merged yet: AutoCraft tries again");
 /**
  * Puts the check back in progress on `head` after a merge call that did not merge, so the success posted for it does not leave
  * the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is only logged, returns false, and the row
- * stays success. The effects pass (wantedCheck, whose sweep picks up such a row) and the next train pass (src/merge/train/land.ts
+ * stays success. The status pass (wantedCheck, whose sweep picks up such a row) and the next train pass (src/merge/train/land.ts
  * landedAlready) put the check back in progress then.
  */
 export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<boolean> {
@@ -195,30 +198,14 @@ export type CheckScope = { repos?: readonly string[]; items?: readonly ItemKey[]
 /** How long the sweep leaves a success alone after it was written: a landing posts it right before its push. */
 export const SUCCESS_GRACE_MS = 5 * 60_000;
 
-/**
- * What the writes of one batch of an outbox run share (src/effects/outbox.ts OutboxBatch): the repos' settings and the views of every
- * item with a `merge-check` row in the batch, read once at its first merge-check write. Each write still reads its own item's head and posted check.
- */
-type CheckBatch = { repos: { on: Set<string>; dry: Set<string> }; open: boolean; views: Map<string, View> };
-
-function checkBatch(db: Db, batch: OutboxBatch, at: string): Promise<CheckBatch> {
-  return batch.memo("merge-check", async () => {
-    const repos = await checkRepos(db);
-    const open = [...repos.on].some((r) => !repos.dry.has(r)) || (await anyOpenMergeCheck(db));
-    const items = new Map(batch.rows.filter((r) => r.effect.kind === "merge-check").map((r) => [itemId(r.effect.item), r.effect.item] as const));
-    const shown = open && items.size ? await views(db, [...items.values()], { now: at, history: false }) : new Map<string, View>();
-    return { repos, open, views: shown };
-  });
-}
-
 type Wanted = { item: ItemKey; changedAt: string; row: MergeCheckRow | null; want: WantedCheck | null; view: View | null };
 
 /** What each candidate (src/data/merge/checks.ts mergeCheckCandidates) should show, with its check as last posted and the view it was read from. */
-async function wantedOf(db: Db, at: string, o: CheckScope, shared?: CheckBatch): Promise<Wanted[]> {
-  const { on, dry } = shared?.repos ?? await checkRepos(db);
+async function wantedOf(db: Db, at: string, o: CheckScope): Promise<Wanted[]> {
+  const { on, dry } = await checkRepos(db);
   const live = [...on].filter((r) => !dry.has(r));
   // Nothing to post and nothing to complete: no repo's check is on and every posted check is final.
-  if (!live.length && !(shared ? shared.open : await anyOpenMergeCheck(db))) return [];
+  if (!live.length && !(await anyOpenMergeCheck(db))) return [];
   let scope: { repos?: readonly string[]; items?: readonly ItemKey[] } = o;
   if (o.changedSince !== undefined || o.sweep) {
     const before = new Date(Date.parse(at) - SUCCESS_GRACE_MS).toISOString();
@@ -228,75 +215,141 @@ async function wantedOf(db: Db, at: string, o: CheckScope, shared?: CheckBatch):
   const cands = (await mergeCheckCandidates(db, live, scope)).filter((c) => !dry.has(c.item.repo));
   if (!cands.length) return [];
   // The check's line reads the item's state, step and place in the queue, never its history.
-  const missing = cands.filter((c) => !shared?.views.has(itemId(c.item))).map((c) => c.item);
-  const loaded = missing.length ? await views(db, missing, { now: at, history: false }) : new Map<string, View>();
+  const shown = await views(db, cands.map((c) => c.item), { now: at, history: false });
   const landed = await landedCarTips(db, cands.flatMap((c) => (c.row && !c.row.final && c.row.status === "success" ? [{ repo: c.item.repo, head: c.row.head }] : [])));
   return cands.map((c) => {
-    const view = shared?.views.get(itemId(c.item)) ?? loaded.get(itemId(c.item)) ?? null;
+    const view = shown.get(itemId(c.item)) ?? null;
     return { item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view, head: c.head, row: c.row, merged: c.merged, landed: !!c.row && landed.has(`${c.item.repo}@${c.row.head}`) }), view };
   });
 }
+
+const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
+
+/** Whether a pending effect already holds what the pass would queue. */
+const samePending = (e: Effect | undefined, want: MergeCheckEffect): boolean =>
+  e?.kind === "merge-check" && e.head === want.head && e.status === want.status && e.text === want.text && e.final === want.final && e.person === want.person && e.seen === want.seen;
 
 /**
  * Right after a success was taken back: the check now blocks at that commit, but the item may have more to show (why it left the
  * queue, or a check at its newer head). Such a row is marked as not looked at since any change, so the next sweep writes it.
  */
-export async function noteTakenBack(db: Db, at: string, item: ItemKey, shared?: CheckBatch): Promise<void> {
-  const [now] = await wantedOf(db, at, { items: [item] }, shared);
+export async function noteTakenBack(db: Db, at: string, item: ItemKey): Promise<void> {
+  const [now] = await wantedOf(db, at, { items: [item] });
   if (now?.row && now.want && (now.want.head !== now.row.head || now.want.status !== now.row.status)) await touchMergeCheck(db, item.repo, item.number, { final: false, updatedAt: "" });
 }
 
 /**
- * Queues a `merge-check` effect for each item whose check should change (wantedCheck) and has none pending; a check that only
- * becomes final is marked so without a write, and one that stays as it is takes the row's change as seen (so a sweep does not look
- * at it again). The effect has no key: its writer writes what the item should show when it is sent, so the same state can be
- * queued again (after a failed write, or on a return to an earlier state). Returns how many were queued.
+ * Queues a `merge-check` effect for each item whose check should change (wantedCheck), with all its writer needs: the check,
+ * whether it is final, whether a person started or approved the item, and when the check it saw was written. A check that only becomes final is marked so without a
+ * write, and one that stays as it is takes the row's change as seen (so a sweep does not look at it again). An item whose pending
+ * effect holds something else gets the new one, which settles the older one as superseded (src/data/effects/index.ts
+ * insertEffects), so a queued write is never stale for long; one that holds the same is left as it is. A new one takes the
+ * tries and wait of the write it replaces; one claimed by a run is not settled, and the new one is sent after it. The effect has no key, so the
+ * same state can be queued again (after a failed or skipped write, or on a return to an earlier state). Returns how many were queued.
  */
 export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope = {}): Promise<number> {
   const effects: Effect[] = [];
   const wanted = await wantedOf(db, at, o);
-  const pending = wanted.length ? await pendingEffectItems(db, "merge-check") : new Set<string>();
-  for (const { item, changedAt, row, want } of wanted) {
+  const pending = wanted.length ? await pendingEffects(db, "merge-check", wanted.filter((w) => w.want).map((w) => w.item)) : new Map<string, Effect>();
+  for (const { item, changedAt, row, want, view } of wanted) {
     if (!want) continue;
+    let seen = row?.updatedAt ?? null;
+    const waiting = pending.get(itemId(item));
+    const effect: MergeCheckEffect = {
+      item, as: null, key: null, kind: "merge-check", head: want.head, status: want.status, text: want.text,
+      final: want.final, person: byPerson(view?.people.startedBy) || byPerson(view?.people.approvedBy), seen,
+    };
     if (same(row, want)) {
-      if (row!.final !== want.final || row!.updatedAt < changedAt) await touchMergeCheck(db, item.repo, item.number, { final: want.final, updatedAt: at > changedAt ? at : changedAt });
-      continue;
-    }
-    if (pending.has(itemId(item))) continue;
-    effects.push({ item, as: null, key: null, kind: "merge-check", head: want.head, status: want.status, text: want.text });
+      if (row!.final !== want.final || row!.updatedAt < changedAt) {
+        seen = at > changedAt ? at : changedAt;
+        await touchMergeCheck(db, item.repo, item.number, { final: want.final, updatedAt: seen });
+        effect.seen = seen;
+      }
+      // A write still pending would put back what the check no longer should show: this one supersedes it, and its writer finds nothing to change.
+      if (!waiting || samePending(waiting, effect)) continue;
+    } else if (samePending(waiting, effect)) continue;
+    effects.push(effect);
   }
   // One write for all of them: on Postgres the writer lock is taken once, not once per effect.
   return effects.length ? (await db.write(() => enqueue(db, effects, at))).length : 0;
 }
 
-const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
+/** The effect's flags; a row queued before the queue pass stored them reads them from the item's row. An in-progress write is never final. */
+async function flagsOf(db: Db, e: MergeCheckEffect): Promise<{ final: boolean; person: boolean }> {
+  if (e.final !== undefined && e.person !== undefined) return { final: e.final, person: e.person };
+  const it = await loadItemRow(db, e.item);
+  return {
+    final: e.final ?? (e.status !== "in_progress" && (it?.state === "merged" || it?.state === "closed")),
+    person: e.person ?? (byPerson(it?.started?.login) || byPerson(it?.approved?.login)),
+  };
+}
+
+/** Why a queued write is not sent over the check as posted, or null to send it. */
+function staleBy(prev: MergeCheckRow | null, e: MergeCheckEffect, queuedAt: string): string | null {
+  const want = { head: e.head, status: e.status, text: e.text, final: false };
+  if (same(prev, want)) return "nothing to change";
+  // A completion closes the run it was queued for: one at another head now is the next queue pass's to complete.
+  if (e.status !== "in_progress" && (!prev || prev.head !== e.head)) return "the check moved to another head";
+  // Written after the queue pass read the check (`seen`; a row queued before it was stored: after the effect was queued): the check shows a
+  // newer state than the one queued, and the next queue pass writes what is current. A check as the pass saw it is written over: a
+  // reopened item, or a merge that was refused, gets its run.
+  const newer = !!prev && (e.seen !== undefined ? e.seen === null || Date.parse(prev.updatedAt) > Date.parse(e.seen) : !!queuedAt && Date.parse(prev.updatedAt) >= Date.parse(queuedAt));
+  if (newer && prev!.final) return "the check is final";
+  if (newer && prev!.status === "success" && prev!.head === e.head) return "the check shows success at this head";
+  return null;
+}
 
 /**
- * The sender of the `merge-check` effect (install it with installEffectWriters). It writes what the item should show when it is
- * sent, not what the effect was queued with: a merge since may have posted success, or the item may have left the queue.
- * `batch`: the outbox batch it is sent in, whose merge-check writes read the repos' settings and their items' views once (checkBatch).
- * With a batch the view comes from the batch's first merge-check write, so a check written later in the batch
- * can show a state a few seconds old; the next queue pass rewrites a stale check. The item's head and posted check are read for
- * each write.
+ * The sender of the `merge-check` effect (install it with installEffectWriters). It sends the check the queue pass stored in the
+ * effect, after a read of the repo's settings and of the check as posted. It writes nothing in a repo whose merge queue runs dry,
+ * and no in-progress check in a repo whose check is off or for an item that is no longer in the queue or has another head now (the
+ * queue pass completes an open check). It skips the write when the check already shows it, when it completes a run at a head the
+ * check no longer has, or when the check was written since the queue pass read it and is final or shows success at the effect's head
+ * (a merge's success: a stale in-progress write must not take it back). The next queue pass writes what is current.
+ * An in-progress write over a success at its commit takes that success back: it goes also where the check went off since and for an
+ * item that left the queue or moved to another head, under a grant no switch holds, unless the mirror shows the PR merged or the
+ * commit is the tip of a car recorded landed.
  */
-export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; batch?: OutboxBatch } = {}): Promise<{ posted: boolean; skipped?: string }> {
-  const at = (o.now?.() ?? new Date()).toISOString();
-  const shared = o.batch ? await checkBatch(db, o.batch, at) : undefined;
-  const [now] = await wantedOf(db, at, { items: [e.item] }, shared);
-  if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
-  const shown = now.view;
+export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date } = {}): Promise<{ posted: boolean; skipped?: string }> {
+  const { repo, number } = e.item;
+  const { on, dry } = await checkRepos(db);
+  if (dry.has(repo)) return { posted: false, skipped: "the merge queue of this repository runs dry" };
+  let prev: MergeCheckRow | null;
+  let takesBack = false;
+  if (e.status === "in_progress") {
+    // The candidate is an item still approved and in the queue, or with an open check: with neither, the item left before the first write.
+    const [now] = await mergeCheckCandidates(db, [repo], { items: [e.item] });
+    prev = now?.row ?? null;
+    takesBack = !!prev && !prev.final && prev.status === "success" && prev.head === e.head;
+    if (!takesBack) {
+      if (!on.has(repo)) return { posted: false, skipped: "the check is off for this repository" };
+      if (!now) return { posted: false, skipped: "the item is not in the queue" };
+      if (now.head !== e.head) return { posted: false, skipped: "the item moved to another head" };
+    } else if (now?.merged || (await landedCarTips(db, [{ repo, head: e.head }])).size) {
+      // It may have landed since the write was queued: the success stands then.
+      return { posted: false, skipped: "the commit of this success landed" };
+    }
+  } else prev = await loadMergeCheck(db, repo, number);
+  const skipped = staleBy(prev, e, row.createdAt);
+  if (skipped) return { posted: false, skipped };
+  // The success a landing posted on the item's head stays while a merge pass holds the repo's queue: the landing puts the check back
+  // in progress itself (reopenMergeCheck) when its push does not go through, and an in_progress run written here could make a
+  // ruleset that requires the check refuse that push.
+  if (prev && !prev.final && prev.status === "success" && prev.head === e.head && e.status === "in_progress" && (await loadHeldLeaseKeys(db)).has(queueLease(repo))) {
+    return { posted: false, skipped: "a merge pass is landing in this repository" };
+  }
+  const { final, person } = await flagsOf(db, e);
   // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
   // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
   // Taking back AutoCraft's own success is cleanup instead, which no switch holds.
-  const takesBack = !!now.row && !now.row.final && now.row.status === "success" && now.want.status === "in_progress" && now.want.head === now.row.head;
   const g = takesBack
-    ? await guardRepo(db, e.item.repo, "close-own", "pipeline")
-    : await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });
+    ? await guardRepo(db, repo, "close-own", "pipeline")
+    : await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: person }] });
   if ("refused" in g) throw new Error(g.refused);
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}), ...(o.now ? { now: () => o.now!().getTime() } : {}) };
-  const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", now.row, { ...now.want, repo: e.item.repo, number: e.item.number }, { run: `effect:${row.id}` });
+  const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", prev, { head: e.head, status: e.status, text: e.text, final, repo, number }, { run: `effect:${row.id}` });
   if (r !== true) throw new Error(r.reason);
-  if (takesBack) await noteTakenBack(db, at, e.item, shared);
+  if (takesBack) await noteTakenBack(db, (o.now?.() ?? new Date()).toISOString(), e.item);
   return { posted: true };
 }
 
