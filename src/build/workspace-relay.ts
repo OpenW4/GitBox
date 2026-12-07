@@ -347,7 +347,8 @@ export class WorkspaceRows {
   /**
    * Claims with `claim` (in one transaction: a call claimed by a pass that then fails would stay running with nothing that runs
    * it) and starts the rows; `callOf` names the model call of a run. `siblingOf` says whether a model call is a read-only
-   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). The claim writes `deadlineAt` on the
+   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call); a check that throws counts as not a
+   * sibling, since every claimed row must be started. The claim writes `deadlineAt` on the
    * rows it claims: the call's wait limit (WAIT_LIMIT) and CALL_GRACE_MS, which the session moves on once the call's exec starts.
    * Each row waits for the kill of an earlier run's shells within its own wait limit, so nothing here waits for an exec.
    */
@@ -375,7 +376,12 @@ export class WorkspaceRows {
     const before = this.#stopping ?? undefined;
     for (const r of parsed) {
       const call = r.runId === null ? undefined : callOf(r.runId);
-      const sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      let sibling = false;
+      try {
+        sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      } catch {
+        // A claimed row must start: one whose check failed runs as the workspace's own call's, waiting for the seed's fetch.
+      }
       this.#run(r.id, r.tool, r.parsed, { waitUntil, before, sibling });
     }
   }
