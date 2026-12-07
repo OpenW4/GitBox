@@ -48,6 +48,7 @@ remote-archive.test.ts
 reply-lint.test.ts
 repo-docs.test.ts
 runner-sec3.test.ts
+runner-watchdog.test.ts
 rustc-wrapper.test.ts
 sched-idle.test.ts
 sched-wait-line.test.ts
