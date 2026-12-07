@@ -33,7 +33,7 @@ import { repoSizing } from "./sizing.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { haltMove, finishMoved, moveNote, moveWait, remakeWait, watchBuild, watched } from "./workspace-move.ts";
+import { haltMove, finishMoved, moveNote, moveWait, remakeWait, remakingCalls, watchBuild, watched } from "./workspace-move.ts";
 import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, WORKSPACE_CLASS, type BuildPodSize } from "./workspace-pods.ts";
 import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WorkspaceRow, type WsRaw } from "./workspaces.ts";
@@ -228,7 +228,7 @@ export async function resumeMoved(io: BuildIo, n: number): Promise<void> {
 // create together, and the call per workspace whose create the namespace's quota holds back (it has no pod yet).
 const lanes = new Map<number, Promise<unknown>>();
 const quotaHeld = new Map<number, number>();
-async function inLane<T>(id: number, f: () => Promise<T>): Promise<T> {
+export async function inLane<T>(id: number, f: () => Promise<T>): Promise<T> {
   const prev = lanes.get(id) ?? Promise.resolve();
   const mine = prev.catch(() => {}).then(f);
   lanes.set(id, mine);
@@ -353,6 +353,8 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
           const held = quotaHeld.get(w.id);
           const others = await callsRunning(io, pods.filter((p) => live(p) && p.metadata.name !== name));
           if (held !== undefined && held !== c.n) others.push(held);
+          // A call whose mover makes its on-node pod again has no live pod meanwhile, yet holds the workspace's one build pod.
+          for (const r of remakingCalls(io)) if (r !== c.n && !others.includes(r)) others.push(r);
           if (others.length) {
             // Still in line (or holding a granted slot until the other pod ends): the row's last ask moves on.
             if (agent !== null) await keepAgentBuildSlot(io.db, w.id, c.n);

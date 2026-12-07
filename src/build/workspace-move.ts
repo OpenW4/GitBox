@@ -17,6 +17,8 @@
 //    be made again: the workspace is gone, not ready, on a new pod or set to a new commit, the moved pod names no command, or
 //    the create is refused or still fails after REMAKE_LIMIT_MS (a conflict with the deleted pod, a quota refusal or a
 //    transient error is tried again until then). A move that is stopped (the call killed) leaves the pods to the kill.
+//    While it is made again the call counts as running for the workspace's other commands (remakingCalls), which wait behind it
+//    (one build pod per workspace); the remake itself gives way, in the workspace's lane, to a pod another command made first.
 // 2. Pod: movedBuildPodSpec (workspace-pods.ts) on a volume of its own, its target and CARGO_HOME filled from that node's warm
 //    version by the workspace pod's init containers, with the on-node pod's image, env and resources. The on-node pod stays
 //    while the moved one starts: if it gets its node first, the moved one is deleted and the command runs where it was.
@@ -55,8 +57,8 @@ import { STATUS_NAMESPACE, WarmStatus, type WarmNode } from "./warm-status.ts";
 import { warmKeyOf } from "./tasks.ts";
 import { WARM_NODE_MAX_FS_PCT, workspaceEnvHash, workspaceStorageBytes } from "./workspace-layout.ts";
 import { ciLayoutOf } from "./workspace-launch.ts";
-import { onNodeBuildPod } from "./workspace-build.ts";
-import { BUILD_CONTAINER, buildCallOf, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, MOVED_RELAYED_FILE, MOVED_TREE_FILE, MOVED_TREE_WAIT_SEC, movedBuildPodSpec } from "./workspace-pods.ts";
+import { inLane, onNodeBuildPod } from "./workspace-build.ts";
+import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildCallOf, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, MOVED_RELAYED_FILE, MOVED_TREE_FILE, MOVED_TREE_WAIT_SEC, movedBuildPodSpec } from "./workspace-pods.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { cleanOutput, execInWorkspace, getWorkspace } from "./workspaces.ts";
 
@@ -600,6 +602,8 @@ type Move = {
   originalGone: boolean;
   /** What the call waits for from remakeOriginal's delete of the moved pod (quota) until a look lists the on-node pod; else null. */
   podless: string | null;
+  /** remakeOriginal is under way: the call is about to have an on-node pod (and may have no live pod until it does). */
+  remaking: boolean;
   /** The workspace's reseed count (buildReseeds) when this mover started: a pod it makes later is never made after the count moves. */
   reseed: number;
   relay: Relay;
@@ -634,7 +638,7 @@ function unschedulableSince(p: KPod, seen: number): number | null {
 export function watchBuild(io: MoveIo, n: number): void {
   const k = keyOf(io.workspaceId, n);
   if (moves.has(k) || Date.now() - (failedAt.get(k) ?? -Infinity) < 30_000) return;
-  const m: Move = { why: null, note: null, ready: false, stopped: false, originalGone: false, podless: null, reseed: buildReseeds.get(io.workspaceId) ?? 0, relay: { off: null, tree: null, treeFailures: 0 }, done: Promise.resolve() };
+  const m: Move = { why: null, note: null, ready: false, stopped: false, originalGone: false, podless: null, remaking: false, reseed: buildReseeds.get(io.workspaceId) ?? 0, relay: { off: null, tree: null, treeFailures: 0 }, done: Promise.resolve() };
   moves.set(k, m);
   m.done = runMove(io, n, m).catch((e: unknown) => {
     failedAt.set(k, Date.now());
@@ -667,6 +671,20 @@ export function moveWait(io: MoveIo, n: number, pod: KPod): string | null | unde
 export function remakeWait(io: MoveIo, n: number): string | null {
   const m = moves.get(keyOf(io.workspaceId, n));
   return m && !m.stopped ? m.podless : null;
+}
+
+/**
+ * The calls of the workspace whose mover in this process has taken their on-node pod away, or has none to follow, and is about
+ * to make it again (the moved pod has ended or was deleted for quota): they have no live pod for a while, yet hold the
+ * workspace's one build pod. startBuildPod counts them as running.
+ */
+export function remakingCalls(io: MoveIo): number[] {
+  const out: number[] = [];
+  for (const [k, m] of moves) {
+    if (!k.startsWith(`${io.workspaceId}:`) || m.stopped || m.ready) continue;
+    if (m.remaking || m.originalGone || m.podless !== null) out.push(Number(k.slice(k.indexOf(":") + 1)));
+  }
+  return out;
 }
 
 /** Whether a mover in this process follows call `n`. */
@@ -1057,6 +1075,16 @@ const REMAKE_LIMIT_MS = 60_000;
  * wanted), so the retries wait for room that no pod of this call holds; the call's readers take that wait from remakeWait.
  */
 async function remakeOriginal(io: MoveIo, n: number, m: Move, moved: KPod): Promise<string | null> {
+  // Counted by startBuildPod as running until the pod exists (remakingCalls): another command does not make its pod meanwhile.
+  m.remaking = true;
+  try {
+    return await remakeTries(io, n, m, moved);
+  } finally {
+    m.remaking = false;
+  }
+}
+
+async function remakeTries(io: MoveIo, n: number, m: Move, moved: KPod): Promise<string | null> {
   const at = await placeOf(io);
   if (!at) return "the workspace is gone";
   const { w, s, ns } = at;
@@ -1080,7 +1108,19 @@ async function remakeOriginal(io: MoveIo, n: number, m: Move, moved: KPod): Prom
       if (cur.pod !== w.pod) return "the workspace moved to a new pod";
     }
     try {
-      await pod.create(io.api, ns);
+      // In the workspace's lane, as startBuildPod's check and create are: a command that made its pod just before the flag was
+      // set has it listed here, and the remake gives way to it (the one build pod of a workspace) until it ends or the limit.
+      const busy = await inLane(io.workspaceId, async (): Promise<boolean> => {
+        const pods = await io.api.listPods(ns, buildSelector(io.workspaceId));
+        if (pods.some((p) => p.metadata.labels?.[BUILD_CALL_LABEL] !== String(n) && !p.metadata.deletionTimestamp && p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed")) return true;
+        await pod.create(io.api, ns);
+        return false;
+      });
+      if (busy) {
+        if (Date.now() >= until) return `its pod on ${w.node ?? "the workspace's node"} could not be made again: another build command of the workspace still runs`;
+        await pause(moveTiming.pollMs);
+        continue;
+      }
       if (reseeded()) {
         await io.api.deletePod(ns, pod.name, { graceSec: 1 }).catch(() => {});
         return "the workspace was set to a new commit";

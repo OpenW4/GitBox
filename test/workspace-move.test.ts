@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { createEnv, envSettings } from "../src/build/envs.ts";
 import { KubeError, type ExecOptions, type ExecResult, type KPod, type KubeApi } from "../src/build/kube-api.ts";
-import { awaitBuildStart, onNodeBuildPod, stopBuildCall } from "../src/build/workspace-build.ts";
+import { awaitBuildStart, onNodeBuildPod, startBuildPod, stopBuildCall } from "../src/build/workspace-build.ts";
 import { haltMove, movableWhy, moveTiming, moveWait, moveWarmUse, watchBuild } from "../src/build/workspace-move.ts";
 import { buildCallOf, buildPodName, MOVED_LABEL } from "../src/build/workspace-pods.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
@@ -247,5 +247,24 @@ test("while the quota holds back the on-node pod and the moved pod is freed, the
     assert.deepEqual(kube.markedKilled, ["3"]);
   } finally {
     await haltMove(io, 3);
+  }
+});
+
+test("while a call's on-node pod is made again and it has no live pod, another command of the workspace waits behind it instead of making its pod", async () => {
+  const kube = new MoveKube();
+  kube.quotaUsedUp = true;
+  const io = { db, api: kube as unknown as KubeApi, workspaceId: ws };
+  const { name, moved } = await seedMove(kube, 5);
+  watchBuild(io, 5);
+  try {
+    await until(() => !kube.pods.has(moved));
+    assert.ok(!kube.pods.has(moved) && !remade(kube, name), "the call has no live pod");
+    kube.quotaUsedUp = false;
+    const other = await startBuildPod(io, { n: 6, limitSec: 600, cwd: "/work/src", command: "sh ./ci.sh" }, async () => {}, Date.now());
+    assert.ok("bound" in other, `a wait, not ${JSON.stringify(other)}`);
+    assert.deepEqual(other.behind, [5]);
+    assert.ok(!kube.pods.has(buildPodName("ws-1", 6)), "no second build pod was made");
+  } finally {
+    await haltMove(io, 5);
   }
 });
