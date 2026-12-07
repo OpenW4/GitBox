@@ -15,6 +15,10 @@ export const DEFAULT_EXTRACT_LIMITS: ExtractLimits = { maxBytes: 2 * 1024 ** 3, 
  * seeded with and a build pod unpacks. Here, so worker and pod code reads it without the database modules.
  */
 export const SOURCE_MAX_MIB_DEFAULT = 2048;
+/** The instance's source size setting; a repo's own is `source_max_mib:<repo>` (src/build/source-limit.ts sourceLimit). */
+export const SOURCE_MAX_SETTING = "source_max_mib";
+/** How an over-limit refusal names a standalone worker's own cap (src/worker/config.ts maxSourceMb), which no setting write raises. */
+export const WORKER_SOURCE_SETTING = "maxSourceMb in the worker's config";
 /**
  * The download cap for a source whose tree may hold `maxBytes`: the tarball is gzip, which makes incompressible data slightly
  * larger than the tar, so the cap leaves 1% over the tree's limit; the unpacked limit is the tree's.
@@ -27,6 +31,19 @@ export class TarError extends Error {}
  * Another try gets the same answer, unlike a download that failed or came back cut short.
  */
 export class SourceRefused extends TarError {}
+/**
+ * A tree over its unpack limit: `bytes` of file data counted when the unpack stopped (a lower bound of the tree's size), over
+ * `limitBytes`. Its message is the plain refusal; sourceFailure words it with the size, the limit and the setting.
+ */
+export class SourceOverLimit extends SourceRefused {
+  readonly bytes: number;
+  readonly limitBytes: number;
+  constructor(bytes: number, limitBytes: number) {
+    super("archive too large when unpacked");
+    this.bytes = bytes;
+    this.limitBytes = limitBytes;
+  }
+}
 
 /**
  * How a SourceRefused message begins when GitHub served no such commit. Anonymous downloads get the same answer for every commit
@@ -35,8 +52,36 @@ export class SourceRefused extends TarError {}
 export const SOURCE_MISSING = "source not found";
 /** How a build task's summary begins when its source was refused for good (SourceRefused); any other source failure is "source failed:". */
 export const SOURCE_REFUSED = "source refused:";
-/** A build task's summary for a source that could not be fetched or unpacked. */
-export const sourceFailure = (e: unknown): string => `${e instanceof SourceRefused ? SOURCE_REFUSED : "source failed:"} ${(e as Error).message}`;
+const MIB = 1024 ** 2;
+/** The size of a tree over its limit, in MiB: what was counted, rounded down to 0.1, so "more than" it always holds. */
+const mibDown = (bytes: number): string => `${Math.floor((bytes / MIB) * 10) / 10}`;
+const mib = (bytes: number): string => `${Math.round((bytes / MIB) * 10) / 10}`;
+
+/**
+ * What a build task's unpack over the limit says, worded like the workspace seed's refusal (src/build/source-limit.ts
+ * sourceTooLargeText): a lower bound of the size (the unpack stops at the limit), the limit and the setting that gives it.
+ */
+export const sourceOverLimitText = (repo: string, sha: string, bytes: number, limitBytes: number, setting: string): string =>
+  `the source of ${repo}@${sha.slice(0, 8)} is more than ${mibDown(bytes)} MiB, over the ${mib(limitBytes)} MiB source size limit (setting ${setting})`;
+
+/**
+ * The size, limit and setting of a refusal sourceOverLimitText wrote (without the SOURCE_REFUSED prefix), else null. `bytes` is
+ * the lower bound it names, and always above the limit.
+ */
+export function parseSourceOverLimit(detail: string): { bytes: number; limitBytes: number; setting: string } | null {
+  const m = /^the source of \S+ is more than ([\d.]+) MiB, over the ([\d.]+) MiB source size limit \(setting ([^()]+)\)$/.exec(detail);
+  if (!m) return null;
+  const limitBytes = Math.round(Number(m[2]) * MIB);
+  return { bytes: Math.max(Math.round(Number(m[1]) * MIB), limitBytes + 1), limitBytes, setting: m[3]! };
+}
+
+/**
+ * A build task's summary for a source that could not be fetched or unpacked. With `at`, a tree over its limit names its size, the
+ * limit and `at.setting` (sourceOverLimitText).
+ */
+export const sourceFailure = (e: unknown, at?: { repo: string; sha: string; setting: string }): string =>
+  e instanceof SourceOverLimit && at ? `${SOURCE_REFUSED} ${sourceOverLimitText(at.repo, at.sha, e.bytes, e.limitBytes, at.setting)}`
+    : `${e instanceof SourceRefused ? SOURCE_REFUSED : "source failed:"} ${(e as Error).message}`;
 
 /** Splits `p` (as written in the archive) into safe components below the root, dropping the first component (the `repo-sha/` prefix of GitHub tarballs). */
 export function safeRelative(p: string, strip: number): string[] | null {
@@ -163,7 +208,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const type = String.fromCharCode(h[156] || 0x30);
     const size = octal(h, 124, 12);
     total += size;
-    if (total > limits.maxBytes) throw new SourceRefused("archive too large when unpacked");
+    if (total > limits.maxBytes) throw new SourceOverLimit(total, limits.maxBytes);
     const padded = Math.ceil(size / 512) * 512;
     const isMeta = type === "x" || type === "g" || type === "L" || type === "K";
     if (isMeta && size > 1024 * 1024) throw new TarError("oversized header record");
@@ -196,7 +241,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     } else if (type === "0" || type === "7") {
       if (psize !== size) {
         total += psize - size;
-        if (total > limits.maxBytes) throw new SourceRefused("archive too large when unpacked");
+        if (total > limits.maxBytes) throw new SourceOverLimit(total, limits.maxBytes);
       }
       if (!rel) throw new SourceRefused(`file without a path below the root: ${name}`);
       const full = join(ensureDir(dest, rel.slice(0, -1)), rel[rel.length - 1]!);

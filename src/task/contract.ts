@@ -658,8 +658,11 @@ export type GateResult =
   /** `cannot`: a step found what only a person can change (the repository's own package sources); the try ends asking. */
   | { pass: false; step: GateStep; problems: GateProblem[]; infra?: GateInfra; cannot?: CannotBlock };
 
-/** A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError). */
-export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean } };
+/**
+ * A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError);
+ * `source.size`: its tree was over the unpack limit, more than `bytes`, against `limitBytes`, which `setting` gives.
+ */
+export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean; size?: { bytes: number; limitBytes: number; setting: string } } };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app

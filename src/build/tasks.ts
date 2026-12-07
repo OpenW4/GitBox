@@ -18,7 +18,7 @@ import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
-import { SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
+import { parseSourceOverLimit, SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
 import { sourceLimit, sourceLimits } from "./source-limit.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
@@ -220,8 +220,11 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
   return (await cloneTasks(db, [id])).get(id)!;
 }
 
-/** `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to. */
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; sourceMaxBytes: number; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+/**
+ * `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to;
+ * `sourceSetting`: the setting it comes from, which a refusal over it names.
+ */
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -238,9 +241,12 @@ const sourceUrl = (repo: string, head: string): string => `https://codeload.gith
 /**
  * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
  * `missing`: the download found no such commit (SOURCE_MISSING), which a private repository's commits all are to an anonymous
- * download; otherwise the tree broke the unpack rules or limits.
+ * download; otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
+ * with the lower bound of its size the unpack counted, the limit and the setting that gives it.
  */
-export type SourceRefusal = { commit: string; detail: string; missing: boolean };
+export type SourceRefusal = { commit: string; detail: string; missing: boolean; size?: SourceOverLimitSize };
+/** A tree over its unpack limit: more than `bytes` (always above `limitBytes`), against the limit `setting` gives. */
+export type SourceOverLimitSize = { bytes: number; limitBytes: number; setting: string };
 
 /**
  * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
@@ -250,7 +256,8 @@ export type SourceRefusal = { commit: string; detail: string; missing: boolean }
 export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary">): SourceRefusal | null {
   if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
   const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
-  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING) };
+  const size = parseSourceOverLimit(detail);
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING), ...(size && { size }) };
 }
 
 /**
@@ -296,7 +303,7 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limits.get(t.repo)!, owners: knownOwners(), gateConfig: gate,
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
@@ -322,19 +329,19 @@ export async function loseTask(db: Db, id: number, reason: string, cancelled = "
 
 /**
  * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
- * size limit, src/build/source-limit.ts), the patch, and each step's name and artifact patterns.
+ * size limit, src/build/source-limit.ts) with the setting it comes from, the patch, and each step's name and artifact patterns.
  */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; sourceMaxBytes: number; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
-  const limit = (await sourceLimit(db, t.repo)).bytes;
+  const limit = await sourceLimit(db, t.repo);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limit, owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),

@@ -49,11 +49,14 @@ export async function sourceLimit(db: Db, repo: string): Promise<SourceLimit> {
   return mine !== null ? { bytes: mine * MIB, setting: own } : { bytes: c.sourceMaxMib * MIB, setting: SETTINGS.sourceMaxMib.name };
 }
 
-/** The source size limit of each of `repos` in bytes (sourceLimit), in one read. */
-export async function sourceLimits(db: Db, repos: readonly string[]): Promise<Map<string, number>> {
+/** The source size limit of each of `repos` and the setting it comes from (sourceLimit), in one read. */
+export async function sourceLimits(db: Db, repos: readonly string[]): Promise<Map<string, SourceLimit>> {
   const names = [...new Set(repos)];
   const c = await readConfig(db, [SETTINGS.sourceMaxMib.name, ...names.map((r) => settingKey(REPO_SETTINGS.sourceMaxMib.name, r))]);
-  return new Map(names.map((r) => [r, (c.repo(r).sourceMaxMib ?? c.sourceMaxMib) * MIB]));
+  return new Map(names.map((r): [string, SourceLimit] => {
+    const mine = c.repo(r).sourceMaxMib;
+    return [r, mine !== null ? { bytes: mine * MIB, setting: settingKey(REPO_SETTINGS.sourceMaxMib.name, r) } : { bytes: c.sourceMaxMib * MIB, setting: SETTINGS.sourceMaxMib.name }];
+  }));
 }
 
 /**

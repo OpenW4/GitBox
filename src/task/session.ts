@@ -45,10 +45,10 @@ import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
+import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -597,12 +597,27 @@ async function ownGateStage(db: Db, task: Task, runId: number, head: string): Pr
 const gateBase = (task: Task, seed: Seed & { ref: string }): string => (seed.at === "default-head" ? seed.ref : task.headAtStart ?? seed.ref);
 
 /**
- * The end of a run whose seed is over the repo's source size limit, keyed on the item's head the seed came from: the default
- * branch's for a seed at its head (the refused commit itself), else the task's head (a merge seed's commit is the harness's own).
+ * The end of a run whose source at `sha` is over the repo's source size limit, keyed on the item's head the source came from: the
+ * default branch's for a seed at its head (the refused commit itself), else the task's head (a merge seed's commit is the
+ * harness's own).
  */
-function sourceSizeEnd(task: Task, kind: KindModule, e: SourceTooLargeError): SourceSizeEnd {
-  const atDefault = kind.seed(task).at === "default-head";
-  return { end: "source-size", head: atDefault ? e.sha : task.headAtStart ?? e.sha, on: atDefault ? "default" : "pr", bytes: e.bytes, limitBytes: e.limitBytes, setting: e.setting, error: e.message };
+function sourceSizeEnd(task: Pick<Task, "headAtStart">, atDefault: boolean, sha: string, size: { bytes: number; limitBytes: number; setting: string }, error: string): SourceSizeEnd {
+  return { end: "source-size", head: atDefault ? sha : task.headAtStart ?? sha, on: atDefault ? "default" : "pr", bytes: size.bytes, limitBytes: size.limitBytes, setting: size.setting, error };
+}
+
+/**
+ * The end of a gate pass a layer's failure ended. A gate build task whose source the repo's own setting (`source_max_mib` or
+ * `source_max_mib:<repo>`) refused as too large ends `source-size`, as an oversized seed does: a write of the setting releases
+ * it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no setting write raises, is
+ * the layer's. `atDefault`: the run seeds at the default branch's head.
+ */
+export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd {
+  const s = infra.source;
+  const size = s?.size;
+  if (s && size && (size.setting === SETTINGS.sourceMaxMib.name || size.setting === settingKey(REPO_SETTINGS.sourceMaxMib.name, task.item.repo))) {
+    return sourceSizeEnd(task, atDefault, s.commit, size, s.detail);
+  }
+  return { end: "infra", layer: infra.layer, error: infra.error };
 }
 
 /** The seed with its commit: the kind's, or the task's head, or the default branch head. */
@@ -886,7 +901,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A source over the repo's size limit: no try and no infra failure, the item waits for the limit or a new head.
     if (e instanceof SourceTooLargeError) {
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
-      return (ended = sourceSizeEnd(task, kind, e));
+      return (ended = sourceSizeEnd(task, kind.seed(task).at === "default-head", e.sha, e, e.message));
     }
     // A parked run does not end: its job goes on from here when woken. Nor does one whose saved state is newer than this build:
     // a newer worker goes on with it.
@@ -1205,7 +1220,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     if (g.infra) {
       // A cancel ends the gate's build tasks, which the gate reports as the lint layer's failure.
       await c.stopIfEnded();
-      return { end: "infra", layer: g.infra.layer, error: g.infra.error };
+      return gateInfraEnd(task, c.seed.at === "default-head", g.infra);
     }
     if (g.cannot) {
       await c.stopIfEnded();
