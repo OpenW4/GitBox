@@ -248,7 +248,10 @@ async function confirmOne(db: Db, d: GroomDeps, dir: string, runId: string, repo
     }
     return r.ok ? { value: r.value, model: r.model || PROMPT.models[0]! } : null;
   } catch (e) {
-    if (e instanceof NoTakerError) throw e;
+    if (e instanceof NoTakerError) {
+      log(`  #${issue.number}: no Task Runner took the check; it waits for the next run`);
+      throw e;
+    }
     if (isHalt(e)) {
       log(`  #${issue.number}: the job stopped; the check waits for the next run`);
       return "halt";
