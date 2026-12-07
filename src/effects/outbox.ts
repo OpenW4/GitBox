@@ -1,11 +1,11 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
-import { claimEffects, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
+import { claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
 import { atomically, retryRows } from "../db/rows.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
-import { onPostMergeFinding } from "./followups.ts";
+import { followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
@@ -58,7 +58,7 @@ export const OUTBOX_BUDGET_MS = 6 * 60_000;
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
-type Tally = { sent: number; failed: number; retried: number; paced: number; left: number };
+type Tally = { sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
@@ -163,8 +163,26 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
   }
 }
 
-/** Sends one claimed effect and settles it. True when it ended done or failed; false when it stays pending. */
+/** What a follow-up the daily cap held says while it waits, when no send of it can have reached GitHub (mayHaveSent). */
+export const FOLLOW_UP_CAPPED = "over the daily follow-up cap";
+/** The same, for one an earlier send may have filed: its next send looks for that first. */
+export const FOLLOW_UP_CAPPED_RESEND = "over the daily follow-up cap, after an earlier send";
+
+/**
+ * Sends one claimed effect and settles it. True when it ended done or failed; false when it stays pending. A follow-up issue
+ * over the repo's daily cap (followUpCapHold) is not sent: it stays pending until the cap is asked again, with no try counted.
+ */
 async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally): Promise<boolean> {
+  if (row.effect.kind === "open-issue") {
+    const until = await followUpCapHold(db, row, now);
+    if (until !== null) {
+      const error = mayHaveSent(row) ? FOLLOW_UP_CAPPED_RESEND : FOLLOW_UP_CAPPED;
+      if (await settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt: until, error })) out.capped = (out.capped ?? 0) + 1;
+      return false;
+    }
+    // The cap lets a held row go: from here its send may reach GitHub, so a claim lost during it is looked up.
+    if (row.error === FOLLOW_UP_CAPPED) await clearEffectError(db, row.id);
+  }
   let outcome: EffectOutcome;
   try {
     outcome = await send(db, row);
@@ -321,9 +339,10 @@ export function effectMarker(row: EffectRow): string {
 
 /**
  * Whether an earlier send of the row may have reached GitHub: it was tried and failed, or it was claimed before and its lease
- * ran out (a claim moves next_at off the time the row was added). Only then does a writer look for its marker first.
+ * ran out (a claim moves next_at off the time the row was added), other than a follow-up the daily cap held before any send
+ * (FOLLOW_UP_CAPPED). Only then does a writer look for its marker first.
  */
-export const mayHaveSent = (row: EffectRow): boolean => row.tries > 0 || row.nextAt !== row.createdAt;
+export const mayHaveSent = (row: EffectRow): boolean => row.tries > 0 || (row.nextAt !== row.createdAt && row.error !== FOLLOW_UP_CAPPED);
 
 /** Kinds that create something on GitHub; their text carries the marker (a red-main PR is also found by its branch, which names its head). */
 const MARKED: readonly EffectKind[] = ["comment", "reply", "open-issue", "open-red-main-pr", "ask-author"];
