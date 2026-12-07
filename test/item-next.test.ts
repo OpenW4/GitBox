@@ -858,12 +858,28 @@ describe("next() on a pull request", () => {
     const open = await decideAt(app5);
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
     assert.equal(decide(pr({ row: row({ goal: "review", started: MIRA }), links: await linksOf(app5) })).type, "start-task", "a review goal gets its review now");
+    // The upstream PR nobody started is recommended to the people of the PR that waits on it.
+    const lib12 = { repo: "lib", number: 12 };
+    await ensureItemRow(db, lib12, "pr", NOW);
+    const upstreamAsk = async () => decide(pr({ item: lib12, row: row({ item: lib12 }), links: await linksOf(lib12) }));
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [app5], "the dependant whose files are unread waits on the upstream PR");
+    const asks = await upstreamAsk();
+    assert.ok(asks.type === "ask" && asks.ask.cause.kind === "recommendation" && !!asks.ask.cause.neededBy, JSON.stringify(asks));
 
     // The same pin on a head whose complete file list touches no manifest is inherited from its base: no wait, no autorepin.
     await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
       UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
     assert.deepEqual((await linksOf(app5))?.waitsOn, [], "an inherited pin on an open upstream PR waits on nothing");
     assert.equal((await decideAt(app5)).type, "merge", "the PR does not wait on the upstream PR");
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [], "nothing waits on the upstream PR through an inherited pin");
+    assert.notEqual((await upstreamAsk()).type, "ask", "the upstream PR is not recommended for an inherited pin");
+    // Once the head changes its manifest, the pin is its own again: it waits on the upstream PR, which is recommended again.
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'Cargo.toml', 1, 1, 'MODIFIED');
+      UPDATE items SET changed_files = 2 WHERE repo = 'app' AND number = 5`);
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [app5], "a head that changes its manifest waits on the upstream PR again");
+    assert.equal((await upstreamAsk()).type, "ask", "the upstream PR is recommended again");
+    await db.script(`DELETE FROM pr_files WHERE repo = 'app' AND number = 5 AND path = 'Cargo.toml';
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for an inherited pin");
     await db.script(`UPDATE items SET state = 'OPEN' WHERE repo = 'lib' AND number = 12;
@@ -1317,9 +1333,14 @@ describe("next() on a pull request", () => {
     const asked = command([{ word: "do", instructions: "tidy", form: "push" }]).tasks;
     assert.ok(asked.length === 1 && asked[0]!.headAtStart === c1, "a command's task is seeded with our push");
 
-    const pending = decide(at(c1, { state: "pending" }));
+    // AutoCraft changed the code after the approval: the pre-merge review starts while CI runs, and the merge waits for it.
+    const reviewing = decide(at(c1, { state: "pending" }));
+    assert.ok(reviewing.type === "start-task" && reviewing.task.kind === "review" && reviewing.task.scope === "pre-merge", JSON.stringify(reviewing));
+    const pre = task("review", { id: 53, scope: "pre-merge", state: "done", outcome: "replied", headAtStart: c1, endedAt: NOW });
+    const reviewed = (ci: Partial<PrFacts["ci"]> = {}) => ({ ...at(c1, ci), review: reviewFacts(r, c1, [final, fix, pre], [{ from: c0, to: c1 }]) });
+    const pending = decide(reviewed({ state: "pending" }));
     assert.ok(pending.type === "wait" && pending.wait.kind === "ci");
-    assert.equal(decide(at(c1)).type, "merge");
+    assert.equal(decide(reviewed()).type, "merge");
   });
 
   test("a branch forced back under our push is accepted at the old head and plans again what the push fixed", () => {
@@ -1793,5 +1814,46 @@ describe("a task whose seed AutoCraft's clone could not complete", () => {
     assert.ok(moved === "harness" || moved.ref !== `clone:${REPO}`, JSON.stringify(moved));
     const issueMoved = queuedHold(task("implement"), issue({ tries: { implement: clone("fff0000", "default") }, github: { ...issue().github, defaultHead: "eee1111" } }));
     assert.ok(issueMoved === "harness" || issueMoved.ref !== `clone:${REPO}`, JSON.stringify(issueMoved));
+  });
+});
+
+describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () => {
+  const covered = { ...pr().review, finalCovered: true };
+  const due = { ...covered, preMerge: { due: true, covered: false } };
+
+  test("the merge waits for the pre-merge review, which starts while CI runs", () => {
+    // CI still runs at the head: the review starts now instead of a CI wait.
+    const pending = decide(pr({ row: approved(), review: due, ci: { ...pr().ci, state: "pending", running: 2 } }));
+    assert.ok(pending.type === "start-task" && pending.task.kind === "review" && pending.task.scope === "pre-merge", JSON.stringify(pending));
+    // CI turned green while the review is queued or runs: no merge yet.
+    for (const claimed of [true, false]) {
+      const live = { pushing: null, readOnly: [{ task: task("review", { scope: "pre-merge" }), claimed }] };
+      const n = decide(pr({ row: approved(), review: due, live }));
+      assert.notEqual(n.type, "merge", JSON.stringify(n));
+      assert.ok(n.type === "done" ? n.state === "working" : n.type === "start-task" || n.type === "wait", JSON.stringify(n));
+    }
+    // A done pre-merge review covers the head: the merge goes on, and so it does where none is due.
+    assert.equal(decide(pr({ row: approved(), review: { ...covered, preMerge: { due: true, covered: true } } })).type, "merge");
+    assert.equal(decide(pr({ row: approved(), review: covered })).type, "merge");
+  });
+
+  test("AutoCraft's fix-up is checked before the final check and the pre-merge review", () => {
+    const fixCheck = { fixTask: 50, parts: [1, 2] };
+    const n = decide(pr({ row: approved(), review: { ...pr().review, fixCheck, preMerge: { due: true, covered: false } } }));
+    assert.ok(n.type === "start-task" && n.task.kind === "review" && n.task.scope === "fix-check" && !n.task.pushes, JSON.stringify(n));
+    assert.deepEqual(n.task.trigger, fixCheck);
+  });
+
+  test("a failed-twice question after a fix-up check found a part not made twice holds while the part is planned", () => {
+    const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const, checkFailed: 2 }];
+    const question: Question = {
+      id: 3, item: { repo: REPO, number: 7 }, kind: "failed-twice", text: "Fix failed twice", recommendation: [], options: [], state: "open", askedAt: NOW,
+      cause: { kind: "failed-twice", head: "aaa1111", task: "fix", taskId: 50, checked: true }, taskId: 50, inbox: [],
+    };
+    assert.equal(causeHolds(question, pr({ row: approved({ parts }), review: covered, question })), true);
+    // A question about the fix's own failed tries goes by its tries, whatever the parts' check count.
+    const tries = { ...question, cause: { kind: "failed-twice" as const, head: "aaa1111", task: "fix" as const, taskId: 50 } };
+    assert.equal(causeHolds(tries, pr({ row: approved({ parts }), review: covered, question: tries })), false);
+    assert.equal(causeHolds(question, pr({ row: approved({ parts: [{ ...parts[0]!, state: "fixed" as const }] }), review: covered, question })), false);
   });
 });
