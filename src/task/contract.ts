@@ -596,12 +596,18 @@ export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "defa
  * the same commit. `lacks` is how many objects are missing; `missing` holds only the first few ids. `error` says all of it.
  */
 export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; lacks: number; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd;
+/**
+ * The task stopped being `running` while its try ran (src/task/session.ts TaskStoppedError: most often cancelled), or the job that
+ * ran a cancelled task's run is gone: no try, no layer's failure and no retry. The task is no longer live, so the reducer ignores
+ * the end; it counts toward no infra backoff or bound (triesAt) and is no step failure in the self-evaluation.
+ */
+export type CancelledEnd = { end: "cancelled"; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | CancelledEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
- * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a runner-layer end that the
- * reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
+ * cancelled the task, runTask rethrows its stop (TaskStoppedError), which the job records as a cancelled end (CancelledEnd) that
+ * the reducer ignores as the task no longer runs: no try. Otherwise runTask ends the run with headMovedEnd (src/task/session.ts),
  * a github-layer infra end that names the live head (InfraEnd.movedTo): the reducer cancels any PR task on that end instead
  * of retrying it at the stale head, has the PR read again, and the work of the live head follows once the mirror has it.
  */

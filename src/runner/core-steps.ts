@@ -26,7 +26,7 @@ import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
-import { earlierCallOf, HarnessFault, runCallIds, withdrawRunCalls } from "../task/session.ts";
+import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
@@ -296,7 +296,8 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string): 
 /**
  * Claims queued tasks for Task Runners and runs them, each to its end, at once beside each other. A harness task's run,
  * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
- * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
+ * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off; a cancelled task's run
+ * ends as cancelled, which counts for nothing.
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be (on `o.login`, the schedule's binding, checked by
  * claimableOn; with no login, by a routing pass over the queue), and not looked for when its run goes on or it is not queued;
@@ -433,22 +434,27 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     if (e instanceof ParkedError || e instanceof NewerStateError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
-    // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
+    // (src/runner/core-health.ts releaseFaults), with no backoff and no try. A stop because the task no longer runs
+    // (TaskStoppedError: it was cancelled) is a cancelled end, no try and no layer's failure; any other stop of the job (the
+    // pipeline switched off) is a runner-layer infra end, and the task is tried again.
     const message = e instanceof Error ? e.message : String(e);
     end = e instanceof HarnessFault
       ? { end: "fault", error: `AutoCraft's own fault: ${message}` }
-      : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
+      : e instanceof TaskStoppedError
+        ? { end: "cancelled", error: `the job was stopped: ${message}` }
+        : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
   }
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "clone-incomplete" ? `clone incomplete: ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "clone-incomplete" ? `clone incomplete: ${end.error}` : end.end === "cancelled" ? `cancelled: ${end.error}` : end.outcome}`);
 }
 
 /**
- * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call and
+ * A run whose executor is gone ends as infra on the runner layer, or as cancelled (CancelledEnd) when its task was cancelled,
+ * which is no try and no layer's failure; false when it had ended meanwhile. Its last model call and
  * the pass calls its passes record names are withdrawn when still open, so they hold no Task Runner slot and no workspace the
  * next try needs, and their unread replies are cleared. The gate build tasks it left stay while the task runs: its next try
  * gates the same change on them (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts
@@ -461,7 +467,10 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
   await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(failed("withdrawing the calls"));
   if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(failed("clearing the replies"));
   if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
-  return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
+  const endAt = (state: Task["state"] | undefined): RunEnd => state === "cancelled" ? { end: "cancelled", error: why } : { end: "infra", layer: "runner", error: why };
+  // The task's state is read again in the end's write: a cancel since `task` was read (stopTasks leaves the open run to its
+  // job) still ends the run as cancelled.
+  return await finish(db, task, run.id, endAt(task.state), at, async () => endAt((await loadTask(db, task.id))?.state ?? task.state));
 }
 
 /**
@@ -470,15 +479,21 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
  * running task). An implementation that opened a PR then first tries the late hand-over (handLate) again with its end, in a
  * write of its own under the same locks, so the instructions that came after the push still reach the PR and the issue marks
  * them handed when the event applies; only when that write fails too is the end written as it came. False when the run had
- * ended.
+ * ended. `again`, when given, decides the end once more inside the write, from what holds then (lose: the task's state); it
+ * never decides an implementation's pushed end.
  */
-async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
-  const event = endEvent(task, runId, end, at);
+async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
+  let end = given;
+  let event = endEvent(task, runId, end, at);
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   const locks = [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])];
   try {
     const wrote = await db.write(async () => {
+      if (again) {
+        end = await again();
+        event = endEvent(task, runId, end, at);
+      }
       const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
       if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event);
@@ -533,7 +548,7 @@ async function readMoved(db: Db, task: Task, end: RunEnd, at: string): Promise<v
 function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent {
   return end.end === "infra"
     ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error, ...(end.movedTo !== undefined && { movedTo: end.movedTo }) }
-    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
+    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId, ...(end.end === "cancelled" && { cancelled: true as const }) };
 }
 
 /**

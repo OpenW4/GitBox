@@ -1539,7 +1539,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    */
   | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
-  | { kind: "run-ended"; taskId: number; runId: number }
+  /** `cancelled`: the run ended because its task was cancelled while it ran (CancelledEnd), which its history line says. */
+  | { kind: "run-ended"; taskId: number; runId: number; cancelled?: true }
   /** `movedTo`: the live head the run's diff read found when the PR had left the task's start head (InfraEnd.movedTo). */
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string; movedTo?: string }
   /**
