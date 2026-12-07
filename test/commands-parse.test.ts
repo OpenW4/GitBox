@@ -227,7 +227,7 @@ test("a weight word after a command word sets the weight with the command; the r
     assert.equal(statedWeight(text), weight, text);
   }
   // Words other than part numbers before the weight, two different weights, or numbers that continue no numbered fix stay unread.
-  for (const unread of ["fix the contrast low", "fix 1 in the header low", "fix 1 urgent, low", "fix 1 weight 11", "merge, 2 high"]) {
+  for (const unread of ["fix the contrast low", "fix 1 in the header low", "fix 1 urgent, low", "fix 1 weight 11", "merge, 2 high", "fix 1, yes urgent, 3 low"]) {
     assert.equal(parse(unread).kind, "ambiguous", unread);
     assert.equal(statedWeight(unread), null, unread);
   }

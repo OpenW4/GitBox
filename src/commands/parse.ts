@@ -358,8 +358,10 @@ export function statedWeight(text: string, opts: Pick<ParseOptions, "slug" | "re
     const alone = weightOf(low);
     const n = alone ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!) || numbered) ? weightOf(joined[2]!) : null);
     if (n !== null) weights.add(n);
-    // A weight or a yes alone names no part, so the numbers after it still continue the fix or drop before it.
-    if (alone === null && !YES_WORDS.includes(low)) continues = numbered?.word ?? null;
+    // A weight or a yes, alone or with its weight ("yes urgent"), names no part, so the numbers after it still continue the fix or
+    // drop before it.
+    const yes = YES_WORDS.includes(low) || (joined !== null && YES_WORDS.includes(joined[1]!));
+    if (alone === null && !yes) continues = numbered?.word ?? null;
   }
   return weights.size === 1 ? [...weights][0]! : null;
 }
