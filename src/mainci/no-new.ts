@@ -428,14 +428,15 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   /**
    * Whether the default branch's head `sha` stopped the entry's check where the entry's head did; true for an entry of any other
    * check. Either read's parallel run holds the other's step: a read stored before stops were named by their run has a failed
-   * step's own name.
+   * step's own name. An entry whose stop names its own run (even one step alone: the run's other steps never ran) is matched only
+   * through that run, never through the default branch's run holding its step.
    */
   const sameStop = async (sha: string, stop: Stop | undefined): Promise<boolean> => {
     if (!stop) return true;
     const m = await (stored.get(sha) ?? stored.set(sha, testedHeadAt(db, repo, sha).then((h) => loadMainFailures(db, repo, h?.head_sha ?? sha))).get(sha)!);
     const there = m?.state === "read" ? m.keys[stop.check] : undefined;
     if (there?.stoppedAt === undefined) return false;
-    return there.stoppedAt === stop.step || !!stop.run?.includes(there.stoppedAt) || !!there.stoppedRun?.includes(stop.step);
+    return there.stoppedAt === stop.step || !!stop.run?.includes(there.stoppedAt) || (!stop.run && !!there.stoppedRun?.includes(stop.step));
   };
   let unread = false, outside = false;
   for (const { f, run, name, stop } of failing) {

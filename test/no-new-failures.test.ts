@@ -85,11 +85,11 @@ test("every failed step of a parallel run is compared, as one stop, also with a 
   await db.run(db.k.insertInto("build_envs").values({ id: "w1", label: "w1", kind: "remote", slots: 4, key_hash: "none", created_at: at }));
   const plan = ["test-a", "test-b"].map((name) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60, parallel: "tests" }));
   /** An ended AutoCraft CI run at `head`: each step of the run fails the test named for it, or passes (null). */
-  const build = async (number: number, head: string, tests: (string | null)[]): Promise<void> => {
+  const build = async (number: number, head: string, tests: (string | null)[], ran = tests.length): Promise<void> => {
     const [id] = await createTasks(db, [{ step: "verify", repo: "app", number, headSha: head, plan }]);
     await claimTasks(db, "w1", [{ id: id! }], at);
     for (const [i, t] of tests.entries()) if (t) await appendTaskLogs(db, "w1", id!, plan[i]!.name, [panics(t)]);
-    const results = tests.map((t, i) => ({ step: plan[i]!.name, exitCode: t ? 101 : 0, durationMs: 1, timedOut: false }));
+    const results = tests.slice(0, ran).map((t, i) => ({ step: plan[i]!.name, exitCode: t ? 101 : 0, durationMs: 1, timedOut: false }));
     await finishTask(db, "w1", id!, { results, summary: null, sandbox: null, failed: true });
     const run = await insertCiRun(db, { repo: "app", number, head, taskId: id!, at });
     await updateCiRun(db, run!, { state: "ended", endedAt: at });
@@ -106,6 +106,9 @@ test("every failed step of a parallel run is compared, as one stop, also with a 
   // Only a later step fails, with a test main fails there too.
   await build(2, "2".repeat(40), [null, "a::t2"]);
   assert.equal(await compare("2".repeat(40)), true);
+  // A worker that stopped at the first failed step never ran the later one: main's run, which stopped in a later step, does not excuse it.
+  await build(5, "5".repeat(40), ["a::t1", null], 1);
+  assert.equal(await compare("5".repeat(40)), false);
   // A read stored before stops named the run holds its first failed step's own name: here the PR's, then main's.
   const old: CheckFailures = { steps: [{ step: "test-a", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: null, stoppedAt: "test-a" };
   await savePrHeadFailures(db, { repo: "app", headSha: "3".repeat(40), state: "read", keys: { "AutoCraft CI": old }, reason: null, readAt: at });

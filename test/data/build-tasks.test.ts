@@ -157,7 +157,7 @@ both("loadCiStop reads every failed step of a parallel run with its own log and 
   await updateCiRun(db, skipCi!, { state: "ended", endedAt: T0 });
   const skipped = (await loadCiStop(db, { repo: "app", head: "d".repeat(40), checkId: null, maxBytes: 10_000 }))!;
   assert.equal(skipped.stoppedAt, "test-a");
-  assert.equal(skipped.stoppedRun, undefined);
+  assert.deepEqual(skipped.stoppedRun, ["test-a"]);
   assert.deepEqual(skipped.failed.map((f) => f.step), ["test-a"]);
   return [two, later, capped, skipped];
 });

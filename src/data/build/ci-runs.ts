@@ -152,9 +152,9 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
  * (src/build/pods.ts parallelRuns), the run's last step instead, so the run has one stop whichever of its steps failed (the steps
  * of a parallel run start together, so one that fails does not stop the others; nothing after the run runs). `stoppedRun`: that
  * run's step names, absent outside one, so a stop stored under another step of the run still matches it. Both apply only when
- * every step of the run has a result; when some never ran (a worker that stops at the first failed step, an evicted pod), the
- * stop is the first failed step's own name. With no failure,
- * `stoppedAt` is the first step that has no result.
+ * every step of the run has a result. When some never ran (a worker that stops at the first failed step, an evicted pod), the
+ * stop is the first failed step's own name and `stoppedRun` holds that step alone, so the stop matches no other step of the run.
+ * With no failure, `stoppedAt` is the first step that has no result.
  *
  * `failed`: every failed step (a non-zero or missing exit, a timeout or out of memory) in plan order, each with the end of its own
  * log. The steps share `maxBytes`: once it is used up `cut` is set and no further step is read. Null when no ended run with a build
@@ -174,7 +174,7 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
   const done = new Set(task.results.map((x) => x.step));
   const first = bad[0];
   const runSteps = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step)))?.map((i) => task.plan[i]!.name) : undefined;
-  const stoppedRun = runSteps?.every((s) => done.has(s)) ? runSteps : undefined;
+  const stoppedRun = runSteps?.every((s) => done.has(s)) ? runSteps : first && runSteps ? [first.step] : undefined;
   const stoppedAt = stoppedRun?.at(-1) ?? first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
   const failed: { step: string; text: string }[] = [];
   let left = o.maxBytes, cut = false;
