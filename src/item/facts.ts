@@ -1073,7 +1073,7 @@ function failingOf(lines: readonly EventLine[], car: number): FailingTest[] {
  * Whether pods can start. Every repo's workspace runs in the one session environment: a workspace can start while it is the
  * only one, its health check does not fail, and it has a free workspace slot (`pool.active`, the workspaces requested, starting,
  * seeding or ready and running or about to run something, below its pool size: workspaceSlotsOf, under cluster capacity what fits now),
- * or the item's live pushing session already holds a ready workspace (`pool.holds`), which its next task reuses. A read-only
+ * or the item's live pushing session already holds a ready workspace that is counted (`pool.holds`), which its next task reuses. A read-only
  * task always takes a new workspace, and only while a slot stays free after it for
  * pushing tasks (with one slot, while it is free). A build pod (lint) runs on any enabled environment that takes PR code.
  * `readyAt`: when a workspace of the item's repo got ready.
@@ -1104,7 +1104,7 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
  * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a counted (not idle) ready one (by `<repo>#<n>`). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
@@ -1121,9 +1121,10 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const all = [...workspaces.values()];
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
-  // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
+  // The items whose live pushing session holds a ready workspace among the counted rows: their next task reuses it. An idle one
+  // is not counted, so it gave its slot up: its item claims only while a slot is free, like any other.
   const holders = (): Set<string> => {
-    const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
+    const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
   const unplaced = unplacedRuns(runs);
