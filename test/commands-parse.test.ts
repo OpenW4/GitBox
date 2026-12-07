@@ -158,11 +158,18 @@ test("after a close's colon, the words are its closing comment; words that doubt
   }
   assert.deepEqual(closeOf("close: thanks"), { word: "close" }, "a tail of only thanks adds no comment");
   // A command on a later line is the router's, not part of the comment; a line of prose stays in it.
-  for (const twoCommands of ["close: fixed by #121\nmerge photocraft#5", "close: fixed by #121\n\nmerge photocraft#5", "close as not planned: out of scope\nreview photocraft#5"]) {
+  for (const twoCommands of ["close: fixed by #121\nmerge photocraft#5", "close: fixed by #121\n\nmerge photocraft#5", "close as not planned: out of scope\nreview photocraft#5", "close: fixed by #121\nplease merge photocraft#5", "close: fixed by #121\nmerge photocraft#5 please", "close: fixed by #121\nmerge photocraft#5, thanks"]) {
     assert.equal(parse(twoCommands, { repo: "photocraft" }).kind, "ambiguous", twoCommands);
   }
-  assert.equal(parseComment("@autocraft close: fixed by #121\n@autocraft merge photocraft#5", "autocraft", { repo: "photocraft" })?.kind, "ambiguous");
+  for (const second of ["merge photocraft#5", "please merge photocraft#5"]) {
+    assert.equal(parseComment(`@autocraft close: fixed by #121\n@autocraft ${second}`, "autocraft", { repo: "photocraft" })?.kind, "ambiguous", second);
+  }
   assert.deepEqual(closeOf("close: fixed by #121\nThe loader resumes correctly now."), { word: "close", comment: "fixed by #121\nThe loader resumes correctly now." });
+  // A sign-off of only thanks stays in the comment; a later line that is a yes or a weight is the router's.
+  assert.deepEqual(closeOf("close: fixed by #121\nThanks!"), { word: "close", comment: "fixed by #121\nThanks!" });
+  for (const line of ["ok", "LGTM", "lgtm, thanks", "low"]) {
+    assert.equal(parse(`close: fixed by #121\n${line}`, { repo: "photocraft" }).kind, "ambiguous", line);
+  }
   // A list after the colon is still the items to close.
   const listed = parse("close: photocraft#12 #15");
   assert.deepEqual(listed.kind === "commands" && listed.items.map((i) => i.number), [12, 15]);

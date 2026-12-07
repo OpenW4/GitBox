@@ -215,6 +215,9 @@ function list(s: string, opts: ParseOptions): Parsed {
   return { kind: "commands", items: r.items, parts: withWeight(r.parts, r.weight), ...(r.yes ? { yes: true } : {}) };
 }
 
+/** Whether a line sent as a whole message reads as a command, a yes or a weight, politeness around it included. */
+const readsAlone = (line: string, repo: string | undefined): boolean => list(line, repo === undefined ? {} : { repo }).kind !== "ambiguous";
+
 const withWeight = (parts: CommandPart[], weight: number | null): CommandPart[] => (weight === null ? parts : [...parts, { word: "weight", weight }]);
 
 /** `<commands>: <items>` (the list form) or `<commands>: <instructions>` after an entry word. */
@@ -255,7 +258,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
       // A command on a later line ("merge photocraft#5") is the router's, not part of the closing comment; prose lines stay in it.
       const later = said.split("\n").slice(1).map((line) => line.trim()).filter(Boolean);
-      if (later.some((line) => { const l = readList(line, repo); return l.kind === "read" && (l.parts.length > 0 || l.yes || l.weight !== null); })) {
+      if (later.some((line) => readsAlone(line, repo))) {
         return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
       }
       const comment = said.slice(0, COMMAND_TEXT_MAX);
