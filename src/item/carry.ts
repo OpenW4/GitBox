@@ -18,6 +18,7 @@ import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { guardRepo, liveOf, type GuardedRepo, type Live } from "../github/guard.ts";
 import { ghCloseCarried, ghClosePr, ghOpenPr, httpStatus, pushCarryBranch, type Writer } from "../github/write.ts";
 import { forkOf } from "../github/fork.ts";
+import { isRateLimited } from "../github/unsent.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
@@ -244,7 +245,8 @@ export async function writeCarry(db: Db, e: CarryEffect, effect: EffectRow, d: C
     }
     return opened;
   } catch (x) {
-    if (last) await unwind(`the carry failed: ${x instanceof Error ? x.message : String(x)}`, made);
+    // A rate limit counts no try: the outbox keeps the row pending and the carry goes on with the PR it opened, so nothing unwinds.
+    if (last && !isRateLimited(x)) await unwind(`the carry failed: ${x instanceof Error ? x.message : String(x)}`, made);
     throw x;
   }
 }

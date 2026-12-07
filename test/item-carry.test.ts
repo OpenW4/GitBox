@@ -63,7 +63,7 @@ const refused: RunEnd = {
 const ended: ItemEvent = { item: key(7), at: T0, kind: "run-ended", taskId: 1, runId: 2 };
 
 /** The carry writer's GitHub and event sink, recording what it did; events for another item are applied to that item's row. */
-function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { number: number; head: string }[]; closeMoved?: boolean; closeFails?: boolean; onOpen?: () => Promise<void> } = {}) {
+function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { number: number; head: string }[]; closeMoved?: boolean; closeFails?: boolean | string; onOpen?: () => Promise<void> } = {}) {
   const pushed: string[] = [];
   const opened: { head: string; body: string }[] = [];
   const closed: { item: ItemKey; head: string; text: string }[] = [];
@@ -80,7 +80,7 @@ function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { 
     mirror: async () => true,
     close: async (_db, item, head, text) => {
       if (o.closeMoved) return { moved: "the head moved" };
-      if (o.closeFails) throw new Error("GitHub refused the close (403)");
+      if (o.closeFails) throw new Error(typeof o.closeFails === "string" ? o.closeFails : "GitHub refused the close (403)");
       closed.push({ item, head, text });
       return "closed";
     },
@@ -405,6 +405,12 @@ test("a carrying PR that holds the work while the carried PR stays open is close
     await assert.rejects(writeCarry(db, send, effectRow(send, EFFECT_BACKOFF_MS.length), w.deps), /refused the close/);
     assert.equal(w.closedOwn.length, 1);
     assert.match(w.closedOwn[0]!.text, /^The work goes on in #7: the carry failed/);
+  });
+  // A rate limit on the last try counts no try, so the carrying PR stays open for the retry and is not closed as a failed carry.
+  await withPr(row, async (db) => {
+    const w = writer(db, { closeFails: "rate limit reserve: 120 points left, reserve 1000" });
+    await assert.rejects(writeCarry(db, send, effectRow(send, EFFECT_BACKOFF_MS.length), w.deps), /rate limit reserve/);
+    assert.equal(w.closedOwn.length, 0);
   });
   // An earlier try's failure is retried with the carrying PR left as it is.
   await withPr(row, async (db) => {
