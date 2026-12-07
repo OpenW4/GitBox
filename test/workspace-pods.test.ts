@@ -518,7 +518,7 @@ test("under cluster capacity the pool is what fits below its ceiling, and holds 
   let room = { cpu: 1500, mem: 8 * GI };
   state.capacity = async () => ({
     cap: computeCapacity({ nodes: [{ name: "node-a", ready: true, unschedulable: false, arch: "amd64", labels: {}, allocatable: room }], pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } }),
-    tooLarge: () => null, capped: (want) => want, hard: null, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set(),
+    tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-a", room, usable: true }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set(),
   });
   const stored = async (id: string) => (await loadEnvs(db, { ids: [id] }))[0]!;
   await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");

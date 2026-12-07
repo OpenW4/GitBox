@@ -314,6 +314,101 @@ test("under cluster capacity, a parallel run larger than a node runs capped to i
   kube.nodes = [];
 });
 
+/** One node of `cpu` cores and `memory` GiB, Ready. */
+const sizedNode = (cpu: number, memory: number) => ({ ...node("node-a", String(cpu)), status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: String(cpu), memory: `${memory}Gi` } } });
+const parallelStep = (name: string) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "x" });
+type Requested = { resources: { requests: { cpu: string; memory: string } } };
+/** The summed CPU or memory requests of a pod's regular containers (a parallel run's steps). */
+const summed = (p: Pod, key: "cpu" | "memory") => (p.spec.containers as Requested[]).reduce((n, c) => n + quantity(c.resources.requests[key]), 0);
+
+test("under fixed capacity, a parallel run larger than a node runs capped to it, and the environment keeps its fixed slots", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "fixed", label: "Fixed", kind: "kubernetes", slots: 2, settings: { capacity: "fixed", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube();
+  k.nodes = [sizedNode(6, 6)];
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, new LauncherState());
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [parallelStep("a"), parallelStep("b"), parallelStep("c")] });
+  await run();
+  k.end(k.only(id));
+  await run();
+  k.end(k.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await run();
+  const steps = k.only(id);
+  assert.equal(steps.spec.containers.length, 3);
+  assert.ok(summed(steps, "cpu") <= 6 && summed(steps, "memory") <= quantity("6Gi"), "together they fit the node");
+  const slots = (await d.get(d.k.selectFrom("build_envs").select("reported_slots").where("id", "=", "fixed")))!.reported_slots;
+  assert.equal(slots, 2, "the slots stay the fixed ones");
+  await d.close();
+});
+
+test("when the capacity reads fail after a good one, a parallel run is capped to the last good read and the health says so", async () => {
+  kube.nodes = [sizedNode(6, 6)];
+  const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
+  // A queued task makes the pass read the nodes and the quota.
+  const first = await simple();
+  await capacityPass();
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", first));
+  await capacityPass();
+  kube.forbidden = true;
+  try {
+    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [parallelStep("a"), parallelStep("b"), parallelStep("c")] });
+    await capacityPass();
+    assert.equal((await queued(id)).state, "running", "the environment runs its fixed slots");
+    kube.end(kube.only(id));
+    await capacityPass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await capacityPass();
+    const steps = kube.only(id);
+    assert.equal(steps.spec.containers.length, 3);
+    assert.ok(summed(steps, "cpu") <= 6 && summed(steps, "memory") <= quantity("6Gi"), "together they fit the node of the last good read");
+    assert.match((await health())?.text ?? "", /could not be read.*capped to the nodes and quota read/);
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  } finally {
+    kube.forbidden = false;
+  }
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("a memory-short pinned parallel stage runs again with less shared memory, then ends as too large when no node can hold its steps one at a time", async () => {
+  kube.nodes = [sizedNode(6, 6)];
+  const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [parallelStep("a"), parallelStep("b"), parallelStep("c")] });
+  await capacityPass();
+  kube.end(kube.only(id));
+  await capacityPass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await capacityPass();
+  const reserved = async () => (await db.get(db.k.selectFrom("build_pod_runs").select("reserved_mem_bytes").where("task_id", "=", id)))!.reserved_mem_bytes!;
+  const step = kube.only(id);
+  const before = { memory: summed(step, "memory"), reserved: await reserved() };
+  step.status = structuredClone(SHORT_MEMORY);
+  clock += 6 * 60_000;
+  await capacityPass();
+  const again = kube.only(id);
+  assert.notEqual(again.metadata.name, step.metadata.name);
+  assert.equal(again.metadata.labels!["craft.build/stage"], step.metadata.labels!["craft.build/stage"], "the same stage, not a restart");
+  assert.ok(summed(again, "memory") < before.memory, "its steps request less memory together");
+  const now = await reserved();
+  assert.ok(now < before.reserved, "the run's reservation is lowered");
+  assert.ok(now >= quantity(DEFAULT_SETTINGS.memoryRequest), "but not below what one step needs");
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /less memory/);
+
+  kube.nodes = [sizedNode(6, 3)];
+  again.status = structuredClone(SHORT_MEMORY);
+  clock += 6 * 60_000;
+  await capacityPass();
+  const t = (await getTask(db, id))!;
+  assert.equal(t.state, "failed");
+  assert.match(t.summary ?? "", /more than any build node offers/);
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
 test("a task whose pod disappears is requeued once, then failed", async () => {
   const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await pass();
