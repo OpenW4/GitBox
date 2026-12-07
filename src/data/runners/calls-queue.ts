@@ -343,12 +343,12 @@ export async function markCallersSeen(db: Db, ids: number[], now: number): Promi
 }
 
 /**
- * Stamps `room_seen_at` on call `id` unless it holds one: a give-back check's first look that found the call's bound login able
+ * Stamps `room_seen_at` on the queued call `id` unless it holds one (a requeue clears it, a claim in between leaves it empty): a give-back check's first look that found the call's bound login able
  * to take it or not full (src/runner/core-route.ts giveBackCheck). Takes only its row lock, as markCallersSeen.
  */
 export async function noteRoomSeen(db: Db, id: number, now: number): Promise<void> {
   const q = queryDb(db);
-  await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: now }).where("id", "=", id).where("room_seen_at", "is", null)));
+  await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: now }).where("id", "=", id).where("state", "=", "queued").where("room_seen_at", "is", null)));
 }
 
 /**

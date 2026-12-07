@@ -924,8 +924,8 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     allFull = allFull && fullNow;
     // Stored before the caller can park on the call, so the run that resumes it knows the runner had room.
     if (!fullNow && callId !== null && !roomSeen) {
-      await noteRoomSeen(db, callId, nowMs);
-      roomSeen = true;
+      // Only a record: a failed write is logged and tried again at the next look, and does not end the turn.
+      await noteRoomSeen(db, callId, nowMs).then(() => { roomSeen = true; }, (e: Error) => console.error(`the room seen on remote call ${callId} is not stored: ${e.message}`));
     }
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
     why = st.ok || full(st.why) ? null : st.why;

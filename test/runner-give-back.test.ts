@@ -15,6 +15,8 @@ import { resetTries, retryRule } from "../src/task/retry.ts";
 import { GIVEN_BACK } from "../src/task/contract.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
+import { noteRoomSeen } from "../src/data/runners/calls-queue.ts";
+import { unlease } from "../src/data/runners/calls-unlease.ts";
 
 both("giveBackCheck: repeated not-ready give-backs cool the runner's credential off; a busy runner's waiting call is not given back", async ({ db }) => {
   const q = queryDb(db);
@@ -270,4 +272,19 @@ both("a turn whose runner had room before its job parked ends at the wait limit 
   } finally {
     allocation.pollMs = poll;
   }
+});
+
+both("the room a look saw is kept only while the call waits in the queue: a claim in between leaves it empty and a requeue clears it", async ({ db }) => {
+  const q = queryDb(db);
+  const stamp = async (id: number) => (await q.get(q.k.selectFrom("main.remote_calls").select("room_seen_at").where("id", "=", id)))!.room_seen_at;
+  const [token] = await seedRunners(db, 1);
+  const id = await seedCall(db, { tier: "top" });
+  await noteRoomSeen(db, id, NOW);
+  assert.notEqual(await stamp(id), null, "a queued call keeps the look");
+  await q.run(q.k.updateTable("main.remote_calls").set({ state: "leased", token_id: token!, user_login: "u0", leased_at: NOW, heartbeat_at: NOW, lease_secret_hash: "h", room_seen_at: null }).where("id", "=", id));
+  await noteRoomSeen(db, id, NOW + 1000);
+  assert.equal(await stamp(id), null, "a look that raced the claim stamps nothing");
+  await q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: NOW }).where("id", "=", id));
+  assert.equal(await unlease(db, { id, runId: null, hash: "h" }, "released", NOW + 2000), true);
+  assert.equal(await stamp(id), null, "a requeued call is judged afresh");
 });
