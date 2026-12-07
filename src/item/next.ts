@@ -976,13 +976,18 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // Not while the default branch fails the same checks: that wait (check 17) comes first, as for any red CI it has too.
       if (c.task === "ci-fix" && f.kind === "pr" && !f.ci.onDefault && !f.ci.fromDefault && notOursAsk(f)) return true;
       // The CI fix of an ejection on the car's base (its question names the failed batch) gives way to the one on the moved default
-      // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before.
+      // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before;
+      // one of the ejection's stored before `batch` was written is taken as the ejection's once the PR's own CI is green (below).
       if (c.task === "ci-fix" && !c.onMain && c.batch !== undefined && f.kind === "pr" && f.merge.ejected?.onMain) return false;
       // The PR's own red CI: the question stays while the same checks fail at its head or at one AutoCraft's own update made from
       // it, and while CI runs again there, so a default-branch move, that update or a rerun does not withdraw it. Not once new code
       // released AutoCraft's own faults after it was asked (Facts.released): that withdraws it, as the count below does at its head.
       const released = f.released !== undefined && f.released > question.askedAt;
       if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && !released && sameChecksHold(f, c.head, c.trigger)) return true;
+      // A question stored before failedTwiceAsk wrote `batch` has none even when it was the ejection's. With the PR's own CI green
+      // it can only be the ejection's (the line above keeps one of the PR's own red CI), so it gives way to the CI fix on the moved
+      // default branch as one with `batch` does; otherwise the ejection would keep it holding below until a person answers.
+      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && f.kind === "pr" && f.merge.ejected?.onMain && f.ci.state === "green") return false;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
