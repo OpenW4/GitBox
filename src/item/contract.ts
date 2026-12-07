@@ -1172,15 +1172,16 @@ export type OffDefaultPin = {
   refs: string[];
   /** `off`: GitHub says it is not on the branch; `checking`: no answer yet; `failed`: none through the infra retry series (held as off). */
   check: "off" | "checking" | "failed";
-  /** Moves of the upstream's default branch after which it was still off (OFF_DEFAULT_MOVES). */
+  /** Moves of the upstream's default branch after which it was still off, or GitHub still gave no answer (OFF_DEFAULT_MOVES). */
   moves: number;
   branches?: string[];
   merged?: { number: number; commit: string };
   repinRan?: boolean;
 };
 /**
- * Moves of an upstream's default branch without a pinned commit after which the PR's maintainers are asked how to go on: by
- * then the commit is unlikely to get there (a tag on a release branch, a squash-merged PR the mirror did not link).
+ * Moves of an upstream's default branch without a pinned commit, or without GitHub's answer for it, after which the PR's
+ * maintainers are asked how to go on: by then the commit is unlikely to get there (a tag on a release branch, a squash-merged
+ * PR the mirror did not link), or GitHub to compare it (a commit a force push dropped).
  */
 export const OFF_DEFAULT_MOVES = 3;
 /**
