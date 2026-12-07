@@ -3,7 +3,7 @@
 import {
   AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
-  type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
+  type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
 import {
   DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_FAILURES_MAX, WORK_TRIES_MAX, pushesOf,
@@ -335,11 +335,15 @@ export function nextPr(f: PrFacts): Next {
   // `conflict` once git cannot merge cleanly. On AutoCraft's side (the branch cannot take that merge from AutoCraft): the conflict
   // is resolved there and a car merges the head with the resolved tree (`ownSideConflict`); only when that fails is the author
   // asked. The train found the head, or its resolution, not merging onto a car's base (MergeRefused `conflict`): a resolution is
-  // made onto that base on AutoCraft's side, whatever GitHub says of the default branch.
+  // made onto that base on AutoCraft's side, whatever GitHub says of the default branch. A base an earlier conflict task found
+  // takes no resolution (MergeFacts.unbuildable) gets no conflict task: the first time it comes back the maintainers are asked
+  // (`cannot`, base-unbuildable), and after that the PR waits in the queue until the queue's base or its head moves.
   const ownSide = f.landing.to === "own-side";
   const resolved = resolutionHolds(f);
   const onto = f.merge.refused?.conflict;
-  if (onto && !resolved) return ownSideConflict(f, onto.main);
+  const unbuildable = onto && !resolved && f.merge.unbuildable?.base === onto.main ? f.merge.unbuildable : null;
+  if (unbuildable && !unbuildable.asked) return baseUnbuildableAsk(f, unbuildable);
+  if (onto && !resolved && !unbuildable) return ownSideConflict(f, onto.main);
   // An update that found the default branch not merging cleanly (Tries.unclean) counts as a conflict: GitHub's mergeability lags
   // behind the default branch, or is unknown.
   const unclean = uncleanAtDefault(f);
@@ -436,7 +440,9 @@ export function nextPr(f: PrFacts): Next {
   // 19. Every merge goes through the train: the PR waits in the repo's queue for the close rule, then in its car, which lands it
   // once the car's own CI is green on the exact commit that lands (MergeEvent `car-place`, `joined-car`).
   const batch = f.merge.batch;
-  const why = batch ? `In merge car ${batch.id}` : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
+  const why = batch ? `In merge car ${batch.id}`
+    : unbuildable ? `The merge queue's base ${short(unbuildable.base)} takes no conflict resolution (conflict task ${unbuildable.taskId}): the PR waits in the queue until its base or the head moves`
+    : resolved ? "The conflict is resolved on AutoCraft's side: the next car merges the head with it"
     : ownSide ? "The branch cannot take the default branch's merge from AutoCraft: the next car tests it on the current one"
     : ci.state === "red" && (ci.fromDefault || ci.onDefault?.newer)
       ? `CI fails only with the default branch's failures at ${short(ci.fromDefault ?? ci.onDefault?.sha ?? head)}, which it has moved past: the next car tests it on the current head`
@@ -1016,6 +1022,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until the head or the default branch's head moves: the sources are the default branch's, which only a person changes.
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // While the train still refuses the head onto that base, until the head or the default branch's head moves.
+        case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
+          && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // Until the head moves, AutoCraft CI there reports or is run again by other means, or an answer reset the tries after it was asked.
         case "ci-unrun": return f.github.head === c.head && !!f.ci.ownCiUnrun && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Keyed by the failing checks, not the head: while they still fail (or run again), across default-branch moves and
@@ -1479,6 +1488,19 @@ function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
     options: [{ label: "Merge", commands: [merge] }, { label: "Release", commands: [{ word: "release" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: { kind: "decision", head: f.github.head, taskId: null },
   };
+}
+
+/**
+ * Check 13's question for a car base an earlier conflict task found takes no resolution (MergeFacts.unbuildable), asked once per
+ * base: no conflict task starts onto it, and nothing a person answers makes one; the PR goes on once the base or its head moves.
+ */
+function baseUnbuildableAsk(f: PrFacts, u: UnbuildableBase): Next {
+  const text = `The merge queue asks for a conflict resolution onto its base ${short(u.base)}, which cannot be built in AutoCraft (${u.detail}), as conflict task ${u.taskId} found. AutoCraft makes no resolution onto that base, so this PR does not merge onto it. AutoCraft goes on once the merge queue's base or the PR's head moves.`;
+  const cause: Cause = {
+    kind: "cannot", head: f.github.head, rule: "base-unbuildable", detail: u.detail, taskId: u.taskId, base: u.base,
+    ...(f.github.defaultHead ? { defaultHead: f.github.defaultHead } : {}),
+  };
+  return { type: "ask", ask: { kind: "cannot", text, recommendation: [], cause }, why: `The merge queue's base ${short(u.base)} takes no conflict resolution (conflict task ${u.taskId})` };
 }
 
 function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: Command[], detail = f.merge.refused?.reason): Ask {

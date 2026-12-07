@@ -19,8 +19,8 @@ import { defaultHeadOf, reportEnd, runUpdate, updateKind, type MergeSide, type M
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
-import { ownEdges, reviewFacts } from "../src/item/facts.ts";
-import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
+import { ownEdges, reviewFacts, unbuildableBase } from "../src/item/facts.ts";
+import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.ts";
 import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
@@ -82,6 +82,26 @@ function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader):
     npmLicences: async () => new Map(),
   };
 }
+
+test("a finding that a car base cannot be built holds only at the head it was found at, and a gone end or a size refusal holds nothing", () => {
+  const found = (id: number, head: string, carBase: NonNullable<Task["result"]>["carBase"]): Task =>
+    ({ ...task("conflict", head), id, state: "done", outcome: "nothing-to-do", result: { summary: "base", carBase } });
+  const base = "c".repeat(40);
+  const bad = { base, why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules" };
+  const tasks = [found(1, "h1", bad)];
+  assert.equal(unbuildableBase(tasks, [], base, "h1", "m1")?.taskId, 1);
+  assert.equal(unbuildableBase(tasks, [], base, "h2", "m1"), null, "the head moved");
+  assert.equal(unbuildableBase(tasks, [], "d".repeat(40), "h1", "m1"), null, "another base");
+  assert.equal(unbuildableBase([found(2, "h1", { ...bad, why: "gone" })], [], base, "h1", "m1"), null, "a gone end is read again live");
+  assert.equal(unbuildableBase([found(3, "h1", { ...bad, detail: "archive too large when unpacked" })], [], base, "h1", "m1"), null, "a size refusal clears with the limit");
+  const asked = (head: string, defaultHead?: string) => ({
+    id: 1, item, state: "withdrawn", askedAt: "2026-01-01T00:00:00Z", kind: "cannot", text: "", recommendation: [],
+    cause: { kind: "cannot", head, rule: "base-unbuildable", base, ...(defaultHead ? { defaultHead } : {}) },
+  }) as unknown as Parameters<typeof unbuildableBase>[1][number];
+  assert.equal(unbuildableBase(tasks, [asked("h1", "m1")], base, "h1", "m1")?.asked, true);
+  assert.equal(unbuildableBase(tasks, [asked("h0", "m1")], base, "h1", "m1")?.asked, false, "asked at another head");
+  assert.equal(unbuildableBase(tasks, [asked("h1", "m0")], base, "h1", "m1")?.asked, false, "asked at another default head");
+});
 
 test("a clean update needs no model and pushes a merge commit; a conflict fails the update try; a refused push or lint is no fault of AutoCraft's own", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
@@ -670,6 +690,17 @@ test("a car's conflict onto a base the build pods cannot have or unpack ends wit
       const own = await runConflict(db, onCar, run, { ...deps, gate: lintEndingWith(summary), onGitHub: async () => true });
       assert.equal(own.end, "infra", `${summary}: ${JSON.stringify(own)}`);
     }
+    // An earlier conflict task of the item found that base cannot be built: a new one onto it ends with that finding before the
+    // session, though its gate would now pass.
+    const found = { summary: "base unbuildable", carBase: { base: car, why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules" } };
+    await db.prepare("INSERT INTO tasks (id, repo, number, kind, pushes, state, outcome, result, head_at_start, created_at, ended_at) VALUES (2, 'demo', 7, 'conflict', 1, 'done', 'nothing-to-do', ?, ?, ?, ?)")
+      .run(JSON.stringify(found), r.conflicting, run.claimedAt, run.claimedAt);
+    const [turnsBefore, keptBefore] = [turns, kept.length];
+    const again = await runConflict(db, onCar, run, { ...deps, gate: gateSeams(checked, pushed, r.git), onGitHub: async () => true });
+    assert.ok(again.end === "outcome" && again.outcome === "nothing-to-do" && again.result.carBase?.base === car && again.result.carBase.why === "unbuildable", JSON.stringify(again));
+    assert.equal(again.result.carBase.detail, found.carBase.detail);
+    assert.equal(turns, turnsBefore, "no session runs onto a base an earlier task found unbuildable");
+    assert.equal(kept.length, keptBefore);
     // What the build pods report: a commit GitHub does not have is refused for good; a server error is not.
     const answer = (status: number) => (async () => new Response(status === 404 ? null : "busy", { status })) as unknown as typeof fetch;
     const missing = await downloadAndExtract("https://example.invalid/x.tar.gz", join(root, "dl-404"), 1 << 20, undefined, answer(404)).then(() => null, (e: unknown) => e);
@@ -853,7 +884,10 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
-        merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: r, approverCanWrite: true, humanRule: null, ejected: null },
+        merge: {
+          batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: r, approverCanWrite: true, humanRule: null, ejected: null,
+          ...(r?.conflict ? { unbuildable: unbuildableBase(tasks, await questionsOf(db, item), r.conflict.main, head, null) } : {}),
+        },
       } satisfies Facts;
     },
   };
@@ -886,8 +920,9 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
 
     // A later car's base cannot take a resolution (a dissolved car, or a tree the build pods refuse): its conflict task ends with
     // nothing to do, the refusal onto that base ends, and the PR is back in the queue with no conflict started onto it again.
-    // Such ends are no stalled tries of the PR's: another base after two of them still gets a conflict task, not a question
-    // to the author.
+    // The train asking onto that same base again starts no conflict task: the maintainers are asked once, and a third time
+    // neither starts one nor asks again. Such ends are no stalled tries of the PR's: another base after two of them still gets
+    // a conflict task, not a question to the author.
     const detail = "symlink to an absolute path: /srv/app/node_modules";
     for (const [i, later] of ["d".repeat(40), "e".repeat(40)].entries()) {
       const t0 = 8 + i * 4;
@@ -903,6 +938,17 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
       assert.equal(ended.next.type, "merge", ended.next.why);
       await recheckItem(db, pr, at(t0 + 3), "recheck", { deps });
       assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 2 + i, "no conflict starts onto that base again");
+
+      const again = await reduceItem(db, { ...needs, at: at(t0 + 3), event: { ...needs.event, base: later } }, deps);
+      assert.equal(again.next.type, "ask", again.next.why);
+      assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 2 + i, "the same base again starts no conflict task");
+      const q = await openQuestion(db, pr);
+      assert.ok(q?.cause.kind === "cannot" && q.cause.rule === "base-unbuildable" && q.cause.base === later, JSON.stringify(q?.cause));
+      const questions = (await questionsOf(db, pr)).length;
+      await reduceItem(db, { ...needs, at: at(t0 + 3.5), event: { ...needs.event, base: later } }, deps);
+      await recheckItem(db, pr, at(t0 + 3.5), "recheck", { deps });
+      assert.equal((await tasksOf(db, pr)).filter((t) => t.kind === "conflict").length, 2 + i, "nor does it a third time");
+      assert.equal((await questionsOf(db, pr)).length, questions, "the maintainers are asked once");
     }
     const third = await reduceItem(db, { ...needs, at: at(20), event: { ...needs.event, base: "f".repeat(40) } }, deps);
     assert.ok(third.next.type === "start-task" && third.next.task.kind === "conflict", `no question to the author: ${third.next.type} ${third.next.why}`);
