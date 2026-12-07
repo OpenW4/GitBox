@@ -79,6 +79,26 @@ test("pod request is max(init, sum of containers) plus overhead; nodes and quant
   assert.deepEqual([n.ready, n.allocatable], [true, { cpu: 3920, mem: 16384000 * 1024 }]);
 });
 
+test("a node with a NoSchedule or NoExecute taint adds no room; a PreferNoSchedule one still does", () => {
+  const knode = (name: string, taints?: { key: string; effect: string }[]) => toCapNode({
+    metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, spec: taints ? { taints } : undefined,
+    status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "16", memory: "64Gi" } },
+  });
+  const r = req(2, 8);
+  const alone = cap({ nodes: [knode("a")] }).countFit(r);
+  assert.ok(alone > 0);
+  for (const effect of ["NoSchedule", "NoExecute"]) {
+    const nodes = [knode("a"), knode("t", [{ key: "dedicated", effect }])];
+    assert.equal(cap({ nodes }).countFit(r), alone, `a ${effect} taint`);
+    const c = cap({ nodes });
+    const placed = new Set<string | null>();
+    for (let i = 0; i <= alone; i++) placed.add(c.take(r, ["t"]));
+    assert.ok(!placed.has("t"), `nothing is placed on a node with a ${effect} taint`);
+    assert.equal(cap({ nodes: [knode("t", [{ key: "dedicated", effect }])] }).hold(r), null);
+  }
+  assert.ok(cap({ nodes: [knode("a"), knode("p", [{ key: "dedicated", effect: "PreferNoSchedule" }])] }).countFit(r) > alone);
+});
+
 test("scheduler feedback: quota only, stops when the last pod is unschedulable", () => {
   const ok = feedbackCapacity(req(4, 8), { metadata: { name: "p" }, status: { phase: "Running" } });
   assert.equal(ok.fit(req(4, 8)), true);

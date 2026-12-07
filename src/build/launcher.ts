@@ -599,12 +599,13 @@ async function readView(c: CapCtx): Promise<CapView> {
     // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
     // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
     const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: BUILD_CLASS_FLOOR } });
-    // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
+    // The bound counts every node of the arch, Ready or not, cordoned or tainted or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
     const need = (r: Res) => `The task needs ${cpuText(r.cpu)} CPU and ${gib(r.mem)} of memory`;
-    // A run is capped to a node that can take pods now, when there is one, so its reservation can be placed.
-    const usable = arch.filter((n) => n.ready && !n.unschedulable);
+    // A run is capped to a node that can take pods now (Ready, uncordoned, no NoSchedule or NoExecute taint), when there is
+    // one, so its reservation can be placed.
+    const usable = arch.filter((n) => n.ready && !n.unschedulable && !n.tainted);
     const rooms = (usable.length ? usable : arch).map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
     const capped = (want: Res, least: Res) => capRequest(want, least, rooms, hard);
     const tooLarge = (r: Res): { text: string; by: "nodes" | "quota" } | null => {
