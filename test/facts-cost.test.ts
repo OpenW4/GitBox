@@ -3,7 +3,9 @@
 // nothing (cold) and then again (warm: the facts context, src/item/facts-context.ts, holds the repo-wide rows), one reducer
 // step that writes, and a task job's first run (routing, claim, run, end) and resumed run. Each is measured both ways: with a
 // statement per loader and with the per-item rows in one statement (src/data/item/facts-query.ts), where a step loads the facts
-// once before its transaction (src/item/reduce.ts prepareStep). The bounds are the measured counts with a small margin: work
+// once before its transaction (src/item/reduce.ts prepareStep). A task job's first run is bound to the login the schedule routed
+// its task to (src/runner/core-schedule.ts); a job with no login routes the whole queue first (`unbound`). The bounds are the
+// measured counts with a small margin: work
 // that makes the load cheaper lowers them. The kept reads (the runner routing view, the environments, the workspace slot use)
 // and the slot check a claim makes are bounded on their own.
 import assert from "node:assert/strict";
@@ -24,12 +26,12 @@ const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toIS
 
 /**
  * Upper bounds on the statements, by items loaded, cold and warm; the reducer step's under `step`. `one`: with the per-item rows
- * in one statement and the conditional rows in one more (src/data/item/facts-round.ts); warm, its Postgres round trips are bounded
- * too (`warmTrips`).
+ * in the facts context's statement and the conditional rows in one more (src/data/item/facts-round.ts); warm, its Postgres round
+ * trips are bounded too (`warmTrips`).
  */
 const BUDGET = {
-  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 90, job: { first: 150, resumed: 70 } },
-  one: { cold: { 1: 4, 16: 5, 100: 5 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 24, job: { first: 48, resumed: 32 } },
+  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 87, job: { first: 134, unbound: 136, resumed: 60 } },
+  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 26, unbound: 33, resumed: 21 } },
 } as const;
 /** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
 const KEPT_READ = 1;
@@ -115,7 +117,7 @@ for (const way of ["loaders", "one"] as const) test(`a reducer step that writes 
   assert.ok(stats.statements <= BUDGET[way].step, `reducer step (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
 });
 
-for (const way of ["loaders", "one"] as const) test(`a task job's first and resumed runs (${way}) stay within their statement budgets`, async () => {
+for (const way of ["loaders", "one"] as const) test(`a task job's first, unbound and resumed runs (${way}) stay within their statement budgets`, async () => {
   const w = await setup(3, way);
   // A Task Runner with room, the workspace environment and the core on: the job routes, claims, runs and ends PR 1's review.
   await reportingTaskRunner(w.db, "op", 8, "operator");
@@ -124,16 +126,21 @@ for (const way of ["loaders", "one"] as const) test(`a task job's first and resu
   const review: KindModule = { ...KINDS.review, run: async () => ({ end: "outcome", outcome: "replied", result: { summary: "Nothing blocks." } }) };
   const first = await insertTask(w.db, { item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "1".padEnd(40, "a") }, T1);
   await loadFactsMany(w.db, keys(3), T1);
-  const ran = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: first.id, job: { id: 1, resumes: 0 } }));
+  const ran = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: first.id, login: "op", job: { id: 1, resumes: 0 } }));
   assert.equal((await loadTask(w.db, first.id))?.state, "done", "the job ran the review to its end");
+  // PR 3's review, in a job queued with no login: it routes the queue before it claims.
+  const routed = await insertTask(w.db, { item: { repo: "app", number: 3 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "3".padEnd(40, "a") }, T1);
+  const unbound = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: routed.id, job: { id: 3, resumes: 0 } }));
+  assert.equal((await loadTask(w.db, routed.id))?.state, "done", "the unbound job ran the review to its end");
   // PR 2's review runs on a Task Runner; its job resumes after a restart.
   const resumed = await insertTask(w.db, { item: { repo: "app", number: 2 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "2".padEnd(40, "a") }, T1);
   await moveTask(w.db, resumed.id, ["queued"], { state: "running", at: T1 });
   await insertRun(w.db, { taskId: resumed.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: T1 });
   const again = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: resumed.id, job: { id: 2, resumes: 1 } }));
   assert.equal((await loadTask(w.db, resumed.id))?.state, "done", "the resumed job ran the review to its end");
-  console.log(`task job (${way}): first run ${shown(ran.stats)}; resumed ${shown(again.stats)}`);
+  console.log(`task job (${way}): first run ${shown(ran.stats)}; unbound ${shown(unbound.stats)}; resumed ${shown(again.stats)}`);
   assert.ok(ran.stats.statements <= BUDGET[way].job.first, `task job's first run (${way}): ${ran.stats.statements} statements, budget ${BUDGET[way].job.first}`);
+  assert.ok(unbound.stats.statements <= BUDGET[way].job.unbound, `task job's unbound run (${way}): ${unbound.stats.statements} statements, budget ${BUDGET[way].job.unbound}`);
   assert.ok(again.stats.statements <= BUDGET[way].job.resumed, `task job resumed (${way}): ${again.stats.statements} statements, budget ${BUDGET[way].job.resumed}`);
 });
 
