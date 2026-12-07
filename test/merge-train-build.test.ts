@@ -2,12 +2,16 @@
 // conflicts goes last with AutoCraft's resolution, and a rebuild of the same base and PRs is the same commit.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
+import { test } from "node:test";
 import { join } from "node:path";
 import { addResolution } from "../src/data/landing/index.ts";
 import { exec, Git } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
-import { advanceRepin, repinHook, type RepinEnv } from "../src/merge/train/repin.ts";
+import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
+import { addCarRepin, loadCarRepin, type RepinPlan } from "../src/data/merge/index.ts";
+import { REPIN_MANY_TARGETS } from "../src/item/contract.ts";
+import { advanceRepin, lockFailure, reasonKey, repinFailedText, repinHook, type RepinEnv, type RepinProgress } from "../src/merge/train/repin.ts";
 import { resolutionLookup } from "../src/merge/train/resolve.ts";
 import { AT, both } from "./data/app-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -86,19 +90,19 @@ both("a resolution made onto a car's clean tip is reused when the car is built o
   assert.deepEqual(built.unresolved, [], "no new resolution is asked for");
 });
 
-/** An upstream's cache holding its default branch: u1 then u2 then u3, one line. */
-async function upstream() {
+/** An upstream's cache holding its default branch: u1 then u2 then u3 (and on, to `n` commits), one line. */
+async function upstream(n = 3) {
   const up = new Git(exec, mkdtempSync(join(SCRATCH, "train-upstream-")), "libs");
   await up.init();
   let u = "";
   const ups: string[] = [];
-  for (let i = 1; i <= 3; i++) {
+  for (let i = 1; i <= n; i++) {
     const t = await up.withFiles(u ? await up.must(["rev-parse", `${u}^{tree}`]).then((x) => x.trim()) : "4b825dc642cb6eb9a060e54bf8d69288fbee4904", [{ path: "lib.rs", mode: "100644", content: `// ${i}\n` }], join(up.dir, `index-${i}`));
     const date = `${1_700_000_000 + i} +0000`;
     u = (await up.must(["commit-tree", t, ...(u ? ["-p", u] : []), "-m", `u${i}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
     ups.push(u);
   }
-  return { up, ups: ups as [string, string, string] };
+  return { up, ups: ups as [string, string, string, ...string[]] };
 }
 
 both("a car whose PRs pin one upstream at different commits is repinned once, to the oldest default-branch commit holding them all", async ({ db }) => {
@@ -135,6 +139,142 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
   assert.equal(await file(tip, "Cargo.toml"), manifest(u3, "serde = \"1\"\n"), "pinned once at the highest needed commit, #2's other change kept");
   assert.equal(await file(tip, "Cargo.lock"), lock(u3));
   for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
+});
+
+both("a lockfile rebuild that fails the same way for new targets stops queueing rebuilds and asks; a yes or a repin that works counts again", async ({ db }) => {
+  const { git, commit } = await repo();
+  const { up, ups } = await upstream(9);
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const main = await commit([], { "Cargo.toml": manifest(ups[0]), "Cargo.lock": lock(ups[0]), "src/main.rs": "fn main() {}\n" });
+  let tasks = 0;
+  let passes = false;
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: ups.at(-1)! }) },
+    jobs: {
+      queue: async () => 100 + ++tasks,
+      // The same failure whatever the target: the reasons differ only in the build task's number.
+      read: async (_id, locks) => (passes ? { state: "passed", locks: new Map(locks.map((l) => [l, lock(ups.at(-1)!)])) } : { state: "failed", why: "step repin lockfile exited 101; its log ends: error: no matching package named `libs` found" }),
+      cancel: async () => {},
+    },
+  };
+  // Car k: two PRs whose pins conflict, ups[k] and ups[k+1], so it repins libs to ups[k+1]: a new target commit for every car.
+  const car = async (k: number) => {
+    const a = await commit([main], { "Cargo.toml": manifest(ups[k]!), "Cargo.lock": lock(ups[k]!) });
+    const b = await commit([main], { "Cargo.toml": manifest(ups[k + 1]!), "Cargo.lock": lock(ups[k + 1]!) });
+    const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 2 * k, head: a }, { number: 2 * k + 1, head: b }]] });
+    const c = built.cars[0]!;
+    assert.ok(c.held, `car ${k} waits for its repin`);
+    return { tip: c.tip, progress: async () => await advanceRepin(env, c.tip) };
+  };
+  const failed = async (k: number) => {
+    const p = await (await car(k)).progress();
+    assert.equal(p.kind, "failed", `car ${k}'s repin fails`);
+    return p as Extract<RepinProgress, { kind: "failed" }>;
+  };
+
+  const first = await failed(1);
+  assert.equal(tasks, 1);
+  assert.equal(first.failures, 1, "the first failure asks nothing");
+  assert.ok(!first.why.includes(REPIN_MANY_TARGETS));
+  const second = await failed(2);
+  assert.equal(tasks, 2, "a new target commit is tried once");
+  assert.ok(second.failures >= 2, "the second failure with the same reason asks, though its target differs");
+  assert.ok(second.why.includes(REPIN_MANY_TARGETS), "the reason says the rebuild fails for more than one target");
+
+  const third = await car(3);
+  assert.equal(tasks, 2, "the third car queues no lockfile rebuild");
+  const row = await loadCarRepin(db, "app", third.tip);
+  assert.equal(row?.state, "failed");
+  assert.match(row!.reason!, /was not tried: .*build task #102.*exited 101.*no matching package/, "it fails with the earlier car's reason, named as that car's");
+  assert.equal(row!.taskId, null);
+  const asked = await third.progress();
+  assert.ok(asked.kind === "failed" && asked.failures >= 2 && asked.why.includes(REPIN_MANY_TARGETS), "it asks at once");
+
+  // A yes to the question about libs starts the count again.
+  const q = await insertQuestion(db, {
+    item: { repo: "app", number: 6 }, kind: "cannot", text: "repin", recommendation: [{ word: "merge", fullReview: false }], options: [],
+    cause: { kind: "cannot", head: "h", rule: "repin-failed", detail: repinFailedText(asked.plan, asked.why) }, taskId: null, askedAt: AT, inbox: [],
+  });
+  // While it is open, a car is built without the PRs that move libs, which wait for the answer, and is not held for a repin.
+  const other = await commit([main], { "src/other.rs": "\n" });
+  const m1 = await commit([main], { "Cargo.toml": manifest(ups[4]!), "Cargo.lock": lock(ups[4]!) });
+  const m2 = await commit([main], { "Cargo.toml": manifest(ups[5]!), "Cargo.lock": lock(ups[5]!) });
+  const open = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 40, head: m1 }, { number: 41, head: m2 }, { number: 42, head: other }]] });
+  assert.deepEqual(open.cars.map((c) => [c.merged.map((m) => m.number), !!c.held]), [[[42], false]], "the rest of the car goes on");
+  assert.deepEqual(open.later.map((l) => l.number), [40, 41]);
+  assert.ok(open.later.every((l) => /asked about libs already/.test(l.why)), "the PRs left out name the open question");
+  assert.equal(tasks, 2, "and no lockfile rebuild is queued");
+  await answerQuestion(db, q.id, { login: "maint", at: new Date(Date.parse(AT) + 60_000).toISOString(), via: "github" }, "yes", [{ word: "merge", fullReview: false }]);
+  env.now = new Date(Date.parse(AT) + 120_000);
+  const afterYes = await failed(4);
+  assert.equal(tasks, 3, "after a yes the lockfile is rebuilt again");
+  assert.equal(afterYes.failures, 1, "and its failure counts from one");
+
+  // A repin that works starts the count again too.
+  passes = true;
+  assert.equal((await (await car(5)).progress()).kind, "done");
+  passes = false;
+  const afterDone = await failed(6);
+  assert.equal(tasks, 5);
+  assert.equal(afterDone.failures, 1, "a failure after a repin that worked counts from one");
+
+  // A try that was not made does not keep the block alive: it ends with the age of the failures that were built.
+  await failed(7);
+  const day = 86_400_000;
+  env.now = new Date(Date.parse(AT) + 6 * day);
+  await car(3);
+  assert.equal(tasks, 6, "still blocked while the failed builds count");
+  env.now = new Date(Date.parse(AT) + 8 * day);
+  await car(4);
+  assert.equal(tasks, 7, "rebuilt once they are old, though a try was not made since");
+});
+
+test("a failed lockfile rebuild names its step's own exit status and cargo's error, and failures compare by that error", () => {
+  const ran = [{ step: "repin lockfile", exitCode: 101, durationMs: 1, timedOut: false }];
+  const why = lockFailure(ran, "    Updating git repository `https://github.com/acme/libs`\nerror: no matching package named `libs` found\nlocation searched: Git repository\n");
+  assert.ok(why?.startsWith("step repin lockfile exited 101"), "cargo's exit status, not a generic 1");
+  assert.match(why!, /no matching package named `libs` found/, "with cargo's error");
+  assert.equal(lockFailure([{ ...ran[0]!, exitCode: 0 }], "error: x"), null, "a task whose steps passed has no step failure");
+
+  // A long error: its first line and the root cause at its end stay, and the commit and version of the target do not tell two apart.
+  const log = (rev: string, version: string, cause: string) => `error: failed to get \`libs\` as a dependency of package \`app v${version}\`\n${"Caused by:\n  failed to load source for dependency `libs`\n".repeat(8)}Caused by:\n  Unable to update https://github.com/acme/libs?rev=${rev}\nCaused by:\n  ${cause}\n`;
+  const reason = (task: number, text: string) => `its lockfile rebuild (build task #${task}) failed: ${lockFailure(ran, text)}`;
+  const one = reason(3, log("a".repeat(40), "0.9.0", "revision not found"));
+  assert.match(one, /failed to get `libs`.*revision not found$/);
+  assert.equal(reasonKey(one), reasonKey(reason(41, log("b".repeat(40), "0.10.0", "revision not found"))));
+  assert.notEqual(reasonKey(one), reasonKey(reason(41, log("a".repeat(40), "0.9.0", "network timed out"))), "two errors that exit 101 are two reasons");
+
+  // The text of many upstreams cuts log text only.
+  const targets = Array.from({ length: 12 }, (_, i) => ({ ecosystem: "cargo", upstream: `a-rather-long-upstream-name-${i}`, slug: `acme/${i}`, commit: "c".repeat(40), crates: [] }));
+  const text = repinFailedText({ targets, movers: [1] }, `the lockfile rebuild of libs ${REPIN_MANY_TARGETS}: ${one}`);
+  assert.ok(text.includes(" for its car: ") && text.includes(REPIN_MANY_TARGETS) && text.endsWith("revision not found"));
+});
+
+both("repin failures that say nothing about the lock command, or moved more upstreams, do not count against another target or upstream", async ({ db }) => {
+  const env = { db, repo: "app", now: new Date(AT) } as RepinEnv;
+  const plan = (...moves: [string, string][]): RepinPlan => ({ movers: [1], targets: moves.map(([name, commit]) => ({ ecosystem: "cargo", upstream: name, slug: `acme/${name}`, commit: commit.repeat(40), crates: [name] })) });
+  let n = 0;
+  const failed = async (p: RepinPlan, reason: string) => {
+    const from = `tip${++n}`;
+    await addCarRepin(db, { repo: "app", from, plan: p, taskId: null, state: "failed", reason, at: AT });
+    return await advanceRepin(env, from) as Extract<RepinProgress, { kind: "failed" }>;
+  };
+  const timeout = "its lockfile rebuild (build task #1) did not finish within 60 minutes";
+  assert.equal((await failed(plan(["a", "1"]), timeout)).failures, 1);
+  assert.equal((await failed(plan(["a", "2"]), timeout)).failures, 1, "a timeout at another target does not count");
+  assert.equal((await failed(plan(["a", "2"]), "the repin commit could not be written: other output")).failures, 2, "any second failure to one target asks");
+
+  const error = "its lockfile rebuild (build task #2) failed: step repin lockfile exited 101";
+  await failed(plan(["x", "1"], ["y", "1"]), error);
+  assert.equal((await failed(plan(["x", "2"]), error)).failures, 1, "a failure of x and y together is not one of x alone");
+  assert.equal((await failed(plan(["x", "3"], ["y", "2"]), error)).failures, 3);
+
+  // Order is by update, not by id: a repin that worked before a failure, recorded after it, does not clear it.
+  await failed(plan(["z", "1"]), error);
+  await addCarRepin(db, { repo: "app", from: "done", plan: plan(["z", "9"]), taskId: null, state: "done", at: new Date(Date.parse(AT) - 60_000).toISOString() });
+  assert.equal((await failed(plan(["z", "2"]), error)).failures, 2);
 });
 
 both("a pin conflict in a member crate's manifest, with no lockfile, is repinned rather than left at the car's side", async ({ db }) => {
@@ -216,6 +356,40 @@ both("an upstream whose history cannot be read leaves its pins a plain git merge
   assert.equal(queued.length, 0, "no lockfile rebuild for an upstream that cannot be read");
   assert.ok(built.cars.length > 0, "the car is built");
   assert.ok(!built.cars.some((c) => c.held), "the car does not wait for a repin");
+});
+
+both("a PR that goes car-side only once an uncovered one is put aside is put aside in turn, and the car still builds", async ({ db }) => {
+  const { git, commit } = await repo();
+  // The upstream's default branch u1 then u2 then u3, and x on u1 off that branch: a pin at x is not the repin's to move.
+  const up = new Git(exec, mkdtempSync(join(SCRATCH, "train-upstream-")), "libs");
+  await up.init();
+  let n = 0;
+  const upCommit = async (parent: string, content: string): Promise<string> => {
+    const from = parent ? (await up.must(["rev-parse", `${parent}^{tree}`])).trim() : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const t = await up.withFiles(from, [{ path: "lib.rs", mode: "100644", content }], join(up.dir, `index-${++n}`));
+    const date = `${1_700_000_000 + n} +0000`;
+    return (await up.must(["commit-tree", t, ...(parent ? ["-p", parent] : []), "-m", `u${n}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
+  };
+  const u1 = await upCommit("", "// 1\n");
+  const u2 = await upCommit(u1, "// 2\n");
+  const u3 = await upCommit(u2, "// 3\n");
+  const x = await upCommit(u1, "// x\n");
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "libs",\n]\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1), "src/l.rs": "L\n" });
+  const a = await commit([main], { "Cargo.toml": manifest(x), "Cargo.lock": lock(x) });
+  // #2 and #3 conflict on a line that is not a pin: with #2 in, #3 is put aside; with #2 put aside, #3 conflicts only on its pin.
+  const b = await commit([main], { "Cargo.toml": manifest(u2), "Cargo.lock": lock(u2), "src/l.rs": "L-B\n" });
+  const c = await commit([main], { "Cargo.toml": manifest(u3), "Cargo.lock": lock(u3), "src/l.rs": "L-C\n" });
+
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async () => 41, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }, { number: 3, head: c }]] });
+  assert.deepEqual(built.cars.map((car) => car.merged.map((m) => m.number)), [[1]], "the car holds #1");
+  assert.deepEqual(built.unresolved.map((u) => u.number).sort(), [2, 3], "#2 and #3 merge through the conflict path");
 });
 
 both("a pin on an upstream commit the upstream cache lacks gets no repin target: the car is built and the pin merges as plain git", async ({ db }) => {

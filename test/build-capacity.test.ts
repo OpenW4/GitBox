@@ -79,6 +79,26 @@ test("pod request is max(init, sum of containers) plus overhead; nodes and quant
   assert.deepEqual([n.ready, n.allocatable], [true, { cpu: 3920, mem: 16384000 * 1024 }]);
 });
 
+test("a node with a NoSchedule or NoExecute taint adds no room; a PreferNoSchedule one still does", () => {
+  const knode = (name: string, taints?: { key: string; effect: string }[]) => toCapNode({
+    metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, spec: taints ? { taints } : undefined,
+    status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "16", memory: "64Gi" } },
+  });
+  const r = req(2, 8);
+  const alone = cap({ nodes: [knode("a")] }).countFit(r);
+  assert.ok(alone > 0);
+  for (const effect of ["NoSchedule", "NoExecute"]) {
+    const nodes = [knode("a"), knode("t", [{ key: "dedicated", effect }])];
+    assert.equal(cap({ nodes }).countFit(r), alone, `a ${effect} taint`);
+    const c = cap({ nodes });
+    const placed = new Set<string | null>();
+    for (let i = 0; i <= alone; i++) placed.add(c.take(r, ["t"]));
+    assert.ok(!placed.has("t"), `nothing is placed on a node with a ${effect} taint`);
+    assert.equal(cap({ nodes: [knode("t", [{ key: "dedicated", effect }])] }).hold(r), null);
+  }
+  assert.ok(cap({ nodes: [knode("a"), knode("p", [{ key: "dedicated", effect: "PreferNoSchedule" }])] }).countFit(r) > alone);
+});
+
 test("scheduler feedback: quota only, stops when the last pod is unschedulable", () => {
   const ok = feedbackCapacity(req(4, 8), { metadata: { name: "p" }, status: { phase: "Running" } });
   assert.equal(ok.fit(req(4, 8)), true);
@@ -96,6 +116,26 @@ test("a control-plane node takes a pod only when no worker has room, even when i
   assert.equal(c.fit(req(32, 4)), "cp", "no worker has room");
   assert.equal(c.take(req(10, 1)), "w");
   assert.equal(c.take(req(10, 1)), "cp");
+});
+
+test("the head's room is never held on a node that could not take it even when empty", () => {
+  const quota = req(100, 100);
+  const c = cap({ nodes: [node("a", 4, 64), node("b", 16, 64, { unschedulable: true })], quota });
+  const before = c.countFit(req(1, 1));
+  assert.equal(c.fit(req(6, 1)), null);
+  assert.equal(c.hold(req(6, 1)), null, "the only node large enough is cordoned");
+  assert.equal(c.countFit(req(1, 1)), before, "small tasks still fit");
+  assert.equal(c.fit(req(4, 1)), "a");
+  assert.deepEqual(c.quota, quota, "nor is the quota held");
+});
+
+test("the head's room is held on the closest node that could take it, not a closer one too small for it", () => {
+  const c = cap({ nodes: [node("a", 4, 64), node("b", 8, 64)], reservations: new Map([["b", req(7, 0)]]) });
+  const before = c.countFit(req(1, 1));
+  assert.equal(c.fit(req(6, 1)), null);
+  assert.equal(c.hold(req(6, 1)), "b");
+  assert.equal(c.fit(req(4, 1)), "a", "the small node keeps its room");
+  assert.ok(c.countFit(req(1, 1)) >= 4 && c.countFit(req(1, 1)) < before, "only the large node's room is held");
 });
 
 test("a workspace pool holds what it has plus what fits, under its ceiling, and stops growing while stalled", () => {

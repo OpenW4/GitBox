@@ -8,7 +8,7 @@
 // With a repin (src/merge/train/repin.ts), a PR whose only conflicts are in dependency pin lines or the lockfile's git-source blocks
 // merges with the car's side of them, and each car's members are followed by one repin commit that moves every upstream they pin
 // at more than one commit to the commit that holds them all. A car whose repin waits for its lockfile is the last car built: the
-// layers above it wait for the next car.
+// layers above it wait for the next car. A PR whose pins the repin cannot move now is left out of the car and waits in the queue.
 // A PR with a car CI fix where it lands (src/merge/train/resolve.ts carFixLookup) merges with that fix: a red car whose triage made a
 // clear fix (failure.ts case 5), rebuilt, carries the commit that made it pass in the merge of its last PR.
 import { ownerOf } from "../../owners.ts";
@@ -49,9 +49,10 @@ export type CarRepinHook = {
 
 /**
  * `none`: nothing to move; `done`: the repin commit on the tip; `pending`: the repin waits (its lockfile is rebuilt), `note` says for
- * what; `uncovered`: these car-side members pin an upstream the repin cannot move, so they merge through the conflict path instead.
+ * what; `uncovered`: these car-side members pin an upstream the repin cannot move, so they merge through the conflict path instead;
+ * `out`: these members cannot be repinned now and wait in the queue (`why`), so the car is built without them.
  */
-export type RepinStep = { kind: "none" } | { kind: "done"; tip: string } | { kind: "pending"; note: string } | { kind: "uncovered"; numbers: number[] };
+export type RepinStep = { kind: "none" } | { kind: "done"; tip: string } | { kind: "pending"; note: string } | { kind: "uncovered"; numbers: number[] } | { kind: "out"; numbers: number[]; why: string };
 
 /**
  * A PR left out of this build that needs no new resolution: it (or its resolution) merges onto the tip of the clean layers but
@@ -143,13 +144,26 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
     let step: RepinStep = { kind: "none" };
     if (repin && built.merged.length) {
       step = await repin.after({ base, tip: cur, members: built.merged, carSide: built.carSide });
-      if (step.kind === "uncovered") {
-        // Car-side pins the repin cannot move would be lost: those PRs merge as any conflicting PR does.
-        noPinOnly = new Set(step.numbers);
+      // Car-side pins the repin cannot move would be lost: those PRs merge as any conflicting PR does. A rebuild merges another set
+      // of PRs, so one put aside before may now go car-side and be uncovered in turn: the layer is rebuilt until none is. This ends:
+      // `uncovered` names only car-side PRs, and a PR in `noPinOnly` never goes car-side, so the set grows on every pass. PRs the
+      // repin leaves `out` wait for the next car, and the layer is rebuilt without them: `skip` grows on every such pass.
+      while (step.kind === "uncovered" || step.kind === "out") {
+        if (step.kind === "out") {
+          const out = new Set(step.numbers);
+          const fresh = layer.filter((pr) => out.has(pr.number) && !skip.has(pr.number));
+          // As below: a hook naming only PRs already left out would rebuild the same layer forever.
+          if (!fresh.length) throw new Error(`cannot leave out ${step.numbers.map((n) => `issue ${n}`).join(", ")}`);
+          for (const pr of fresh) { later.push({ number: pr.number, head: pr.head, why: step.why }); skip.add(pr.number); }
+        } else {
+          // A broken invariant (a hook naming a PR already kept off the pin-only path) would rebuild the same layer forever: fail loudly.
+          const fresh = step.numbers.filter((n) => !noPinOnly.has(n));
+          if (!fresh.length) throw new Error(`cannot cover the pins of ${step.numbers.map((n) => `issue ${n}`).join(", ")}`);
+          noPinOnly = new Set([...noPinOnly, ...fresh]);
+        }
         cur = base;
         built = await layerOnto(layer, noPinOnly, skip);
         step = built.merged.length ? await repin.after({ base, tip: cur, members: built.merged, carSide: built.carSide }) : { kind: "none" };
-        if (step.kind === "uncovered") throw new Error(`the repin of the car on ${short(base)} cannot cover the pins of ${step.numbers.map((n) => `#${n}`).join(", ")}`);
       }
     }
     const { merged } = built;
