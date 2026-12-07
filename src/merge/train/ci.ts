@@ -43,7 +43,7 @@ const ACTOR = "batch";
  */
 export const FINAL_RERUN_REFUSAL = /cannot be re-?tried|over a month|too old|workflow file .*(deleted|not found)|workflow is disabled/i;
 /**
- * How long, from a red car's first failure, a rerun GitHub refused without a final refusal is asked again, pass after pass. Past it
+ * How long, from a red car's first refused try, a rerun GitHub refused without a final refusal is asked again, pass after pass. Past it
  * the refusal counts as the rerun used, so the car is split or ejected instead of waiting on a refusal that does not clear.
  */
 export const RERUN_REFUSED_MAX_MS = 30 * 60_000;

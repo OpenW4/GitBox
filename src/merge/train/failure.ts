@@ -756,8 +756,9 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     }
     const started = await ctx.ci.rerunFailed(car, verdict.runIds);
     if (started === "again") {
-      // The bound counts from the car's first refused try: this one, when none was refused before.
-      const until = new Date(Date.parse(car.rerunRefusedAt ?? at) + RERUN_REFUSED_MAX_MS).toISOString().slice(11, 16);
+      // The bound counts from the car's first refused try, as rerunFailed stored it: this one, when none was refused before.
+      const refusedAt = (await loadCars(ctx.db, [car.id])).get(car.id)?.rerunRefusedAt ?? car.rerunRefusedAt ?? at;
+      const until = new Date(Date.parse(refusedAt) + RERUN_REFUSED_MAX_MS).toISOString().slice(11, 16);
       await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again until ${until} UTC, then counts as used`);
       return train;
     }

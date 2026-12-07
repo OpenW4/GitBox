@@ -12,7 +12,7 @@ import type { Querier } from "../src/mirror.ts";
 import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.ts";
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
-import { githubCarCi, judgeTip, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { githubCarCi, judgeTip, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
 import { STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { coreOn } from "./helpers/core.ts";
@@ -205,6 +205,7 @@ test("the line a car waits on follows its checks: the first check that reports r
 test("a rerun GitHub did not start gives the rerun back (also when other runs started) unless the refusal is final or has gone on too long", async () => {
   const RATE = "HTTP 429: API rate limit exceeded";
   const DENIED = "HTTP 403: Resource not accessible by integration";
+  const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString();
   const cases: { name: string; first: string | null; refusedAt?: string; refuse: Record<number, string>; reruns: number; returned: RerunStart }[] = [
     { name: "a permission refusal at the first try is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 0, returned: "again" },
     { name: "a run that could not be read is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 404: Not Found" }, reruns: 0, returned: "again" },
@@ -212,8 +213,8 @@ test("a rerun GitHub did not start gives the rerun back (also when other runs st
     { name: "a final refusal is the rerun used", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old", 2: "run 2 cannot be retried: it is over a month old" }, reruns: 1, returned: "used" },
     { name: "a final refusal beside a run that started waits for that run", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old" }, reruns: 1, returned: "started" },
     { name: "a first refusal long after the first failure is asked again: the bound counts from the first refusal", first: "2026-12-01T08:00:00.000Z", refuse: { 1: DENIED, 2: DENIED }, reruns: 0, returned: "again" },
-    { name: "a refusal that went on past the bound since the first refusal is the rerun used", first: "2026-12-01T08:00:00.000Z", refusedAt: "2026-12-01T09:40:00.000Z", refuse: { 1: DENIED, 2: DENIED }, reruns: 1, returned: "used" },
-    { name: "a refusal within the bound since the first refusal is asked again", first: "2026-12-01T08:00:00.000Z", refusedAt: "2026-12-01T09:50:00.000Z", refuse: { 1: DENIED, 2: DENIED }, reruns: 0, returned: "again" },
+    { name: "a refusal that went on past the bound since the first refusal is the rerun used", first: "2026-12-01T08:00:00.000Z", refusedAt: ago(RERUN_REFUSED_MAX_MS), refuse: { 1: DENIED, 2: DENIED }, reruns: 1, returned: "used" },
+    { name: "a refusal within the bound since the first refusal is asked again", first: "2026-12-01T08:00:00.000Z", refusedAt: ago(RERUN_REFUSED_MAX_MS / 2), refuse: { 1: DENIED, 2: DENIED }, reruns: 0, returned: "again" },
     { name: "every run started", first: "2026-12-01T10:05:00.000Z", refuse: {}, reruns: 1, returned: "started" },
   ];
   for (const c of cases) {
