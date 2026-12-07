@@ -9,8 +9,8 @@ import { exec, Git } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
 import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
-import { loadCarRepin } from "../src/data/merge/index.ts";
-import { REPIN_EVERY_TARGET } from "../src/item/contract.ts";
+import { addCarRepin, loadCarRepin, type RepinPlan } from "../src/data/merge/index.ts";
+import { REPIN_MANY_TARGETS } from "../src/item/contract.ts";
 import { advanceRepin, lockFailure, reasonKey, repinFailedText, repinHook, type RepinEnv, type RepinProgress } from "../src/merge/train/repin.ts";
 import { resolutionLookup } from "../src/merge/train/resolve.ts";
 import { AT, both } from "./data/app-db.ts";
@@ -141,7 +141,7 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
   for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
 });
 
-both("a lockfile rebuild that fails the same way for every target stops queueing rebuilds and asks; a yes or a repin that works counts again", async ({ db }) => {
+both("a lockfile rebuild that fails the same way for new targets stops queueing rebuilds and asks; a yes or a repin that works counts again", async ({ db }) => {
   const { git, commit } = await repo();
   const { up, ups } = await upstream(9);
   const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
@@ -177,20 +177,20 @@ both("a lockfile rebuild that fails the same way for every target stops queueing
   const first = await failed(1);
   assert.equal(tasks, 1);
   assert.equal(first.failures, 1, "the first failure asks nothing");
-  assert.ok(!first.why.includes(REPIN_EVERY_TARGET));
+  assert.ok(!first.why.includes(REPIN_MANY_TARGETS));
   const second = await failed(2);
   assert.equal(tasks, 2, "a new target commit is tried once");
   assert.ok(second.failures >= 2, "the second failure with the same reason asks, though its target differs");
-  assert.ok(second.why.includes(REPIN_EVERY_TARGET), "the reason says the rebuild fails for every target");
+  assert.ok(second.why.includes(REPIN_MANY_TARGETS), "the reason says the rebuild fails for more than one target");
 
   const third = await car(3);
   assert.equal(tasks, 2, "the third car queues no lockfile rebuild");
   const row = await loadCarRepin(db, "app", third.tip);
   assert.equal(row?.state, "failed");
-  assert.ok(row!.reason && second.why.endsWith(row!.reason), "it fails with the earlier reason");
+  assert.match(row!.reason!, /was not tried: .*build task #102.*exited 101.*no matching package/, "it fails with the earlier car's reason, named as that car's");
   assert.equal(row!.taskId, null);
   const asked = await third.progress();
-  assert.ok(asked.kind === "failed" && asked.failures >= 2 && asked.why.includes(REPIN_EVERY_TARGET), "it asks at once");
+  assert.ok(asked.kind === "failed" && asked.failures >= 2 && asked.why.includes(REPIN_MANY_TARGETS), "it asks at once");
 
   // A yes to the question about libs starts the count again.
   const q = await insertQuestion(db, {
@@ -210,15 +210,62 @@ both("a lockfile rebuild that fails the same way for every target stops queueing
   const afterDone = await failed(6);
   assert.equal(tasks, 5);
   assert.equal(afterDone.failures, 1, "a failure after a repin that worked counts from one");
+
+  // A try that was not made does not keep the block alive: it ends with the age of the failures that were built.
+  await failed(7);
+  const day = 86_400_000;
+  env.now = new Date(Date.parse(AT) + 6 * day);
+  await car(3);
+  assert.equal(tasks, 6, "still blocked while the failed builds count");
+  env.now = new Date(Date.parse(AT) + 8 * day);
+  await car(4);
+  assert.equal(tasks, 7, "rebuilt once they are old, though a try was not made since");
 });
 
-test("a failed lockfile rebuild names its step's own exit status and cargo's error, and two failures differing only in task and log compare equal", () => {
+test("a failed lockfile rebuild names its step's own exit status and cargo's error, and failures compare by that error", () => {
   const ran = [{ step: "repin lockfile", exitCode: 101, durationMs: 1, timedOut: false }];
   const why = lockFailure(ran, "    Updating git repository `https://github.com/acme/libs`\nerror: no matching package named `libs` found\nlocation searched: Git repository\n");
   assert.ok(why?.startsWith("step repin lockfile exited 101"), "cargo's exit status, not a generic 1");
   assert.match(why!, /no matching package named `libs` found/, "with cargo's error");
   assert.equal(lockFailure([{ ...ran[0]!, exitCode: 0 }], "error: x"), null, "a task whose steps passed has no step failure");
-  assert.equal(reasonKey(`its lockfile rebuild (build task #3) failed: ${why}`), reasonKey("its lockfile rebuild (build task #41) failed: step repin lockfile exited 101; its log ends: error: other"));
+
+  // A long error: its first line and the root cause at its end stay, and the commit and version of the target do not tell two apart.
+  const log = (rev: string, version: string, cause: string) => `error: failed to get \`libs\` as a dependency of package \`app v${version}\`\n${"Caused by:\n  failed to load source for dependency `libs`\n".repeat(8)}Caused by:\n  Unable to update https://github.com/acme/libs?rev=${rev}\nCaused by:\n  ${cause}\n`;
+  const reason = (task: number, text: string) => `its lockfile rebuild (build task #${task}) failed: ${lockFailure(ran, text)}`;
+  const one = reason(3, log("a".repeat(40), "0.9.0", "revision not found"));
+  assert.match(one, /failed to get `libs`.*revision not found$/);
+  assert.equal(reasonKey(one), reasonKey(reason(41, log("b".repeat(40), "0.10.0", "revision not found"))));
+  assert.notEqual(reasonKey(one), reasonKey(reason(41, log("a".repeat(40), "0.9.0", "network timed out"))), "two errors that exit 101 are two reasons");
+
+  // The text of many upstreams cuts log text only.
+  const targets = Array.from({ length: 12 }, (_, i) => ({ ecosystem: "cargo", upstream: `a-rather-long-upstream-name-${i}`, slug: `acme/${i}`, commit: "c".repeat(40), crates: [] }));
+  const text = repinFailedText({ targets, movers: [1] }, `the lockfile rebuild of libs ${REPIN_MANY_TARGETS}: ${one}`);
+  assert.ok(text.includes(" for its car: ") && text.includes(REPIN_MANY_TARGETS) && text.endsWith("revision not found"));
+});
+
+both("repin failures that say nothing about the lock command, or moved more upstreams, do not count against another target or upstream", async ({ db }) => {
+  const env = { db, repo: "app", now: new Date(AT) } as RepinEnv;
+  const plan = (...moves: [string, string][]): RepinPlan => ({ movers: [1], targets: moves.map(([name, commit]) => ({ ecosystem: "cargo", upstream: name, slug: `acme/${name}`, commit: commit.repeat(40), crates: [name] })) });
+  let n = 0;
+  const failed = async (p: RepinPlan, reason: string) => {
+    const from = `tip${++n}`;
+    await addCarRepin(db, { repo: "app", from, plan: p, taskId: null, state: "failed", reason, at: AT });
+    return await advanceRepin(env, from) as Extract<RepinProgress, { kind: "failed" }>;
+  };
+  const timeout = "its lockfile rebuild (build task #1) did not finish within 60 minutes";
+  assert.equal((await failed(plan(["a", "1"]), timeout)).failures, 1);
+  assert.equal((await failed(plan(["a", "2"]), timeout)).failures, 1, "a timeout at another target does not count");
+  assert.equal((await failed(plan(["a", "2"]), "the repin commit could not be written: other output")).failures, 2, "any second failure to one target asks");
+
+  const error = "its lockfile rebuild (build task #2) failed: step repin lockfile exited 101";
+  await failed(plan(["x", "1"], ["y", "1"]), error);
+  assert.equal((await failed(plan(["x", "2"]), error)).failures, 1, "a failure of x and y together is not one of x alone");
+  assert.equal((await failed(plan(["x", "3"], ["y", "2"]), error)).failures, 3);
+
+  // Order is by update, not by id: a repin that worked before a failure, recorded after it, does not clear it.
+  await failed(plan(["z", "1"]), error);
+  await addCarRepin(db, { repo: "app", from: "done", plan: plan(["z", "9"]), taskId: null, state: "done", at: new Date(Date.parse(AT) - 60_000).toISOString() });
+  assert.equal((await failed(plan(["z", "2"]), error)).failures, 2);
 });
 
 both("a pin conflict in a member crate's manifest, with no lockfile, is repinned rather than left at the car's side", async ({ db }) => {

@@ -7,16 +7,18 @@
 //
 // A car whose repin waits for its lockfile stays `checking`: its CI starts once the repin commit is written (pass.ts startPending).
 // A repin that fails rebuilds the car without the members that change the moved pins; they go back to the queue with the reason.
-// Failures count per upstream and reason (whatever the target commit), since that upstream's last done repin and the last yes to a
-// repin-failed question about it: the second asks the repo's maintainers on one of those PRs (a `cannot` question, repin-failed),
-// and a car built after that queues no lockfile rebuild for the upstream but fails at once with the same reason and asks again.
+// A failed try counts against a car that moves every upstream the try moved, until a later done repin and a later yes to a
+// repin-failed question have covered them. A lockfile rebuild whose step exited with an error counts with the others of the same
+// error, whatever the target commit: from the second, a car queues no lockfile rebuild but fails at once. Any failure counts with
+// the others to the same target commit. The second of either asks the repo's maintainers on one of those PRs (a `cannot` question,
+// repin-failed), unless one is open about those upstreams already.
 // An upstream whose reader has no repin, or whose pins are not commits on its default branch, merges as plain git.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cancelTasks, loadArtifactFiles } from "../../data/build/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
-import { answeredQuestionsSince } from "../../data/item/index.ts";
+import { answeredQuestionsSince, openQuestionsIn } from "../../data/item/index.ts";
 import { addCarRepin, loadCarRepin, loadEndedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
 import { blankCargoRevs } from "../../deps/cargo.ts";
@@ -27,7 +29,7 @@ import { absolute } from "../../build/artifacts.ts";
 import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
 import { scrub } from "../../runner/scrub.ts";
-import { REPIN_EVERY_TARGET } from "../../item/contract.ts";
+import { REPIN_MANY_TARGETS } from "../../item/contract.ts";
 import type { TaskResult } from "../../../web/src/api/types.ts";
 import { DEFAULT_TOOLCHAIN, isRustToolchain, repoToolchain } from "../../build/toolchain-choice.ts";
 import { branchOf } from "../../github/fork.ts";
@@ -290,14 +292,14 @@ export function repinHook(env: RepinEnv): CarRepinHook {
       if (had?.state === "pending") return { kind: "pending", note: pendingNote(had.plan, had.taskId) };
       if (env.dryRun) return { kind: "pending", note: pendingNote(stored, null) };
       const at = env.now.toISOString();
-      // An upstream whose repins already failed twice the same way fails at once with that reason: the same lock command would fail
-      // again whatever the target, so no build task is queued and the car's start asks (advanceRepin, pass.ts repinFailed).
-      const ended = await endedRepins(env);
-      for (const t of stored.targets) {
-        const s = streakOf(ended, t);
-        if (s.count < 2 || s.reason === null) continue;
-        await addCarRepin(env.db, { repo: env.repo, from: car.tip, plan: stored, taskId: null, state: "failed", reason: s.reason, at });
-        return { kind: "pending", note: `its repin was not tried: the repin of ${t.upstream} failed ${s.count} times the same way since it last worked: ${s.reason}` };
+      // A lock command that already exited twice with one error for upstreams this car moves would fail again whatever the target,
+      // so no build task is queued and the car's start asks (advanceRepin, pass.ts repinFailed).
+      const same = sameError(countedAgainst(await endedRepins(env), stored));
+      if (same.length >= 2) {
+        const last = same[0]!.reason!;
+        await addCarRepin(env.db, { repo: env.repo, from: car.tip, plan: stored, taskId: null, state: "failed", reason: last.replace(/^its lockfile rebuild/, NOT_TRIED), at });
+        const upstreams = [...new Set(same.flatMap((r) => r.plan.targets.map((t) => t.upstream)))].join(", ");
+        return { kind: "pending", note: `its repin was not tried: the repin of ${upstreams} failed ${same.length} times the same way since it last worked: ${last}` };
       }
       const input = await jobInput(env, car.tip, stored);
       if ("why" in input) {
@@ -323,9 +325,10 @@ export function repinHook(env: RepinEnv): CarRepinHook {
 /**
  * Where the repin of a car (at its tip before the repin) stands: `none` (no repin, or it is written: the car starts), `wait` (its
  * lockfile rebuild runs; ends when the task ends or REPIN_LOCK_MAX_MS after it was queued), `done` (the repin commit, the car's new
- * tip), `failed` (the try failed now; `failures`: the failed tries with its reason of one of its targets' upstreams in the last 7
- * days, since that upstream's last done repin and the last yes to a repin-failed question about it, this one included; `why` carries
- * REPIN_EVERY_TARGET when those failures moved the upstream to more than one commit).
+ * tip), `failed` (the try failed now; `failures`: the failed tries of the last 7 days that count against it (countedAgainst), this
+ * one included: those with its error, or those to one of its target commits, whichever are more; `why` carries REPIN_MANY_TARGETS
+ * when those with its error moved an upstream to more than one commit; `plan`: the car's, or for a try that was not made only the
+ * targets whose upstreams keep failing).
  */
 export type RepinProgress =
   | { kind: "none" }
@@ -366,11 +369,22 @@ export async function advanceRepin(env: RepinEnv, tip: string): Promise<RepinPro
 
 /** How far back repin failures count. */
 const FAILURES_MS = 7 * 86_400_000;
-/** Where a repin reason's log tail starts (lockFailure). */
+/** Where a repin reason's log text starts (lockFailure). */
 const LOG_TAIL = "; its log ends:";
+/** How the reason of a try that queued no lockfile rebuild starts: it repeats an earlier car's failure and is not one itself. */
+const NOT_TRIED = "its lockfile rebuild was not tried: that of an earlier car";
+/** The reason of a lockfile rebuild whose step ran and exited with a status (advanceRepin), or of a try that repeats one. */
+const STEP_EXITED = new RegExp(`^(?:its lockfile rebuild|${NOT_TRIED}) \\(build task #\\d+\\) failed: (step [^;]+ exited \\d+)(?:${LOG_TAIL}(.*))?$`, "s");
 
-/** A repin reason as two failures compare: without its build task number and its log tail. */
-export const reasonKey = (reason: string | null): string => (reason ?? "").split(LOG_TAIL)[0]!.replace(/build task #\d+/g, "build task").trim();
+/**
+ * What a failed lockfile rebuild says about the lock command, as two failures compare: its step, exit status and error, without the
+ * commits and versions that change with the target. Null for any other reason (not queued, timed out, cancelled, lost, a car too
+ * large, a commit that could not be written): such a failure counts only with the others to its own target commit.
+ */
+export function reasonKey(reason: string | null): string | null {
+  const m = STEP_EXITED.exec(reason ?? "");
+  return m ? `${m[1]}:${(m[2] ?? "").replace(/\b[0-9a-f]{7,64}\b/g, "<commit>").replace(/\d+(?:\.\d+)+/g, "<version>")}` : null;
+}
 
 /** The ended repin tries of the last FAILURES_MS, newest first, and per upstream (tracked name) the newest yes to a repin-failed question about it. */
 type Ended = { rows: CarRepin[]; yes: Map<string, string> };
@@ -395,55 +409,76 @@ function askedUpstreams(reason: string): string[] {
   return reason.slice(REPIN_ASK.length + 1, end).split(", ").map((p) => p.replace(/ to [0-9a-f?]+$/, "")).filter(Boolean);
 }
 
+/** Whether open repin-failed questions of `repo` already name every upstream of `plan`. */
+export async function repinAsked(db: Db, repo: string, plan: RepinPlan): Promise<boolean> {
+  const named = new Set((await openQuestionsIn(db, repo, "cannot")).flatMap((q) => (q.cause.kind === "cannot" && q.cause.rule === "repin-failed" ? askedUpstreams(q.cause.detail ?? "") : [])));
+  return plan.targets.every((t) => named.has(t.upstream));
+}
+
 /**
- * The failed tries of `t`'s upstream (by slug, whatever their target commit) since its newest done repin and the newest yes to a
- * repin-failed question about it, counting those whose reasonKey is `key` (default: the newest counted failure's). `reason`: the
- * newest of them; `commits`: the commits they moved the upstream to.
+ * The failed tries that count against a repin of `plan`, newest first: those that moved no upstream `plan` does not move (a failure
+ * of several together says nothing about one of them alone), without the tries not made, and without those whose every upstream has
+ * since had a done repin or a yes.
  */
-function streakOf(ended: Ended, t: RepinTarget, key?: string): { count: number; reason: string | null; commits: Set<string> } {
-  const reset = ended.yes.get(t.upstream);
-  const out = { count: 0, reason: null as string | null, commits: new Set<string>() };
+function countedAgainst(ended: Ended, plan: RepinPlan): CarRepin[] {
+  const slugs = new Set(plan.targets.map((t) => t.slug));
+  const worked = new Set<string>();
+  const out: CarRepin[] = [];
   for (const r of ended.rows) {
-    const mine = r.plan.targets.filter((x) => x.slug === t.slug);
-    if (!mine.length) continue;
-    if (r.state === "done") break;
-    if (reset !== undefined && r.updatedAt <= reset) continue;
-    const k = reasonKey(r.reason);
-    key ??= k;
-    if (k !== key) continue;
-    out.count++;
-    out.reason ??= r.reason;
-    for (const m of mine) out.commits.add(m.commit);
+    const moved = r.plan.targets;
+    if (r.state === "done") for (const t of moved) worked.add(t.slug);
+    else if (!r.reason?.startsWith(NOT_TRIED) && moved.every((t) => slugs.has(t.slug))
+      && !moved.every((t) => worked.has(t.slug)) && !moved.every((t) => (ended.yes.get(t.upstream) ?? "") >= r.updatedAt)) out.push(r);
   }
   return out;
 }
 
-/**
- * The `failed` progress of a repin of `plan` that failed with `why` (already recorded): `failures` is the highest streak of its
- * upstreams with that reason. When a streak of 2 or more moved its upstream to more than one commit, `why` says the lockfile
- * rebuild fails for every target (REPIN_EVERY_TARGET), so the question points at the lock command, not the PRs.
- */
-async function failedOf(env: RepinEnv, plan: RepinPlan, why: string): Promise<Extract<RepinProgress, { kind: "failed" }>> {
-  const ended = await endedRepins(env);
-  const key = reasonKey(why);
-  let failures = 0;
-  const every: string[] = [];
-  for (const t of plan.targets) {
-    const s = streakOf(ended, t, key);
-    failures = Math.max(failures, s.count);
-    if (s.count >= 2 && s.commits.size >= 2 && !every.includes(t.upstream)) every.push(t.upstream);
-  }
-  return { kind: "failed", why: every.length ? `the lockfile rebuild of ${every.join(", ")} ${REPIN_EVERY_TARGET}: ${why}` : why, plan, failures };
+/** Those of `failures` whose reasonKey is `key` (default: that of the newest that has one). */
+function sameError(failures: readonly CarRepin[], key = failures.map((r) => reasonKey(r.reason)).find((k) => k !== null) ?? null): CarRepin[] {
+  return key === null ? [] : failures.filter((r) => reasonKey(r.reason) === key);
 }
 
-/** The text of a repin failure for the PRs that leave the car, and of the question its repeat asks. */
+/** The `failed` progress (RepinProgress) of a repin of `plan` that failed with `why`, already recorded. */
+async function failedOf(env: RepinEnv, plan: RepinPlan, why: string): Promise<Extract<RepinProgress, { kind: "failed" }>> {
+  const counted = countedAgainst(await endedRepins(env), plan);
+  const same = sameError(counted, reasonKey(why));
+  // A reason that differs on every run, or says nothing about the lock command, still asks when its target fails again.
+  const atTarget = counted.filter((r) => r.plan.targets.some((x) => plan.targets.some((t) => t.slug === x.slug && t.commit === x.commit)));
+  const many = plan.targets.filter((t) => new Set(same.flatMap((r) => r.plan.targets.filter((x) => x.slug === t.slug).map((x) => x.commit))).size >= 2);
+  // A try that was not made is about the upstreams that keep failing only, so the question, and its yes, name no other.
+  const failing = why.startsWith(NOT_TRIED) ? plan.targets.filter((t) => same.some((r) => r.plan.targets.some((x) => x.slug === t.slug))) : [];
+  return {
+    kind: "failed",
+    why: many.length ? `the lockfile rebuild of ${[...new Set(many.map((t) => t.upstream))].join(", ")} ${REPIN_MANY_TARGETS}: ${why}` : why,
+    plan: failing.length ? { ...plan, targets: failing } : plan,
+    failures: Math.max(same.length, atTarget.length),
+  };
+}
+
+/** `s` in at most `n` characters, losing its middle at word boundaries: its start and its end stay. */
+function clip(s: string, n: number): string {
+  if (s.length <= n) return s;
+  const first = Math.floor(n / 3);
+  return `${s.slice(0, first).replace(/\s*\S*$/, "")} … ${s.slice(first + 3 - n).replace(/^\S*\s*/, "")}`;
+}
+
+/**
+ * The text of a repin failure for the PRs that leave the car, and of the question its repeat asks: about 400 characters. Only log
+ * text is cut, so the upstreams (askedUpstreams reads them back) and what failed stay whole.
+ */
 export function repinFailedText(plan: RepinPlan, why: string): string {
-  return `${REPIN_ASK} ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} for its car: ${why}`.slice(0, 400);
+  const head = `${REPIN_ASK} ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} for its car: `;
+  const at = why.indexOf(LOG_TAIL);
+  if (at < 0) return head + why;
+  const kept = `${head}${why.slice(0, at)}${LOG_TAIL} `;
+  return kept + clip(why.slice(at + LOG_TAIL.length).trim(), Math.max(400 - kept.length, 120));
 }
 
 /**
  * Why a lockfile rebuild task that ran its steps failed: the first failing step with its own exit status (or timeout), and the last
- * lines of its log from the last `error` line on, scrubbed and cut short. Null when no step result failed (outcomeOf says why).
+ * lines of its log from the last `error` line on, scrubbed. A long one keeps the error's first words and the end of the log, cut by
+ * words so that a commit or version of another length leaves the same words (reasonKey). Null when no step result failed (outcomeOf
+ * says why).
  */
 export function lockFailure(results: readonly TaskResult[], tail: string): string | null {
   const bad = results.find((r) => r.exitCode !== 0 || r.timedOut);
@@ -451,7 +486,8 @@ export function lockFailure(results: readonly TaskResult[], tail: string): strin
   const what = `step ${bad.step} ${bad.timedOut ? "timed out" : bad.exitCode === null ? "could not be run" : `exited ${bad.exitCode}`}`;
   const lines = tail.split("\n").map((l) => l.trim()).filter(Boolean);
   const from = lines.findLastIndex((l) => /^error\b/i.test(l));
-  const said = oneLine(scrub(lines.slice(from >= 0 ? from : -3).join(" ")), 240);
+  const words = scrub(lines.slice(from >= 0 ? from : -3).join(" ")).split(/\s+/).filter(Boolean).map((w) => w.slice(0, 120));
+  const said = (words.length > 36 ? [...words.slice(0, 12), "…", ...words.slice(-24)] : words).join(" ");
   return said ? `${what}${LOG_TAIL} ${said}` : what;
 }
 
@@ -569,7 +605,10 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
       // A step that ran and failed is named with its own exit status (outcomeOf words the networked step as a download failure).
       if (out.kind !== "pass" && (task.state === "failed" || task.state === "lost")) {
         const bad = task.results.find((r) => r.exitCode !== 0 || r.timedOut);
-        const tail = bad ? await failureTail(db, taskId, bad.step).catch(() => "") : "";
+        const tail = bad ? await failureTail(db, taskId, bad.step).catch((e: unknown) => {
+          ctx.log(`  the log of build task #${taskId} could not be read, so its repin's reason has none of it: ${oneLine(String((e as Error).message ?? e), 160)}`);
+          return "";
+        }) : "";
         const why = lockFailure(task.results, tail);
         if (why) return { state: "failed", why };
       }

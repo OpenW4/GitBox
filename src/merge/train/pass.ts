@@ -26,7 +26,7 @@ import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./
 import { handleOutside, isOutsidePush, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
-import { advanceRepin, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
+import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
@@ -362,8 +362,8 @@ async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Pr
 
 /**
  * A car whose repin failed: it is rebuilt without the members that change the moved pins, which go back to the queue with the
- * reason. From the second failed try with the same reason for one of its upstreams (whatever the target commit; repin.ts
- * advanceRepin), the first of them also asks the repo's maintainers (a merge refusal only a person clears, repin-failed): a yes
+ * reason. From the second failed try that counts against it (repin.ts advanceRepin), the first of them also asks the repo's
+ * maintainers (a merge refusal only a person clears, repin-failed), unless a question about those upstreams is open already: a yes
  * tries the repin again.
  */
 export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: Car, p: Extract<RepinProgress, { kind: "failed" }>, rebuild: RebuildOptions): Promise<Train> {
@@ -371,7 +371,7 @@ export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: 
   const drop = new Set(p.plan.movers.filter((n) => car.members.some((m) => m.number === n)));
   ctx.log(`  ${car.branch}: ${text}`);
   const after = await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop });
-  const asked = p.failures >= 2 ? car.members.find((m) => drop.has(m.number)) : undefined;
+  const asked = p.failures >= 2 && !await repinAsked(ctx.db, ctx.repo, p.plan) ? car.members.find((m) => drop.has(m.number)) : undefined;
   if (asked) await ctx.emit({ kind: "refused", item: key(ctx.repo, asked.number), head: asked.head, reason: text, canClear: false, repin: true });
   return after;
 }
