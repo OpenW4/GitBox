@@ -410,19 +410,21 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
  * the retry series ran out, or the branch moved OFF_DEFAULT_MOVES times without it) sends `links-changed` to its PR, which
  * decides again, as does a squash-merged pull request found holding it (OnDefault.merged). A pin the manifests were read with
  * before readings existed (no OnDefault) that a read would check now (asksOf) is checked here once and gets its first reading,
- * as a read gives it (withOnDefault); that tells its PR too. DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
+ * as a read gives it (withOnDefault), even when its head only inherits it or its base has it too; that tells its PR too. DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
  */
 export async function recheckOffDefault(db: Db, client: Querier, at: string): Promise<number> {
   const nowMs = Date.parse(at);
   const open = await openPrsWithGoal(db);
   const stored = await loadPrDeps(db, open.map((x) => x.item));
+  // Only a pin with a reading that is not on, or one with no reading and a commit (which may be unread), can be due.
   const current = open.flatMap((x) => {
     const d = stored.get(keyOf(x.item));
-    return d?.head === x.head && d.pins.length ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
+    return d?.head === x.head && d.pins.some((p) => (p.onDefault ? p.onDefault.on !== true : !!pinCommit(p))) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
   });
   if (!current.length) return 0;
   const u = await upstreamsOf(db);
-  // A pin with no reading yet that a read would check (asksOf): its head was read before readings existed.
+  // A pin with no reading yet that a read would check (asksOf): its head was read before readings existed. It gets its first
+  // reading whatever its base, as a read gives every such pin one, so it does not stay a candidate on every pass.
   const unread = (self: string, p: DepPin): boolean => {
     if (p.onDefault) return false;
     const name = u.names.get(p.repo);
@@ -430,7 +432,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
   };
   const heads = current.filter((x) => x.pins.some((p) => (p.onDefault && p.onDefault.on !== true) || unread(x.item.repo, p)));
   if (!heads.length) return 0;
-  // A head whose complete file list touches no manifest only inherits its pins (pinsInherited): none of them is checked.
+  // A head whose complete file list touches no manifest only inherits its pins (pinsInherited): none with a reading is checked again.
   const files = await loadFiles(db, heads.map((x) => x.item));
   const inherited = new Set(heads.filter((x) => pinsInherited((files.get(keyOf(x.item)) ?? []).map((f) => f.path), x.changedFiles)).map((x) => keyOf(x.item)));
   const base = new Map<string, DepPin[]>();
@@ -438,8 +440,8 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
   const dueIn = (x: { item: ItemKey }) => (p: DepPin): boolean => {
     const d = p.onDefault;
     const repo = x.item.repo;
-    if (inherited.has(keyOf(x.item)) || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p)) return false;
     if (!d) return unread(repo, p);
+    if (inherited.has(keyOf(x.item)) || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p)) return false;
     if (d.on === true || !tryDue(d, nowMs)) return false;
     if (d.on === null) return true;
     if (!d.checkedAt || nowMs - Date.parse(d.checkedAt) >= OFF_DEFAULT_RECHECK_MS) return true;
