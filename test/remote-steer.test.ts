@@ -9,7 +9,7 @@ import { addLogin } from "../src/access.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { HttpError } from "../src/dash/server/util.ts";
-import { bundleOf, claimCall, enqueueCall, expireLeases, leaseHeartbeat, parseClaim, steerable, submitCall, withdrawCall, type Caller } from "../src/remote/calls.ts";
+import { bundleOf, claimCall, enqueueCall, expireLeases, leaseHeartbeat, parseClaim, STEER_HELPER, steerable, submitCall, withdrawCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, STEER_PENDING_MAX, type Claim, type TaskBundle } from "../src/remote/protocol.ts";
 import { steerByUser, steerCall, steerState } from "../src/remote/steer.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -39,7 +39,7 @@ const bundleWith = (args: string[]): Omit<TaskBundle, "callId"> => ({ promptId: 
 const queue = async (args = STREAMED) => await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 2, maxAttempts: 3, bundle: bundleWith(args) });
 let claims = 0;
 /** A claim body as the runner sends it, read by the claim route's parser. */
-const body = (extra: Record<string, unknown> = {}) => ({ requestId: `steer-claim-${String(++claims).padStart(4, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: "1.16.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true, ...extra });
+const body = (extra: Record<string, unknown> = {}) => ({ requestId: `steer-claim-${String(++claims).padStart(4, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: STEER_HELPER, harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true, ...extra });
 const lease = async (extra: Record<string, unknown> = {}) => (await claimCall(db, caller, parseClaim(body(extra)), async () => true)).lease!;
 const end = async (secret: string) => assert.deepEqual(await submitCall(db, secret, { ok: true, text: "ok", model: "claude-opus-4", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 10 }), { accepted: true });
 
@@ -92,9 +92,21 @@ test("a call that is not running, or whose lease cannot be steered, reports the 
   const out = await steerCall(db, json, "hello", "bob");
   assert.ok("reason" in out && /cannot steer/.test(out.reason), "a call without stream-json output takes no stream-json input");
   await withdrawCall(db, json, "test over");
-  assert.equal(steerable({ steer: true, harness: "codex" }, bundleWith(STREAMED)), false, "Codex cannot steer");
-  assert.equal(steerable({ harness: "claude" }, bundleWith(STREAMED)), false, "a claim that did not say it steers");
-  assert.equal(steerable({ steer: true, harness: "claude" }, bundleWith(STREAMED)), true);
+
+  // A runner older than the steering minimum keeps stdin open after a quiet turn and would wait out the idle limit.
+  const stale = await queue();
+  const sl = await lease({ helperVersion: "1.16.1" });
+  assert.equal(sl.id, stale);
+  assert.equal((await bundleOf(db, sl.secret))?.steer, undefined, "a 1.16.1 claude claim that says it steers leases a stream-json call unsteerable");
+  const tooOld = await steerCall(db, stale, "hello", "bob");
+  assert.ok("reason" in tooOld && /cannot steer/.test(tooOld.reason) && tooOld.reason.includes(`minimum ${STEER_HELPER}`) && !tooOld.reason.includes("${"), "a lease of a runner older than the steering minimum");
+  await end(sl.secret);
+
+  assert.equal(steerable({ steer: true, harness: "codex", helperVersion: STEER_HELPER }, bundleWith(STREAMED)), false, "Codex cannot steer");
+  assert.equal(steerable({ harness: "claude", helperVersion: STEER_HELPER }, bundleWith(STREAMED)), false, "a claim that did not say it steers");
+  assert.equal(steerable({ steer: true, harness: "claude", helperVersion: "1.16.1" }, bundleWith(STREAMED)), false, "a helper older than the steering minimum");
+  assert.equal(steerable({ steer: true, harness: "claude", helperVersion: STEER_HELPER }, bundleWith(STREAMED)), true, "the steering minimum steers");
+  assert.equal(steerable({ steer: true, harness: "claude", helperVersion: "1.17.0" }, bundleWith(STREAMED)), true, "a newer helper steers");
 });
 
 test("a lease the server already counts as lost takes no message, and a lease holds only a few unacknowledged ones", async () => {
