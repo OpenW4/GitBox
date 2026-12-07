@@ -193,3 +193,46 @@ test("image pulls are read from the GHCR package page and the Docker Hub API, an
   const hub = (async (url: string) => url.startsWith("https://hub.docker.com/") ? Response.json({ pull_count: 255 }) : Promise.reject(new Error("down"))) as typeof fetch;
   assert.deepEqual((await imagePulls("storytold", "photocraft", hub)).map((i) => i.pulls), [null, 255]);
 });
+
+test("image pulls stay with the release that was newest when they were read", async () => {
+  const { db, poll, set } = await setup();
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 100)]);
+  const images = (ghcr: number): RepoReleases["images"] => [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }];
+  set({ stars: 1, releases: [r1], images: images(5000) });
+  await poll(T0);
+  set({ stars: 1, releases: [r1], images: images(5100) });
+  await poll(T0 + H);
+  const r2 = release(2, "v1.1.0", "2026-11-01T11:30:00Z", [asset(21, "photocraft-1.1.0-linux-x86_64.deb", 0)]);
+  set({ stars: 1, releases: [r1, r2], images: images(5150) });
+  const t = T0 + 2 * H;
+  await poll(t);
+  const all = await dl(db, "all", t);
+  const version = (tag: string) => all.versions.find((b) => b.label === `PhotoCraft ${tag}`)?.count ?? 0;
+  assert.ok(version("v1.0.0") > version("v1.1.0"), "the older release keeps the pulls read while it was newest");
+  assert.equal(version("v1.1.0"), 5150 - 5100, "the newer release counts only the pulls since it appeared");
+  assert.equal(all.totals.downloads, 100 + 5150, "the image's rows add up to its running count");
+  const today = await dl(db, "today", t);
+  assert.deepEqual(today.releases.map((x) => [x.tag, x.downloads]), [["v1.1.0", 5150 - 5100], ["v1.0.0", 5100 - 5000]]);
+});
+
+test("a nightly-only app's image pulls stay nightly once a full release appears", async () => {
+  const { db, poll, set } = await setup();
+  const nightly: GhRelease = { id: 2, tag_name: "v1.0.1-nightly.20261101.1", name: "photocraft Nightly v1.0.1-nightly.20261101.1", draft: false, prerelease: true,
+    published_at: "2026-11-01T09:00:00Z", assets: [asset(21, "photocraft-1.0.1-nightly.20261101.1-linux-x86_64.deb", 0)] };
+  const images = (ghcr: number): RepoReleases["images"] => [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }];
+  set({ stars: 1, releases: [nightly], images: images(1000) });
+  await poll(T0);
+  set({ stars: 1, releases: [nightly], images: images(1100) });
+  await poll(T0 + H);
+  const today = async (t: number) => { const r = await dl(db, "today", t); return [r.totals.downloads, r.totals.nightlyDownloads]; };
+  assert.deepEqual(await today(T0 + H), [0, 100]);
+  const stable = release(3, "v1.0.1", "2026-11-01T11:40:00Z", [asset(31, "photocraft-1.0.1-linux-x86_64.deb", 0)]);
+  set({ stars: 1, releases: [stable, nightly], images: images(1100) });
+  await poll(T0 + 2 * H);
+  assert.deepEqual(await today(T0 + 2 * H), [0, 100], "a full release does not take the nightly pulls");
+  set({ stars: 1, releases: [stable, nightly], images: images(1130) });
+  await poll(T0 + 3 * H);
+  assert.deepEqual(await today(T0 + 3 * H), [30, 100], "pulls read after the full release appeared count as its downloads");
+  const all = await dl(db, "all", T0 + 3 * H);
+  assert.deepEqual([all.totals.downloads, all.totals.nightlyDownloads], [30, 1100]);
+});

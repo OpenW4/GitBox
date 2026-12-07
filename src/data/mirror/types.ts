@@ -140,8 +140,14 @@ export type ReleaseAssetIn = {
 };
 /** One repo's reading with every decision made: `gone` are the stored assets GitHub no longer lists; `app` is null when no counted release is left. */
 export type ReleaseReading = { repo: string; assets: ReleaseAssetIn[]; gone: number[]; app: { name: string; stars: number } | null };
-/** `updatedAt` is an asset's last stored read: an image whose registry read fails keeps its row, so its `updatedAt` stays at the last good read. */
-export type ReleaseState = { assets: Map<number, { downloads: number; repo: string; updatedAt: string }>; lastRead: Map<string, string>; lastStars: Map<string, number> };
+/**
+ * `updatedAt` is an asset's last stored read: an image whose registry read fails keeps its rows, so their newest `updatedAt` stays at the last
+ * good read, and an image's row for an earlier release stops being written once a newer one hosts the image.
+ */
+export type ReleaseState = {
+  assets: Map<number, { downloads: number; repo: string; updatedAt: string; name: string; releaseId: number; prerelease: number }>;
+  lastRead: Map<string, string>; lastStars: Map<string, number>;
+};
 export type DownloadAsset = {
   asset_id: number; repo: string; tag: string; release_id: number; published_at: string | null; prerelease: number; platform: string | null; processor: string | null;
   format: string | null; downloads: number; first_seen: string; gone_at: string | null;

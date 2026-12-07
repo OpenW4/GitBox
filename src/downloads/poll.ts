@@ -73,12 +73,16 @@ export async function imagePulls(owner: string, repo: string, get: typeof fetch 
   return [{ registry: "ghcr", image: `ghcr.io/${ns}/${name}`, pulls: ghcr }, { registry: "dockerhub", image: `docker.io/${ns}/${name}`, pulls: hub }];
 }
 
-/** A stable asset id for a repo's image on a registry: negative, so it never meets a GitHub asset id. */
-export const imageAssetId = (repo: string, registry: string): number => -(parseInt(createHash("sha256").update(`${repo}\0${registry}`).digest("hex").slice(0, 12), 16) + 1);
+/**
+ * A stable asset id for a repo's image on a registry, and with `hostKey` for its row of one host (a release id, or "nightly"): negative, so it
+ * never meets a GitHub asset id. Without a key it is the id of the image's single row from before the rows were split per host.
+ */
+export const imageAssetId = (repo: string, registry: string, hostKey?: string): number =>
+  -(parseInt(createHash("sha256").update(`${repo}\0${registry}${hostKey === undefined ? "" : `\0${hostKey}`}`).digest("hex").slice(0, 12), 16) + 1);
 
 /**
  * Stores one repo's reading. A repo never read before, or last read more than STALE_MS ago, gets a baseline: counts are kept,
- * no increase is recorded. A container image gets a baseline on its own too, when it has no stored row or its last good read is more than
+ * no increase is recorded. A container image gets a baseline on its own too, when it has no stored rows or its last good read is more than
  * STALE_MS old (a registry outage), even if the repo itself was read meanwhile.
  * An asset GitHub stops listing is marked gone (history stays) and picks up where it was if it returns.
  * `state` is the stored state of at least this repo (`pollReleases` loads it once for all repos).
@@ -107,19 +111,29 @@ export async function recordRepo(db: Db, repo: string, data: RepoReleases, now: 
   const newest = counted.filter((r) => !r.prerelease).sort(byDate)[0];
   // Image pulls are counted as Linux Flatpak downloads of the newest full release (the newest nightly when there is none). A new image
   // starts at its count without an increase, so the all-time pulls before tracking do not land in one hour; so does an image whose last good
-  // read is older than STALE_MS (its stored row is only written when a read succeeds), so the pulls of a long registry outage do not either.
-  // shortcut: an image's pulls carry no version, so its recorded increases follow it to each newer release; split per tag if versions matter.
+  // read is older than STALE_MS (its rows are only written when a read succeeds), so the pulls of a long registry outage do not either.
+  // An image has one row per host: a full release, or one row all nightlies share (moved to the newest nightly). A host's row holds only the
+  // pulls read while it was the host, so an image's rows add up to the registry's running count and a newer release does not take the older
+  // ones' pulls; nightly pulls stay nightly once a full release appears.
+  // shortcut: pulls carry no version, so each read's increase is counted under the release that was newest at that read, not the tag pulled.
   const host = newest ?? [...counted].sort(byDate)[0];
   const images = new Set<number>();
   for (const img of host ? data.images ?? [] : []) {
-    const id = imageAssetId(repo, img.registry);
-    images.add(id);
+    const rows = [...known.assets].filter(([id, r]) => id < 0 && r.repo === repo && r.name === img.image);
+    // Every row of an image that was read is kept, so the "All" range keeps the earlier hosts' shares.
+    for (const [id] of rows) images.add(id);
     if (img.pulls === null) continue;
-    const stored = known.assets.get(id);
-    const stale = stored === undefined || now - Date.parse(stored.updatedAt) > STALE_MS;
+    // The host's row: the stored one on this release (or the nightly row), which also takes over the single row an image had before.
+    const hostRow = rows.filter(([, r]) => (host!.prerelease ? r.prerelease !== 0 : r.prerelease === 0 && r.releaseId === host!.id))
+      .sort(([, a], [, b]) => b.updatedAt.localeCompare(a.updatedAt))[0];
+    const id = hostRow?.[0] ?? imageAssetId(repo, img.registry, host!.prerelease ? "nightly" : String(host!.id));
+    const stored = rows.reduce((s, [, r]) => s + r.downloads, 0);
+    const others = rows.reduce((s, [rid, r]) => s + (rid === id ? 0 : r.downloads), 0);
+    // Rows of earlier hosts are no longer written, so the last good read is the newest of the image's rows.
+    const stale = rows.length === 0 || now - Math.max(...rows.map(([, r]) => Date.parse(r.updatedAt))) > STALE_MS;
     assets.push({
       asset_id: id, repo, release_id: host!.id, tag: host!.tag_name, release_name: host!.name, published_at: host!.published_at ?? host!.created_at ?? null, prerelease: host!.prerelease ? 1 : 0,
-      name: img.image, platform: "linux", processor: "unknown", format: "flatpak", downloads: img.pulls, delta: baseline || stale ? 0 : img.pulls - stored.downloads,
+      name: img.image, platform: "linux", processor: "unknown", format: "flatpak", downloads: Math.max(0, img.pulls - others), delta: baseline || stale ? 0 : img.pulls - stored,
     });
   }
   await mirror.saveReleaseReadings(db, [{
