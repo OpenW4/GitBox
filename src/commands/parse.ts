@@ -247,6 +247,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
   // clause about the process.
+  const startsOnNewLine = (said: string): boolean => /\n\s*$/.test(whole.slice(0, whole.lastIndexOf(said)));
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
   if (closes && !r.items.length && !r.yes) {
     // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
@@ -257,7 +258,9 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const said = whole ? "" : named ? split![2]!.trim() : tail;
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
       // A command on a later line ("merge photocraft#5") is the router's, not part of the closing comment; prose lines stay in it.
-      const later = said.split("\n").slice(1).map((line) => line.trim()).filter(Boolean);
+      // When the colon ends its line, the first line of the tail is a later line too.
+      const lines = said.split("\n");
+      const later = (said && startsOnNewLine(said) ? lines : lines.slice(1)).map((line) => line.trim()).filter(Boolean);
       if (later.some((line) => readsAlone(line, repo))) {
         return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
       }
