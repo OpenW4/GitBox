@@ -11,6 +11,7 @@
 // does (src/data/runners/snapshot-cache.ts). Inside any transaction, a read one too, it is read afresh. A session that ends or
 // goes live can so be seen up to KEEP_MS late outside one; a claim of a slot checks again inside its write.
 import type { Db } from "../db/index.ts";
+import type { ColumnRead } from "../db/kx.ts";
 import { CONTEXT_PARTS, readFactsContext, type ContextPart, type PartRead } from "../data/item/index.ts";
 import { configOf, stageLimitsOf, trackedReposOf, tripsOf, type Config, type LimitRow, type StageDefaults, type TrackedRepo, type TripRow } from "../data/control/index.ts";
 import { countMerges } from "../data/merge/index.ts";
@@ -103,6 +104,8 @@ export type FactsContext = {
   folded: Partial<Record<KeptRead, { nowMs: number; value: Promise<unknown> }>>;
   /** The workspace slot use rows this load's statement read (`fold.pool`), for the pool's kept read; null when not read. */
   slotUse: SlotUseRows | null;
+  /** The values of the columns the caller had the statement carry (`carry`), by name. */
+  carried: Record<string, unknown>;
 };
 
 /**
@@ -119,7 +122,7 @@ export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: 
  * `named`: the repos and setting keys the caller reads. Inside a write transaction, where nothing is kept, only their rows of
  * those two parts are read.
  */
-export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults; mergedSince: (limits: Map<string, LimitRow>) => string | null; named?: { repos: readonly string[]; settings: readonly string[] }; fold?: ContextFold }): Promise<FactsContext> {
+export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults; mergedSince: (limits: Map<string, LimitRow>) => string | null; named?: { repos: readonly string[]; settings: readonly string[] }; fold?: ContextFold; carry?: Readonly<Record<string, ColumnRead>> }): Promise<FactsContext> {
   const st = stateOf(db), inWrite = db.inTransaction("write");
   // The limits kept only guess the day start: the count is checked against the limits read.
   const guess = o.mergedSince(stageLimitsOf(rowsOf(st.parts.limits), o.limitDefaults));
@@ -135,7 +138,7 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
   // Kept reads are neither used nor kept inside any transaction (keptRead).
   const inTx = db.inTransaction();
   const folds = o.fold ? await foldReads(db, st, inTx, o.fold) : [];
-  const { seqs, rows, extra } = await readFactsContext(db, reads, ALL_TOPICS, folds.flatMap((f) => f.extra));
+  const { seqs, rows, extra, carried } = await readFactsContext(db, reads, ALL_TOPICS, folds.flatMap((f) => f.extra), o.carry);
   const folded: FactsContext["folded"] = {};
   let slotUse: SlotUseRows | null = null;
   if (o.fold?.pool) {
@@ -169,7 +172,7 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
     trips: tripsOf(rowsOf(parts.trips)),
     limits,
     appSlug: rowsOf<{ slug: string | null }>(parts.app)[0]?.slug ?? null,
-    merged, seqs, inWrite, folded, slotUse,
+    merged, seqs, inWrite, folded, slotUse, carried,
   };
 }
 

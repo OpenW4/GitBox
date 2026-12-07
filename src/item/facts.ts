@@ -16,7 +16,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, effectsOfMany, emptyRound, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
+import { addFactsRows, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesAt, triesAtMany, triesOfMany } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
@@ -1851,6 +1851,13 @@ function repoWideRound(round: RoundRows): RoundRows {
  * The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. `givenAhead`:
  * the runner snapshot to route over instead of reading one (the shadow check's second load).
  */
+/** The facts rows of `keys` (one chunk) the context statement carried (FactsContext.carried). */
+function carriedRows(keys: readonly ItemKey[], carried: Readonly<Record<string, unknown>>): FactsRows {
+  const out = emptyFactsRows();
+  addFactsRows(out, keys, (name) => carried[name]);
+  return out;
+}
+
 async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
@@ -1864,11 +1871,15 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // The runner routing view, the environments and the workspace slot use, where waves 2 and 3 read them as kept reads, come in
   // the context statement.
   const fold = { nowMs, route: !given.ahead && !given.view && !cachedAhead(db, nowMs), envs: !given.envs, pool: !given.pool };
-  const [one, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
-    oneQuery ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
-    unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) }, fold }), unless(() => loadLatestMainHeads(db, repoNames)),
-    unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
+  // Up to FACTS_CHUNK items, the context statement carries their rows (factsColumns): the load is one statement.
+  const carried = oneQuery && uniq.length <= FACTS_CHUNK;
+  const [many, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
+    oneQuery && !carried ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
+    unless(() => loadItemRows(db, uniq)),
+    loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) }, fold, ...(carried ? { carry: factsColumns(db, uniq, { taskWindow: TASK_WINDOW }) } : {}) }),
+    unless(() => loadLatestMainHeads(db, repoNames)), unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
   ]));
+  const one = many ?? (carried ? carriedRows(uniq, ctx.carried) : null);
   const rows = one?.rows ?? rows0!, latestMain = one?.latestMain ?? latestMain0!, live = one?.live ?? live0!, links = one?.links ?? links0!;
   // reposWithNoCi of the statement's signals: a repo whose CI is AutoCraft's own has CI.
   const noCi = noCi0 ?? new Set([...one!.ciSignals].filter(([r, s]) => s.noCi && ctx.config.repo(r).ci !== "autocraft").map(([r]) => r));
