@@ -13,6 +13,8 @@ import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
 import type { Effect } from "../src/effects/contract.ts";
+import { viewOf } from "../src/item/view.ts";
+import { statusText } from "../src/prstatus/status.ts";
 import { testDatabase } from "./test-db.ts";
 
 const item = { repo: "org/app", number: 7 };
@@ -221,6 +223,21 @@ test("fix: a part that changes only the description pushes the file parts, asks 
     assert.equal(part3.suggested?.title, description.title);
     assert.equal(part3.suggested?.edits.length, 1);
     assert.equal(theirs.s.row.parts.find((p) => p.n === 2)!.suggested, undefined);
+
+    // The status comment shows the suggestion until the PR's title and body say it, and never on a merged or closed PR.
+    const BODY = "Decodes 16-bit PNGs.\r\n\r\nAlso fixes 8-bit images.\r\n";
+    const shows = (d: { title: string | null; body: string | null } | null, state: ItemRow["state"] = "waiting"): boolean =>
+      /Suggested description change \(part 3\)/.test(statusText(viewOf({
+        row: { ...structuredClone(theirs.s.row), state }, question: null, task: null, runner: null, queue: null, link: null, history: [], now: T0, ciMedianMs: null, description: d,
+      }), { slug: null, base: null }).line);
+    const applied = BODY.replace("Also fixes 8-bit images.", part3.suggested!.edits[0]!.new);
+    assert.ok(shows({ title: "Decode 16-bit PNGs", body: BODY }), "an unapplied suggestion still shows");
+    assert.ok(shows(null), "with no mirrored description the suggestion shows");
+    assert.ok(shows({ title: "Decode 16-bit PNGs", body: applied }), "the body says it but the title does not yet");
+    assert.ok(!shows({ title: description.title, body: applied }), "an applied suggestion leaves the comment");
+    assert.ok(!shows({ title: description.title, body: applied.replace(/\r\n/g, "\n") }), "line ends do not matter");
+    for (const state of ["merged", "closed"] as const) assert.ok(!shows({ title: "Decode 16-bit PNGs", body: BODY }, state), `a ${state} PR shows no suggestion`);
+    assert.ok(theirs.s.row.parts.find((p) => p.n === 3)!.suggested, "the row keeps the suggestion");
 
     // Only a description-only part: nothing to push, so a nothing-to-do marks it fixed, asks nothing and starts no second fix.
     const only = world("fix", { parts: [3] }, { parts: [WORDING] });

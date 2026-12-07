@@ -855,8 +855,9 @@ function steeredOn(row: ItemRow, task: Task, result: TaskResult): void {
 /**
  * The end of a fix whose description-only parts gave a change to the PR's title or description (TaskResult.description): on
  * AutoCraft's own PR (`ownPr`) the change is queued as a `pr-description` effect, made once per task; on any other PR it is
- * kept on its parts that are not dropped (`Part.suggested`), and the status comment shows it to the author. Parts a maintainer
- * dropped are left out of both; a change whose parts are all dropped is not made.
+ * kept on its parts that are not dropped (`Part.suggested`), and the status comment shows it to the author until the PR's
+ * title and body say it or the PR is merged or closed (src/item/view.ts shownParts). Parts a maintainer dropped are left out of
+ * both; a change whose parts are all dropped is not made.
  */
 function describeEnds(it: Intent, task: Task, result: TaskResult, ownPr: boolean): void {
   const d = result.description;

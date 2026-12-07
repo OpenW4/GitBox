@@ -7,7 +7,7 @@ import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index
 import { saveSettings, SETTINGS, writeSetting } from "../src/data/control/index.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { coreWriters } from "../src/effects/writers.ts";
-import { editedBody } from "../src/github/write.ts";
+import { editedBody } from "../src/github/edited-body.ts";
 import { descriptionOf, plainText } from "../src/task/kinds/report.ts";
 import type { SessionReport } from "../src/task/contract.ts";
 import type { Exec } from "../src/github/git.ts";
