@@ -3,17 +3,21 @@
 // random histories through the core and over a fixture with the rarely filled rows.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { assertSameLoads, installFactsDeps, loadFactsMany, shadowFacts } from "../src/item/facts.ts";
+import { assertSameLoads, installFactsDeps, loadFactsMany, shadowFacts, type FactsLoad } from "../src/item/facts.ts";
+import type { PrFacts } from "../src/item/contract.ts";
 import { runHistory } from "./sim/property.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 let current: World[] = [];
-afterEach(() => { for (const w of current) w.close(); current = []; shadowFacts(null); installFactsDeps({}); });
+/** The pairs of loads the shadow check compared since `recordDiffs`: the check ran, whatever it found. */
+let compared: { statements: FactsLoad; oneQuery: FactsLoad }[] = [];
+afterEach(() => { for (const w of current) w.close(); current = []; compared = []; shadowFacts(null); installFactsDeps({}); });
 
 /** Installs a shadow check that records each difference (a throw inside the core would only fail the step). */
 function recordDiffs(): string[] {
   const diffs: string[] = [];
-  shadowFacts((a, b) => { try { assertSameLoads(a, b); } catch (e) { diffs.push((e as Error).message); } });
+  compared = [];
+  shadowFacts((a, b) => { compared.push({ statements: a, oneQuery: b }); try { assertSameLoads(a, b); } catch (e) { diffs.push((e as Error).message); } });
   return diffs;
 }
 
@@ -22,6 +26,9 @@ for (const [seed, train] of [[3, false], [4, false], [7, false], [12, false], [2
     const diffs = recordDiffs();
     const r = await runHistory(seed, { train });
     assert.ok(r.moves > 0, "the history ran");
+    // A load of the one-statement way that threw leaves a finding and no comparison.
+    assert.deepEqual(r.findings, [], "the history found nothing wrong");
+    assert.ok(compared.length > 0, "the two ways were compared");
     assert.deepEqual([...new Set(diffs)], []);
   });
 }
@@ -57,10 +64,32 @@ test("both ways load the same facts for the rows few items have", async () => {
   await run("INSERT INTO item_links (repo, number, on_repo, on_number, source, head, pin, at) VALUES ('app', 2, 'app', 1, 'manifest', ?, 'p1', ?)", head(2), T0);
   await w.issue(3);
   await run("INSERT INTO item_state (repo, number, kind, state, goal, pr_number, updated_at) VALUES ('app', 3, 'issue', 'working', 'merge', 2, ?)", T0);
+  // The mirror's read marks, a quiet PR (PR 2 is a security finding's fix), the manifest pins of PR 2 and a repo's pin of another.
+  await run("INSERT INTO item_reads (repo, number, synced_at) VALUES ('app', 1, ?)", T0);
+  await run("INSERT INTO item_reads (repo, number, synced_at) VALUES ('app', 2, ?)", T0);
+  await run(`INSERT INTO security_findings (repo, number, scan_id, area, title, severity, state, refs, reach, impact, fingerprint, fix_pr, created_at, updated_at)
+    VALUES ('app', 1, 1, 'parser', 'A finding', 'low', 'landed', '[]', 'none', 'none', 'f1', 2, ?, ?)`, T0, T0);
+  const pin = JSON.stringify([{ repo: "app", how: "rev", ref: null, commit: head(1), crates: ["core"], patch: false }]);
+  await run("INSERT INTO pr_deps (repo, number, head, ecosystems, pins, read_at) VALUES ('app', 2, ?, '[\"cargo\"]', ?, ?)", head(2), pin, T0);
+  await run("INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'b0', ?, ?)", pin, T0);
   const keys = [1, 2, 3].map((number) => ({ repo: "app", number }));
   const diffs = recordDiffs();
   const facts = await loadFactsMany(w.db, keys, T1);
   assert.equal(facts.size, 3, "every item has facts");
+  // Each of those rows reached the one-statement way's load, so the comparison covers its decoders.
+  const g = compared.at(-1)!.oneQuery.gathered!;
+  assert.ok(g.commentStats.size > 0, "the carried PR's authors' comments");
+  assert.ok(g.made.get("app#1")?.length, "the own push");
+  assert.ok(g.approvals.size > 0, "the run approvals");
+  assert.ok(g.ownTasks.get("app#1")!.length >= 500, "the task window");
+  assert.ok(g.landings.size > 0, "the landing refusal");
+  assert.ok(g.aloneOf.size > 0 && g.aloneBatches.size > 0, "the ejection and the car it names");
+  assert.ok(g.dependents.size > 0, "the manifest dependant");
+  assert.ok(g.perms.size > 0, "the approver's permission");
+  assert.ok(g.reads.size > 0, "the read marks");
+  assert.ok(g.quiet.size > 0, "the quiet PR");
+  assert.ok(g.prDeps.size > 0, "the manifest pins");
+  assert.ok(g.depRepos.size > 0, "the repo's pin of another repo");
   assert.deepEqual(diffs, []);
 });
 
@@ -123,7 +152,11 @@ test("both ways load the same facts for the rare conditional reads", async () =>
   const diffs = recordDiffs();
   const facts = await loadFactsMany(w.db, [4, 5, 6, 7, 8, 9, 10].map((number) => ({ repo: "app", number })), T1);
   assert.equal(facts.size, 7, "every item has facts");
-  const pr = (n: number) => facts.get(`app#${n}`) as any;
+  const pr = (n: number): PrFacts => {
+    const f = facts.get(`app#${n}`);
+    assert.ok(f?.kind === "pr", `app#${n} has the facts of a PR`);
+    return f;
+  };
   // Each rare path is reached, so the comparison covers its reads.
   assert.ok(pr(4).redMainChange?.targetsAt, "the red-main PR has targets");
   assert.ok(pr(5).merge.changesRequested, "the writer's review holds PR 5");
@@ -151,6 +184,7 @@ test("both ways load the same facts in a repo with no CI", async () => {
   const diffs = recordDiffs();
   const facts = await loadFactsMany(w.db, [1, 2].map((number) => ({ repo: "app", number })), T1);
   assert.equal(facts.size, 2, "every item has facts");
-  assert.ok((facts.get("app#1") as any).ci.build && (facts.get("app#2") as any).ci.build, "AutoCraft's build is each head's check");
+  const build = (n: number) => { const f = facts.get(`app#${n}`); return f?.kind === "pr" ? f.ci.build : undefined; };
+  assert.ok(build(1) && build(2), "AutoCraft's build is each head's check");
   assert.deepEqual(diffs, []);
 });

@@ -555,8 +555,9 @@ export async function loadControl(db: Db): Promise<ControlSnapshot> {
 export const configOf = (rows: ReadonlyMap<string, string | null>): Config => makeConfig((k) => rows.get(k) ?? undefined);
 
 /**
- * The stored values of `keys` as `setting` and `readConfig` read them inside a settings snapshot (withSettingsSnapshot), or
- * undefined outside one, where they read the table (settingsQuery).
+ * The settings snapshot's whole map of stored values (withSettingsSnapshot), as `setting` and `readConfig` read them inside one:
+ * the caller takes the `keys` it needs from it. Undefined outside a snapshot, where they read the table (settingsQuery), and when a
+ * key of `keys` is live (read from the table on every use, never from the snapshot).
  */
 export const heldSettings = (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => snapshotOf(db, ...keys);
 
