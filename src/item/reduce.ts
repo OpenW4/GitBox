@@ -1319,6 +1319,20 @@ function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: stri
   return true;
 }
 
+/**
+ * The row without the `after` items that have landed (a WaitLink of source `after` in state `merged`): nothing waits for them
+ * any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still holds
+ * (holdsOf). The row itself when nothing landed.
+ */
+function withoutLandedAfter(row: ItemRow, f: Facts): ItemRow {
+  if (!row.after?.length) return row;
+  const landed = new Set((f.links?.waitsOn ?? []).filter((l) => l.source === "after" && l.state === "merged").map((l) => itemId(l.item)));
+  const after = row.after.filter((k) => !landed.has(itemId(k)));
+  if (after.length === row.after.length) return row;
+  const { after: _after, ...rest } = row;
+  return after.length ? { ...rest, after } : rest;
+}
+
 function sameRow(a: ItemRow, b: ItemRow): boolean {
   const strip = ({ version: _v, updatedAt: _u, ...rest }: ItemRow) => rest;
   return JSON.stringify(strip(a)) === JSON.stringify(strip(b));
@@ -1709,7 +1723,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
-    const final: ItemRow = { ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at };
+    const final: ItemRow = { ...withoutLandedAfter(row2, facts), state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at };
     const rowWritten = !sameRow(final, stored);
     if (rowWritten) await writeRow(db, d, final, version);
 

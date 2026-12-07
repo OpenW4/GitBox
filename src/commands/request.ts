@@ -733,7 +733,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), implementationPr: implementationPrOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 

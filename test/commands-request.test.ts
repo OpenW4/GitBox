@@ -554,6 +554,21 @@ test("after holds the work behind the items it names: a wait that comes back to 
   assert.equal(ended.row.after, undefined);
 });
 
+test("a command that ends an after names only the items that still hold: one that has landed leaves the row silently", () => {
+  const k = (number: number) => ({ repo: "photocraft", number });
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const ctx = { question: null, head: "h1", live: { pushing: null, readOnly: [] } };
+  const review = [{ word: "review" as const }];
+  const landed = applyCommands(rowOf({ after: [k(30)] }), review, by, { ...ctx, holds: [] });
+  assert.equal(landed.row.after, undefined, "the landed item leaves the row");
+  assert.doesNotMatch(landed.line ?? "", /No longer waits/, "nothing waited for it since it landed");
+
+  const mixed = applyCommands(rowOf({ after: [k(30), k(31)] }), review, by, { ...ctx, holds: [{ item: k(31), source: "after" }] });
+  assert.equal(mixed.row.after, undefined);
+  assert.match(mixed.line ?? "", /No longer waits for photocraft#31\./, "the item that still holds is named");
+  assert.doesNotMatch(mixed.line ?? "", /photocraft#30/, "the landed one is not");
+});
+
 test("an after's refused chain does not name an item of a private repo the sender cannot see", async () => {
   const pc = (number: number) => ({ repo: "photocraft", number });
   const vault = { repo: "vault", number: 5 };
