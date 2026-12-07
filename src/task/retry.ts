@@ -1,6 +1,6 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
 // fourth is wait infra, which ends at INFRA_SAME_MAX ends of a task in a row with one error or INFRA_GIVE_UP_MAX since the newest
-// outcome or stop that went on by asking a person `cannot` (infra-repeats), and for a queued or running task a new head or command
+// outcome, stop that went on, or stop counted as a failed work try by asking a person `cannot` (infra-repeats), and for a queued or running task a new head or command
 // (a new `triesSince`) does not reset that count; an end that found no room (NO_ROOM) counts toward neither
 // (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
 // once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
