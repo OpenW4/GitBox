@@ -21,7 +21,7 @@ import { buildBurst, fixesOf, type BurstCar } from "./build.ts";
 import { CAR_FIX_NOTE, githubCarCi, MEMBER_LEFT, NOT_GRANTED, PAUSED_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
-import { handleFailures, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
@@ -243,7 +243,8 @@ const heldForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NO
  * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
  * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
  * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
- * Returns the train after.
+ * Above a kept red car that waits for the car below within its hold (failure.ts holdsNewCarsOff), only the old cars' PRs are packed:
+ * the PRs waiting in no car are not stacked on it. Returns the train after.
  */
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
@@ -261,8 +262,11 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
       return train;
     }
-    ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}`);
-    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true });
+    // A red car below that waits for the car below it takes no waiting PR on top of it (as pass step 5 stacks no car on it).
+    let red: Car | undefined;
+    for (const c of stack.slice(0, idx)) if (await holdsNewCarsOff(ctx, c)) { red = c; break; }
+    ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}${red ? `; the waiting PRs stay out while ${red.branch} waits for the car below` : ""}`);
+    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true, ...(red ? { keepWaiting: true } : {}) });
   }
   return train;
 }

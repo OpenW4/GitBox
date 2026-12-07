@@ -930,6 +930,13 @@ async function redSince(ctx: PassCtx, car: Car): Promise<string> {
 const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.getTime() < Date.parse(await redSince(ctx, car)) + redHoldMs(ctx.params.ciMs);
 
 /**
+ * Whether red car `car`, as the last pass left it, keeps waiting PRs off it: it waits for the car below (its stored summary is that
+ * wait's note) within its hold (redHolds). Read before the pass's failure step, by a rebuild above it that would otherwise pack them
+ * (pass.ts leftQueue). Only that wait counts: the culprit call and the default branch's rerun hold no new car off a red car anywhere.
+ */
+export const holdsNewCarsOff = async (ctx: PassCtx, car: Car): Promise<boolean> => car.summary === WAIT_NOTE["below-running"] && await redHolds(ctx, car);
+
+/**
  * The train after handleFailures, and the car known not to land as it is (`red`): its new failures stay while it waits for its
  * triage or the car below, for at most redHoldMs from its first failed job. No car is stacked on it (pass.ts): a car on top of it
  * could not land either, and its PRs are packed when the red car is resolved.
