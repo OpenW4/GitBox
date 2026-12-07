@@ -36,7 +36,7 @@ import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { appPermission } from "../../remote/permission.ts";
+import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
@@ -880,7 +880,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         }
         if (await user.canWrite(repo)) return true;
         const why = await user.permissionError?.(repo);
-        if (!why) return false;
+        // A login with no live session that the app cannot read is passed over without holding the claim, as a no.
+        if (!why || why === unreadWhy(login, repo)) return false;
         if (await cachedWrite(rdb, login, repo, PERM_READ_TTL)) return true;
         errors.set(repo, why);
         return false;

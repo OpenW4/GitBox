@@ -23,7 +23,7 @@ import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
+import { endJob, recoverJobs, RUNNER_CRASH_LIMIT } from "../src/runner/lifecycle.ts";
 import { RUN_TAKEOVERS_MAX, taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
 import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
@@ -210,6 +210,86 @@ test("a try cut off in a workspace seeded at a merge goes on only when the kind 
   await t.close();
 });
 
+test("a later turn's fresh prompt, for a session its runner cannot resume, holds the task's prompt and the follow-up: a gate refusal or a lint ask", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async placeInputs() {},
+    async readChange(_d, _ws, base) { return { commit: `c${base.slice(1)}`, diff: [{ path: "src/lib.rs", status: "modified", patch: "diff --git a/src/lib.rs b/src/lib.rs\n" }] }; },
+    async releaseWorkspace() {},
+  };
+  let turns: TurnRequest[] = [], call = 10, report: SessionReport = { outcome: "pushed", summary: "Fix the crash" };
+  const DETAIL = "the refused change breaks the frobnicator";
+  let refuse = 1, unreadableAt = 0;
+  const answered: string[] = [];
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      const id = String(++call);
+      answered.push(id);
+      await o.queued?.(id);
+      if (answered.length === unreadableAt) return { callId: id, report: null, error: "no JSON", cost: 0.1 };
+      return { callId: id, report, cost: 0.1 };
+    },
+    workspace,
+    gate: async () => refuse-- > 0
+      ? { pass: false, step: "lint", problems: [{ step: "lint", code: "lint-script", path: "src/lib.rs", line: 3, detail: DETAIL }] }
+      : { pass: true, head: PUSHED, steps: [] },
+    recordGate: async () => {},
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const tryTask = async (number: number, k: KindModule): Promise<Task> => {
+    turns = [];
+    answered.length = 0;
+    const task = await insertTask(db, { item: { repo: "demo", number }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+    await runTask(db, { ...(await loadTask(db, task.id))!, state: "running" }, run, k, deps);
+    return task;
+  };
+
+  // A gate refusal: the follow-up resumes the session, and a new session would get the task's prompt, the tree note and the problems.
+  const refused = await tryTask(21, kind);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.fresh, undefined, "a session's first turn is the task's prompt already");
+  assert.equal(turns[0]!.resume, null, "a new session's first turn resumes nothing");
+  assert.equal(turns[1]!.resume, answered[0], "the follow-up resumes the first turn's call");
+  assert.ok(turns[1]!.prompt.includes(DETAIL), "the resumed session gets the refusal");
+  const fresh = turns[1]!.fresh ?? "";
+  assert.ok(fresh.includes(`task ${refused.id}`), "a new session gets the task's prompt");
+  assert.ok(fresh.includes(DETAIL), "and the refusal");
+  assert.ok(fresh.includes("git status"), "and is told to look at the tree the earlier session left");
+  assert.ok(!/\bagain\b|You reported/.test(fresh), "and is not told of a report it never wrote");
+
+  // A refusal, then a reply that is not the report: a new session for the report ask still hears of the refusal.
+  refuse = 1;
+  unreadableAt = 2;
+  await tryTask(23, kind);
+  unreadableAt = 0;
+  assert.equal(turns.length, 3);
+  assert.equal(turns[2]!.resume, answered[1], "the report ask resumes the refused turn's call");
+  assert.ok((turns[2]!.fresh ?? "").includes(DETAIL), "a new session for the report ask still hears of the refusal");
+
+  // A lint ask: a new session writes the report itself, with the problems kept out of its texts.
+  const MESSAGE = "name no frobnicator in the summary";
+  report = { outcome: "nothing-to-do", summary: "The frobnicator already does it" };
+  const linted = await tryTask(22, { ...kind, lint: async (_db, _t, _r, o) => o.stage === "first" ? [{ field: "summary", message: MESSAGE, text: "frobnicator" }] : [] });
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1]!.resume, answered[0]);
+  assert.ok(turns[1]!.prompt.includes(MESSAGE));
+  const lintFresh = turns[1]!.fresh ?? "";
+  assert.ok(lintFresh.includes(`task ${linted.id}`) && lintFresh.includes(MESSAGE), "a new session gets the task's prompt and the problems");
+  assert.ok(!/\bagain\b/.test(lintFresh), "and is not asked to reply with a report it never wrote again");
+  await t.close();
+});
+
 test("a review cut off while its passes run takes back their calls, asks none again, and its integrator's verdicts still apply", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
@@ -263,7 +343,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     taskState: async () => "running",
     inputs: {
       item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-      reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
     },
   };
   const base: KindModule = {
@@ -380,7 +460,7 @@ async function leasedRunCall(job: { resumes: number; crashResumes: number; cance
   };
   const inputs: SessionDeps["inputs"] = {
     item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-    reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
   };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
@@ -438,7 +518,7 @@ test("a call leased on a Task Runner outlives a runner killed past its job's cra
 
   // A new leader recovers the job (no stop mark: a kill): past its crash limit it fails, and the call its task's open run waits on stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   // The Task Runner answers while no job runs the task.
   const report = { outcome: "replied", summary: "Looks right." };
@@ -473,7 +553,7 @@ test("a review in its passes whose job ended unresumed keeps its leased pass cal
 
   // Recovered past its crash limit, the job fails; the pass call the open run's passes record names stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   const report = { outcome: "replied", summary: "Looks right." };
   assert.deepEqual(await submitCall(db, lease.secret, { ok: true, text: JSON.stringify(report), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });

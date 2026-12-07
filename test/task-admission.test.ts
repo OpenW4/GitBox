@@ -1,6 +1,6 @@
 // Task admission (src/runner/admission.ts) over a real model queue: under `inflight` queued task calls hold no room of the other
 // steps' jobs, task jobs start by the in-flight limit with no room check, and a run whose call has waited too long for a Task
-// Runner stops counting toward the limit; `jobs` keeps the room as it was.
+// Runner stops counting toward the limit; `jobs` keeps the room for new task jobs, and a resumed one starts without it.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
@@ -19,7 +19,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
-test("task admission: task calls leave other jobs their room under inflight, stalled runs stop counting, jobs mode unchanged", async () => {
+test("task admission: task calls leave other jobs their room under inflight, stalled runs stop counting, jobs mode gates new task jobs only", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "task-admission-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const token = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;
@@ -42,15 +42,18 @@ test("task admission: task calls leave other jobs their room under inflight, sta
 
   const jobs = admission("jobs", 2, 10, 40, { inFlight: 0, all: 0 });
   assert.equal(startRooms(st, jobs).room(0, other), 0, "under jobs the queued task calls hold olga's slot");
-  assert.ok(roomGated(jobs, true), "and task jobs wait for room");
+  assert.ok(roomGated(jobs, true, false), "and new task jobs wait for room");
+  assert.equal(roomGated(jobs, true, true), false, "a resumed task job is bound already and starts without room");
+  assert.ok(roomGated(jobs, false, true), "other model jobs still need it");
+  assert.equal(admit(jobs, jobs.activeCap, { task: true, resumed: true, serving: false }), "wait", "the process cap still holds a resumed task job");
 
   const live = [{ id: 11, step: "task", state: "waiting" as const, resumes: 1 }, { id: 12, step: "task", state: "waiting" as const, resumes: 1 }];
   const stalled = stalledTaskJobs(st.queue.all, now);
   assert.deepEqual([...stalled], [11], "the call that waited past the stall time marks its run stalled");
   const a = admission("inflight", 2, 10, 40, taskCounts(live, stalled));
   assert.ok(startRooms(st, a).room(0, other) > 0, "under inflight the task calls leave the other steps' jobs their room");
-  assert.equal(roomGated(a, true), false, "task jobs start without room");
-  assert.equal(roomGated(a, false), true, "other model jobs still need it");
+  assert.equal(roomGated(a, true, false), false, "task jobs start without room");
+  assert.equal(roomGated(a, false, false), true, "other model jobs still need it");
 
   // Limit 2 with one run stalled: one new task starts, the next waits; a woken run starts past the limit.
   const task = { task: true, resumed: false, serving: false };

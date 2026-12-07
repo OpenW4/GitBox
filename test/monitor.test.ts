@@ -138,6 +138,25 @@ test("update runs that record a park as a failure show by the third, with their 
   assert.ok(failing.folded.some((f) => f.detector === "repeated-asks" && f.count === 3), "the questions it asked are grouped under it");
 });
 
+test("runs failing with the same infrastructure error show to every reader, the error text to staff only", async () => {
+  const w = await newWorld();
+  const error = "the pod went away: node gpu-node-7 was evicted";
+  for (const n of [31, 32, 33]) {
+    const at = iso(NOW - (60 - n) * M);
+    const { id } = (await w.db.get(w.db.k.insertInto("tasks").values({ repo: "app", number: n, kind: "update", pushes: 1, state: "queued", created_at: at }).returning("id"))) as { id: number };
+    await w.db.run(w.db.k.insertInto("task_runs").values({ task_id: id, try: 1, claimed_at: at, ended_at: at, end_kind: "infra", layer: "pod", error }));
+  }
+  const failing = async (staff: boolean) => {
+    const r = await find(w, { staff });
+    return { f: flat(r.findings).find((f) => f.detector === "step-failing" && f.key.startsWith("task-failed:update:")), text: monitorLines(r, NOW).join("\n") };
+  };
+  const staff = await failing(true), other = await failing(false);
+  assert.ok(staff.f && other.f && staff.f.key === other.f.key, "both readers see the failing step");
+  assert.ok(staff.f.evidence.every((e) => e.note.includes(error)) && staff.text.includes(error));
+  assert.ok(other.f.evidence.every((e) => !e.note.includes("gpu-node-7") && /update task \d+ try 1 failed \(infrastructure: pod\)/.test(e.note)), "others get the note without the error");
+  assert.ok(!other.text.includes("gpu-node-7"), other.text);
+});
+
 test("a quiet hour with only waits on people, an open question, held items and normal call volume shows no problem", async () => {
   const w = await newWorld();
   await callRuns(w, steady(40, NOW));
@@ -198,6 +217,22 @@ test("a failed read of the monitor's records or the health checks is named in th
   assert.ok(report.findings.some((f) => f.detector === "step-failing"));
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { ...failing, now: () => NOW, checkout: async () => null, ask: async () => null });
   assert.ok([...(await loadEvalCauses(w.db)).keys()].some((k) => k.startsWith("task-failed:update:")));
+});
+
+test("a reader who is not staff does not read the health checks or Task Runner waits, and none of them shows in unread", async () => {
+  const w = await newWorld();
+  const calls = { checks: 0, runnerWaits: 0 };
+  const counting = {
+    ...sources,
+    checks: async () => { calls.checks++; throw new Error("no answer"); },
+    runnerWaits: async () => { calls.runnerWaits++; throw new Error("no answer"); },
+  };
+  const other = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, sources: counting });
+  assert.deepEqual(calls, { checks: 0, runnerWaits: 0 });
+  assert.deepEqual(other.unread, []);
+  const staff = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: true, sources: counting });
+  assert.deepEqual(calls, { checks: 1, runnerWaits: 1 });
+  assert.deepEqual(staff.unread, ["health", "runner-waits"]);
 });
 
 test("the investigation of a cause keyed by a private repo does not get its name", async () => {

@@ -43,3 +43,80 @@ test("an outside call made inside a transaction in the last hour warns staff onl
   assert.ok((await health(db, req("operator"))).problems.some((p) => p.area === "database"));
   assert.ok(!(await health(db, req("viewer"))).problems.some((p) => p.area === "database"));
 });
+
+test("polls that keep stopping at their time budget warn, and a finished poll after them clears it", async () => {
+  const { syncRunMode, NO_POLL_MODE } = await import("../src/mirror.ts");
+  const { saveSyncState } = await import("../src/data/mirror/sync.ts");
+  const { THRESHOLDS } = await import("../src/health-checks.ts");
+  const n = THRESHOLDS.pollStoppedStreak;
+  const freshMin = THRESHOLDS.pollStaleMs / 60_000 / 2;
+  const at = (minAgo: number) => new Date(Date.now() - minAgo * 60_000).toISOString();
+  for (const finisher of [syncRunMode("search", { budget: true }), syncRunMode("search", { catchupStopped: true, budget: true })]) {
+    const db = await connectDb(":memory:");
+    await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
+    await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }));
+    await saveSyncState(db, { polled_at: at(freshMin) });
+    const run = (m: number, mode: string | null) => db.run(db.k.insertInto("sync_runs").values({ started_at: at(m), ended_at: at(m - 0.5), mode, items: 0, error: mode ? null : "boom" }));
+    // Stopped polls with no-poll rows and a failed run between them; the run order is oldest first.
+    for (let i: number = n; i >= 1; i--) {
+      await run(i * 10 + 5, syncRunMode("search", { stopped: true, budget: true }));
+      await run(i * 10, i === 1 ? null : NO_POLL_MODE);
+    }
+    // A --full or --repo run never stops at a budget: it neither counts nor breaks the streak.
+    await run(6, syncRunMode("per-repo", { budget: false }));
+    await run(3, NO_POLL_MODE);
+    const sync = async () => (await health(db, req("operator"))).problems.filter((p) => p.area === "sync");
+    const warned = await sync();
+    assert.equal(warned.length, 1);
+    assert.equal(warned[0]!.tone, "warn");
+    assert.match(warned[0]!.text, new RegExp(`${n} polls in a row stopped at the time budget`));
+    assert.ok(!(await health(db, req("viewer"))).problems.some((p) => p.area === "sync" && /time budget/.test(p.text)), "a viewer gets the brief");
+
+    await run(2, finisher);
+    await saveSyncState(db, { polled_at: at(2) });
+    assert.deepEqual(await sync(), [], finisher);
+  }
+});
+
+test("a streak that fills the window of runs read is worded as a lower bound", async () => {
+  const { syncRunMode } = await import("../src/mirror.ts");
+  const { saveSyncState } = await import("../src/data/mirror/sync.ts");
+  const { SYNC_RUN_WINDOW } = await import("../src/data/views/health.ts");
+  const { THRESHOLDS } = await import("../src/health-checks.ts");
+  const at = (minAgo: number) => new Date(Date.now() - minAgo * 60_000).toISOString();
+  const db = await connectDb(":memory:");
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
+  await saveSyncState(db, { polled_at: at(THRESHOLDS.pollStaleMs / 60_000 / 2) });
+  for (let i = 0; i < SYNC_RUN_WINDOW + 5; i++) {
+    await db.run(db.k.insertInto("sync_runs").values({ started_at: at(i + 1), ended_at: at(i + 0.5), mode: syncRunMode("search", { stopped: true, budget: true }), items: 0 }));
+  }
+  const sync = (await health(db, req("operator"))).problems.filter((p) => p.area === "sync");
+  assert.equal(sync.length, 1);
+  assert.match(sync[0]!.text, /^At least \d+ polls in a row/);
+  assert.ok(Number(/\d+/.exec(sync[0]!.text)![0]) >= SYNC_RUN_WINDOW);
+});
+
+test("no finished poll for three backstops warns while repos are tracked", async () => {
+  const { syncRunMode, NO_POLL_MODE } = await import("../src/mirror.ts");
+  const { saveSyncState } = await import("../src/data/mirror/sync.ts");
+  const { THRESHOLDS } = await import("../src/health-checks.ts");
+  const staleMin = THRESHOLDS.pollStaleMs / 60_000;
+  const at = (minAgo: number) => new Date(Date.now() - minAgo * 60_000).toISOString();
+  // polled_at is old, or was never written: a tracked-only poll that leaves a repo unread finishes its run without recording it.
+  for (const polledAgo of [staleMin + 5, null]) {
+    for (const tracked of [true, false]) {
+      const db = await connectDb(":memory:");
+      if (tracked) await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
+      if (polledAgo !== null) await saveSyncState(db, { polled_at: at(polledAgo) });
+      // Runs of a plain tracked poll (it did not stop), the oldest one past the stale limit.
+      for (const m of [staleMin + 5, 15, 4]) await db.run(db.k.insertInto("sync_runs").values({ started_at: at(m), ended_at: at(m - 1), mode: syncRunMode("tracked", { budget: true }), items: 0 }));
+      await db.run(db.k.insertInto("sync_runs").values({ started_at: at(2), ended_at: at(1), mode: NO_POLL_MODE, items: 0 }));
+      const sync = (await health(db, req("operator"))).problems.filter((p) => p.area === "sync");
+      if (tracked) {
+        assert.equal(sync.length, 1, `polled ${polledAgo}`);
+        assert.equal(sync[0]!.tone, "warn");
+        assert.match(sync[0]!.text, /No poll has finished/);
+      } else assert.deepEqual(sync, []);
+    }
+  }
+});

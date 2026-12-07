@@ -28,6 +28,8 @@ export type TriageAction = { kind: TriageKind; params?: Record<string, unknown> 
 /** What the triage rules read of one open item. */
 export type TriageFacts = {
   repo: string; number: number; kind: "issue" | "pr"; now: number;
+  /** The item's last change on GitHub, as the mirror has it. */
+  updatedAt: string | null;
   /** The classification run whose verdicts count; null reads none. */
   run: string | null;
   pipelineOn: boolean; repoOn: boolean;
@@ -166,7 +168,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
       return typeof p === "number" && p >= JEV_FLAG_NO && p < yes;
     };
     const facts: TriageFacts = {
-      repo: r.repo, number: r.number, kind: r.kind === "pr" ? "pr" : "issue", now, run,
+      repo: r.repo, number: r.number, kind: r.kind === "pr" ? "pr" : "issue", now, updatedAt: r.updated_at ?? null, run,
       pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(r.repo)?.on === true, person: started.has(ref),
       draft: !!r.is_draft, inScope: inScope.has(ref), integration: batchPrs.has(ref) && !!r.author && own.has(r.author.toLowerCase()), held: backlog.has(ref),
       score: t.score,

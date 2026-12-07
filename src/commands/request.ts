@@ -40,14 +40,14 @@ import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
-import { COMMAND_TEXT_MAX, type CommandPart, type Parsed } from "./parsed.ts";
+import { itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
-import { classifyText, type Classified } from "./classify.ts";
+import { classifyText, planChange, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { dropsWords, planCommands, validatePlan } from "./plan.ts";
 import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
@@ -172,8 +172,8 @@ const STORE: RequestStore = {
   // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
   // a stopped gate's build cancel, the step's late reads and the re-step of this item they start): that runs after the step
   // returns. So the view request() reads right after the reduce may show the item before that re-step; do not rely on the
-  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after
-  // (the read job) must await db.settled() first.
+  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after must
+  // await db.settled() first: the read job's own process (execJob), or a pool worker at its stop (src/runner/worker-main.ts).
   reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
@@ -402,18 +402,10 @@ export function plannedIssue(f: Facts): boolean {
 
 /** A planned issue whose open question is its plan's (next.ts planAsk): after a plan, free text is feedback on it. */
 export function planAsked(f: Facts): boolean {
-  const q = f.question?.state === "open" ? f.question : null;
-  return plannedIssue(f) && q?.cause.kind === "recommendation" && q.cause.plan !== undefined;
+  return plannedIssue(f) && planQuestion(f.question);
 }
 
-/**
- * Text that answers a plan's question as the change to the plan it is: the sender's own words without the app's mention. Quoted
- * lines, code and HTML comments are not their words (commentLines) and are left out, as the parser leaves them out.
- */
-export function planChange(text: string, slug?: string | readonly string[]): Command[] {
-  const said = commentLines(slug ? withoutMention(text, slug) : text).filter(Boolean).join("\n").trim().slice(0, COMMAND_TEXT_MAX);
-  return said ? [{ word: "plan", instructions: said }] : [];
-}
+export { planChange };
 
 /** The plan change free text on one item makes, when that item's open question is its plan's; else null. */
 const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
@@ -778,7 +770,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), implementationPr: implementationPrOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 

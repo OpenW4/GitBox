@@ -222,11 +222,11 @@ export class WorkspaceHost {
     for (const c of calls.keys()) if (open(c)) h.calls.add(c);
     await this.#adoptLeft(id, h);
     const callOfRun = new Map([...calls].flatMap(([c, v]) => (v.runId === null ? [] : [[v.runId, c] as const])));
-    // A call the workspace does not name as its own (workspaces.remote_call_id) is a read-only sibling's.
-    await h.rows.serve(async (deadlineAt) => await claimHostedCalls(this.db, id, this.holder, deadlineAt), (run) => callOfRun.get(run), async (call) => {
-      const own = (await loadWorkspaces(this.db, { ids: [id] })).get(id)?.remote_call_id;
-      return own === null || own === undefined || Number(own) !== call;
-    });
+    // A call the workspace does not name as its own (workspaces.remote_call_id) is a read-only sibling's. Read before the claim,
+    // so a failed read fails the pass with nothing claimed and the next pass retries; the check then reads nothing.
+    const own = (await loadWorkspaces(this.db, { ids: [id] })).get(id)?.remote_call_id;
+    await h.rows.serve(async (deadlineAt) => await claimHostedCalls(this.db, id, this.holder, deadlineAt), (run) => callOfRun.get(run),
+      (call) => own === null || own === undefined || Number(own) !== call);
     if (h.calls.size || h.rows.running || h.left.size) {
       h.idleSince = null;
       return;

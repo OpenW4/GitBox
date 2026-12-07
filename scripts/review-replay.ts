@@ -15,7 +15,8 @@
 // the instance's database) for what only the instance knows: who started or approved the item, its owner statements, its
 // repo's guidance and prompt edits, AutoCraft's own logins (whose comments the review leaves out) and the maintainers.
 // `--item-state` also takes its parts and open question, which are usually what earlier reviews left. `--variant` sets
-// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant.
+// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant; a value that names
+// no variant is refused before the run starts.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -104,7 +105,7 @@ const [
   { connectDb }, { queryDb }, { reloadRepoOwners }, { Client, ONE_QUERY, writeItemNode }, { writeSetting }, { createEnv }, { createWorkspace, execWs, moveWorkspace },
   { sourceArchive }, { workspaceEnv }, { POD_UID }, { WS_POD_PATH }, { WorkspaceSession, WORKSPACE_SERVER }, { addWorkspaceCalls }, { callTaskTool, TASK_TOOLS },
   { mcpReply }, { acceptsEvents, progressTokenOf, toolWaiter }, { writeSnapshot, snapshotFile }, { updateSession }, session, { workspaceCallBundle },
-  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule,
+  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule, { variantOf },
 ] = await Promise.all([
   import("../src/db/open.ts"), import("../src/db/query-db.ts"), import("../src/repos.ts"), import("../src/mirror.ts"), import("../src/data/control/index.ts"),
   import("../src/build/envs.ts"), import("../src/build/workspaces.ts"), import("../src/build/workspace-launch.ts"), import("../src/build/workspace-pods.ts"),
@@ -112,8 +113,16 @@ const [
   import("../src/remote/tools.ts"), import("../src/dash/mcp/index.ts"), import("../src/dash/mcp/progress.ts"), import("../src/itemtools/snapshot.ts"),
   import("../src/data/task/index.ts"), import("../src/task/session.ts"), import("../src/build/workspace-call.ts"), import("../src/task/kinds/review.ts"),
   import("../src/task/review/context.ts"), import("../src/task/workspace.ts"), import("../src/effects/infra.ts"), import("../src/task/review/diff.ts"),
-  import("../worker/autocraft.mjs"),
+  import("../worker/autocraft.mjs"), import("../src/task/review/variant.ts"),
 ]);
+// The review falls back to auto on a value that names no variant; an eval run must not, so a bad --variant stops here.
+if (a.variant !== undefined) {
+  const v = variantOf(a.variant);
+  if ("error" in v) {
+    console.error(`--variant: ${v.error}\n${usage}`);
+    process.exit(2);
+  }
+}
 type Task = import("../src/task/contract.ts").Task;
 type TaskRun = import("../src/task/contract.ts").TaskRun;
 type RunEnd = import("../src/task/contract.ts").RunEnd;
@@ -419,7 +428,7 @@ const deps: import("../src/task/session.ts").SessionDeps = {
     ownerStatements: async () => facts?.ownerStatements ?? [],
     parts: async () => (a["item-state"] ? facts?.parts ?? [] : []),
     question: async () => (a["item-state"] ? facts?.question ?? null : null),
-    reference: () => false,
+    reference: async () => false,
     quiet: async () => false,
     ...(prDiff && { prDiff }),
   },
