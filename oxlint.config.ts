@@ -53,14 +53,11 @@ const notYetPassing = [
   "oxc/no-accumulating-spread",
   "prefer-const",
   "preserve-caught-error",
-  "typescript/await-thenable",
   "typescript/consistent-type-imports",
   "typescript/no-duplicate-type-constituents",
   "typescript/no-empty-object-type",
   "typescript/no-explicit-any",
-  "typescript/no-floating-promises",
   "typescript/no-import-type-side-effects",
-  "typescript/no-misused-promises",
   "typescript/no-misused-spread",
   "typescript/no-non-null-assertion",
   "typescript/no-unnecessary-type-assertion",
@@ -96,5 +93,10 @@ export default {
   // pass; report unused directives again once those are on.
   options: { ...cloudflare.options, reportUnusedDisableDirectives: "off" },
   // An override, because the preset turns some of these on in overrides of its own, which win over `rules`.
-  overrides: [{ files: ["**/*"], rules: Object.fromEntries([...notAdopted, ...notYetPassing].map((rule) => [rule, "off"])) }],
+  overrides: [
+    { files: ["**/*"], rules: Object.fromEntries([...notAdopted, ...notYetPassing].map((rule) => [rule, "off"])) },
+    // In test/ it reports every test() and describe() call of node:test, whose promises the runner itself awaits.
+    // test/no-floating-promises.test.ts still guards test/.
+    { files: ["test/**"], rules: { "typescript/no-floating-promises": "off" } },
+  ],
 };
