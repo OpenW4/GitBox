@@ -183,6 +183,36 @@ test("a call bound to a login whose runner reported the end of its login refresh
   await db.close();
 });
 
+test("a bound call is not kept for a hold's end that only a runner of the login that would not take it reported (another harness, or without its tier)", async () => {
+  const MIN = 60_000;
+  const others = [{ harness: "codex", models: { top: "gpt-6-astra" } }, { harness: "claude", models: { small: "haiku" } }];
+  for (const other of others) {
+    const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-other-")), "t.db"));
+    await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
+    await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    const t0 = Date.now(), until = t0 + 25 * MIN;
+    const held = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, refreshing = (await createToken(db, "dave", "second", { kind: "runner" })).row.id;
+    // Dave's claude runner holds for its reserve with no known end; his other runner's login refresh ends in 25 minutes.
+    const report = async (at: number) => {
+      await storeStatus(db, held, "dave", parseStatus({ slots: 1, busy: 0, readiness: "quota-held", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+      await storeStatus(db, refreshing, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: other.harness, models: other.models, reserve: { fiveHour: 0, weekly: 0 } }), at);
+    };
+    await report(t0);
+    const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true,
+      bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+    const sweep = async (at: number): Promise<number> => { await report(at); await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "=", id)); return await sweepTakers(db, at); };
+    const marked = async () => (await db.get(db.k.selectFrom("remote_calls").select(["state", "no_taker_since"]).where("id", "=", id)))!;
+
+    assert.equal(await sweep(t0), 0);
+    const first = await marked();
+    assert.equal(first.state, "queued");
+    assert.notEqual(first.no_taker_since, null, `${other.harness}: the wait for a taker starts at once`);
+    assert.equal(await sweep(t0 + NO_TAKER_MS), 1, `${other.harness}: withdrawn after NO_TAKER_MS, long before the other runner's end`);
+    assert.equal((await marked()).state, "failed");
+    await db.close();
+  }
+});
+
 test("approved work goes to a shared runner first, to the approver's Manual only runner when no shared runner has room, and to any runner that allows it once the approver's is silent", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-approved-")), "t.db"));
   for (const login of ["dave", "erin"]) {
