@@ -562,7 +562,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   // takes those locks before its BEGIN, after its first domains (sessionFirst), so the claim of the job, which takes it
   // exclusive after the role fence, can meet it in a cycle only while the processes disagree on `pg_write_mode`, or when
   // one transaction claims several jobs of one batch in another order (claimReady), where Postgres ends one of them as a
-  // deadlock and it runs again.
+  // deadlock: the batch's rows write runs again (retryRows), and so does claimReady's, in any write mode.
   const beginWrite = (tx: Tx | undefined, gate: boolean) => {
     const fence = fenceSql({ serializable: !!tx?.serializable });
     const head = (level: string): string => `BEGIN ISOLATION LEVEL ${level}; SET LOCAL lock_timeout = ${lockTimeout(tx)}`;

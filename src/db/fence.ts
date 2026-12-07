@@ -89,7 +89,11 @@ function jobFences(): JobFence[] {
   return [...out.values()].sort((a, b) => jobKey(a.jobId) - jobKey(b.jobId) || a.jobId - b.jobId);
 }
 
-/** The distinct job keys of `leases`, in their order: the job fence locks a write takes, in the one order every writer takes them. */
+/**
+ * The distinct job keys of `leases`, in their order: the job fence locks a write takes, in key order. A claim of several jobs
+ * (claimReady) takes them exclusive in dispatch order, so Postgres can end the claim or the write as a deadlock; each runs
+ * again (retryRows).
+ */
 const jobKeys = (leases: readonly JobFence[]): number[] => [...new Set(leases.map((l) => jobKey(l.jobId)))];
 
 const quoted = (text: string): string => `'${text.replace(/'/g, "''")}'`;
