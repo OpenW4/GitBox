@@ -10,6 +10,8 @@ import { conflictKind } from "../src/task/kinds/conflict.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { availableEntries } from "../src/skills/registry.ts";
 import { failedTwiceAsk } from "../src/item/next.ts";
+import type { Db } from "../src/db/index.ts";
+import { SerializationGaveUp } from "../src/db/write-mode.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -90,6 +92,25 @@ test("merge approves without a full review; review and merge asks for one first"
   const b = world(rowOf(), null);
   await send("review and merge", b);
   assert.deepEqual([b.now().row.goal, b.now().row.approved?.login, b.now().row.fullReview], ["merge", "mira", true]);
+});
+
+test("a command whose write gives up on contention is run again and recorded once", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const w = world(rowOf(), null);
+  // The real store's write, on a database whose first writes give up: a serializable write's conflicts, then a deadlock.
+  delete w.store.write;
+  const failures: Error[] = [new SerializationGaveUp(8, new Error("could not serialize access")), Object.assign(new Error("deadlock detected"), { code: "40P01" })];
+  const db = {
+    inTransaction: () => false,
+    write: async (fn: () => Promise<unknown>) => {
+      const failure = failures.shift();
+      if (failure) throw failure;
+      return await fn();
+    },
+  } as unknown as Db;
+  const r = await request(db, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "merge", via: "github" }, { store: w.store, readers: false, now: () => AT });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(w.events.map((e) => e.kind), ["command"]);
 });
 
 test("fix 1, drop 2, then merge answers the open recommendation as written", async () => {

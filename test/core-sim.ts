@@ -163,7 +163,7 @@ export async function coreSimDeps(world: Sim, o: { realMerge?: boolean; forkWork
       const row = (await loadItems(db, [k], "text")).get(refKey(k.repo, k.number));
       return { title: row?.title ?? "", body: row?.body ?? "", comments: [] };
     },
-    repoDocs: async () => [], reference: () => false,
+    repoDocs: async () => [], reference: async () => false,
     defaultHead: async (_db: unknown, repo: string) => world.state.repos.get(repo)!.mainHead,
   };
   world.deps = {

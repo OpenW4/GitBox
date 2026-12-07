@@ -999,6 +999,45 @@ test("a hold of a queued PR wakes the merge pass, which takes it out of its car;
   }
 });
 
+test("a merge pause keeps a queued PR's car: no leave-merge, a mark at its queued head, cleared when it is queued again or held", async () => {
+  const db = await testDb();
+  try {
+    const mira = { login: "mira", at: T0, via: "github" as const };
+    const row = rowOf(1, { state: "waiting", goal: "merge", approved: mira, started: mira, acceptedHead: "h1", wait: runnerWait("mira"), mergeQueued: { head: "h1", at: T0 } });
+    const pausedWait = { kind: "paused", ref: `switch:${REPO}`, since: T0, detail: { by: "switch", step: "merge" } } as Wait;
+    let mode: "paused" | "merge" = "paused";
+    const { s, deps } = world([row], (f) => (f.row.parked ? { type: "done", state: "parked", why: "held" }
+      : mode === "paused" ? { type: "wait", wait: pausedWait, effects: [], why: "merging is paused" }
+      : { type: "merge", head: "h1", hold: runnerWait("mira"), why: "every merge rule holds" }));
+    deps.applyCommands = (r, commands, by) => {
+      const hold = commands.some((c) => c.word === "hold");
+      return { row: hold ? { ...r, parked: { kind: "hold", by: by.login, at: at(5) } } : r, tasks: [], effects: [], cancel: [], queuedBehind: null, line: hold ? "held" : "nothing" };
+    };
+    const stored = () => s.rows.get(itemId(key(1)))!;
+    const effects = (kind: Effect["kind"]) => s.effects.filter((e) => e.kind === kind);
+
+    await recheckItem(db, key(1), at(1), "recheck", { deps });
+    assert.equal(stored().mergeQueued, null, "the paused PR is out of the queue");
+    assert.deepEqual(stored().mergePaused, { head: "h1", at: T0 }, "marked paused at the head it was queued at");
+    assert.equal(effects("leave-merge").length, 0, "the pause does not wake the pass to take it out of its car");
+
+    mode = "merge";
+    await recheckItem(db, key(1), at(2), "recheck", { deps });
+    assert.equal(stored().mergeQueued?.head, "h1", "queued again once the pause lifts");
+    assert.equal(stored().mergePaused ?? null, null, "and the mark is gone");
+    assert.equal(effects("request-merge").length, 1, "the pass is woken for it");
+
+    mode = "paused";
+    await recheckItem(db, key(1), at(3), "recheck", { deps });
+    assert.deepEqual(stored().mergePaused?.head, "h1");
+    await reduceItem(db, { item: key(1), at: at(5), key: "comment:h1", kind: "command", by: { login: "mira", at: at(5), via: "github" }, commands: [{ word: "hold" }], text: "hold" }, deps);
+    assert.equal(stored().mergePaused ?? null, null, "a hold clears the mark");
+    assert.deepEqual(effects("leave-merge").map((e) => e.kind === "leave-merge" ? e.head : null), ["h1"], "and wakes the pass once to take the PR out of its car");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a merge car's CI fix that cannot go on ends failed and asks nobody: the car goes on with no fix", () => {
   const trigger: Task["trigger"] = { failingChecks: ["docs"], carFix: { car: 3, tip: "t1", base: "b1" } };
   const task: Task = {
