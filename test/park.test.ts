@@ -635,6 +635,8 @@ test("a run in its passes holds a slot of its runner only while one of its pass 
   calls.d = { call: await call("queued") };
   calls.e = { call: await call("queued"), login: "bob" };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  // The general view, with no placed calls, counts both on bob as well.
+  assert.deepEqual({ ...await slots(), calling: undefined, elsewhere: undefined }, { calling: undefined, elsewhere: undefined, bob: 2, eve: 1 });
   const both = await loadPassView(s.db, task, new Map([["bob", 1], ["eve", 1]]));
   assert.deepEqual({ bob: both.pending.get("bob") ?? 0, eve: both.pending.get("eve") ?? 0 }, { bob: 2, eve: 1 });
   await s.t.close();

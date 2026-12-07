@@ -79,7 +79,8 @@ export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calli
 
 /**
  * The runs of each login about to make a call, in its slots and on its Interactive slots (loadRouteView), and in the slots of each
- * login a run's pass call is queued on beside its own (`elsewhere`). Logins compare case-insensitively. Pure.
+ * login a run's pass call is queued on beside its own (`elsewhere`). A calling slots-lane run in its passes holds a slot for
+ * each pass call queued on its own login (`ownQueued`). Logins compare case-insensitively. Pure.
  */
 export function pendingOf(runs: readonly LiveRunLane[]): Pick<RouteView, "pending" | "interactivePending"> {
   const pending = new Map<string, number>(), interactivePending = new Map<string, number>();
@@ -89,23 +90,17 @@ export function pendingOf(runs: readonly LiveRunLane[]): Pick<RouteView, "pendin
     const lane = runLane(r, r.login);
     if (lane === "own" || !r.calling) continue;
     add(lane === "interactive" ? interactivePending : pending, r.login);
+    if (lane === "slots" && (r.ownQueued ?? 0) > 1) pending.set(lower(r.login), pending.get(lower(r.login))! + r.ownQueued! - 1);
   }
   return { pending, interactivePending };
 }
 
 /**
- * Counts in `pending` each pass call that `own`, the runs that placed `placed`, have queued on their own login (pendingOf counts
- * such a run once there), then adds the queued calls `placed` (by login) that those runs do not already hold: a login gets the
- * calls beyond the runs' count. Pure.
+ * Adds to `pending` the queued calls `placed` (by login) that `own`, the runs that placed them, do not already hold (pendingOf
+ * counts their pass calls queued on their own login and elsewhere): a login gets the calls beyond the runs' count. Pure.
  */
 function addPlaced(pending: Map<string, number>, own: readonly LiveRunLane[], placed: ReadonlyMap<string, number>): void {
   const held = pendingOf(own).pending, more = new Map<string, number>();
-  for (const r of own) {
-    if (runLane(r, r.login) !== "slots" || !r.calling || (r.ownQueued ?? 0) <= 1) continue;
-    const k = lower(r.login), uncounted = r.ownQueued! - 1;
-    held.set(k, (held.get(k) ?? 0) + uncounted);
-    pending.set(k, (pending.get(k) ?? 0) + uncounted);
-  }
   for (const [login, n] of placed) more.set(lower(login), (more.get(lower(login)) ?? 0) + n);
   for (const [k, n] of more) {
     const extra = n - (held.get(k) ?? 0);
