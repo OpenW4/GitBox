@@ -27,6 +27,8 @@ export class TarError extends Error {}
  * Another try gets the same answer, unlike a download that failed or came back cut short.
  */
 export class SourceRefused extends TarError {}
+/** A source refused for its size: the tarball is over the download cap, or its tree over the unpacked limit. */
+export class SourceTooLarge extends SourceRefused {}
 
 /**
  * How a SourceRefused message begins when GitHub served no such commit. Anonymous downloads get the same answer for every commit
@@ -163,7 +165,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const type = String.fromCharCode(h[156] || 0x30);
     const size = octal(h, 124, 12);
     total += size;
-    if (total > limits.maxBytes) throw new SourceRefused("archive too large when unpacked");
+    if (total > limits.maxBytes) throw new SourceTooLarge("archive too large when unpacked");
     const padded = Math.ceil(size / 512) * 512;
     const isMeta = type === "x" || type === "g" || type === "L" || type === "K";
     if (isMeta && size > 1024 * 1024) throw new TarError("oversized header record");
@@ -196,7 +198,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     } else if (type === "0" || type === "7") {
       if (psize !== size) {
         total += psize - size;
-        if (total > limits.maxBytes) throw new SourceRefused("archive too large when unpacked");
+        if (total > limits.maxBytes) throw new SourceTooLarge("archive too large when unpacked");
       }
       if (!rel) throw new SourceRefused(`file without a path below the root: ${name}`);
       const full = join(ensureDir(dest, rel.slice(0, -1)), rel[rel.length - 1]!);
@@ -282,12 +284,12 @@ export async function downloadAndExtract(url: string, dest: string, maxBytes: nu
   if (res.status === 404 || res.status === 410) throw new SourceRefused(`${SOURCE_MISSING} (HTTP ${res.status})`);
   if (!res.ok || !res.body) throw new TarError(`source download failed: HTTP ${res.status}`);
   const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > maxBytes) throw new SourceRefused("source tarball too large");
+  if (declared > maxBytes) throw new SourceTooLarge("source tarball too large");
   let got = 0;
   const capped = (async function* () {
     for await (const c of Readable.fromWeb(res.body as never) as AsyncIterable<Buffer>) {
       got += c.length;
-      if (got > maxBytes) throw new SourceRefused("source tarball too large");
+      if (got > maxBytes) throw new SourceTooLarge("source tarball too large");
       yield c;
     }
   })();
