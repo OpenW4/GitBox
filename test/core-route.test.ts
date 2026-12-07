@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, claimClass, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -8,7 +8,9 @@ import { AUTO_RULE, itemId, type ItemRow } from "../src/item/contract.ts";
 import { taskRoute } from "../src/item/next.ts";
 import type { Task, TaskKind } from "../src/task/contract.ts";
 import type { RunnerRow, UserSettings } from "../src/data/runners/types.ts";
-import { DEFAULT_SCORE_CTX } from "../src/sched/score.ts";
+import { DEFAULT_SCORE_CTX, schedBand } from "../src/sched/score.ts";
+import { poolTakes } from "../src/item/facts.ts";
+import type { EnvRecord } from "../src/data/build/index.ts";
 
 const NOW = Date.parse("2026-11-29T18:00:00Z");
 const T = new Date(NOW).toISOString();
@@ -65,6 +67,17 @@ test("a runner takes a task only while it can run it: a maintainer's, claiming, 
   assert.deepEqual(routed(view([runner("lee", { role: "viewer" })]), { task: task(2, "review"), row: row(2, auto) }), {});
   // A pushing task also needs the push check's model on the same login.
   assert.deepEqual(routed(view([runner("lee", { models: { mid: "claude-sonnet-4" } })]), { task: task(3, "fix"), row: row(3, auto) }), {});
+});
+
+test("the reviews that hold an approved PR's merge, before it and of AutoCraft's fix-ups, take the approved lane; the post-merge review does not", () => {
+  const post = task(1, "review", { scope: "post-merge" });
+  const notApproved = row(1, { approved: null, goal: "review" });
+  for (const scope of ["pre-merge", "fix-check"] as const) {
+    const t = task(1, "review", { scope });
+    assert.ok(claimClass(t, row(1)) < claimClass(post, row(1)), `${scope} is claimed before the post-merge review`);
+    assert.ok(schedBand(t, row(1)) > schedBand(post, row(1)), `${scope} ranks above the post-merge review`);
+    assert.ok(schedBand(t, row(1)) > schedBand(t, notApproved), `${scope} of a PR not approved for merge`);
+  }
 });
 
 test("slots count every lease and every task bound to the login that has no lease yet", () => {
@@ -310,7 +323,7 @@ const LOGINS = ["mira", "lee", "dylan", "ben"] as const;
 const REPOS = ["app", "lib"] as const;
 const KINDS: { kind: TaskKind; scope: Task["scope"] }[] = [
   { kind: "review", scope: "full" }, { kind: "review", scope: "final" }, { kind: "review", scope: "delta" }, { kind: "review", scope: "issue" },
-  { kind: "review", scope: "post-merge" }, { kind: "fix", scope: null }, { kind: "ci-fix", scope: null }, { kind: "conflict", scope: null },
+  { kind: "review", scope: "post-merge" }, { kind: "review", scope: "pre-merge" }, { kind: "review", scope: "fix-check" }, { kind: "fix", scope: null }, { kind: "ci-fix", scope: null }, { kind: "conflict", scope: null },
   { kind: "implement", scope: null }, { kind: "plan", scope: null },
 ];
 const some = <T,>(r: Rng, xs: readonly T[], p: number): T[] => xs.filter(() => r.chance(p));
@@ -421,6 +434,35 @@ test("after one routing pass no task waits for a runner while one that may take 
     const without = await passOf(callless, cands, runnable);
     if (JSON.stringify([...routes]) !== JSON.stringify([...without])) breaks.push(`seed ${seed}: runs without a call change the routes`);
     for (const b of [...routingBreaks(v0, cands, runnable, routes), ...reasonBreaks(v0, cands, runnable, routes), ...talkBreaks(v0, cands), ...lineBreaks(v0, cands, runnable)]) breaks.push(`seed ${seed}: ${b}`);
+  }
+  assert.deepEqual(breaks.slice(0, 5), []);
+});
+
+test("tasks the workspace pool holds are left out before any facts load, and the routes stay those of a pass that asks about them", async () => {
+  const breaks: string[] = [];
+  for (let seed = 1; seed <= 400; seed++) {
+    const { v, cands, runnable } = randomWorld(seed);
+    const r = rng(seed + 100_000);
+    const slots = r.int(1, 4);
+    const env = { id: "k", kind: "kubernetes", enabled: true, confidential: false, health: null, settings: { workspaceSlots: slots } } as unknown as EnvRecord;
+    const items = cands.map(({ task }) => itemId(task.item));
+    const pools = [{ active: r.int(0, slots + 1), holders: new Set(some(r, items, 0.3)) }, { active: slots, holders: new Set<string>() }];
+    for (const [i, pool] of pools.entries()) {
+      const at = `seed ${seed} pool ${i} (${pool.active} of ${slots})`;
+      const takes = poolTakes([env], pool);
+      // queuedHold: a task the pool does not take waits `pod`, never for a runner.
+      const ready = new Set(cands.flatMap(({ task }) => (runnable.has(task.id) && takes(task) ? [task.id] : [])));
+      const all = await passOf(copyView(v), cands, ready);
+      const asked: RouteCand[] = [];
+      const kept = cands.filter(({ task }) => takes(task));
+      const filtered = await routeRunnable(copyView(v), kept, async (batch) => {
+        asked.push(...batch);
+        return new Set(batch.flatMap(({ task }) => (ready.has(task.id) ? [task.id] : [])));
+      });
+      for (const { task } of asked) if (!takes(task)) breaks.push(`${at}: facts asked for task ${task.id}, which the pool holds`);
+      if (i === 1 && asked.length) breaks.push(`${at}: a full pool with no holders asked about ${asked.length} tasks`);
+      if (JSON.stringify([...filtered].sort(([a], [b]) => a - b)) !== JSON.stringify([...all].sort(([a], [b]) => a - b))) breaks.push(`${at}: the pre-filter changes the routes`);
+    }
   }
   assert.deepEqual(breaks.slice(0, 5), []);
 });

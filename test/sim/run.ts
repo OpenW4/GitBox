@@ -1,10 +1,10 @@
 // Runs a scenario (design 10.2): the acts at their times, and between them the core steps on the simulated clock. After
-// every act and every clock tick the item, effects and task steps run until a round does nothing; the sweep runs every
+// every act and every clock tick the item, merge, effects, status and task steps run until a round does nothing; the sweep runs every
 // SWEEP_EVERY_MS of simulated time. The task step runs alongside the clock, one at a time like its job lane, so a turn
 // that takes simulated time does not stop time.
 import { performance } from "node:perf_hooks";
 import { saveSettings } from "../../src/data/control/settings.ts";
-import { effectsStep, itemStep, sweepStep, taskStep, type StepReport } from "../../src/runner/core-steps.ts";
+import { effectsStep, itemStep, mergeStep, statusStep, sweepStep, taskStep, type StepReport } from "../../src/runner/core-steps.ts";
 import { SWEEP_EVERY_MS } from "../../src/item/sweep.ts";
 import { settle } from "./clock.ts";
 import { report, type SimReportFull } from "./check.ts";
@@ -12,13 +12,13 @@ import type { CoreSteps, Scenario, SimWorld } from "./contract.ts";
 import { sim } from "./world.ts";
 
 /** The real core steps of src/runner/core-steps.ts. */
-export const realSteps: CoreSteps = { item: itemStep, task: taskStep, effects: effectsStep, sweep: sweepStep };
+export const realSteps: CoreSteps = { item: itemStep, task: taskStep, merge: mergeStep, effects: effectsStep, status: statusStep, sweep: sweepStep };
 
 /** Steps that do nothing and count their calls: a scenario runs end to end before the core is built. */
 export function stubSteps(): CoreSteps & { calls: Record<keyof CoreSteps, number> } {
-  const calls = { item: 0, task: 0, effects: 0, sweep: 0 };
+  const calls = { item: 0, task: 0, merge: 0, effects: 0, status: 0, sweep: 0 };
   const none = (k: keyof CoreSteps) => async (): Promise<StepReport> => { calls[k]++; return { did: 0, note: "stub" }; };
-  return { calls, item: none("item"), task: none("task"), effects: none("effects"), sweep: none("sweep") };
+  return { calls, item: none("item"), task: none("task"), merge: none("merge"), effects: none("effects"), status: none("status"), sweep: none("sweep") };
 }
 
 export type RunOptions = {
@@ -70,11 +70,13 @@ export async function runScenario(world: SimWorld, scenario: Scenario, steps: Co
       const t = performance.now();
       const item = await steps.item(db, clock.now(), deps);
       maxStepMs = Math.max(maxStepMs, performance.now() - t);
+      const merge = await steps.merge(db, clock.now(), deps);
       const effects = await steps.effects(db, clock.now(), deps);
+      const status = await steps.status(db, clock.now(), deps);
       startTask();
       await settle();
       rethrow();
-      if (item.did + effects.did === 0 && before === s.state.emitted + s.state.writes.length + task.did) return;
+      if (item.did + merge.did + effects.did + status.did === 0 && before === s.state.emitted + s.state.writes.length + task.did) return;
     }
   };
 

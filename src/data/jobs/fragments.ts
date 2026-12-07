@@ -47,18 +47,26 @@ export const jobStateOf = (eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<s
 export const resumingJobs = (db: Db) => queryDb(db).k.selectFrom("main.jobs").select("id").where("state", "in", ["queued", "waiting"]).where("resumes", ">", 0);
 
 /**
- * The remote call in `callIdRef` is one an open task run waits on (task_runs.call_id, which holds the id as text). A task run
- * outlives the job that ran it: the task's next job goes on from the run's call (src/runner/core-steps.ts taskStep), so a job's end
- * or a runner restart leaves these calls, their agent runs and their replies alone. The run's own end or loss withdraws its call.
+ * The remote call in `callIdRef` is one an open task run waits on: its last call (task_runs.call_id, which holds the id as text),
+ * or a pass call its passes record names (task_runs.pass_record calls, a review in its passes). A task run outlives the job that
+ * ran it: the task's next job goes on from the run's call or its passes' calls (src/runner/core-steps.ts taskStep), so a job's end
+ * or a runner restart leaves these calls, their agent runs and their replies alone. The run's own end or loss withdraws them.
  */
-export const openRunCall = (db: Db, eb: kx.AnyEb, callIdRef: kx.Ex): AliasableExpression<SqlBool> =>
-  eb(kx.bytewise(db, eb.cast<string>(kx.exprOf(eb, callIdRef), "text")), "in", kx.schemaEb(eb).selectFrom("main.task_runs as tro").select("tro.call_id").where("tro.ended_at", "is", null).where("tro.call_id", "is not", null));
+export const openRunCall = (db: Db, eb: kx.AnyEb, callIdRef: kx.Ex): AliasableExpression<SqlBool> => {
+  const id = kx.bytewise(db, eb.cast<string>(kx.exprOf(eb, callIdRef), "text"));
+  const pass = kx.jsonObjectValues(db, "trp.pass_record", "$.calls", "call", "trc");
+  return eb.or([
+    eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as tro").select("tro.call_id").where("tro.ended_at", "is", null).where("tro.call_id", "is not", null)),
+    eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as trp").crossJoin(pass.from).select(kx.bytewise(db, pass.value).as("call")).where("trp.ended_at", "is", null).where("trp.pass_record", "is not", null).where(pass.value, "is not", null)),
+  ]);
+};
 
 /**
  * A `remote_calls` row (unaliased in the enclosing statement) of an earlier run of a resumed job that has not ended: it waits for adoption, with
  * no caller polling it. While the job waits in the queue its queued and leased calls count (a requeue of a woken job's call must not lose it to the gone-expiry);
  * Every open call of a parked job counts: the job parked on it and its wake comes back for it.
- * So does a leased call an open task run waits on whose job ended (openRunCall): the task's next job takes it.
+ * So does a leased call an open task run waits on whose job ended (openRunCall: its last call, or a pass call its passes record
+ * names): the task's next job takes it.
  */
 export const earlierRunCall = (db: Db, eb: kx.AnyEb): AliasableExpression<SqlBool> => eb.or([
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as j").select(one(eb)).where("j.id", "=", kx.ref<number>("remote_calls.job_id")).where("j.resumes", ">", 0)
@@ -71,8 +79,14 @@ export const earlierRunCall = (db: Db, eb: kx.AnyEb): AliasableExpression<SqlBoo
 export const itemsSumSince = (eb: kx.AnyEb, step: string, sinceRef: kx.Ex): Expression<number> =>
   kx.schemaEb(eb).selectFrom("main.jobs as js").select((e) => e.fn.coalesce(e.fn.sum<number>("js.items"), e.lit(0)).as("n")).where("js.step", "=", step).where("js.started_at", ">=", kx.exprOf(eb, sinceRef)) as unknown as Expression<number>;
 
-/** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. */
+/** Error text of jobs a runner stop or restart ended without resuming them; the planner does not count them as failures. A restart's end past the crash limit is RUNNER_CRASH_LIMIT instead, which it does count. */
 export const RUNNER_STOPPED = "The runner stopped while this job ran; start it again if needed.";
+/**
+ * Error text of a job whose crash resume recovery refused at MAX_RESUMES (src/runner/resuming.ts): its runner crashed or its lease ran
+ * out, after resumes from such ends or from a lost database connection. Unlike
+ * RUNNER_STOPPED it counts as the step's failure, and it warns until an operator acknowledges it (loadDeadlineStops).
+ */
+export const RUNNER_CRASH_LIMIT = "This job ended uncleanly (a crash, a lost lease or database connection) more often than a job may resume from; it is not resumed again: start it again if needed.";
 /** Error text of a job whose run found saved state newer than its build and that could not be handed over (src/runner/lifecycle.ts endJob); like RUNNER_STOPPED, the planner does not count it as a failure. */
 export const NEWER_STATE_FAILED = "The job's saved state is newer than this build, and it could not be queued for a newer one; start it again if needed.";
 /** The summary prefix of a job that ended waiting for the GitHub write budget (src/runner/exec.ts): it says nothing about its items, so it neither counts as a failure nor ends a failure streak. */

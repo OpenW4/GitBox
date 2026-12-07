@@ -11,6 +11,7 @@ import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { MonitorFinding } from "../src/dash/api/v2/shapes.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { listQuietPrs } from "../src/data/security/quiet.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -137,6 +138,25 @@ test("update runs that record a park as a failure show by the third, with their 
   assert.ok(failing.folded.some((f) => f.detector === "repeated-asks" && f.count === 3), "the questions it asked are grouped under it");
 });
 
+test("runs failing with the same infrastructure error show to every reader, the error text to staff only", async () => {
+  const w = await newWorld();
+  const error = "the pod went away: node gpu-node-7 was evicted";
+  for (const n of [31, 32, 33]) {
+    const at = iso(NOW - (60 - n) * M);
+    const { id } = (await w.db.get(w.db.k.insertInto("tasks").values({ repo: "app", number: n, kind: "update", pushes: 1, state: "queued", created_at: at }).returning("id"))) as { id: number };
+    await w.db.run(w.db.k.insertInto("task_runs").values({ task_id: id, try: 1, claimed_at: at, ended_at: at, end_kind: "infra", layer: "pod", error }));
+  }
+  const failing = async (staff: boolean) => {
+    const r = await find(w, { staff });
+    return { f: flat(r.findings).find((f) => f.detector === "step-failing" && f.key.startsWith("task-failed:update:")), text: monitorLines(r, NOW).join("\n") };
+  };
+  const staff = await failing(true), other = await failing(false);
+  assert.ok(staff.f && other.f && staff.f.key === other.f.key, "both readers see the failing step");
+  assert.ok(staff.f.evidence.every((e) => e.note.includes(error)) && staff.text.includes(error));
+  assert.ok(other.f.evidence.every((e) => !e.note.includes("gpu-node-7") && /update task \d+ try 1 failed \(infrastructure: pod\)/.test(e.note)), "others get the note without the error");
+  assert.ok(!other.text.includes("gpu-node-7"), other.text);
+});
+
 test("a quiet hour with only waits on people, an open question, held items and normal call volume shows no problem", async () => {
   const w = await newWorld();
   await callRuns(w, steady(40, NOW));
@@ -159,6 +179,23 @@ test("a reader's findings count only the repos they may see: another repo's reco
   const asks = seen.find((f) => f.detector === "repeated-asks")!;
   assert.ok(asks.count === 3 && asks.evidence.every((e) => /3 such questions on 3 items/.test(e.note)));
   assert.ok(seen.every((f) => f.summary.startsWith(`${f.count} piece`) && f.firstSeen >= iso(NOW - 40 * M)), "no summary or age from the other repo");
+});
+
+test("a quiet PR's records reach no finding of a reader without internals: no evidence, note, blocked item or count of it", async () => {
+  const w = await newWorld();
+  for (const n of [21, 22, 23, 24]) await parkedUpdate(w, n, 80 + n);
+  await w.db.run(w.db.k.insertInto("security_findings").values({ repo: "app", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", fix_pr: 22, created_at: "t", updated_at: "t" }));
+  const quiet = await listQuietPrs(w.db);
+  assert.ok(quiet.has("app#22"));
+  const staff = flat((await find(w)).findings);
+  const staffAsks = staff.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(staffAsks.evidence.some((e) => e.ref?.number === 22 && e.note.includes("app#22")), "staff see the quiet PR");
+
+  const other = flat((await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, quiet, sources })).findings);
+  assert.ok(!other.some((f) => f.evidence.some((e) => (e.ref?.repo === "app" && e.ref.number === 22) || e.note.includes("app#22"))), "no evidence names it");
+  assert.ok(!other.some((f) => f.blocked.some((r) => r.repo === "app" && r.number === 22)), "it blocks nothing they see");
+  const asks = other.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(asks.count < staffAsks.count && asks.evidence.every((e) => /3 such questions on 3 items/.test(e.note)), "it adds to no count");
 });
 
 test("a task that waits for a Task Runner with free slots is shown to staff only", async () => {
@@ -226,7 +263,7 @@ test("progress stops and ends that found no room are no infrastructure failures"
     ...noFacts(),
     taskRuns: [1, 2, 3, 4].map((id) => ({
       id, taskId: id, kind: "fix", repo: "app", number: id, try: 1, claimedAt: iso(NOW - 30 * M), endedAt: iso(NOW - 10 * M), endKind: id === 4 ? "outcome" : "infra", outcome: id === 4 ? "pushed" : null,
-      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null,
+      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null, taskState: "done",
     })),
   });
   assert.deepEqual(keys(noMonitor(), ends("pod", "the pod went away")), ["infra:pod"]);
@@ -271,7 +308,7 @@ test("a running job, task or call is stalled only past the bound its own history
     ...noFacts(),
     taskRuns: Array.from({ length: 10 }, (_, i) => ({
       id: i + 1, taskId: i + 1, kind: "fix", repo: "app", number: i + 1, try: 1, claimedAt: iso(NOW - 20 * H), endedAt: iso(NOW - 15 * H), endKind: "outcome", outcome: "pushed",
-      layer: null, error: null, workspaceId: null, firstCallId: null,
+      layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done",
     })),
   };
   const task = (claimedMin: number): MonitorFacts["liveTasks"][number] => ({ id: 20, repo: "app", number: 20, kind: "fix", state: "running", createdAt: iso(NOW - 8 * H), infraFailures: 0, headAtStart: null, runId: 21, runClaimedAt: iso(NOW - claimedMin * M) });

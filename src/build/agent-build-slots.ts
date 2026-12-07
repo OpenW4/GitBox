@@ -6,8 +6,11 @@
 //
 // A command asks for a slot before its pod is made (takeAgentBuildSlot), and asks again at each look while it waits. The line
 // takes users in turn: a waiting command's round is the slots its user already holds plus its place among that user's waiting
-// commands, oldest first; the line goes by round, then by when the command first asked. Grants go down the line while slots are
-// free and the user is under their own cap. The wait never fails: it is named in the call's progress and result
+// commands that can take a slot, oldest first; the line goes by round, then by when the command first asked. Grants go down the
+// line while slots are free and the user is under their own cap. A workspace runs one build pod at a time, so a grant skips a
+// command whose workspace already holds a slot (granted before or earlier in the same pass): it keeps its first ask, takes no
+// round of its user's turns, and the slot goes to the next in line. It is shown last in the line, as waiting for its workspace's
+// other build, not as next. The wait never fails: it is named in the call's progress and result
 // (slotWaitText), with the user's cap and where it comes from once they are at it. The rows are in the database
 // (agent_build_slots), so every process sees one line, a command asking again keeps its place, and a waiting row whose waiter
 // stopped asking (WAITER_GONE_MS) loses it.
@@ -39,7 +42,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 const key = (login: string): string => login.toLowerCase();
 
 /** The parts of a row the line reads. */
-export type SlotRow = Pick<AgentSlotRow, "id" | "login" | "state" | "created_at">;
+export type SlotRow = Pick<AgentSlotRow, "id" | "workspace_id" | "login" | "state" | "created_at">;
 
 /** Where a user's cap comes from: an operator's limit for the user, the per-user setting, or the total below either. */
 export type CapSource = "override" | "setting" | "total";
@@ -54,10 +57,12 @@ export function capOf(login: string, total: number, perLogin: number, overrides:
 /**
  * The line over `rows` with `total` slots and at most `perLogin` per user, or a user's own limit in `overrides` (by lower-cased
  * login), never above `total`: `order`, every waiting row next first; `grant`, those of them that get a slot now; `line`, the
- * rest in order; `held`, the slots per user once granted, most first; `inUse`, their sum; `perLogin`, the cap of a user
- * without an override.
+ * rest in order; `blocked`, those of `line` that wait for their own workspace's other build; `held`, the slots per user once
+ * granted, most first; `inUse`, their sum; `perLogin`, the cap of a user without an override. A waiting row whose workspace
+ * already holds a slot, granted before or earlier in this pass, is not granted (a workspace runs one build pod at a time): it
+ * stays in `line` and in `blocked`, and the slot goes on down the line. It takes no round of its user's turns.
  */
-export function slotLine(rows: readonly SlotRow[], total: number, perLogin: number, overrides: ReadonlyMap<string, number> = new Map()): { order: number[]; grant: number[]; line: number[]; held: [string, number][]; inUse: number; total: number; perLogin: number } {
+export function slotLine(rows: readonly SlotRow[], total: number, perLogin: number, overrides: ReadonlyMap<string, number> = new Map()): { order: number[]; grant: number[]; line: number[]; blocked: number[]; held: [string, number][]; inUse: number; total: number; perLogin: number } {
   const cap = Math.max(0, Math.min(perLogin, total));
   const caps = new Map<string, number>();
   const capFor = (k: string): number => {
@@ -68,34 +73,53 @@ export function slotLine(rows: readonly SlotRow[], total: number, perLogin: numb
   const held = new Map<string, number>();
   const names = new Map<string, string>();
   const waiting = new Map<string, SlotRow[]>();
+  // The workspaces holding a slot: a second command of one of them would only wait for the other's pod with its slot unused.
+  const busy = new Set<number>();
   for (const r of rows) {
     const k = key(r.login);
     if (!names.has(k)) names.set(k, r.login);
-    if (r.state === "granted") held.set(k, (held.get(k) ?? 0) + 1);
-    else waiting.set(k, [...(waiting.get(k) ?? []), r]);
+    if (r.state === "granted") {
+      held.set(k, (held.get(k) ?? 0) + 1);
+      busy.add(r.workspace_id);
+    } else waiting.set(k, [...(waiting.get(k) ?? []), r]);
   }
   const byAge = (a: SlotRow, b: SlotRow): number => a.created_at.localeCompare(b.created_at) || a.id - b.id;
-  const order = [...waiting].flatMap(([k, rs]) => rs.sort(byAge).map((r, i) => ({ r, round: (held.get(k) ?? 0) + i })))
-    .sort((a, b) => a.round - b.round || byAge(a.r, b.r)).map((x) => x.r);
+  // A user's round counts only the rows that can take a slot: not a row whose workspace holds one, nor a workspace's later row
+  // behind its older waiting one. Those would be skipped, so they must not push the user's other rows back a round.
+  const order = [...waiting].flatMap(([k, rs]) => {
+    const seen = new Set<number>();
+    let i = 0;
+    return rs.sort(byAge).map((r) => {
+      const round = (held.get(k) ?? 0) + i;
+      if (!busy.has(r.workspace_id) && !seen.has(r.workspace_id)) i++;
+      seen.add(r.workspace_id);
+      return { r, round };
+    });
+  }).sort((a, b) => a.round - b.round || byAge(a.r, b.r)).map((x) => x.r);
   let inUse = [...held.values()].reduce((a, b) => a + b, 0);
-  const grant: number[] = [], line: number[] = [];
+  const grant: number[] = [], line: number[] = [], blocked: number[] = [];
   for (const r of order) {
     const k = key(r.login);
-    if (inUse < total && (held.get(k) ?? 0) < capFor(k)) {
+    if (busy.has(r.workspace_id)) {
+      line.push(r.id);
+      blocked.push(r.id);
+    } else if (inUse < total && (held.get(k) ?? 0) < capFor(k)) {
       grant.push(r.id);
       held.set(k, (held.get(k) ?? 0) + 1);
+      busy.add(r.workspace_id);
       inUse++;
     } else line.push(r.id);
   }
   const counts = [...held].filter(([, c]) => c > 0).map(([k, c]): [string, number] => [names.get(k)!, c]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  return { order: order.map((r) => r.id), grant, line, held: counts, inUse, total, perLogin: cap };
+  return { order: order.map((r) => r.id), grant, line, blocked, held: counts, inUse, total, perLogin: cap };
 }
 
 /**
- * A command's ask: granted, or its place in line (1 = next) with the slots in use, the total, who holds them, how many the
- * asking user holds, and that user's cap (`perLogin`) and where it comes from (`capBy`).
+ * A command's ask: granted, or its place in line (1 = next; the commands waiting for their own workspace's other build come
+ * last, `ownWorkspace`) with the slots in use, the total, who holds them, how many the asking user holds, and that user's cap
+ * (`perLogin`) and where it comes from (`capBy`).
  */
-export type SlotTake = { granted: true } | { granted: false; place: number; inUse: number; total: number; perLogin: number; capBy: CapSource; held: [string, number][]; mine: number };
+export type SlotTake = { granted: true } | { granted: false; place: number; ownWorkspace: boolean; inUse: number; total: number; perLogin: number; capBy: CapSource; held: [string, number][]; mine: number };
 
 /** The settings and the operators' per-login limits of build pods (by lower-cased login), read outside the write. */
 async function caps(db: Db): Promise<{ total: number; perLogin: number; overrides: Map<string, number> }> {
@@ -122,7 +146,7 @@ export async function takeAgentBuildSlot(db: Db, a: { workspaceId: number; n: nu
     await grantAgentSlots(db, l.grant, at);
     const mine = rows.find((r) => r.workspace_id === a.workspaceId && r.n === a.n);
     if (!mine || mine.state === "granted" || l.grant.includes(mine.id)) return { granted: true as const };
-    return { granted: false as const, place: l.line.indexOf(mine.id) + 1, inUse: l.inUse, total: l.total, perLogin: own.cap, capBy: own.by, held: l.held, mine: l.held.find(([x]) => key(x) === key(a.login))?.[1] ?? 0 };
+    return { granted: false as const, place: waitOrder(l).indexOf(mine.id) + 1, ownWorkspace: l.blocked.includes(mine.id), inUse: l.inUse, total: l.total, perLogin: own.cap, capBy: own.by, held: l.held, mine: l.held.find(([x]) => key(x) === key(a.login))?.[1] ?? 0 };
   }, { locks: [AGENT_BUILD_SLOTS] });
 }
 
@@ -136,17 +160,22 @@ export function ordinal(n: number): string {
 /** Where a cap comes from, as the wait and the queue name it. */
 const capSourceText = (by: CapSource, login: string): string => (by === "override" ? `an operator's limit for ${login}` : by === "total" ? "agent_build_slots" : "agent_build_slots_per_login");
 
-/** The wait of a command that has no slot yet: its place in line, the slots in use of the total and who holds them, and the user's cap and its source when the user is at it. */
+/** The waiting rows in the order the line shows them: those that can take a slot, next first, then those waiting for their own workspace's other build. */
+const waitOrder = (l: { line: number[]; blocked: number[] }): number[] => [...l.line.filter((id) => !l.blocked.includes(id)), ...l.line.filter((id) => l.blocked.includes(id))];
+
+/** The wait of a command that has no slot yet: its place in line (or that it waits for its workspace's other build), the slots in use of the total and who holds them, and the user's cap and its source when the user is at it. */
 export function slotWaitText(t: Extract<SlotTake, { granted: false }>, login: string): string {
   const who = t.held.length ? ` (${t.held.map(([l, c]) => `${l} ${c}`).join(", ")})` : "";
   const cap = t.mine >= t.perLogin ? `; ${login} has ${t.mine}, at most ${t.perLogin} at once (${capSourceText(t.capBy, login)})` : "";
-  return `waiting for an agent build slot: ${ordinal(Math.max(1, t.place))} in line; ${t.inUse} of ${t.total} in use${who}${cap}`;
+  const where = t.ownWorkspace ? "waits for its workspace's other build" : `${ordinal(Math.max(1, t.place))} in line`;
+  return `waiting for an agent build slot: ${where}; ${t.inUse} of ${t.total} in use${who}${cap}`;
 }
 
 /**
  * Records that command `n` of the workspace still waits (behind its own workspace's other build pod, before it may ask for a
  * slot): a row it has keeps its place or its slot, which the launcher's pass would give back after GRANT_GRACE_MS and the next
- * ask would drop after WAITER_GONE_MS. Nothing when it has no row. One write.
+ * ask would drop after WAITER_GONE_MS. A waiting row kept so is not granted while its workspace holds a slot (slotLine), so it
+ * never holds an unused slot for the whole of the other build. Nothing when it has no row. One write.
  */
 export async function keepAgentBuildSlot(db: Db, workspaceId: number, n: number, now: number = Date.now()): Promise<void> {
   await db.write(async () => await touchAgentSlot(db, workspaceId, n, iso(now)), { locks: [AGENT_BUILD_SLOTS] });
@@ -185,8 +214,8 @@ export type AgentBuildQueue = {
   logins: { login: string; workspaces: { state: string; count: number }[]; running: number; waiting: number }[];
   /** The builds holding a slot, oldest first; `workspace` and `call` (the command's `ws run` number) only for the viewer's own or an operator. */
   running: { login: string; workspace: number | null; call: number | null; since: string }[];
-  /** The builds waiting, next first. */
-  line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
+  /** The builds waiting, next first; the ones waiting for their own workspace's other build (`waitsForWorkspace`) come last. */
+  line: { place: number; login: string; workspace: number | null; call: number | null; since: string; waitsForWorkspace: boolean }[];
   /** The viewer's own caps: build pods at once and live agent workspaces, and whether each is an operator's limit for the viewer. */
   limits: { builds: number; workspaces: number; buildsOverride: boolean; workspacesOverride: boolean };
 };
@@ -219,9 +248,9 @@ export async function agentBuildQueue(db: Db, viewer: { login: string; operator:
     slots: { inUse, total: l.total, free: Math.max(0, l.total - inUse), perLogin: l.perLogin },
     logins: [...logins.values()].sort((a, b) => b.running - a.running || b.waiting - a.waiting || a.login.localeCompare(b.login)),
     running: granted.map((r) => ({ login: r.login, workspace: shown(r) ? r.workspace_id : null, call: shown(r) ? r.n : null, since: r.granted_at ?? r.created_at })),
-    line: l.order.map((id, i) => {
+    line: [...l.order.filter((id) => !l.blocked.includes(id)), ...l.blocked].map((id, i) => {
       const r = byId.get(id)!;
-      return { place: i + 1, login: r.login, workspace: shown(r) ? r.workspace_id : null, call: shown(r) ? r.n : null, since: r.created_at };
+      return { place: i + 1, login: r.login, workspace: shown(r) ? r.workspace_id : null, call: shown(r) ? r.n : null, since: r.created_at, waitsForWorkspace: l.blocked.includes(id) };
     }),
     limits: { builds: builds.cap, workspaces: workspaces ?? ws.agentWorkspacesPerLogin, buildsOverride: builds.by === "override", workspacesOverride: workspaces !== undefined },
   };
@@ -241,6 +270,6 @@ export function agentBuildQueueText(q: AgentBuildQueue): string {
       return `  ${u.login}: ${ws} live workspace${ws === 1 ? "" : "s"}${states ? ` (${states})` : ""}, ${u.running} build${u.running === 1 ? "" : "s"} running, ${u.waiting} waiting`;
     })] : ["No user has a live agent workspace or a build."]),
     ...(q.running.length ? ["Running:", ...q.running.map((r) => `  ${r.login}${where(r)}, since ${at(r.since)}`)] : []),
-    ...(q.line.length ? ["Line (next first):", ...q.line.map((r) => `  ${r.place}. ${r.login}${where(r)}, waiting since ${at(r.since)}`)] : ["Nobody waits for a slot."]),
+    ...(q.line.length ? ["Line (next first):", ...q.line.map((r) => `  ${r.place}. ${r.login}${where(r)}, waiting since ${at(r.since)}${r.waitsForWorkspace ? "; waits for its workspace's other build" : ""}`)] : ["Nobody waits for a slot."]),
   ].join("\n");
 }

@@ -1,6 +1,7 @@
 // The pod launcher: runs in the runner and starts, follows and removes the build pods of kubernetes environments.
-// Each pass, per environment: keep its pod runs (build_pod_runs) alive, list its pods and volumes, move every run on by
-// what its pod's status says, claim queued tasks for free slots one at a time, delete pods and volumes no run owns, and
+// Each pass, per environment: keep its pod runs (build_pod_runs) alive, list its pods and volumes and move every run on by
+// what its pod's status says; then, once every environment has done so, hold the room of each claiming one's waited head (holdHead);
+// then, per environment, claim queued tasks for free slots one at a time, delete pods and volumes no run owns, and
 // record what the environment offers and its health. Stateless between passes apart from caches, so a restarted runner
 // picks up where the last one stopped: a run whose pod is gone is lost (requeued once, then failed, as for a worker that
 // stops answering) unless its node is still up, and pods and volumes of tasks that are no longer this environment's are deleted. The launcher owns
@@ -10,9 +11,12 @@
 // its pods once per pass when a task waits, and claims, in the queue's order, the tasks that fit node room left by the namespace's
 // other pods, our own reservations (build runs, and workspace pods on their nodes) and the quota; the slots are the ceiling. The
 // workspace pass that follows sizes its pool from the same view (sharedCapacity), so builds and workspaces book the same
-// room; Kubernetes priority classes still decide who yields. A task that does not fit (the first is the
-// head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
-// room is held each pass, so only tasks that fit beside it are claimed until it starts. It sees no pod of another namespace, so a
+// room. This build pass claims first and the workspace pool gets only the room it leaves; workspace pods never preempt
+// build pods, so workspaces can wait behind a steady build queue. Under either capacity, with node and quota reads, a parallel
+// run's summed request is capped to what a node and the quota hold, by the last good read while reads fail (capBounds). A task
+// that does not fit (the first is the head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
+// room is held, before any environment claims, in each pass in which its environment claims, so the tasks behind it in claim order
+// are claimed only beside it, by every environment that shares the view, until it starts. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
@@ -25,6 +29,7 @@
 // environment, build or workspace, has waited on the provisioner for over VOLUME_STALL_MS, nothing new is claimed and the
 // environment's health fails with the stall, so pod and workspace waits name it until volumes provision again.
 import { podsFailing, podsReady } from "./core-events.ts";
+import type { RepairFetch } from "./clone-repair.ts";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
@@ -46,13 +51,13 @@ import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, copyRoom, parallelRun, parallelRuns, type RunCap, planCpu, shrunkCpu, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, copyRoom, parallelRun, parallelRuns, type RunCap, planCpu, shrunkCpu, shrunkMemory, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
-import { WORKSPACE_APP, workspaceRequest } from "./workspace-pods.ts";
+import { WORKSPACE_APP, WS_CONTAINER, workspaceRequest } from "./workspace-pods.ts";
 import { warmOf } from "./workspace-layout.ts";
-import { claimConfigKeys } from "./choose.ts";
+import { byClaimOrder, chooseTasks, claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, type FitTask, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
@@ -82,6 +87,8 @@ const QUOTA_RETRY_MS = 60_000;
 const MAX_REPLACES = 2;
 /** A later stage's pod its volume's node has not taken for this long starts the task again from its first stage, elsewhere. */
 export const STUCK_STAGE_MS = 5 * 60_000;
+/** How old the last good read of the nodes may be and still fail a task as too large while reads fail (lessMemory). */
+const STALE_TOO_LARGE_MS = 15 * 60_000;
 /** Restarts of one run from its first stage (restart below); after them it waits for room on its node. */
 export const MAX_RESTARTS = 3;
 
@@ -106,10 +113,27 @@ export type LauncherDeps = {
   now?: () => number;
   /** Blobs of a warm key that consumers reported bad, which the producer's next publish repairs; the nodes' warm-sync status when unset. */
   warmRecheck?: (key: string) => Promise<string[]>;
-  /** Node and quota reads for environments with capacity `cluster`; null or left out: they run their fixed slots. */
+  /**
+   * Node and quota reads: environments with capacity `cluster` claim by them, and every environment caps a parallel run's
+   * summed request to what a node and the quota hold (CapBounds); null or left out: they run their fixed slots, uncapped.
+   */
   capacity?: CapacityApi | null;
   /** Reads of the CI gate files for workspaces (src/worker/gate.ts); the global fetch when left out. */
   fetchImpl?: typeof fetch;
+  /** How a repair of AutoCraft's clone fetches a commit (src/build/clone-repair.ts); from GitHub when left out. */
+  repairFetch?: RepairFetch;
+};
+
+/**
+ * What a parallel run's summed request is capped with (capacity.ts capRequest), from one read of the nodes and the quota: each
+ * node of the arch with its room (allocatable less the node reserve) and whether it takes pods now, the quota's hard totals, and
+ * when they were read.
+ */
+export type CapBounds = { rooms: { node: string; room: Res; usable: boolean }[]; hard: Res | null; at: number };
+/** The rooms a run is capped to: those of the nodes that take pods now, when there are any, so its reservation can be placed. */
+const capRooms = (b: CapBounds): Res[] => {
+  const usable = b.rooms.filter((r) => r.usable);
+  return (usable.length ? usable : b.rooms).map((r) => r.room);
 };
 
 /**
@@ -120,25 +144,35 @@ export type CapView = {
   cap: Capacity;
   /** Why a request can never fit (`by` names what bounds it: the arch's nodes, or the namespace's quota); null when it can. */
   tooLarge: (r: Res) => { text: string; by: "nodes" | "quota" } | null;
-  /** A parallel run's summed request lowered to what a node and the quota can hold (capacity.ts capRequest). */
-  capped: (want: Res, least: Res) => Res;
   /** The quota's hard totals (quotaHard), or null with none. */
   hard: Res | null;
+  /** The nodes' rooms and the quota's hard totals of this read, which a parallel run's summed request is capped to (capBounds). */
+  bounds: CapBounds;
   /** The most allocatable memory of any node of the arch, or null with none. */
   nodeMaxMem: number | null;
   /** Every environment's build runs per node, counting those placed this pass (placeOrder). */
   runs: Map<string, number>;
   /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
   cpuUse: Map<string, number> | null;
-  /** The queued tasks whose room `cap` holds this pass (the head of an environment's queue, Capacity.hold): each is held once. */
-  held: Set<number>;
+  /**
+   * The queued tasks whose room `cap` holds this pass (the head of an environment's queue, Capacity.hold), each held once: the
+   * request held, the node it was held on and the task's priority (its place in claim order). A claim checks a task with its own
+   * held room given back and, when it does not fit beside them, the room held for the tasks behind it (fitsHeld).
+   */
+  held: Map<number, Hold>;
 } | { error: string };
+/** Room held in a capacity view for a queued task (CapView.held). */
+type Hold = { res: Res; node: string | null; priority: number };
+/** A capacity view whose reads succeeded. */
+type ReadView = Exclude<CapView, { error: string }>;
 /** Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. */
 class PassReads {
   nodes: Promise<CapNode[]> | null = null;
   cpuUse: Promise<Map<string, number> | null> | null = null;
   quotas = new Map<string, Promise<KResourceQuota[]>>();
   pods = new Map<string, Promise<CapPod[]>>();
+  /** Each namespace's workspace pods by name: their node and their workspace container's current CPU request (readView). */
+  wsPods = new Map<string, Promise<Map<string, { node: string | null; cpu: number }>>>();
   views = new Map<string, Promise<CapView>>();
 }
 
@@ -152,13 +186,23 @@ export class LauncherState {
   access = new Map<string, { at: number; missing: string[] }>();
   /** `capacity`: the quota refused a first pod, a capacity wait rather than a fault. */
   backoff = new Map<string, { until: number; why: string; capacity?: boolean }>();
-  unknownSince = new Map<string, number>();
+  /**
+   * Build pods in phase Unknown, by pod name: since when, and their environment. The state is shared by every environment's pass:
+   * each pass sweeps only its own environment's entries, and launcherPass drops those of environments that got no pass.
+   */
+  unknownSince = new Map<string, { since: number; env: string }>();
   /** Runs whose next pod the quota refused, with the health text shown while they wait for the retry. */
   quotaWait = new Map<number, string>();
   /** Why the nodes' CPU use could not be read, logged when it changes (readView). */
   cpuUseError: string | null = null;
   /** Warm store volumes (`namespace/name`) found missing, so the launcher says so once (warmVolumeThere). */
   warmVolumeMissing = new Set<string>();
+  /** Per capacity view (viewKey), the last read of nodes and quota that succeeded: parallel runs are capped with it while reads fail. */
+  lastCap = new Map<string, CapBounds>();
+  /** Environments that capped a parallel run with such an earlier read: their health says so each pass until a read succeeds. */
+  staleCapped = new Set<string>();
+  /** This pass's reads for the caps of `fixed` environments, apart from `reads`: those take no claim off them (capBounds). */
+  boundReads = new PassReads();
 }
 
 const json = <T>(s: string | null, fallback: T): T => {
@@ -190,6 +234,7 @@ const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u00
 export async function launcherPass(d: LauncherDeps, state: LauncherState): Promise<void> {
   // First, so the workspace pass never sees an earlier pass's view.
   state.reads = new PassReads();
+  state.boundReads = new PassReads();
   const pass = await loadEnvPass(d.db, "kubernetes");
   const envs = pass.envs.map((e): EnvRow => ({ id: e.id, enabled: e.enabled, slots: e.operatorSlots, settings: e.settings, health: e.health }));
   if (envs.length && d.configMaps) {
@@ -211,13 +256,37 @@ export async function launcherPass(d: LauncherDeps, state: LauncherState): Promi
       d.log(`caches report: ${(e as Error).message}`);
     }
   }
+  const claims: EnvClaim[] = [];
   for (const env of envs) {
     try {
-      await envPass(d, state, env, pass.tasks.get(env.id)?.runs ?? []);
+      const c = await envPass(d, state, env, pass.tasks.get(env.id)?.runs ?? []);
+      if (c) claims.push(c);
     } catch (e) {
       d.log(`pod launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
   }
+  // The head of every environment that claims in this pass is held before any environment claims: one processed earlier that
+  // cannot run another's head would otherwise backfill into that head's room on every pass. The capacity view is read once per
+  // pass (capacityView), already while the runs move on when one needs it: room a later environment frees after that read
+  // counts only from the next pass.
+  for (const c of claims) {
+    if (!c.head) continue;
+    try {
+      await holdHead(c.ctx, c.head.writer);
+    } catch (e) {
+      d.log(`pod launcher: ${c.ctx.env.id}: ${(e as Error).stack ?? e}`);
+    }
+  }
+  for (const c of claims) {
+    try {
+      await c.claim();
+    } catch (e) {
+      d.log(`pod launcher: ${c.ctx.env.id}: ${(e as Error).stack ?? e}`);
+    }
+  }
+  // No pass of a deleted environment sweeps its entries.
+  const passed = new Set(envs.map((e) => e.id));
+  for (const [name, u] of state.unknownSince) if (!passed.has(u.env)) state.unknownSince.delete(name);
 }
 
 type EnvCtx = {
@@ -234,9 +303,21 @@ type EnvCtx = {
    * would fit within the slots, with the pending line that says so: the health carries it only while that line is the one shown.
    */
   headWait?: EnvHeadWait & { line: string };
+  /** The queued tasks' requests (requestFor), worked out once per pass for the head step and every one-at-a-time choice. */
+  requests: Map<number, Promise<Res>>;
 };
 
-async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, firstRuns: Run[]): Promise<void> {
+/** A warm writer's claim reads the warm facts of its toolchain image (loadClaimInputs). */
+type ClaimWriter = Parameters<typeof loadClaimInputs>[3];
+
+/**
+ * An environment after its runs moved on (envPass): `head` when it will claim under cluster capacity (holdHead), and `claim`,
+ * which claims, deletes what no run owns and reports its health.
+ */
+type EnvClaim = { ctx: EnvCtx; head: { writer: ClaimWriter } | null; claim: () => Promise<void> };
+
+/** Moves the environment's runs on; null when it could not reach the API (its health is reported), else what claims next. */
+async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, firstRuns: Run[]): Promise<EnvClaim | null> {
   const { db } = d;
   const now = d.now ?? Date.now;
   const s = envSettings(env);
@@ -253,7 +334,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, requests: new Map() };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -277,13 +358,17 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     }
     await report({ state: "fail", text: text.slice(0, 300) }, false);
   };
-  if (!api) return offline("The runner is not running in a Kubernetes cluster, so it cannot start build pods");
+  if (!api) {
+    await offline("The runner is not running in a Kubernetes cluster, so it cannot start build pods");
+    return null;
+  }
   const ns = s.namespace;
   try {
     // Every claim of the environment, its workspaces' too: a stalled provisioner holds both.
     [ctx.pods, ctx.pvcs] = await Promise.all([api.listPods(ns, envSelector(env.id)), api.listPvcs(ns, `craft.build/env=${env.id}`)]);
   } catch (e) {
-    return offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
+    await offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
+    return null;
   }
   const stall = ctx.stall = volumeStall(ctx.pvcs, now(), ns);
   // Claims need the capabilities, before any health is known.
@@ -301,131 +386,221 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   for (const run of await runs()) await advance(ctx, run);
 
   const back = state.backoff.get(env.id);
-  if (image && !access.missing.length && !(back && back.until > now())) {
-    // The scheduler's answer stands in for the pods we cannot see: while it has no room for one of ours, wait.
-    const current = await runs();
-    const live = new Set(current.map((r) => r.pod));
-    const unschedulable = cluster ? ctx.pods.find((p) => live.has(p.metadata.name) && feedbackCapacity(null, p).stop) : undefined;
-    let active = current.length;
-    // Read before claiming, outside its write transaction, and only when a task waits.
-    const writer = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
-    // While the provisioner creates no volumes, a new task's pod could not start either.
-    const inputs = !stall && !unschedulable && active < env.slots ? await loadClaimInputs(db, env.id, now(), writer) : null;
-    const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes", "build_head_reserve_minutes"]);
-    ctx.inputs = inputs;
-    const view: CapView | null = cluster && inputs && inputs.candidates.length ? await capacityView(ctx) : null;
-    // The head: the first queued task that did not fit, its request, and whether this pass holds its room (Capacity.hold).
-    let waiting: { id: number; res: Res; held: boolean } | null = null, quotaFull = false;
-    // Each one-at-a-time choice below tries every candidate again: their requests are worked out once per pass.
-    const requests = new Map<number, Promise<Res>>();
-    const requestFor = (t: FitTask): Promise<Res> => {
-      let r = requests.get(t.id);
-      if (!r) {
-        r = requestOf(ctx, t.repo, t.step, t.requires, t.plan).then((x) => x.res);
-        requests.set(t.id, r);
+  const open = !!image && !access.missing.length && !(back && back.until > now());
+  // The scheduler's answer stands in for the pods we cannot see: while it has no room for one of ours, wait.
+  const current = open ? await runs() : [];
+  const live = new Set(current.map((r) => r.pod));
+  const unschedulable = open && cluster ? ctx.pods.find((p) => live.has(p.metadata.name) && feedbackCapacity(null, p).stop) : undefined;
+  let active = current.length;
+  // Read before claiming, outside its write transaction, and only when a task waits.
+  const writer: ClaimWriter = s.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
+  // While the provisioner creates no volumes, a new task's pod could not start either.
+  const claims = open && !stall && !unschedulable && active < env.slots;
+
+  const claim = async (): Promise<void> => {
+    if (open) {
+      const inputs = claims ? await loadClaimInputs(db, env.id, now(), writer) : null;
+      const cfg = await readConfig(db, [...(inputs ? claimConfigKeys(inputs) : []), "warm_min_interval_minutes", "build_head_reserve_minutes"]);
+      ctx.inputs = inputs;
+      const view: CapView | null = cluster && inputs && inputs.candidates.length ? await capacityView(ctx) : null;
+      // The head: the first queued task that did not fit, its request, and whether this pass holds its room (Capacity.hold).
+      let waiting: { id: number; res: Res; held: boolean } | null = null, quotaFull = false;
+      // Called once the pick has taken its room: holds again what its check gave back of the tasks behind it (fitsHeld).
+      let holdBehind = (): void => {};
+      const fit: ClaimFit | undefined = cluster ? async (t) => {
+        // No task was queued at the read: one queued since waits for the next pass's read.
+        if (!view) return "misfit";
+        if ("error" in view) return "fit";
+        const res = await requestFor(ctx, t);
+        const large = view.tooLarge(res);
+        if (large) {
+          const text = `${large.text}; lower the repository's size with \`tasks sizes\``;
+          if (!await otherEnvMayRun(ctx, t.requires, large.by)) return { fail: text };
+          ctx.pending.push(`Task ${t.id} is left to other environments: ${text}`.slice(0, 300));
+          return "skip";
+        }
+        const held = view.held.has(t.id);
+        const fitted = fitsHeld(view, t, res);
+        if (!fitted) {
+          waiting ??= { id: t.id, res, held: false };
+          if (held && waiting.id === t.id) waiting.held = true;
+          return "misfit";
+        }
+        holdBehind = fitted;
+        return "fit";
+      } : undefined;
+      // The head's room, once it has waited build_head_reserve_minutes: held in the view, once per pass, so no environment that
+      // shares it claims a task behind it that would take that room. The head step (holdHead) has usually held it already.
+      const hold = async (t: FitTask): Promise<void> => {
+        if (!view || "error" in view) return;
+        if (waiting?.id === t.id) waiting.held = true;
+        await holdRoom(ctx, view, t);
+      };
+      if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
+      // One at a time: a claim that cannot start goes back to the queue before the next is taken.
+      else if (inputs) while (active < env.slots) {
+        // Claimed one at a time: a claim that cannot start goes back to the queue before the next is taken.
+        const { picks, failed } = await pickTasks(db, env.id, 1, now(), {
+          fit, hold: cluster ? hold : undefined, holdAfterMs: cfg.buildHeadReserveMinutes * 60_000, inputs, config: cfg, warmMinIntervalMinutes: cfg.warmMinIntervalMinutes,
+        });
+        if (failed.length) await failQueuedTasks(db, failed, new Date(now()).toISOString());
+        const gone = new Set([...failed.map((f) => f.id), ...picks.map((p) => p.id)]);
+        inputs.candidates = inputs.candidates.filter((t) => !gone.has(t.id));
+        const pick = picks[0];
+        if (!pick) break;
+        // An earlier choice may have found this pick not to fit: it no longer waits.
+        if ((waiting as { id: number } | null)?.id === pick.id) waiting = null;
+        const key = newPodKey(pick.id);
+        const claimed = await claimRun(db, {
+          envId: env.id, taskId: pick.id, keyHash: hashKey(key), pvc: pvcName(pick.id), stage: STAGE_TASK, at: new Date(now()).toISOString(), image,
+          ...(pick.head ? { heads: { head: pick.head, base: pick.base ?? null, plan: pick.plan } } : {}),
+        });
+        // Another process claimed it first.
+        if (!claimed) {
+          holdBehind();
+          continue;
+        }
+        inputs.running++;
+        const r = await start(ctx, claimed.run, claimed.task.id, key, view);
+        holdBehind();
+        if (r?.quota) {
+          // The quota counts what the model may not (another quota key, pods outside AutoCraft): the next try waits a minute.
+          state.backoff.set(env.id, { until: now() + CREATE_BACKOFF_MS, why: r.err, capacity: true });
+          quotaFull = true;
+          break;
+        }
+        if (r) {
+          state.backoff.set(env.id, { until: now() + CREATE_BACKOFF_MS, why: r.err });
+          break;
+        }
+        state.backoff.delete(env.id);
+        active++;
       }
-      return r;
-    };
-    const fit: ClaimFit | undefined = cluster ? async (t) => {
-      // No task was queued at the read: one queued since waits for the next pass's read.
-      if (!view) return "misfit";
-      if ("error" in view) return "fit";
-      const res = await requestFor(t);
-      const large = view.tooLarge(res);
-      if (large) {
-        const text = `${large.text}; lower the repository's size with \`tasks sizes\``;
-        if (!await otherEnvMayRun(ctx, t.requires, large.by)) return { fail: text };
-        ctx.pending.push(`Task ${t.id} is left to other environments: ${text}`.slice(0, 300));
-        return "skip";
+      const v = view;
+      if (v && "error" in v) {
+        // With a parallel run capped to an earlier read, the line below says both.
+        if (!state.staleCapped.has(env.id)) ctx.pending.push(`Cluster capacity could not be read, so the environment runs its fixed ${env.slots} slots: ${v.error}`.slice(0, 300));
+        slots = env.slots;
+      } else if (unschedulable || quotaFull || stall) slots = active;
+      else if (v) {
+        const head = waiting as { id: number; res: Res; held: boolean } | null, w = head?.res ?? null;
+        if (w) {
+          const waited = cfg.buildHeadReserveMinutes ? `, as it has waited at least ${cfg.buildHeadReserveMinutes} min` : "";
+          const held = head!.held ? `; its room is held for it${waited}` : "";
+          const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory${held}`;
+          ctx.pending.push(line);
+          // Counted after the hold: room held for the head is not free.
+          ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: Math.min(v.cap.countFit(toRes(taskRequest(s))), Math.max(0, env.slots - active)), line };
+        }
+        slots = Math.min(env.slots, active + v.cap.countFit(w ?? toRes(taskRequest(s))));
       }
-      if (view.cap.fit(res) === null) {
-        waiting ??= { id: t.id, res, held: false };
-        return "misfit";
-      }
-      return "fit";
-    } : undefined;
-    // The head's room, once it has waited build_head_reserve_minutes: held in the view, once per pass, so no environment that
-    // shares it claims a task that would take that room.
-    const hold = async (t: FitTask): Promise<void> => {
-      if (!view || "error" in view) return;
-      if (waiting?.id === t.id) waiting.held = true;
-      if (view.held.has(t.id)) return;
-      view.held.add(t.id);
-      view.cap.hold(await requestFor(t));
-    };
-    if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
-    // One at a time: a claim that cannot start goes back to the queue before the next is taken.
-    else if (inputs) while (active < env.slots) {
-      // Claimed one at a time: a claim that cannot start goes back to the queue before the next is taken.
-      const { picks, failed } = await pickTasks(db, env.id, 1, now(), {
-        fit, hold: cluster ? hold : undefined, holdAfterMs: cfg.buildHeadReserveMinutes * 60_000, inputs, config: cfg, warmMinIntervalMinutes: cfg.warmMinIntervalMinutes,
-      });
-      if (failed.length) await failQueuedTasks(db, failed, new Date(now()).toISOString());
-      const gone = new Set([...failed.map((f) => f.id), ...picks.map((p) => p.id)]);
-      inputs.candidates = inputs.candidates.filter((t) => !gone.has(t.id));
-      const pick = picks[0];
-      if (!pick) break;
-      const key = newPodKey(pick.id);
-      const claimed = await claimRun(db, {
-        envId: env.id, taskId: pick.id, keyHash: hashKey(key), pvc: pvcName(pick.id), stage: STAGE_TASK, at: new Date(now()).toISOString(), image,
-        ...(pick.head ? { heads: { head: pick.head, base: pick.base ?? null, plan: pick.plan } } : {}),
-      });
-      // Another process claimed it first.
-      if (!claimed) continue;
-      inputs.running++;
-      const r = await start(ctx, claimed.run, claimed.task.id, key, view);
-      if (r?.quota) {
-        // The quota counts what the model may not (another quota key, pods outside AutoCraft): the next try waits a minute.
-        state.backoff.set(env.id, { until: now() + CREATE_BACKOFF_MS, why: r.err, capacity: true });
-        quotaFull = true;
-        break;
-      }
-      if (r) {
-        state.backoff.set(env.id, { until: now() + CREATE_BACKOFF_MS, why: r.err });
-        break;
-      }
-      state.backoff.delete(env.id);
-      active++;
     }
-    const v = view;
-    if (v && "error" in v) {
-      ctx.pending.push(`Cluster capacity could not be read, so the environment runs its fixed ${env.slots} slots: ${v.error}`.slice(0, 300));
-      slots = env.slots;
-    } else if (unschedulable || quotaFull || stall) slots = active;
-    else if (v) {
-      const head = waiting as { id: number; res: Res; held: boolean } | null, w = head?.res ?? null;
-      if (w) {
-        const waited = cfg.buildHeadReserveMinutes ? `, as it has waited at least ${cfg.buildHeadReserveMinutes} min` : "";
-        const held = head!.held ? `; its room is held for it${waited}` : "";
-        const line = `New tasks wait for build pod capacity: the next needs ${cpuText(w.cpu)} CPU and ${gib(w.mem)} of memory${held}`;
-        ctx.pending.push(line);
-        // Counted after the hold: room held for the head is not free.
-        ctx.headWait = { cpuM: w.cpu, memBytes: w.mem, fits: Math.min(v.cap.countFit(toRes(taskRequest(s))), Math.max(0, env.slots - active)), line };
+
+    // Read again each pass while a parallel run was capped to an earlier read, also a pass that sizes none, until one succeeds.
+    if (state.staleCapped.has(env.id)) {
+      const b = await capBounds(ctx);
+      if (b?.error === undefined) state.staleCapped.delete(env.id);
+      else {
+        // First, as the health shows only the first line; with the read's time, not its age, so the health's `since` holds.
+        const read = `the nodes and quota read at ${new Date(b.at).toISOString()}`;
+        const line = cluster
+          ? `Cluster capacity could not be read, so the environment runs its fixed ${env.slots} slots, with parallel runs capped to ${read}: ${b.error}`
+          : `The cluster's nodes and quota could not be read, so parallel runs are capped to ${read}: ${b.error}`;
+        ctx.pending.unshift(line.slice(0, 300));
       }
-      slots = Math.min(env.slots, active + v.cap.countFit(w ?? toRes(taskRequest(s))));
+    }
+
+    // Pods and volumes no run owns: a finished stage whose delete failed, a create that failed late, or a task that is no longer this environment's.
+    const owned = await runs();
+    const podNames = new Set(owned.map((r) => r.pod)), pvcNames = new Set(owned.map((r) => r.pvc));
+    for (const p of ctx.pods) if (!podNames.has(p.metadata.name)) await api.deletePod(ns, p.metadata.name).catch((e: Error) => d.log(`pod launcher: delete pod ${p.metadata.name}: ${e.message}`));
+    // The workspace launcher owns the workspaces' volumes.
+    const buildPvcs = ctx.pvcs.filter((v) => v.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"]);
+    for (const v of buildPvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => d.log(`pod launcher: delete volume ${v.metadata.name}: ${e.message}`));
+    for (const [name, u] of state.unknownSince) if (u.env === env.id && !podNames.has(name)) state.unknownSince.delete(name);
+
+    const backNow = state.backoff.get(env.id);
+    const health: Omit<EnvHealth, "since"> | null =
+      access.missing.length ? { state: "fail", text: `The runner may not ${access.missing.join(", ")} in namespace ${ns}` }
+      : !image ? { state: "fail", text: "No AutoCraft image is known for build pods: set AUTOCRAFT_IMAGE on the runner or the environment's image" }
+      : stall ? { state: "fail", text: volumeWaitText(stall.provisioner), volumes: stall }
+      : backNow && backNow.until > now() && backNow.capacity ? { state: "warn", text: "New tasks wait for build pod capacity: the namespace's quota has no room" }
+      : backNow && backNow.until > now() ? { state: "fail", text: `A build pod could not be created: ${backNow.why}`.slice(0, 300) }
+      : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
+      : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
+      : null;
+    await report(health, true);
+  };
+  return { ctx, head: claims && cluster && env.enabled ? { writer } : null, claim };
+}
+
+/** The task's request (requestOf), worked out once per pass (EnvCtx.requests). */
+function requestFor(c: EnvCtx, t: FitTask): Promise<Res> {
+  let r = c.requests.get(t.id);
+  if (!r) {
+    r = requestOf(c, t.repo, t.step, t.requires, t.plan).then((x) => x.res);
+    c.requests.set(t.id, r);
+  }
+  return r;
+}
+
+/** Holds the task's room in the view (Capacity.hold), once per pass whichever environment asks (CapView.held). */
+async function holdRoom(c: EnvCtx, view: ReadView, t: FitTask): Promise<void> {
+  const res = await requestFor(c, t);
+  if (view.held.has(t.id)) return;
+  view.held.set(t.id, { res, node: view.cap.hold(res), priority: t.priority });
+}
+
+/** Holds the room of `holds` in the view again, after a check gave it back (fitsHeld). */
+function holdAgain(view: ReadView, holds: readonly Hold[]): void {
+  for (const h of holds) h.node = view.cap.hold(h.res);
+}
+
+/**
+ * Whether a claim's task fits: with its own held room given back, and, only when it does not fit beside them, also the room held
+ * for the tasks behind it in claim order, so a later task's hold never keeps an earlier one out. Null when it does not fit: all
+ * are held again. When it fits it is the claim's pick (one at a time), its own hold ends, and the caller calls the returned
+ * function once the pick has taken its room (start), which holds the later tasks' room again.
+ */
+function fitsHeld(view: ReadView, t: FitTask, res: Res): (() => void) | null {
+  const own = view.held.get(t.id);
+  if (own) view.cap.release(own.res, own.node);
+  let behind: Hold[] = [];
+  if (view.cap.fit(res) === null) {
+    behind = [...view.held].map(([id, h]) => ({ id, priority: h.priority, h })).filter((e) => byClaimOrder(e, t) > 0).sort(byClaimOrder).map((e) => e.h);
+    for (const h of behind) view.cap.release(h.res, h.node);
+    if (view.cap.fit(res) === null) {
+      holdAgain(view, own ? [own, ...behind] : behind);
+      return null;
     }
   }
+  view.held.delete(t.id);
+  return () => holdAgain(view, behind);
+}
 
-  // Pods and volumes no run owns: a finished stage whose delete failed, a create that failed late, or a task that is no longer this environment's.
-  const owned = await runs();
-  const podNames = new Set(owned.map((r) => r.pod)), pvcNames = new Set(owned.map((r) => r.pvc));
-  for (const p of ctx.pods) if (!podNames.has(p.metadata.name)) await api.deletePod(ns, p.metadata.name).catch((e: Error) => d.log(`pod launcher: delete pod ${p.metadata.name}: ${e.message}`));
-  // The workspace launcher owns the workspaces' volumes.
-  const buildPvcs = ctx.pvcs.filter((v) => v.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"]);
-  for (const v of buildPvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => d.log(`pod launcher: delete volume ${v.metadata.name}: ${e.message}`));
-  for (const name of state.unknownSince.keys()) if (!podNames.has(name)) state.unknownSince.delete(name);
-
-  const backNow = state.backoff.get(env.id);
-  const health: Omit<EnvHealth, "since"> | null =
-    access.missing.length ? { state: "fail", text: `The runner may not ${access.missing.join(", ")} in namespace ${ns}` }
-    : !image ? { state: "fail", text: "No AutoCraft image is known for build pods: set AUTOCRAFT_IMAGE on the runner or the environment's image" }
-    : stall ? { state: "fail", text: volumeWaitText(stall.provisioner), volumes: stall }
-    : backNow && backNow.until > now() && backNow.capacity ? { state: "warn", text: "New tasks wait for build pod capacity: the namespace's quota has no room" }
-    : backNow && backNow.until > now() ? { state: "fail", text: `A build pod could not be created: ${backNow.why}`.slice(0, 300) }
-    : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
-    : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
-    : null;
-  await report(health, true);
+/**
+ * The head step of a pass, before any environment claims: finds the environment's next task, the first that `fit` would try
+ * (chooseTasks headOnly), and once it has waited build_head_reserve_minutes holds its room in the shared view, whether it fits
+ * now or not. Every environment that shares the view then claims the tasks behind it only beside it, whatever their order; its own
+ * environment's claim gives the room back to it (fitsHeld). Fails, skips and reports nothing: the claim does.
+ */
+async function holdHead(c: EnvCtx, writer: ClaimWriter): Promise<void> {
+  const { db } = c.d;
+  const inputs = await loadClaimInputs(db, c.env.id, c.now(), writer);
+  if (!inputs.candidates.length) return;
+  const cfg = await readConfig(db, [...claimConfigKeys(inputs), "warm_min_interval_minutes", "build_head_reserve_minutes"]);
+  c.inputs = inputs;
+  const view = await capacityView(c);
+  if ("error" in view) return;
+  const fit: ClaimFit = async (t) => {
+    const res = await requestFor(c, t);
+    if (view.tooLarge(res)) return "skip";
+    return view.cap.fit(res) === null ? "misfit" : "fit";
+  };
+  await chooseTasks(inputs, {
+    free: 1, nowMs: c.now(), fit, hold: (t) => holdRoom(c, view, t), holdAfterMs: cfg.buildHeadReserveMinutes * 60_000, headOnly: true,
+    config: cfg, warmMinIntervalMinutes: cfg.warmMinIntervalMinutes,
+  });
 }
 
 const taskOf = async (db: Db, id: number): Promise<TaskRow | undefined> => {
@@ -482,14 +657,17 @@ const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) 
  * The repository's step memory and what one of its runs reserves on its node (pods.ts taskRequest): its largest step's CPU
  * request or its widest parallel run's sum (planCpu, widestRun) and its memory, with an in-memory warm target: a producer's,
  * or a consumer's sized from the key's last published version (decideWarm checks the node's version against what was reserved).
- * Under cluster capacity a parallel run's sum is at most what a node and the quota hold (capRequest); its steps share it.
+ * With node and quota reads (under either capacity) a parallel run's sum is at most what a node and the quota hold (capBounds,
+ * capRequest); its steps share it. `least`: what the plan needs with its steps one at a time, below which no cap goes.
+ * `needMem`: the memory of `least` no start can do without, so without a consumer's warm copy, which a cold start leaves out.
  */
-async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; memory: StepMemory }> {
+async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; least: Res; needMem: number; memory: StepMemory }> {
   const sizing = await sizingOf(c, repo);
   const memory = memoryOf(sizing, c.s);
   const key = warmKeyOf(repo);
   let extra = 0;
-  if (step === WARM_STEP && c.s.warmWriter) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
+  const producer = step === WARM_STEP && c.s.warmWriter;
+  if (producer) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
@@ -501,24 +679,50 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
     return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
   };
   let res = reserve(plan);
-  if (c.cluster && parallelRuns(plan).length) {
-    const view = await capacityView(c);
-    if (!("error" in view)) res = view.capped(res, reserve(plan.map(({ parallel: _, ...step }) => step)));
+  const parallel = parallelRuns(plan).length > 0;
+  const least = parallel ? reserve(plan.map(({ parallel: _, ...step }) => step)) : res;
+  if (parallel) {
+    const b = await parallelBounds(c);
+    if (b) res = capRequest(res, least, capRooms(b), b.hard);
   }
-  return { res, memory };
+  const needMem = taskRequest(c.s, memory, producer ? extra : 0, postgres).memBytes;
+  return { res, least, needMem, memory };
+}
+
+/**
+ * What a parallel run is capped with (CapBounds), for an environment of either capacity with node and quota reads: this pass's
+ * read, or, when it failed, the last good one, with why it failed (`error`). Null without those reads, or when none has
+ * succeeded yet. A `fixed` environment takes no claim off a view, so it uses the shared one only when another already read it,
+ * and else reads apart from it: a later claim or workspace pass must not size by figures read before its pods existed.
+ */
+async function capBounds(c: EnvCtx): Promise<(CapBounds & { error?: string }) | null> {
+  if (!c.d.capacity) return null;
+  const view = await capacityView(c, c.cluster || c.state.reads.views.has(viewKey(c.s)) ? c.state.reads : c.state.boundReads);
+  if (!("error" in view)) return view.bounds;
+  const last = c.state.lastCap.get(viewKey(c.s));
+  return last ? { ...last, error: view.error } : null;
+}
+
+/** capBounds to size a parallel run by: with an earlier read, the environment's health says so (envPass) until a read succeeds. */
+async function parallelBounds(c: EnvCtx): ReturnType<typeof capBounds> {
+  const b = await capBounds(c);
+  if (b?.error !== undefined) c.state.staleCapped.add(c.env.id);
+  return b;
 }
 
 /** What the capacity reads use of an environment's pass. */
 type CapCtx = Pick<EnvCtx, "d" | "state" | "s">;
 
+/** Envs with the same key share a capacity view: namespace, arch and node reserve. */
+const viewKey = (s: KubeSettings): string => [s.namespace, s.arch, s.nodeReserveCpu, s.nodeReserveMemory].join("|");
+
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
-async function capacityView(c: CapCtx): Promise<CapView> {
-  const s = c.s;
-  const key = [s.namespace, s.arch, s.nodeReserveCpu, s.nodeReserveMemory].join("|");
-  let v = c.state.reads.views.get(key);
+async function capacityView(c: CapCtx, reads: PassReads = c.state.reads): Promise<CapView> {
+  const key = viewKey(c.s);
+  let v = reads.views.get(key);
   if (!v) {
-    v = readView(c);
-    c.state.reads.views.set(key, v);
+    v = readView(c, reads);
+    reads.views.set(key, v);
   }
   return await v;
 }
@@ -531,8 +735,8 @@ export async function sharedCapacity(d: LauncherDeps, state: LauncherState, s: K
   return d.capacity ? await capacityView({ d, state, s }) : null;
 }
 
-async function readView(c: CapCtx): Promise<CapView> {
-  const api = c.d.capacity!, reads = c.state.reads, ns = c.s.namespace;
+async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
+  const api = c.d.capacity!, ns = c.s.namespace;
   try {
     reads.nodes ??= api.listNodes().then((ns) => ns.map(toCapNode));
     let q = reads.quotas.get(ns);
@@ -551,7 +755,7 @@ async function readView(c: CapCtx): Promise<CapView> {
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
     // Every environment's runs reserve on the nodes they were placed on, whatever their namespace, and so does every
-    // workspace pod on its node, with its environment's workspace request.
+    // workspace pod on its node, at its environment's workspace request or the larger CPU request its pod holds now.
     const reservations = new Map<string, Res>(), runs = new Map<string, number>();
     const book = (node: string, cpu: number, mem: number) => {
       const u = reservations.get(node) ?? { cpu: 0, mem: 0 };
@@ -574,32 +778,51 @@ async function readView(c: CapCtx): Promise<CapView> {
     };
     const seen = (w: { envId: string; pod: string | null }): boolean => !!w.pod && nsOf(w) === ns && counted.has(w.pod);
     // A pod takes its node's room from the scheduler's binding on, not only once it is ready (image pull, warm copy): the row's
-    // node, else the warm node it is pinned to, else the node the pod's spec names. The quota already counts every pod it holds.
-    const unplaced = placed.filter((w) => !(w.node ?? warmOf(w)?.use?.node) && w.pod && wsRequest.has(w.envId) && !seen(w));
-    const podNode = new Map<string, string>();
-    if (unplaced.length && c.d.api) {
-      const spaces = new Set(unplaced.map((w) => envSettings(pass.envs.find((e) => e.id === w.envId)!).namespace));
-      for (const ns of spaces) for (const p of await c.d.api.listPods(ns, `app.kubernetes.io/name=${WORKSPACE_APP}`)) if (p.spec?.nodeName) podNode.set(`${ns}/${p.metadata.name}`, p.spec.nodeName);
+    // node, else the warm node it is pinned to, else the node the pod's spec names. Its CPU request is raised in place while a
+    // heavy command runs (workspace-cpu.ts), so it counts at the larger of its environment's request and the one its pod's
+    // spec holds now; a pod the list does not show counts at the environment's. The quota already counts every pod it holds.
+    const uncounted = placed.filter((w) => wsRequest.has(w.envId) && !seen(w));
+    const listed = new Map<string, Map<string, { node: string | null; cpu: number }>>();
+    const kube = c.d.api;
+    if (kube) {
+      for (const wns of new Set(uncounted.filter((w) => w.pod).map((w) => nsOf(w)!))) {
+        let l = reads.wsPods.get(wns);
+        if (!l) {
+          l = kube.listPods(wns, `app.kubernetes.io/name=${WORKSPACE_APP}`).then((ps) => new Map(ps.map((p) => [p.metadata.name, {
+            node: p.spec?.nodeName || null,
+            cpu: podRequest({ containers: (p.spec?.containers ?? []).filter((k) => k.name === WS_CONTAINER) }).cpu,
+          }]))).catch((e: Error) => {
+            // A list that fails shows no pod; it must not fail the view every environment of this key shares.
+            c.d.log(`pod launcher: could not list the workspace pods in ${wns} (${e.message}); they count at their environment's request`);
+            return new Map();
+          });
+          reads.wsPods.set(wns, l);
+        }
+        listed.set(wns, await l);
+      }
     }
-    for (const w of placed) {
-      const r = wsRequest.get(w.envId);
-      if (!r || seen(w)) continue;
+    for (const w of uncounted) {
+      const r = wsRequest.get(w.envId)!;
       const wns = nsOf(w);
-      const node = w.node ?? warmOf(w)?.use?.node ?? (wns && w.pod ? podNode.get(`${wns}/${w.pod}`) : undefined);
-      if (node) book(node, r.cpu, r.mem);
+      const pod = wns && w.pod ? listed.get(wns)?.get(w.pod) : undefined;
+      const node = w.node ?? warmOf(w)?.use?.node ?? pod?.node;
+      if (node) book(node, Math.max(r.cpu, pod?.cpu ?? 0), r.mem);
     }
     // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
-    // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
-    // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
+    // build pods are counted by their runs' reservations, and workspace pods of other namespaces by the bookings above, at
+    // their current CPU requests too. Other pods of other namespaces are not readable: the scheduler places a task pod
+    // (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
     const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: BUILD_CLASS_FLOOR } });
-    // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
+    // The bound counts every node of the arch, Ready or not, cordoned or tainted or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
     const need = (r: Res) => `The task needs ${cpuText(r.cpu)} CPU and ${gib(r.mem)} of memory`;
-    // A run is capped to a node that can take pods now, when there is one, so its reservation can be placed.
-    const usable = arch.filter((n) => n.ready && !n.unschedulable);
-    const rooms = (usable.length ? usable : arch).map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
-    const capped = (want: Res, least: Res) => capRequest(want, least, rooms, hard);
+    // A run is capped to a node that can take pods now (Ready, uncordoned, no NoSchedule or NoExecute taint), when there is
+    // one, so its reservation can be placed.
+    const bounds: CapBounds = {
+      rooms: arch.map((n, i) => ({ node: n.name, room: room[i]!, usable: n.ready && !n.unschedulable && !n.tainted })), hard, at: (c.d.now ?? Date.now)(),
+    };
+    c.state.lastCap.set(viewKey(c.s), bounds);
     const tooLarge = (r: Res): { text: string; by: "nodes" | "quota" } | null => {
       const over = hard ? overQuota(hard, r) : [];
       if (over.length) return { text: `${need(r)}; it exceeds the namespace's quota in all (${over.join(", ")})`, by: "quota" };
@@ -607,7 +830,7 @@ async function readView(c: CapCtx): Promise<CapView> {
       if (room.length && !room.some((n) => n.cpu >= r.cpu && n.mem >= r.mem)) return { text: `${need(r)}, more than any build node offers`, by: "nodes" };
       return null;
     };
-    return { cap, tooLarge, capped, hard, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse, held: new Set() };
+    return { cap, tooLarge, hard, bounds, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse, held: new Map() };
   } catch (e) {
     return { error: (e as Error).message };
   }
@@ -925,8 +1148,8 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
   const deleting = pod.metadata.deletionTimestamp;
   if (deleting && now - Date.parse(deleting) > STUCK_MS) return lose(c, run, "The build pod has been stuck in deletion (its node may be gone).");
   if (phase === "Unknown") {
-    const since = c.state.unknownSince.get(pod.metadata.name) ?? now;
-    c.state.unknownSince.set(pod.metadata.name, since);
+    const since = c.state.unknownSince.get(pod.metadata.name)?.since ?? now;
+    c.state.unknownSince.set(pod.metadata.name, { since, env: c.env.id });
     if (now - since > STUCK_MS) return lose(c, run, "The build pod's node stopped reporting.");
     return;
   }
@@ -959,6 +1182,14 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
           const reserved = run.reserved_cpu_m ?? Infinity;
           const request = shrunkCpu(c.s, stepCpuOf(c.s, await sizingOf(c, t.repo), plan), plan, run.stage - FIRST_GROUP, Math.min(stepsCpuM(pod), reserved), reserved);
           if (request !== null) return shrink(c, run, t, pod, why, request);
+        }
+        if (stuck && run.stage >= FIRST_GROUP && shortOfMemory(why)) {
+          const less = await lessMemory(c, run, t, pod);
+          if (less && "tooLarge" in less) {
+            await releaseUnrunGc(c, pod);
+            return finish(c, run, less.tooLarge);
+          }
+          if (less) return shrinkMemory(c, run, t, pod, why, less.old, less.bytes);
         }
         if (run.stage !== STAGE_TASK && stuck && run.restarts < MAX_RESTARTS) return restart(c, run, t, pod, why);
         if (kind === "capacity-wait") {
@@ -1021,6 +1252,60 @@ const stepsCpuM = (pod: KPod): number => podRequest({ ...pod.spec, overhead: und
 /** A pod short of CPU only, not memory or storage (the caller checks that it is a step pod). */
 const shrinkable = (why: string): boolean => /Insufficient cpu/.test(why) && !/Insufficient (memory|ephemeral-storage)/.test(why);
 
+/** A pod short of memory, not storage (the caller checks that it is a step pod). */
+const shortOfMemory = (why: string): boolean => /Insufficient memory/.test(why) && !/Insufficient ephemeral-storage/.test(why);
+/** podRequest's memory of what the run's reservation covers: the pod's containers and sidecars, without its overhead. */
+const runMemBytes = (pod: KPod): number => podRequest({ ...pod.spec, overhead: undefined } as KPod["spec"]).mem;
+
+/**
+ * For a pinned step pod its node had no room for in memory within STUCK_STAGE_MS: `tooLarge` when what the plan needs with its
+ * steps one at a time (without an optional warm copy, requestOf `needMem`) is more memory than any node of the arch offers (by
+ * this pass's read of the nodes, or, when it fails, the last good one of at most STALE_TOO_LARGE_MS ago, which the text then
+ * says), so no restart could run it; else, for a parallel run, the memory its steps share from now on (pods.ts shrunkMemory: half,
+ * never below that need) and what it was. Null when neither applies: the run restarts or waits as for any other shortage.
+ */
+async function lessMemory(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<{ tooLarge: string } | { old: number; bytes: number } | null> {
+  const plan = json<TaskStep[]>(t.plan, []);
+  const groups = groupsOf(plan);
+  const index = run.stage - FIRST_GROUP, g = groups[index];
+  if (!g) return null;
+  const { least, needMem } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), plan);
+  const b = await capBounds(c);
+  const rooms = b?.rooms ?? [];
+  // The failure is for good, so an old read does not decide it: larger nodes may have joined since.
+  const age = b?.error === undefined ? null : c.now() - b.at;
+  if ((age === null || age <= STALE_TOO_LARGE_MS) && rooms.length && !rooms.some((r) => r.room.mem >= needMem)) {
+    const stale = age === null ? "" : ` (by the nodes read ${minutes(age)} ago; they cannot be read now)`;
+    return { tooLarge: `the task needs ${gib(needMem)} of memory with its steps one at a time, more than any build node offers${stale}; lower the repository's size with \`tasks sizes\`` };
+  }
+  // Only a parallel run's steps share the reservation (createStage's runCap); a warm producer's last pod runs none.
+  if (isWarmGroup(c, t, groups, index) || !parallelRun(plan, g)) return null;
+  // Compared with the reservation too, so every shrink lowers it and the same pod is never made again and again.
+  const old = Math.min(runMemBytes(pod), run.reserved_mem_bytes ?? Infinity);
+  const bytes = shrunkMemory(old, least.mem);
+  return bytes === null ? null : { old, bytes };
+}
+
+/**
+ * A pinned parallel run's pod its node had no room for in memory within STUCK_STAGE_MS runs on that node with less memory for its
+ * steps to share (lessMemory): the run's reservation drops to `bytes`, and createPod scales the steps' memory requests down to it
+ * (pods.ts RunCap); their limits stay. The finished earlier stages stay. Not a failed attempt.
+ */
+async function shrinkMemory(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string, old: number, bytes: number): Promise<void> {
+  const { db } = c.d;
+  const where = run.node ?? pod.spec?.nodeName ?? "its node";
+  // The reservation covers the Postgres sidecar too: the steps share what its request leaves (pods.ts shareRun).
+  const sidecar = pod.spec?.initContainers?.find((x) => x.name === POSTGRES_CONTAINER)?.resources?.requests?.memory;
+  const steps = gib(bytes - (sidecar ? quantity(sidecar) : 0));
+  c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); running it with ${steps} of memory for its steps`);
+  await appendLog(db, c.env.id, run.task_id, "environment",
+    `Stage ${run.stage} ran with less memory on ${where}: ${where} had no room for ${gib(old)} of memory for ${minutes(STUCK_STAGE_MS)} (${clean(why)}); its steps share ${steps}.\n`);
+  await c.api!.deletePod(c.s.namespace, pod.metadata.name).catch(() => {});
+  await patchRun(db, run.task_id, { pod: null, reserved_mem_bytes: bytes, create_tries: 0, failing_since: null, retry_at: null });
+  Object.assign(run, { pod: null, reserved_mem_bytes: bytes, create_tries: 0, failing_since: null, retry_at: null });
+  return createStage(c, run, t, run.stage);
+}
+
 /**
  * A pinned step pod its node had no room for in CPU within STUCK_STAGE_MS runs on that node with a smaller CPU request (pods.ts
  * shrunkCpu: half, never below what its and later stages' test steps need; the steps' limits and job counts follow the request): CPU is compressible, and the finished earlier stages
@@ -1051,6 +1336,11 @@ async function replace(c: EnvCtx, run: Run, t: TaskRow, why: string): Promise<vo
   return next(c, run, t, STAGE_TASK);
 }
 
+/** A warm producer's pod that never started never ran the day's gc it took. */
+async function releaseUnrunGc(c: EnvCtx, pod: KPod): Promise<void> {
+  if ([...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].some((x) => x.name === WARM_GC_CONTAINER)) await releaseGc(c.d.db, c.now());
+}
+
 /**
  * A later stage's pod that its volume's node had no room for within STUCK_STAGE_MS: the volume holds only what this task's
  * earlier stages made, so the pod and volume are deleted and the task starts again from its first stage on a new volume,
@@ -1064,8 +1354,7 @@ async function restart(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string):
   c.d.log(`pod launcher: task ${run.task_id}: ${where} had no room for stage ${run.stage} (${why}); starting it again elsewhere`);
   await appendLog(db, c.env.id, run.task_id, "environment",
     `Restarted on another node: ${where} had no room for stage ${run.stage} for ${minutes(STUCK_STAGE_MS)} (${clean(why)}). The task runs again from its first stage on a new volume (restart ${restarts} of ${MAX_RESTARTS}${last}).\n`);
-  // A warm producer's pod that never started never ran the day's gc it took.
-  if ([...pod.spec?.initContainers ?? [], ...pod.spec?.containers ?? []].some((x) => x.name === WARM_GC_CONTAINER)) await releaseGc(db, c.now());
+  await releaseUnrunGc(c, pod);
   await c.api!.deletePod(c.s.namespace, pod.metadata.name).catch(() => {});
   await c.api!.deletePvc(c.s.namespace, run.pvc).catch(() => {});
   const fresh = { pvc: pvcName(run.task_id), pod: null, restarts, replaces: 0, prepared: null, results: "[]", failed: null, ran: 0 };
@@ -1304,8 +1593,7 @@ async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Prom
     const par = warm ? null : parallelRun(plan, g);
     if (par) {
       // The run's containers add up to at most what it reserved and what the quota holds in all.
-      const view = c.cluster ? await capacityView(c) : null;
-      const hard = view && !("error" in view) ? view.hard : null;
+      const hard = (await parallelBounds(c))?.hard;
       runCap = { memBytes: run.reserved_mem_bytes ?? undefined, limCpuM: hard?.limCpu, limMemBytes: hard?.limMem, ephRequest: hard?.ephReq, ephLimit: hard?.ephLim };
     }
     let use: WarmUse | undefined;

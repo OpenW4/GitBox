@@ -94,6 +94,8 @@ class BuildKube implements Partial<KubeApi> {
   movedFiles: Record<string, string> = {};
   /** Workspaces that moved to a pod of another name, by id; it runs on the same volume as ws-1. */
   workspacePods = new Map<string, string>();
+  /** Whether `ws mark-killed` fails before it runs. */
+  failMarkKilled = false;
   async listConfigMaps(): Promise<object[]> {
     return this.warm;
   }
@@ -158,6 +160,7 @@ class BuildKube implements Partial<KubeApi> {
     if (container === BUILD_CONTAINER) this.buildExecs.push(argv.slice(1));
     if (argv[0] === WS_POD_PATH && argv[1] === "status") this.statusReads.set(argv[2]!, (this.statusReads.get(argv[2]!) ?? 0) + 1);
     if (argv[3] === "read" && ++this.reads === this.failRead) throw new KubeError(500, "the kubelet is restarting");
+    if (this.failMarkKilled && argv[0] === WS_POD_PATH && argv[1] === "mark-killed") throw new KubeError(500, "the kubelet is restarting");
     const at = this.roots.get(pod) ?? root;
     let stdin: Buffer | undefined;
     if (Buffer.isBuffer(o.stdin)) stdin = o.stdin;
@@ -492,40 +495,50 @@ async function bobHoldsTheSlot(n: number): Promise<void> {
 test("a command waiting for an agent build slot whose workspace was set to a new commit or moved to a new pod before a runner restart is not run", async () => {
   await bobHoldsTheSlot(3);
   const before = kube.created.length;
-  const cases: [string, number, (id: number) => Promise<void>, RegExp][] = [
-    ["erin", 7000, async (id) => {
-      await db.run(db.k.updateTable("workspaces").set({ base_commit: "c".repeat(40), restored: "reseed", restored_at: new Date().toISOString() }).where("id", "=", id));
-    }, /^not run: the workspace was set to a new commit/],
+  const newCommit = async (id: number) => {
+    await db.run(db.k.updateTable("workspaces").set({ base_commit: "c".repeat(40), restored: "reseed", restored_at: new Date().toISOString() }).where("id", "=", id));
+  };
+  // The last flag: the call is not marked killed (the exec fails), so only its row says it was not run.
+  const cases: [string, number, (id: number) => Promise<void>, RegExp, boolean][] = [
+    ["erin", 7000, newCommit, /^not run: the workspace was set to a new commit/, false],
     ["frank", 7100, async (id) => {
       kube.workspacePods.set(String(id), "ws-1-resumed");
       await db.run(db.k.updateTable("workspaces").set({ pod: "ws-1-resumed" }).where("id", "=", id));
-    }, /^not run: the workspace moved to a new pod/],
+    }, /^not run: the workspace moved to a new pod/, false],
+    ["ivy", 7900, newCommit, /^not run: the workspace was set to a new commit/, true],
   ];
-  for (const [login, from, change, why] of cases) {
-    const w = await restartedWaiter(login, from);
-    await change(w.agent);
-    await w.next.resumeBuilds();
-    const st = await w.call("shell_status", { id: w.id, wait_sec: 0 });
-    assert.ok(st.isError, st.text);
-    assert.match(st.text, why);
-    assert.match(st.text, /never started/);
-    assert.deepEqual(await w.slots(), [], "its place in line went back");
-    const again = await w.call("shell_status", { id: w.id, wait_sec: 0 });
-    assert.match(again.text, why, again.text);
-    assert.match(again.text, /never started/, again.text);
-    // Another restart: the reason is on the row, and a kill of the command charges nothing.
-    const later = new WorkspaceSession(db, api, w.agent);
-    const asked = async (tool: string, a: unknown) => {
-      const row = Number((await db.get(db.k.insertInto("workspace_calls")
-        .values({ workspace_id: w.agent, tool, args: JSON.stringify(a), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
-      const r = await later.call(tool, a, row);
-      return { r, acct: (JSON.parse((await db.get(db.k.selectFrom("workspace_calls").select("result").where("id", "=", row)))!.result!) as { acct?: { ms?: number } }).acct };
-    };
-    const reread = await asked("shell_status", { id: w.id, wait_sec: 0 });
-    assert.match(reread.r.text, why, reread.r.text);
-    assert.equal(reread.acct?.ms, 0);
-    const kill = await asked("shell_kill", { id: w.id });
-    assert.equal(kill.acct?.ms, 0, "the kill charged nothing");
+  try {
+    for (const [login, from, change, why, unmarked] of cases) {
+      const w = await restartedWaiter(login, from);
+      await change(w.agent);
+      kube.failMarkKilled = unmarked;
+      await w.next.resumeBuilds();
+      const st = await w.call("shell_status", { id: w.id, wait_sec: 0 });
+      assert.ok(st.isError, st.text);
+      assert.match(st.text, why);
+      assert.match(st.text, /never started/);
+      assert.deepEqual(await w.slots(), [], "its place in line went back");
+      const again = await w.call("shell_status", { id: w.id, wait_sec: 0 });
+      assert.match(again.text, why, again.text);
+      assert.match(again.text, /never started/, again.text);
+      // Another restart: the reason is on the row, and a kill of the command charges nothing.
+      const later = new WorkspaceSession(db, api, w.agent);
+      const asked = async (tool: string, a: unknown) => {
+        const row = Number((await db.get(db.k.insertInto("workspace_calls")
+          .values({ workspace_id: w.agent, tool, args: JSON.stringify(a), state: "queued", created_at: new Date().toISOString() }).returning("id")))!.id);
+        const r = await later.call(tool, a, row);
+        return { r, acct: (JSON.parse((await db.get(db.k.selectFrom("workspace_calls").select("result").where("id", "=", row)))!.result!) as { acct?: { ms?: number } }).acct };
+      };
+      const reread = await asked("shell_status", { id: w.id, wait_sec: 0 });
+      assert.match(reread.r.text, why, reread.r.text);
+      assert.match(reread.r.text, /never started/, reread.r.text);
+      assert.equal(reread.acct?.ms, 0);
+      kube.failMarkKilled = false;
+      const kill = await asked("shell_kill", { id: w.id });
+      assert.equal(kill.acct?.ms, 0, "the kill charged nothing");
+    }
+  } finally {
+    kube.failMarkKilled = false;
   }
   // Bob's build ends: no command is left to take the slot.
   await db.run(db.k.deleteFrom("agent_build_slots").where("workspace_id", "=", bobWs).where("n", "=", 3));

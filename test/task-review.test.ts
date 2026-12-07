@@ -131,9 +131,27 @@ test("an issue review whose recommendation does not read fails the try instead o
   assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
   const none = reviewKind.end(issueTask, report());
   assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
-  // A pull request's full review without a recommendation still replies (it closes on the merge line).
-  const full = reviewKind.end({ ...task, scope: "full", trigger: {} }, report());
-  assert.ok(full.end === "outcome" && full.outcome === "replied");
+});
+
+test("a full review whose recommendation does not read fails the try instead of coming back as a plain merge", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const report = (o: Record<string, unknown>) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "One small finding.", ...o })) as SessionReport;
+  const at = (goal: "review" | "merge") => ({ standing: { goal, started: null, approved: null }, parts: [], ownerStatements: [] }) as unknown as SessionInput;
+  const end = (o: Record<string, unknown>, goal: "review" | "merge" = "review") => reviewKind.end(fullTask, report(o), at(goal));
+  const fix = end({ recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" } });
+  assert.ok(fix.end === "outcome" && fix.outcome === "replied");
+  assert.deepEqual(fix.result?.recommendation?.commands.map((c) => c.word), ["fix", "merge"]);
+  const none = end({});
+  assert.ok(none.end === "outcome" && none.outcome === "failed", "a full review with no recommendation runs again");
+  const approved = end({}, "merge");
+  assert.ok(approved.end === "outcome" && approved.outcome === "replied", "a merge goal asks nothing from the recommendation");
+  const clean = end({ outcome: "nothing-to-do" });
+  assert.ok(clean.end === "outcome" && clean.outcome === "replied", "a clean review may leave it out");
+  const unread = end({ recommendation: { text: "Fix it.", commands: "fix it, maybe later" } });
+  assert.ok(unread.end === "outcome" && unread.outcome === "failed");
+  assert.match(unread.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
+  const asks = end({ outcome: "needs-decision", question: { text: "Keep the new format?", options: [{ label: "Keep it", commands: "merge" }, { label: "Close", commands: "close" }] } });
+  assert.ok(asks.end === "outcome" && asks.outcome === "needs-decision", "a decision needs no recommendation");
 });
 
 test("an issue review's implement instructions longer than the display limits reach the plan and implement prompts whole", () => {
@@ -173,4 +191,25 @@ test("an issue review whose recommended commands are over the limit a command ta
   const end = reviewKind.end(issueTask, report);
   assert.ok(end.end === "outcome" && end.outcome === "failed");
   assert.match(end.why, new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`));
+});
+
+test("a full review's breaks keep the listed consumers with a positive whole number of uses, once each", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const input: SessionInput = {
+    task: fullTask, item: { title: "Rename to_hex", body: "", comments: [] }, diff: "", ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null,
+    consumers: ["photocraft", "soundcraft"],
+  };
+  const report = (breaks?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "Renames to_hex.", recommendation: { text: "Merge.", commands: "merge" }, ...(breaks !== undefined && { breaks }) })) as SessionReport;
+  const end = reviewKind.end(fullTask, report([
+    { consumer: "Storytold/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
+    { consumer: "soundcraft", uses: 0 }, { consumer: "soundcraft", uses: -2 }, { consumer: "soundcraft", uses: 1.5 }, { consumer: "soundcraft", uses: "7" },
+  ]), input);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  assert.deepEqual(end.result?.breaks, [{ consumer: "photocraft", uses: 12 }], "the listed name, the first entry of each consumer; no unlisted consumer or unreadable count");
+  for (const none of [undefined, [], [{ consumer: "unlisted-app", uses: 4 }], "photocraft"]) {
+    const r = reviewKind.end(fullTask, report(none), input);
+    assert.ok(r.end === "outcome" && r.outcome === "replied" && !("breaks" in r.result), `no breaks from ${JSON.stringify(none)}`);
+  }
+  const unlisted = reviewKind.end(fullTask, report([{ consumer: "photocraft", uses: 12 }]), { ...input, consumers: undefined });
+  assert.ok(unlisted.end === "outcome" && unlisted.outcome === "replied" && !("breaks" in unlisted.result), "a task that listed no consumers keeps no breaks");
 });

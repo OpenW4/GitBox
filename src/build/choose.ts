@@ -8,7 +8,7 @@ import { taskInScope } from "../core/scope.ts";
 import { warmClaim } from "./warm-queue.ts";
 
 /** A task as the fit check and the head's hold see it: `plan` is the one the environment would run. */
-export type FitTask = { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] };
+export type FitTask = { id: number; priority: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] };
 
 /**
  * Whether an environment has room for a task it would claim (the pod launcher's cluster capacity): "fit" claims it, "misfit"
@@ -27,15 +27,25 @@ export const byClaimOrder = (a: Pick<TaskRecord, "id" | "priority">, b: Pick<Tas
 export type ChooseOptions = {
   free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number;
   /**
-   * Holds room for the head (the first task `fit` called a misfit) once it was queued at least `holdAfterMs` before `nowMs`, before
-   * any later task is tried, so only tasks that fit beside it are taken. Called with what `fit` was given.
+   * Holds room for the head (the first task `fit` called a misfit; with `headOnly`, the first it called a fit or a misfit) once it
+   * was queued at least `holdAfterMs` before `nowMs`, before any later task is tried, so only tasks that fit beside it are taken.
+   * Called with what `fit` was given.
    */
   hold?: (t: FitTask) => void | Promise<void>;
   holdAfterMs?: number;
+  /**
+   * Picks and fails nothing: stops at the first task `fit` calls a fit or a misfit (the environment's next task, its head) and holds
+   * that task's room once it has waited `holdAfterMs`, whether it fits now or not, so the head is held before any environment
+   * claims (the pod launcher's head step).
+   */
+  headOnly?: boolean;
 };
 export type Chosen = {
   picks: ClaimPick[]; failed: { id: number; summary: string }[];
-  /** The first task `fit` called a misfit, and whether its room was held; null when every task tried fit. */
+  /**
+   * The first task `fit` called a misfit (with `headOnly`, a fit or a misfit), and whether its room was held; null when no task
+   * tried was one.
+   */
   head: { id: number; held: boolean } | null;
 };
 
@@ -69,15 +79,22 @@ function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
   return (inputs.repinMovers.get(t.id) ?? []).map((n) => `${t.repo}#${n}`);
 }
 
+/** `plan` with no step's `parallel` key: what an environment that runs its steps one after another runs. */
+const inOrder = (plan: TaskStep[]): TaskStep[] => plan.map(({ parallel: _, ...step }) => step);
+
 /**
  * Picks the oldest of the highest priority of `inputs.candidates` that the environment may run, at most
  * min(free, its slots minus the tasks it is running). A disabled, paused or unreported environment gets none.
  * With `fit`, a task without room now does not end the choice: later tasks that fit are picked in its place (backfill), and
- * once the first such task (the head) has waited `holdAfterMs`, `hold` keeps its room from them.
+ * once the first such task (the head) has waited `holdAfterMs`, `hold` keeps its room from them. With `headOnly`, it only finds
+ * the head and holds its room (ChooseOptions.headOnly).
+ * A worker's pick of a plan with `parallel` steps carries that plan without them, since workers run steps in order; build pods
+ * (kubernetes) run a parallel run's steps at the same time and keep it.
  * The caller claims the picks with a compare-and-set.
  */
 export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promise<Chosen> {
   const out: Chosen = { picks: [], failed: [], head: null };
+  if (o.headOnly && !o.fit) return out;
   const env = inputs.env;
   const caps: Capabilities | null = env?.capabilities ?? null;
   if (!env || !env.enabled || !caps || env.pausedReason || !Number.isInteger(o.free) || o.free <= 0) return out;
@@ -93,6 +110,9 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     // A worker's warm build fills its own warm dirs; build pods have none.
     if (kube && t.warmRole === "build" && t.step !== WARM_STEP) continue;
     let plan: TaskStep[] = t.plan;
+    // Only build pods run a parallel run's steps at the same time; a worker's claim stores the plan as it runs it, in order.
+    const ordered = !kube && plan.some((s) => s.parallel !== undefined);
+    if (ordered) plan = inOrder(plan);
     if (plan.some((s) => s.network === "mirror") && !kube?.crateMirror) continue;
     // A worker that holds the warm-snapshot signing key runs only default-branch code as it is: no PR, no patch, no merge batch.
     if (caps.warmSigner && (runsPrCode(t) || t.hasPatch)) continue;
@@ -116,13 +136,23 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       [head, base, plan] = [w.head, w.head, w.plan];
     }
     if (o.fit) {
-      const ft: FitTask = { id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan };
+      const ft: FitTask = { id: t.id, priority: t.priority, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan };
       const f = await o.fit(ft);
+      const waited = o.holdAfterMs !== undefined && o.nowMs - Date.parse(t.queuedAt) >= o.holdAfterMs;
+      if (o.headOnly) {
+        if (f !== "fit" && f !== "misfit") continue;
+        out.head = { id: t.id, held: false };
+        if (o.hold && waited) {
+          await o.hold(ft);
+          out.head.held = true;
+        }
+        return out;
+      }
       if (f === "misfit") {
         // Backfill: later tasks that fit are still taken. The head's room is held for it once it has waited long enough.
         if (!out.head) {
           out.head = { id: t.id, held: false };
-          if (o.hold && o.holdAfterMs !== undefined && o.nowMs - Date.parse(t.queuedAt) >= o.holdAfterMs) {
+          if (o.hold && waited) {
             await o.hold(ft);
             out.head.held = true;
           }
@@ -141,7 +171,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       facts.active++;
       facts.newestClaimedAt = new Date(o.nowMs).toISOString();
     }
-    out.picks.push(t.step === WARM_STEP ? { id: t.id, head, base: base ?? undefined, plan } : { id: t.id });
+    out.picks.push(t.step === WARM_STEP ? { id: t.id, head, base: base ?? undefined, plan } : ordered ? { id: t.id, plan } : { id: t.id });
   }
   return out;
 }

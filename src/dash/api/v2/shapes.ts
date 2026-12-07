@@ -11,8 +11,11 @@ import type { CarLanding, NextCarLanding } from "../../../merge/landing.ts";
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
 
-/** A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. */
-export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
+/**
+ * A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. `planFeedback`: the open question of a
+ * plan (View `question.planFeedback`): text that is no command changes the plan at once, and no Task Runner reads it.
+ */
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true };
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -63,9 +66,10 @@ export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
   /**
    * "outcome", "infra", "stopped" (the session was stopped at its progress limits), "fault" (AutoCraft's own fault), "unread"
-   * (the PR's diff could not be read) or "source-size" (the source is over the repo's size limit) once ended.
+   * (the PR's diff could not be read), "source-size" (the source is over the repo's size limit) or "clone-incomplete" (AutoCraft's
+   * clone lacks objects of the seed's commit, and a repair did not bring them) once ended.
    */
-  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | "clone-incomplete" | null; outcome: Outcome | null; layer: InfraLayer | null;
   /** `cost`: what its turns reported, in USD; `costUnreported`: its turns that reported no cost (absent: none), shown as not reported, never as $0. */
   turns: number; cost: number; costUnreported?: number;
   /** Staff only: the failure reason or infra error text. */
@@ -102,6 +106,11 @@ export type ItemResponse = ItemFacts & StateFields & {
   planned: boolean;
   /** An issue's newest investigation of its bug (View.investigation); null when it has none or is veiled. */
   investigation: ViewInvestigation | null;
+  /**
+   * A pull request's downstream consumers that its newest full review found the change breaks, with their uses (View.breaks); those
+   * the reader cannot see are left out, and it is empty when there are none or the item is veiled.
+   */
+  breaks: { consumer: string; uses: number }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */

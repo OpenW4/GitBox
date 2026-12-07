@@ -330,6 +330,48 @@ test("a pin a PR only inherits from its base (its whole file list touches no man
   assert.equal(asked, 1, "and it is checked again");
 });
 
+test("a cycle through the manifest link of a head that only inherits its pins is no cycle; once the head changes its manifest it is again", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { computeLinks } = await import("../src/deps/links.ts");
+  const { findCycle, loadWaitGraph, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), UP = "b".repeat(40), at = "2026-12-01T10:00:00.000Z";
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${at}'), ('lib', 'app', 'm2', '[]', '${at}');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+      ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''),
+      ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', 'Needs app#5');`);
+  const start = async (item: { repo: string; number: number }) => {
+    await ensureItemRow(db, item, "pr", at);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at, via: "github" } }, r.version);
+  };
+  const app5 = { repo: "app", number: 5 }, lib12 = { repo: "lib", number: 12 };
+  await start(app5);
+  await start(lib12);
+  const r = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${UP}" }\n`]]));
+  await savePrDeps(db, app5, { head: H, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
+  await computeLinks(db, app5, at);
+  await computeLinks(db, lib12, at);
+  const cycles = async () => ({ graph: findCycle(await loadWaitGraph(db), lib12), facts: (await loadFacts(db, lib12, at))!.links?.cycle });
+
+  const unread = await cycles();
+  assert.ok(unread.graph && unread.facts, "while app#5's files are unread its pin waits on lib#12, and the two PRs wait on each other");
+
+  await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/main.rs', 1, 0, 'MODIFIED');
+    UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
+  const inherited = await cycles();
+  assert.ok(inherited.graph === null && inherited.facts === undefined, "a head that only inherits its pin waits on nothing through it: no cycle");
+
+  await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'Cargo.toml', 1, 1, 'MODIFIED');
+    UPDATE items SET changed_files = 2 WHERE repo = 'app' AND number = 5`);
+  const own = await cycles();
+  assert.ok(own.graph && own.facts, "a head that changes its manifest waits on lib#12 again, and the cycle is back");
+});
+
 test("a pin checked against a newer head than the mirror's counts no move when the mirror catches up", async () => {
   const { connectDb } = await import("./helpers/raw-db.ts");
   const { recheckOffDefault } = await import("../src/deps/links.ts");
@@ -362,6 +404,106 @@ test("a pin checked against a newer head than the mirror's counts no move when t
   await recheckOffDefault(db, client, at(30));
   assert.equal(asked, 1, "a real move is read");
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: G2, seen: G2, on: false, moves: 1, checkedAt: at(30) });
+});
+
+test("a pinned commit GitHub never compares counts the moves of the default branch while the query goes through, and tells the PR when they reach the limit; a failed query counts none", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { DEPS_GIVE_UP_FAILS } = await import("../src/deps/policy.ts");
+  const { OFF_DEFAULT_MOVES } = await import("../src/item/contract.ts");
+  const { GithubError, Transient } = await import("../src/mirror.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40);
+  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  // Each pass comes after the backoff of a try that ran out of the retry series.
+  const at = (pass: number) => new Date(t0 + pass * 20 * 60_000).toISOString();
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M1}', 'main', 'success', '[]', '[]', 't1', 't1', 't1');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: "", seen: M1, on: null, fails: DEPS_GIVE_UP_FAILS, at: at(0) } }));
+  await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+  let down: Error | null = null, head = M1;
+  // GitHub answers the query but cannot compare the commit (one a force push dropped), or the whole query fails.
+  const client = { spent: 0, remaining: null, query: async () => {
+    if (down) throw down;
+    return { a0: { defaultBranchRef: { target: { oid: head }, compare: null } } };
+  } };
+  const stored = async () => (await loadPrDeps(db, [app5])).get("app#5")!.pins[0]!.onDefault!;
+  const mirrorCatchesUp = async (n: number) => {
+    await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${head}', 'main', 'success', '[]', '[]', 't${n + 1}', 't${n + 1}', 't${n + 1}');`);
+  };
+  const moveMain = async (n: number) => {
+    head = String(n + 1).repeat(40);
+    await mirrorCatchesUp(n);
+  };
+
+  assert.equal(await recheckOffDefault(db, client, at(1)), 0);
+  assert.equal((await stored()).moves ?? 0, 0, "a branch that did not move counts nothing");
+  let pass = 1;
+  for (let n = 1; n <= OFF_DEFAULT_MOVES; n++) {
+    await moveMain(n);
+    pass++;
+    const told = await recheckOffDefault(db, client, at(pass));
+    const d = await stored();
+    assert.equal(d.moves, n, `move ${n} counts`);
+    assert.equal(d.seen, head, "the try records the head it was made at");
+    assert.equal(told, n === OFF_DEFAULT_MOVES ? 1 : 0, n === OFF_DEFAULT_MOVES ? "the PR is told once the moves reach the limit" : "the PR is not told before");
+  }
+  let n = OFF_DEFAULT_MOVES;
+  // A transient failure throws out of the read; any other, as an HTTP 500, comes back as each field's error.
+  for (const failure of [new Transient("GitHub is down"), new GithubError("gh failed: HTTP 500", 500, null)]) {
+    const before = await stored();
+    down = failure;
+    await moveMain(++n);
+    assert.equal(await recheckOffDefault(db, client, at(++pass)), 0);
+    const after = await stored();
+    assert.ok(after.moves === before.moves && after.seen === before.seen, `a query that failed counts no move: ${failure.message}`);
+    assert.equal(after.fails, before.fails! + 1, "but counts as a failed try");
+  }
+  down = null;
+  head = "9".repeat(40);
+  await recheckOffDefault(db, client, at(++pass));
+  const ahead = (await stored()).moves;
+  await mirrorCatchesUp(++n);
+  await recheckOffDefault(db, client, at(++pass));
+  assert.equal((await stored()).moves, ahead, "a mirror that only catches up with GitHub's head counts no move");
+});
+
+test("a pin already off that gets no comparison is tried again on the backoff and counts that move once, at its answer", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40), M2 = "2".repeat(40);
+  const at = (m: number) => `2026-12-01T10:${String(m).padStart(2, "0")}:00.000Z`;
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M2}', 'main', 'success', '[]', '[]', 't2', 't2', 't2');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: M1, seen: M1, on: false, checkedAt: at(0) } }));
+  await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+  let compare: { status: string } | null = null;
+  const client = { spent: 0, remaining: null, query: async () => ({ a0: { defaultBranchRef: { target: { oid: M2 }, compare } } }) };
+  const stored = async () => (await loadPrDeps(db, [app5])).get("app#5")!.pins[0]!.onDefault!;
+  await recheckOffDefault(db, client, at(10));
+  assert.equal((await stored()).moves ?? 0, 0, "a try with no comparison counts nothing for a pin already off");
+  compare = { status: "DIVERGED" };
+  await recheckOffDefault(db, client, at(12));
+  assert.equal((await stored()).moves, 1, "the answer after the backoff counts the one move");
 });
 
 test("a pin off the default branch lands on a branch at least 3 PRs merged into, at its first hourly check; a pin on no such branch still waits, and one a squash merge left behind names that merge", async () => {
@@ -460,6 +602,7 @@ test("a pinned commit GitHub cannot compare keeps the head's other pins and link
   assert.equal(read.head, H, "the read is stored, not failed");
   assert.equal(read.pins.find((p) => p.repo === "acme/lib")?.onDefault?.on, false);
   assert.equal(read.pins.find((p) => p.repo === "acme/core")?.onDefault?.on, null, "the commit with no answer is stored as unknown");
+  assert.equal(read.pins.find((p) => p.repo === "acme/core")?.onDefault?.main, M, "with the head GitHub named, which a mirror may only catch up with");
   assert.ok((await loadLinks(db, [app5])).from.get("app#5")?.some((l) => l.on.repo === "lib" && l.on.number === 12), "the link to the open upstream PR stays");
   const before = compares;
   await recheckOffDefault(db, client, new Date(t0 + 30_000).toISOString());
@@ -483,6 +626,9 @@ git = "https://github.com/acme/lib.git"
 
 [patch."https://github.com/acme/lib"]
 lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
+
+[package.metadata.dependencies]
+lib-docs = { git = "https://github.com/acme/lib", rev = "${OLD}" }
 `;
   const moved = setCargoRev(toml, "acme/lib", NEW);
   assert.equal(moved.split(NEW).length - 1, 3, "the inline pin, the crate table's pin (git after rev) and the patch");
@@ -513,6 +659,10 @@ lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
+  // A commit made after the clone (as one on a fork or a branch the cache never fetched): git cannot place it, and nothing is thrown.
+  const absent = commit("absent");
+  assert.equal(await highestNeeded(g, c3, [c2, absent]), null, "a commit the clone lacks is not on its default branch");
+  assert.equal(await highestNeeded(g, c3, [absent, c2]), null, "nor when it comes first");
 
   // A running review's start head is kept only when the new head holds it; one git cannot place is left out, never thrown.
   const { gitStartsUnder } = await import("../src/item/facts.ts");

@@ -240,7 +240,7 @@ export async function resetLimit(db: Db, req: Req) {
   return pipelineState(db, req);
 }
 
-/** An operator acknowledges the deadline stops of a step, which clears their warning in the header. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step, which clears their warning in the header; an eval held by one is queued again. */
 export async function ackStepDeadline(db: Db, req: Req) {
   requireOperator(req);
   const step = req.params.step!;

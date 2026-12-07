@@ -5,7 +5,7 @@ import type { Db } from "../db/index.ts";
 import { loadEvalFacts, loadMonitorFacts, type EvalEvidence, type EvalFacts, type MonitorFacts } from "../data/eval/index.ts";
 import type { MonitorEvidence, MonitorFinding, MonitorTrain, MonitorUnread } from "../dash/api/v2/shapes.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import { DETECTOR_RULES, dur, HOUR, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
+import { DETECTOR_RULES, dur, HOUR, withDetail, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
 import { detectAll, redSince } from "./detect-monitor.ts";
 
 /** Where the detectors' inputs beside the stored rows come from: the health checks and the tasks that wait for a Task Runner. */
@@ -33,33 +33,48 @@ export async function defaultSources(): Promise<MonitorSources> {
   };
 }
 
-/** Who a report is for: the repos they may see, and whether records tied to no repo are theirs to see (operators and maintainers). */
-type Audience = { repos: ReadonlySet<string>; staff: boolean };
+/**
+ * Who a report is for: the repos they may see, whether records tied to no repo are theirs to see (operators and maintainers), and
+ * the quiet pull requests (`repo#number`) whose records they may not see (empty for staff).
+ */
+type Audience = { repos: ReadonlySet<string>; staff: boolean; quiet: ReadonlySet<string> };
 type Records = { facts: EvalFacts; monitor: MonitorFacts | undefined; runnerWaits: RunnerWaitFact[] };
 
 /**
  * The records the detectors may count for `a`, so that no threshold, count, time or bound of a finding comes from a repo `a` may
- * not see: a record of another repo is left out, one tied to no repo is kept for staff only. Model call runs and finished jobs'
- * run times are the instance's history, tied to no repo here, and stay (their rate drops are staff only).
+ * not see: a record of another repo is left out, one tied to no repo is kept for staff only. A record of a quiet pull request
+ * is left out too, and a car that holds one loses it from its PRs and its summary, as the merge queue shows it. Model call runs
+ * and finished jobs' run times are the instance's history, tied to no repo here, and stay (their rate drops are staff only). Pod
+ * phases and first calls are read only through the task runs and builds kept.
  */
 function recordsFor(a: Audience, x: Records): Records {
   const of = (repo: string | null): boolean => (repo === null ? a.staff : a.repos.has(repo));
+  const loud = (repo: string, number: number | null): boolean => number === null || !a.quiet.has(`${repo}#${number}`);
   const rows = <T extends { repo: string | null }>(xs: readonly T[]): T[] => xs.filter((r) => of(r.repo));
-  const calls = <T extends { repo: string | null; refs: Ref[] }>(xs: readonly T[]): T[] => xs
-    .filter((c) => (c.repo !== null ? a.repos.has(c.repo) : c.refs.length ? c.refs.some((r) => a.repos.has(r.repo)) : a.staff))
-    .map((c) => ({ ...c, refs: c.refs.filter((r) => a.repos.has(r.repo)) }));
+  const pr = <T extends { repo: string; number: number | null }>(xs: readonly T[]): T[] => xs.filter((r) => of(r.repo) && loud(r.repo, r.number));
+  const calls = <T extends { repo: string | null; refs: Ref[] }>(xs: readonly T[]): T[] => xs.flatMap((c) => {
+    const refs = c.refs.filter((r) => loud(r.repo, r.number));
+    // A call about quiet PRs only is theirs: left out with them.
+    if (c.refs.length && !refs.length) return [];
+    if (c.repo !== null ? !a.repos.has(c.repo) : refs.length ? !refs.some((r) => a.repos.has(r.repo)) : !a.staff) return [];
+    return [{ ...c, refs: refs.filter((r) => a.repos.has(r.repo)) }];
+  });
   const f = x.facts, m = x.monitor;
   return {
     facts: {
       ...f, queuedCalls: calls(f.queuedCalls), liveJobs: rows(f.liveJobs), endedJobs: rows(f.endedJobs),
-      audit: f.audit.filter((r) => { const t = r.target?.split("#"); return t?.length === 2 ? a.repos.has(t[0]!) : a.staff; }),
-      merged: rows(f.merged), builds: rows(f.builds), taskRuns: rows(f.taskRuns),
+      audit: f.audit.filter((r) => {
+        const t = r.target?.split("#");
+        return t?.length === 2 ? a.repos.has(t[0]!) && !a.quiet.has(r.target!) : a.staff;
+      }),
+      merged: pr(f.merged), builds: pr(f.builds), taskRuns: pr(f.taskRuns),
     },
     monitor: m && {
-      ...m, items: rows(m.items), prChecks: rows(m.prChecks), cars: rows(m.cars), carRuns: rows(m.carRuns), landed: rows(m.landed),
-      ejections: rows(m.ejections), questions: rows(m.questions), leasedCalls: calls(m.leasedCalls), liveTasks: rows(m.liveTasks),
+      ...m, items: pr(m.items), prChecks: pr(m.prChecks), carRuns: rows(m.carRuns), landed: rows(m.landed),
+      cars: rows(m.cars).map((c) => (c.prs.some((n) => !loud(c.repo, n)) ? { ...c, prs: c.prs.filter((n) => loud(c.repo, n)), summary: null } : c)),
+      ejections: pr(m.ejections), questions: pr(m.questions), leasedCalls: calls(m.leasedCalls), liveTasks: pr(m.liveTasks),
     },
-    runnerWaits: x.runnerWaits.filter((w) => a.repos.has(w.item.repo)),
+    runnerWaits: x.runnerWaits.filter((w) => a.repos.has(w.item.repo) && loud(w.item.repo, w.item.number)),
   };
 }
 
@@ -121,8 +136,13 @@ export type MonitorOptions = {
   repo?: string | null;
   /** Only findings last seen at or after this time. */
   sinceMs?: number | null;
-  /** Operators and maintainers: findings tied to no repo (health), rate drops and Task Runner waits are shown to them only. */
+  /**
+   * Operators and maintainers: findings tied to no repo (health), rate drops and Task Runner waits are shown to them only, and so is
+   * the raw error text of evidence (its `detail`), joined to its note.
+   */
   staff: boolean;
+  /** Quiet pull requests as `repo#number`, whose records a reader without internals does not get; ignored for staff (empty for them). */
+  quiet?: ReadonlySet<string>;
   sources?: MonitorSources;
 };
 
@@ -132,17 +152,20 @@ export type MonitorOptions = {
  * car), or, with no named cause, every item it blocks is among the items a higher-ranked one blocks. With each repo's train line.
  */
 export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) => void = () => {}): Promise<{ findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }> {
-  const { groups, monitor, unread } = await detectNow(db, o.sources ?? await defaultSources(), o.nowMs, log, { repos: new Set(o.readable ?? o.repos), staff: o.staff });
+  const quiet: ReadonlySet<string> = o.staff ? new Set() : o.quiet ?? new Set();
+  const { groups, monitor, unread } = await detectNow(db, o.sources ?? await defaultSources(), o.nowMs, log, { repos: new Set(o.readable ?? o.repos), staff: o.staff, quiet });
   const visible = new Set(o.repo ? o.repos.filter((r) => r === o.repo) : o.repos);
   const repoless = o.staff && !o.repo;
-  const shown = (e: EvalEvidence): boolean => (e.ref ? visible.has(e.ref.repo) : e.repo ? visible.has(e.repo) : repoless);
+  // Quiet PRs are left out of the records already; leaving out their refs here too keeps any evidence that still names one away.
+  const seen = (r: Ref): boolean => visible.has(r.repo) && !quiet.has(refKey(r));
+  const shown = (e: EvalEvidence): boolean => (e.ref ? seen(e.ref) : e.repo ? visible.has(e.repo) : repoless);
   const ranked: Ranked[] = [];
   for (const g of groups) {
     if (!o.staff && STAFF_ONLY.has(g.detector)) continue;
     const evidence = g.evidence.filter(shown).sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id));
     if (!evidence.length) continue;
     const blocked = new Map<string, Ref>();
-    for (const r of [...(g.blocked ?? []), ...evidence.flatMap((e) => (e.ref ? [e.ref] : []))]) if (visible.has(r.repo)) blocked.set(refKey(r), r);
+    for (const r of [...(g.blocked ?? []), ...evidence.flatMap((e) => (e.ref ? [e.ref] : []))]) if (seen(r)) blocked.set(refKey(r), r);
     const oldest = evidence[evidence.length - 1]!.at, lastSeen = evidence[0]!.at;
     if (o.sinceMs != null && Date.parse(lastSeen) < o.sinceMs) continue;
     const ageMs = Math.max(0, o.nowMs - Date.parse(oldest));
@@ -151,7 +174,7 @@ export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) =
       key: g.key, detector: g.detector, rule, summary: `${evidence.length} piece${evidence.length === 1 ? "" : "s"} of evidence: ${rule}`,
       impact: Math.round(Math.max(1, blocked.size) * (ageMs / HOUR) * 10) / 10, blocked: [...blocked.values()].slice(0, BLOCKED_SHOWN), blockedCount: blocked.size, ageMs,
       firstSeen: oldest, lastSeen, count: evidence.length,
-      evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: e.note, ref: e.ref ?? null, link: linkOf(e) })),
+      evidence: evidence.slice(0, EVIDENCE_SHOWN).map((e): MonitorEvidence => ({ id: e.id, at: e.at, note: o.staff ? withDetail(e).note : e.note, ref: e.ref ?? null, link: linkOf(e) })),
       link: linkOf(evidence[0]!), folded: [],
       all: blocked, marks: new Set([g.key, ...(g.marks ?? [])]), causes: g.causes ?? [],
     });
@@ -216,7 +239,8 @@ const refList = (xs: readonly string[], more: number): string => `${xs.join(", "
  * The report's lines for an agent, compact: what could not be read; each finding with its key, impact, items blocked, age and how
  * often it was seen, the items it blocks, and each distinct evidence note once with its count and items; the findings folded under
  * it one line each with their key and counts and only the items not listed above, no evidence; then the train lines. The rule,
- * summary, evidence ids, links and times stay in the JSON report.
+ * summary, evidence ids, links and times stay in the JSON report. The notes are the reader's, as findProblems gives them: raw error
+ * text for staff only.
  */
 export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }, nowMs: number): string[] {
   const ago = (t: string | null): string => (t === null ? "never" : `${dur(nowMs - Date.parse(t))} ago`);

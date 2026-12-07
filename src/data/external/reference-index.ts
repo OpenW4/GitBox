@@ -25,6 +25,8 @@ const SCHEMA_VERSION = "1";
 
 const referenceFolder = (repo: string): string => join(dataDir(), "reference", repo);
 export const indexPath = (repo: string): string => join(dataDir(), "reference-index", `${repo}.db`);
+/** The repo's stored shingle hashes for the reply lint's quote check (src/reference-shingles.ts). */
+export const shinglesPath = (repo: string): string => join(dataDir(), "reference-index", `${repo}.shingles`);
 
 let defaultEmbedder: Embedder | undefined, queryEmbedder: Embedder | undefined;
 const embedderOf = (o: SearchOptions): Embedder => o.embedder ?? (defaultEmbedder ??= localEmbedder({ name: DEFAULT_MODEL }));

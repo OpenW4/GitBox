@@ -1,11 +1,14 @@
 // Dependencies between tracked repos and items (src/deps): `repo_deps` (a default branch's pins on tracked repos), `pr_deps`
 // (an open PR head's manifests), `item_links` (the mirror found that an item waits on another one) and the live autorepins
 // whose task names its upstream (`tasks.trigger.upstream`).
+// reads: mirror.repos, mirror.main_ci (through mirror.fragments.mainHeadsOf), for loadConsumers
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemDomain } from "../../db/domains.ts";
 import type { DepPin } from "../../deps/reader.ts";
+import { pinsInherited } from "../../deps/policy.ts";
+import { mainHeadsOf } from "../mirror/fragments.ts";
 
 type Key = { repo: string; number: number };
 const refOf = (repo: string, number: number): string => `${repo}#${number}`;
@@ -26,6 +29,31 @@ export async function loadRepoDeps(db: Db, f: { repos?: readonly string[]; upstr
     .$if(!!f.upstreams, (b) => b.where(kx.inList(db, "upstream", f.upstreams!)))
     .orderBy("repo").orderBy("upstream"), { label: "deps.loadRepoDeps" });
   return rows.map((r) => ({ repo: r.repo, upstream: r.upstream, sha: r.sha, pins: parse<DepPin[]>(r.pins, []), readAt: r.read_at }));
+}
+
+/**
+ * A tracked repo whose default branch depends on another tracked repo (its consumer): its visibility and default branch as the
+ * mirror has them (null: unknown), its default branch head (the newest main-CI head, else the commit its pins were read at) and
+ * its pins on that repo.
+ */
+export type Consumer = { repo: string; visibility: string | null; defaultBranch: string | null; head: string; pins: DepPin[] };
+
+/** The consumers of `upstream`: the tracked repos whose default branch pins it (repo_deps), by name. 2 statements. */
+export async function loadConsumers(db: Db, upstream: string): Promise<Consumer[]> {
+  const deps = (await loadRepoDeps(db, { upstreams: [upstream] })).filter((d) => d.repo !== upstream);
+  if (!deps.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.tracked_repos as t").leftJoin("main.repos as r", "r.name", "t.name")
+    .select((eb) => ["t.name", "r.visibility", "r.default_branch",
+      // The head the latest main-CI poll saw: every poll refreshes `updated_at` of the head it reads.
+      mainHeadsOf(eb, "t.name").clearSelect().select("mh.head_sha").orderBy("mh.updated_at", "desc").orderBy("mh.first_seen_at", "desc").limit(1).as("head")])
+    .where(kx.inList(db, "t.name", deps.map((d) => d.repo))), { label: "deps.loadConsumers" });
+  const by = new Map(rows.map((r) => [r.name, r]));
+  return deps.flatMap((d) => {
+    const r = by.get(d.repo);
+    if (!r) return [];
+    return [{ repo: d.repo, visibility: r.visibility ?? null, defaultBranch: r.default_branch ?? null, head: (r.head as string | null) ?? d.sha, pins: d.pins }];
+  });
 }
 
 /** Replaces each repo's default-branch dependencies with what was read at `sha`. 1 transaction. */
@@ -275,22 +303,34 @@ export async function prsPinning(db: Db, upstreams: readonly string[], oids: rea
 /**
  * One edge of the wait graph: an open PR with goal merge, not parked, waits on another open item through a link it did not
  * ignore; or an open item with any goal, not parked, holds its work behind another open item (a text's `Depends on` line, a
- * hold link it did not ignore, or a person's `after`, ItemRow.after). The graph of every open link, read at once, so a cycle is
- * followed in memory (findCycle).
+ * hold link it did not ignore, or a person's `after`, ItemRow.after). A head that only inherits its pins waits on no manifest
+ * link (pinsInherited). The graph of every open link, read at once, so a cycle is followed in memory (findCycle).
  */
 export type WaitEdge = { item: Key; on: Key };
 
-/** The wait graph (WaitEdge) of the open items. 5 statements at most. */
+/**
+ * The wait graph (WaitEdge) of the open items. The manifest links of a PR head that only inherits its pins (pinsInherited: its
+ * complete file list touches no manifest) are left out, as that PR waits on none of them. 6 statements at most.
+ */
 export async function loadWaitGraph(db: Db): Promise<WaitEdge[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_links as l")
     .innerJoin("items as d", (j) => j.onRef("d.repo", "=", "l.repo").onRef("d.number", "=", "l.number"))
     .innerJoin("items as o", (j) => j.onRef("o.repo", "=", "l.on_repo").onRef("o.number", "=", "l.on_number"))
     .innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "l.repo").onRef("s.number", "=", "l.number"))
-    .select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "l.hold", "s.ignored"])
+    .select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "l.hold", "s.ignored", "d.changed_files"])
     .where("d.state", "=", "OPEN").where("o.state", "=", "OPEN").where("s.goal", "is not", null).where("s.parked_kind", "is", null)
     .where((eb) => eb.or([eb("s.goal", "=", "merge"), eb("l.hold", "=", 1)]))
     .where(kx.inList(db, "l.source", ["manifest", "body"])), { label: "deps.loadWaitGraph" });
+  // The changed files at the current head of the PRs behind manifest links: a head that only inherits its pins waits on none of them.
+  const manifestKeys = [...new Map(rows.filter((r) => r.source === "manifest").map((r) => [refOf(r.repo, Number(r.number)), [r.repo, Number(r.number)] as const])).values()];
+  const fileRows = manifestKeys.length ? await q.all(q.k.selectFrom("pr_files as f")
+    .innerJoin("items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+    .select(["f.repo", "f.number", "f.path"]).where(kx.refIn(db, "f", manifestKeys)), { label: "deps.loadWaitGraph" }) : [];
+  const paths = new Map<string, string[]>();
+  for (const f of fileRows) { const k = refOf(f.repo, Number(f.number)); (paths.get(k) ?? paths.set(k, []).get(k)!).push(f.path); }
+  const inherited = (r: (typeof rows)[number]): boolean =>
+    r.source === "manifest" && pinsInherited(paths.get(refOf(r.repo, Number(r.number))) ?? [], r.changed_files === null ? null : Number(r.changed_files));
   const after = await afterEdges(db);
   const repins = await liveRepins(db);
   const open = repins.length ? await q.all(q.k.selectFrom("items as i").innerJoin("item_state as s", (j) => j.onRef("s.repo", "=", "i.repo").onRef("s.number", "=", "i.number"))
@@ -300,7 +340,7 @@ export async function loadWaitGraph(db: Db): Promise<WaitEdge[]> {
     .where(kx.refIn(db, "i", repins.map((t) => [t.on.repo, t.on.number] as const))), { label: "deps.loadWaitGraph" })).map((r) => refOf(r.repo, Number(r.number)))) : new Set<string>();
   const waiting = new Set(open.map((r) => refOf(r.repo, Number(r.number))));
   return [
-    ...rows.filter((r) => !linkIgnored(parse<Ignore[]>(r.ignored, []), { on: { repo: r.on_repo, number: Number(r.on_number) }, source: r.source as StoredSource, head: r.head }))
+    ...rows.filter((r) => !inherited(r) && !linkIgnored(parse<Ignore[]>(r.ignored, []), { on: { repo: r.on_repo, number: Number(r.on_number) }, source: r.source as StoredSource, head: r.head }))
       .map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, on: { repo: r.on_repo, number: Number(r.on_number) } })),
     ...repins.filter((t) => waiting.has(refOf(t.item.repo, t.item.number)) && onOpen.has(refOf(t.on.repo, t.on.number))).map((t) => ({ item: t.item, on: t.on })),
     ...after,

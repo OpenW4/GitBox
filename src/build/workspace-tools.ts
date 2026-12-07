@@ -837,7 +837,8 @@ export class WorkspaceSession {
    * Shell call `id` (call `n`), whose build pod an earlier job went on making (Later on its row) and which has no call files: a
    * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists, the command was seen ending, or
    * the workspace left the tree it was queued for (a new pod, a new commit): then the command is not run, its slot or place
-   * goes back, its call is marked killed and shell_status says it never started (relaunchOnce). Returns whether it now waits
+   * goes back, its call is marked killed and shell_status says it never started (relaunchOnce). A command found not run so
+   * (its row keeps the reason) reads as not run again even when it was seen ending. Returns whether it now waits
    * for its pod. Calls that come while one runs share it, so a command gets one loop that makes its pod, which a kill stops.
    */
   private relaunch(id: number, n: number): Promise<boolean> {
@@ -861,15 +862,17 @@ export class WorkspaceSession {
   private async relaunchOnce(id: number, n: number): Promise<boolean> {
     if (this.creating.has(id)) return true;
     const c = this.cmds.get(id);
-    if (!c?.later || c.endMs !== null) return false;
+    if (!c?.later) return false;
     const row = await this.rowOf(id);
     const later = laterOf(row?.result ?? null);
     if (later?.notRun !== undefined) {
-      // Found not run by an earlier job: the row says so; the call is marked killed again when that failed.
+      // Found not run by an earlier job: the row says so, also for a command a read already saw ending (load set its end
+      // from that read's row). The call is marked killed again when that failed, and the reason is told again.
       await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
       this.notRun(id, n, c, later.notRun);
       return false;
     }
+    if (c.endMs !== null) return false;
     if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null) return false;
     const changed = later.pod === undefined ? null : await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
     // An unread workspace: the next look tries again.
@@ -988,9 +991,10 @@ export class WorkspaceSession {
     if (waitedForPod && r.header?.kind === "status" && r.header.state === "running" && left > 0) {
       r = await this.exec(["status", String(n), "--wait", String(Math.min(300, Math.ceil(left / 1000))), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: left + JOB_GRACE_MS });
     }
-    // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce).
+    // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce). With
+    // no call files, the not-run reason on its row also counts (an unmarked call this job holds no entry for).
     const entry = this.creating.get(id);
-    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? entry?.failed
+    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? entry?.failed ?? await this.notRunReason(id)
       : r.header?.kind === "status" && r.header.state === "killed" ? await this.notRunReason(id) : null;
     if (lost) {
       // A not-run reason stays for the next look; a failed create's is told once.

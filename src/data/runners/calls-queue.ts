@@ -138,7 +138,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
           bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
-          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null,
+          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null, item_session: c.bundle.itemSession ? 1 : 0,
           repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
         };
       });
@@ -342,10 +342,23 @@ export async function markCallersSeen(db: Db, ids: number[], now: number): Promi
   await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ seen_at: now }).where(inList(db, "id", ids, "bigint"))));
 }
 
-/** Clears `reply` on the done calls of the jobs; with `keepOpenRuns` (as withdrawJobCalls) not an unread reply an open task run waits on. */
+/**
+ * Stamps `room_seen_at` on the queued call `id` unless it holds one (a requeue clears it, a claim in between leaves it empty): a give-back check's first look that found the call's bound login able
+ * to take it or not full (src/runner/core-route.ts giveBackCheck). Takes only its row lock, as markCallersSeen.
+ */
+export async function noteRoomSeen(db: Db, id: number, now: number): Promise<void> {
+  const q = queryDb(db);
+  await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: now }).where("id", "=", id).where("state", "=", "queued").where("room_seen_at", "is", null)));
+}
+
+/**
+ * Clears `reply` on the done calls of the jobs and marks them read (`consumed_at`), as takeReplies does: a done call whose reply
+ * is gone must not count as open, or a task's next job would take its run over and adopt an empty reply (src/task/session.ts
+ * earlierCallOf). With `keepOpenRuns` (as withdrawJobCalls) not an unread reply an open task run waits on.
+ */
 export async function clearJobReplies(db: Db, jobIds: number[], o: { keepOpenRuns?: boolean } = {}): Promise<number> {
   if (!jobIds.length) return 0;
   const q = queryDb(db);
-  return Number((await q.run(q.k.updateTable("main.remote_calls").set({ reply: null }).where(inList(db, "job_id", jobIds, "bigint")).where("state", "=", "done").where("reply", "is not", null)
+  return Number((await q.run(q.k.updateTable("main.remote_calls").set((eb) => ({ reply: null, consumed_at: eb.fn.coalesce("consumed_at", eb.val(Date.now())) })).where(inList(db, "job_id", jobIds, "bigint")).where("state", "=", "done").where("reply", "is not", null)
     .$if(!!o.keepOpenRuns, (b) => b.where((eb) => eb.or([eb("consumed_at", "is not", null), eb.not(openRunCall(db, eb, "remote_calls.id"))]))))).changes);
 }

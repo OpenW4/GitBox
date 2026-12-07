@@ -15,8 +15,10 @@ import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeAp
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
-import { claim, createTask, getTask } from "../src/build/tasks.ts";
-import { changeWarmRepos, queueWarm, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
+import { claim, createTask, getTask, warmKeyOf } from "../src/build/tasks.ts";
+import { setWarmTarget } from "../src/build/sizing.ts";
+import { stepLines } from "../src/autoci/report.ts";
+import { changeWarmRepos, queueWarm, recordWarmBytes, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
 import { warmPlan } from "../src/worker/rust.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
@@ -273,6 +275,11 @@ test("the steps of a parallel run are one pod's concurrent containers; the next 
   const done = (await getTask(db, passing))!;
   assert.equal(done.state, "done");
   assert.deepEqual(done.results.map((r) => r.step), ["fetch deps", "a", "b", "after"]);
+  assert.deepEqual(done.plan.filter((s) => s.parallel === "x").map((s) => s.name), ["a", "b"], "a build pod's claim keeps the parallel run");
+  const lines = stepLines(done.plan, done.results);
+  const together = lines.indexOf("- at the same time:");
+  assert.ok(together >= 0, "the check shows the run's steps as run at the same time");
+  assert.deepEqual(lines.slice(together + 1, together + 3).map((l) => l.split(":")[0]), ["  - a", "  - b"]);
 
   /** Ends the run's pod evicted with `message`, both of its steps killed. */
   const evict = async (message: string) => {
@@ -312,6 +319,135 @@ test("under cluster capacity, a parallel run larger than a node runs capped to i
   await capacityPass();
   assert.equal(kube.pods.size, 0);
   kube.nodes = [];
+});
+
+/** One node of `cpu` cores and `memory` GiB, Ready. */
+const sizedNode = (cpu: number, memory: number) => ({ ...node("node-a", String(cpu)), status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: String(cpu), memory: `${memory}Gi` } } });
+const parallelStep = (name: string) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "x" });
+type Requested = { resources: { requests: { cpu: string; memory: string } } };
+/** The summed CPU or memory requests of a pod's regular containers (a parallel run's steps). */
+const summed = (p: Pod, key: "cpu" | "memory") => (p.spec.containers as Requested[]).reduce((n, c) => n + quantity(c.resources.requests[key]), 0);
+
+test("under fixed capacity, a parallel run larger than a node runs capped to it, and the environment keeps its fixed slots", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "fixed", label: "Fixed", kind: "kubernetes", slots: 2, settings: { capacity: "fixed", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube();
+  k.nodes = [sizedNode(6, 6)];
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, new LauncherState());
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [parallelStep("a"), parallelStep("b"), parallelStep("c")] });
+  await run();
+  k.end(k.only(id));
+  await run();
+  k.end(k.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await run();
+  const steps = k.only(id);
+  assert.equal(steps.spec.containers.length, 3);
+  assert.ok(summed(steps, "cpu") <= 6 && summed(steps, "memory") <= quantity("6Gi"), "together they fit the node");
+  const slots = (await d.get(d.k.selectFrom("build_envs").select("reported_slots").where("id", "=", "fixed")))!.reported_slots;
+  assert.equal(slots, 2, "the slots stay the fixed ones");
+  await d.close();
+});
+
+test("when the capacity reads fail after a good one, a parallel run is capped to the last good read and the health says so", async () => {
+  kube.nodes = [sizedNode(6, 6)];
+  const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
+  // A queued task makes the pass read the nodes and the quota.
+  const first = await simple();
+  await capacityPass();
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", first));
+  await capacityPass();
+  kube.forbidden = true;
+  try {
+    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [parallelStep("a"), parallelStep("b"), parallelStep("c")] });
+    await capacityPass();
+    assert.equal((await queued(id)).state, "running", "the environment runs its fixed slots");
+    kube.end(kube.only(id));
+    await capacityPass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await capacityPass();
+    const steps = kube.only(id);
+    assert.equal(steps.spec.containers.length, 3);
+    assert.ok(summed(steps, "cpu") <= 6 && summed(steps, "memory") <= quantity("6Gi"), "together they fit the node of the last good read");
+    const said = (await health())?.text ?? "";
+    assert.match(said, /could not be read.*capped to the nodes and quota read/);
+    // A pass that sizes no run, with a line of its own about the waiting pod: the warning stays first, its text unchanged.
+    clock += 6 * 60_000;
+    await capacityPass();
+    assert.equal((await health())?.text, said);
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+  } finally {
+    kube.forbidden = false;
+  }
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  assert.doesNotMatch((await health())?.text ?? "", /could not be read/, "a good read ends the warning");
+  kube.nodes = [];
+});
+
+test("a memory-short pinned parallel stage runs again with less shared memory, then ends as too large when no node can hold its steps one at a time", async () => {
+  kube.nodes = [sizedNode(6, 6)];
+  const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [parallelStep("a"), parallelStep("b"), parallelStep("c")] });
+  await capacityPass();
+  kube.end(kube.only(id));
+  await capacityPass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await capacityPass();
+  const reserved = async () => (await db.get(db.k.selectFrom("build_pod_runs").select("reserved_mem_bytes").where("task_id", "=", id)))!.reserved_mem_bytes!;
+  const step = kube.only(id);
+  const before = { memory: summed(step, "memory"), reserved: await reserved() };
+  step.status = structuredClone(SHORT_MEMORY);
+  clock += 6 * 60_000;
+  await capacityPass();
+  const again = kube.only(id);
+  assert.notEqual(again.metadata.name, step.metadata.name);
+  assert.equal(again.metadata.labels!["craft.build/stage"], step.metadata.labels!["craft.build/stage"], "the same stage, not a restart");
+  assert.ok(summed(again, "memory") < before.memory, "its steps request less memory together");
+  const now = await reserved();
+  assert.ok(now < before.reserved, "the run's reservation is lowered");
+  assert.ok(now >= quantity(DEFAULT_SETTINGS.memoryRequest), "but not below what one step needs");
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /less memory/);
+
+  kube.nodes = [sizedNode(6, 3)];
+  again.status = structuredClone(SHORT_MEMORY);
+  clock += 6 * 60_000;
+  await capacityPass();
+  const t = (await getTask(db, id))!;
+  assert.equal(t.state, "failed");
+  assert.match(t.summary ?? "", /more than any build node offers/);
+  assert.equal(kube.pods.size, 0);
+  kube.nodes = [];
+});
+
+test("a memory-short pinned stage whose steps fit a node only without the in-memory warm copy restarts rather than failing as too large", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "fixed", label: "Fixed", kind: "kubernetes", slots: 2, settings: { capacity: "fixed", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  await setWarmTarget(d, "app", "tmpfs", "op");
+  await recordWarmBytes(d, warmKeyOf("app"), 2e9);
+  const k = new FakeKube();
+  // Room for a step's 4Gi, not for that and the copy.
+  k.nodes = [sizedNode(6, 5)];
+  const state = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, state);
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 600 }] });
+  await run();
+  k.end(k.only(id));
+  await run();
+  k.end(k.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await run();
+  k.only(id).status = structuredClone(SHORT_MEMORY);
+  clock += 6 * 60_000;
+  await run();
+  assert.equal((await getTask(d, id))!.state, "running");
+  const log = (await d.all(d.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /Restarted on another node/);
+  await d.close();
 });
 
 test("a task whose pod disappears is requeued once, then failed", async () => {
@@ -430,6 +566,37 @@ test("a pod on a lost node loses its task", async () => {
   assert.equal(kube.pods.size, 0);
 });
 
+test("a pod on a lost node loses its task while another environment's pass runs beside it", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  for (const id of ["pods-a", "pods-b"]) await createEnv(d, { id, label: id, kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube(), st = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+  await run();
+  const attempts = async () => (await d.get(d.k.selectFrom("build_tasks").select("attempts").where("id", "=", id)))!.attempts;
+  const first = k.only(id);
+  first.status = { phase: "Unknown" };
+  await run();
+  assert.equal((await getTask(d, id))!.state, "running");
+  clock += 6 * 60_000;
+  await run();
+  assert.ok(!k.pods.has(first.metadata.name), "the other environment's pass does not restart the pod's timer");
+  assert.equal(await attempts(), 2, "requeued and claimed again");
+  const second = k.only(id);
+  second.status = { phase: "Unknown" };
+  await run();
+  clock += 6 * 60_000;
+  await run();
+  const t = (await getTask(d, id))!;
+  assert.equal(t.state, "failed");
+  assert.match(t.summary ?? "", /stopped reporting/);
+  assert.equal(k.pods.size, 0);
+  await d.close();
+});
+
 const capacityPass = () => launcherPass({ db, api: kube, capacity: kube, defaultImage: null, log: () => {}, now: () => clock }, state);
 const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "64Gi" } } });
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };
@@ -500,6 +667,63 @@ test("under cluster capacity, a small task backfills behind a head that does not
   assert.equal(kube.pods.size, 0);
   await deleteSetting(db, "build_head_reserve_minutes");
   kube.nodes = [];
+});
+
+test("under cluster capacity, a waited head's room is held from an environment processed before its own, which cannot run it", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  const reserveMinutes = 30;
+  await writeSetting(d, "build_head_reserve_minutes", String(reserveMinutes));
+  // Both share the default namespace and its nodes; only pods-b, whose pass comes second, has the head's second toolchain.
+  await createEnv(d, { id: "pods-a", label: "pods-a", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test", extra: "extra:test" } } }, "op");
+  await createEnv(d, { id: "pods-b", label: "pods-b", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test", "node-24": "node:test" } } }, "op");
+  const k = new FakeKube(), st = new LauncherState();
+  k.nodes = [node("node-a", "10")];
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  const task = (toolchains: string[], cpuFromRequest = false, priority = 0) => createTask(d, {
+    step: "verify", repo: "app", headSha: SHA, priority, requires: { os: "linux", toolchains }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest }],
+  });
+  const stateOf = async (id: number) => (await d.get(d.k.selectFrom("build_tasks").select(["state", "env_id"]).where("id", "=", id)))!;
+  const health = async (env: string) => JSON.parse((await d.get(d.k.selectFrom("build_envs").select("health").where("id", "=", env)))!.health ?? "null") as { text: string } | null;
+
+  const a = await task(["rust-stable"]);
+  await run();
+  assert.equal((await stateOf(a)).state, "running");
+  // The head asks for more than a's run leaves; the small task behind it fits beside a's run, not beside the head. Both have
+  // waited past build_head_reserve_minutes.
+  const head = await task(["rust-stable", "node-24"], true);
+  const small = await task(["rust-stable"]);
+  await d.run(d.k.updateTable("build_tasks").set({ queued_at: new Date(clock - (reserveMinutes + 1) * 60_000).toISOString() }).where("id", "in", [head, small]));
+  await run();
+  assert.equal((await stateOf(head)).state, "queued", "the head does not fit beside a's run");
+  assert.equal((await stateOf(small)).state, "queued", "the environment processed first does not claim into the head's room");
+  assert.match((await health("pods-b"))?.text ?? "", /held for it/);
+
+  const urgent = await task(["extra"], false, 5);
+  await run();
+  assert.equal((await stateOf(urgent)).state, "running", "a task ahead of the head in claim order is not kept out by its hold, waited or not");
+
+  await d.run(d.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [a, urgent]));
+  await run();
+  assert.deepEqual({ ...await stateOf(head) }, { state: "running", env_id: "pods-b" }, "the head starts as soon as its room frees, though the small task's hold came first");
+  assert.equal((await stateOf(small)).state, "queued");
+
+  await d.run(d.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [head, small]));
+  await run();
+  assert.equal(k.pods.size, 0);
+
+  // The first task needs the room held for the head behind it; once it has it, the head's room is held again.
+  const first = await task(["extra"]);
+  const big = await task(["rust-stable", "node-24"], true);
+  const later = await task(["rust-stable"]);
+  await d.run(d.k.updateTable("build_tasks").set({ queued_at: new Date(clock - (reserveMinutes + 1) * 60_000).toISOString() }).where("id", "in", [first, big, later]));
+  await run();
+  assert.equal((await stateOf(first)).state, "running");
+  assert.equal((await stateOf(big)).state, "queued");
+  assert.equal((await stateOf(later)).state, "queued", "the first task's environment does not backfill into the head's room next");
+  await d.close();
 });
 
 test("under cluster capacity, a node the build namespace's other pods fill is not picked; the run follows the node its task pod lands on", async () => {

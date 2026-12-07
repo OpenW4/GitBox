@@ -639,6 +639,7 @@ CREATE TABLE IF NOT EXISTS sync_requests (
   number INTEGER NOT NULL,
   event TEXT NOT NULL,
   requested_at TEXT NOT NULL,
+  first_at TEXT,                      -- when the CI wait cap starts counting: the request time, kept by a CI delivery over a CI row; NULL (a row from requestReadsAfter or before the column): requested_at
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- Commands a person wrote to the GitHub App in a comment (`@<app> merge queue`, `@<app> autorepin <pr>`, src/github/commands.ts), for the runner to
@@ -3585,7 +3586,8 @@ CREATE INDEX IF NOT EXISTS ci_fixes_to_head ON ci_fixes(to_head) WHERE to_head I
 CREATE INDEX IF NOT EXISTS conflict_merges_to_head ON conflict_merges(to_head) WHERE to_head IS NOT NULL;
 
 -- The causes the hourly self-evaluation found (eval, src/eval): one row per cause key, with its evidence, the model's
--- investigation and the issue filed for it on the eval repo.
+-- investigation and the issue filed for it on the eval repo. A row keyed detector:<name> gathers the causes of one detector
+-- that misreads its records (verdict detector-wrong) into one issue (src/eval/file.ts).
 CREATE TABLE IF NOT EXISTS eval_causes (
   cause_key TEXT PRIMARY KEY,
   detector TEXT NOT NULL,
@@ -3597,7 +3599,7 @@ CREATE TABLE IF NOT EXISTS eval_causes (
   seen INTEGER NOT NULL DEFAULT 0,    -- distinct evidence ids seen in all
   investigated_at TEXT,
   investigated_seen INTEGER NOT NULL DEFAULT 0, -- seen when the last investigation was asked
-  verdict TEXT,                       -- defect | not-defect | failed
+  verdict TEXT,                       -- defect | not-defect | detector-wrong | failed
   failures INTEGER NOT NULL DEFAULT 0, -- investigations in a row without a valid reply; 3 stop the retries until new evidence
   finding TEXT,                       -- JSON: the investigation's reply as kept
   model TEXT,

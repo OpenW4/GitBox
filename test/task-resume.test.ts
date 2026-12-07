@@ -23,8 +23,8 @@ import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
-import { taskStep } from "../src/runner/core-steps.ts";
+import { endJob, recoverJobs, RUNNER_CRASH_LIMIT } from "../src/runner/lifecycle.ts";
+import { RUN_TAKEOVERS_MAX, taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
 import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
 
@@ -263,7 +263,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     taskState: async () => "running",
     inputs: {
       item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-      reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
     },
   };
   const base: KindModule = {
@@ -284,8 +284,14 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await stopped;
   const cut = (await loadRun(db, run.id))!;
   assert.equal(cut.callId, null, "a pass is not the run's call");
+  const calls = async () => (await db.get(db.k.selectFrom("task_runs").select(["call_id", "first_call_id"]).where("id", "=", run.id)))!;
+  const firstPass = (await calls()).first_call_id;
+  assert.ok(firstPass === "21" || firstPass === "22", "the run's first call is a pass's, so its start gap leaves out the passes' time");
 
   const end = await runTask(db, await running(), cut, review, deps);
+  const after = await calls();
+  assert.equal(after.first_call_id, firstPass, "the integrator's call does not replace the first call");
+  assert.equal(after.call_id, String(call), "the call to resume is the integrator's, never a pass's");
   const resumed = turns.slice(2);
   const passes = resumed.filter((o) => o.as?.promptId === "task.review.find");
   assert.deepEqual(passes.map((o) => o.adopt).sort(), ["21", "22"], "each pass takes back the call it had queued");
@@ -332,20 +338,33 @@ test("a review resumed from merged candidates saved before cleared claims were k
   await t.close();
 });
 
+/** Claims of leasedRunCall so far: each sends its own request id, as the claim replays its answer to a request id it saw (per token, which every test database numbers alike). */
+let claims = 0;
+
 /**
  * A review task whose run, in a job of `job` (inserted running), queued a call that Bob's Task Runner leased; the job's process is
  * then gone. `next(jobId)` runs the task step of the task's next job, whose turns take the run's call (`asked` records them).
+ * With `job.passes` the review runs one keyed pass first, and the leased call is that pass's: noted only on the run's passes
+ * record, not as the run's call; the pass's reply is the review's end.
  */
-async function leasedRunCall(job: { resumes: number; crashResumes: number; cancelled?: boolean }) {
+async function leasedRunCall(job: { resumes: number; crashResumes: number; cancelled?: boolean; passes?: true }) {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   allocation.pollMs = 10;
   await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
   await db.run(db.k.insertInto("access").values({ login: "bob", role: "maintainer" }));
   const bob = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };
-  const review: KindModule = {
+  const plain: KindModule = {
     kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
     end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
+  };
+  const review: KindModule = !job.passes ? plain : {
+    ...plain,
+    passes: async (_d, c) => {
+      if (c.saved == null) await c.save({ step: "pass" });
+      const r = await c.turn("pass", { promptId: "task.review.find", model: "opus" }, null, { key: "pass 1" });
+      return { end: plain.end(c.task, r.report!) };
+    },
   };
   const workspace: WorkspaceDeps = {
     async workspaceFor(d, s, seed) {
@@ -361,7 +380,7 @@ async function leasedRunCall(job: { resumes: number; crashResumes: number; cance
   };
   const inputs: SessionDeps["inputs"] = {
     item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-    reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
   };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
@@ -391,7 +410,7 @@ async function leasedRunCall(job: { resumes: number; crashResumes: number; cance
       workspace, inputs, taskState: async () => "running",
     });
   });
-  const lease = (await claimCall(db, bob, { requestId: "kill-1", protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
+  const lease = (await claimCall(db, bob, { requestId: `kill-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
   assert.equal(lease?.id, callId, "the Task Runner leased the run's call");
 
   const asked: TurnRequest[] = [];
@@ -419,7 +438,7 @@ test("a call leased on a Task Runner outlives a runner killed past its job's cra
 
   // A new leader recovers the job (no stop mark: a kill): past its crash limit it fails, and the call its task's open run waits on stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   // The Task Runner answers while no job runs the task.
   const report = { outcome: "replied", summary: "Looks right." };
@@ -445,6 +464,54 @@ test("a cancelled task job withdraws its open run's leased call, and the task's 
   assert.deepEqual(asked, [], "nothing goes on from the run");
   const ended = (await loadRun(db, run.id))!;
   assert.equal(ended.end?.end, "infra", JSON.stringify(ended.end));
+  await t.close();
+});
+
+test("a review in its passes whose job ended unresumed keeps its leased pass call, and the task's next job takes the run over from it", async () => {
+  const { t, db, run, first, callId, lease, asked, next, call } = await leasedRunCall({ resumes: 2, crashResumes: 2, passes: true });
+  assert.equal((await loadRun(db, run.id))!.callId, null, "a pass call is not the run's call");
+
+  // Recovered past its crash limit, the job fails; the pass call the open run's passes record names stays leased.
+  await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
+  assert.equal((await call()).state, "leased");
+  const report = { outcome: "replied", summary: "Looks right." };
+  assert.deepEqual(await submitCall(db, lease.secret, { ok: true, text: JSON.stringify(report), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+
+  // The task's next fresh job takes the run over: its pass takes back the call instead of the run being lost.
+  await next();
+  assert.deepEqual(asked.map((o) => o.adopt), [String(callId)]);
+  const c = await call();
+  assert.equal(c.state, "done", c.error ?? "");
+  assert.notEqual(c.consumed_at, null, "the pass's reply was read");
+  const ended = (await loadRun(db, run.id))!;
+  assert.equal(ended.end?.end, "outcome", JSON.stringify(ended.end));
+  assert.equal(Number((await db.get(db.k.selectFrom("task_runs").select("job_ends").where("id", "=", run.id)))!.job_ends), 1, "the takeover is counted");
+  await t.close();
+});
+
+test("a cancelled task job withdraws its open run's leased pass call, and the task's next job loses the run", async () => {
+  const { t, db, run, first, asked, next, call } = await leasedRunCall({ resumes: 0, crashResumes: 0, cancelled: true, passes: true });
+  assert.equal((await endJob(db, first, 143, null, null))?.state, "cancelled");
+  assert.equal((await call()).state, "failed", "the pass call is withdrawn");
+  await next();
+  assert.deepEqual(asked, [], "nothing goes on from the run");
+  const ended = (await loadRun(db, run.id))!;
+  assert.equal(ended.end?.end, "infra", JSON.stringify(ended.end));
+  await t.close();
+});
+
+test("a review in its passes lost after its last takeover has its pass calls withdrawn", async () => {
+  const { t, db, run, asked, next, call } = await leasedRunCall({ resumes: 0, crashResumes: 0, passes: true });
+  await db.run(db.k.updateTable("task_runs").set({ job_ends: RUN_TAKEOVERS_MAX }).where("id", "=", run.id));
+  assert.equal((await call()).state, "leased");
+  await next();
+  assert.deepEqual(asked, [], "no job takes the run over again");
+  const ended = (await loadRun(db, run.id))!;
+  assert.ok(ended.end?.end === "infra" && ended.end.error === "the job that ran it ended", JSON.stringify(ended.end));
+  const c = await call();
+  assert.equal(c.state, "failed", "the pass call holds no Task Runner slot");
+  assert.match(c.error ?? "", /its task's run ended/);
   await t.close();
 });
 
