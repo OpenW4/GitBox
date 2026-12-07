@@ -11,9 +11,10 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
+import { latestSeedFetch, recordNoFetch, recordNoMirror, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
-import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive, sourceBytes } from "../build/workspace-launch.ts";
+import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
+import { CloneIncompleteError, isCloneIncompleteText, missingObjects, type RepairFetch } from "../build/clone-repair.ts";
 import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
@@ -53,6 +54,8 @@ export type WorkspaceEnv = {
   db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void>;
   /** The size of the source at a commit as the source size limit measures it (default: src/build/workspace-launch.ts sourceBytes). */
   sourceBytes?: (repo: string, sha: string) => Promise<number>;
+  /** How a repair of AutoCraft's clone fetches a commit (src/build/clone-repair.ts; default from GitHub). */
+  repairFetch?: RepairFetch;
 };
 
 /**
@@ -99,7 +102,9 @@ export async function sessionEnv(db: Db): Promise<string> {
  * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet; a run woken before its
  * first call keeps the seed that workspace was requested at (requestedBase), which is what makes it this seed. A source over the repo's
  * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
- * refused it: no other workspace is made for it.
+ * refused it: no other workspace is made for it. So is a commit AutoCraft's clone lacks objects of that a repair of the clone did
+ * not bring (CloneIncompleteError, src/build/clone-repair.ts): thrown by the size measure before a workspace is made, by the
+ * reseed, and when the seed of a workspace made here failed on it and the clone still lacks them.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv, run: RunWorkspace = {}): Promise<WorkspaceRef> {
   const at = seed.ref;
@@ -108,14 +113,17 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const stop = e.stop ?? (async () => {});
   const now = e.now ?? Date.now;
   const repo = session.item.repo;
-  const measure = e.sourceBytes ?? sourceBytes;
+  const repair = e.repairFetch ? { fetch: e.repairFetch } : {};
+  const measure = e.sourceBytes ?? ((r: string, sha: string) => sourceBytes(r, sha, repair));
   // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
-  // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed).
+  // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed). A clone
+  // that lacks objects of the commit after the measure's repair gets no workspace either: CloneIncompleteError, the run's end too.
   const sizeCheck = async (o: { failed?: true } = {}): Promise<void> => {
     let bytes: number;
     try {
       bytes = await measure(repo, at);
     } catch (err) {
+      if (err instanceof CloneIncompleteError) throw err;
       e.log(`item session ${session.id}: the source at ${short(at)} could not be measured${o.failed ? "" : "; the seed checks it"}: ${(err as Error).message}`);
       return;
     }
@@ -171,6 +179,9 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
       // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure): measured
       // again, it is the size's end while the source is still over the limit.
       if (made && isSourceTooLargeText(ready.lost)) await sizeCheck({ failed: true });
+      // A seed that failed on objects AutoCraft's clone lacks after its repair: while the clone still lacks them, the run ends on
+      // that, not on the workspace layer, and no other workspace is made for the same commit.
+      if (made && isCloneIncompleteText(ready.lost)) await stillIncomplete(repo, at);
       if (made) throw new InfraError("workspace", ready.lost);
       own = false;
       id = await make(ready.lost);
@@ -185,10 +196,12 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     await seedFetchIdle(db, id, { ...(e.now && { now: e.now }), ...(e.pollMs !== undefined && { pollMs: e.pollMs }), stop });
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
-      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at, await sourceLimit(db, repo)), SEED_LIMIT_MS, now);
+      const reseed = (src: Parameters<typeof reseedWorkspace>[4]) => reseedWorkspace(db, e.api, id, at, src, SEED_LIMIT_MS, now);
+      r = await withArchive(repo, at, await sourceLimit(db, repo), reseed, repair);
     } catch (err) {
-      // A new workspace would refuse the same source: the workspace stays as it is, and the run ends on the size.
-      if (err instanceof SourceTooLargeError) throw err;
+      // A new workspace would refuse the same source, or fail on the same incomplete clone: the workspace stays as it is, and the
+      // run ends on the size or the clone.
+      if (err instanceof SourceTooLargeError || err instanceof CloneIncompleteError) throw err;
       r = { ok: false, outdated: false, reason: `ws reseed: ${(err as Error).message}` };
     }
     await stop();
@@ -225,6 +238,19 @@ export async function requestedBase(db: Db, session: ItemSession, id: string): P
   const cur = await getWorkspace(db, Number(id));
   if (!cur || !(await takenAgain(db, session.item.repo, cur)).usable) return null;
   return cur.base_sha && SHA.test(cur.base_sha) ? cur.base_sha : null;
+}
+
+/** Throws CloneIncompleteError while AutoCraft's clone of `repo` lacks objects of the tree of `sha`; nothing when it cannot tell. */
+async function stillIncomplete(repo: string, sha: string): Promise<void> {
+  let missing: string[];
+  try {
+    const g = new Git(exec, fixupDir(), repo);
+    await g.init();
+    missing = await missingObjects(g, sha);
+  } catch {
+    return;
+  }
+  if (missing.length) throw new CloneIncompleteError(repo, sha, missing);
 }
 
 /** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
@@ -290,7 +316,9 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
  * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
  * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
  * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
- * pod, which can fetch, stay the check.
+ * pod, which can fetch, stay the check. A tree that needs no fetch, or that cannot be fetched for want of a crate mirror, records a
+ * done or a failed no-mirror seed row (recordNoFetch, recordNoMirror), so the workspace's latest seed fetch row always follows the
+ * current tree: the tools' missing-crates note and a later `asSeeded` call read this tree's state, not an earlier one's.
  */
 export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string, o: { asSeeded?: boolean } = {}): Promise<DependencyFetch> {
   const db = env.db;
@@ -302,7 +330,11 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
     return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
   }
   const need = await seedFetchNeed(db, w, at);
-  if (need !== "fetch") return { state: need };
+  if (need !== "fetch") {
+    // The row says what this tree's crates are, so a row an earlier tree left (a no-mirror one) no longer speaks for it.
+    await (need === "no-mirror" ? recordNoMirror : recordNoFetch)(db, w.id, SRC, { ...(env.now && { now: env.now }) });
+    return { state: need };
+  }
   await env.stop?.();
   const row = await startSeedFetch(db, env.api, w, SRC, { ...(env.now && { now: env.now }), log: (line) => env.log(`${line} at ${short(at)}`) });
   return { state: "started", row, ...(node && { node: true }) };

@@ -631,32 +631,49 @@ test("a run woken from a park while its pod started keeps the default head its w
   await s.t.close();
 });
 
-test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace", async () => {
+test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace, and one of the login a pass call is queued on", async () => {
   const s = await setup(false);
   const { liveRunLanes } = await import("../src/data/task/index.ts");
   const { noteRun, savePassRecord } = await import("../src/data/task/sessions.ts");
-  const { loadRouteView } = await import("../src/runner/core-route.ts");
+  const { loadPassView, loadRouteView } = await import("../src/runner/core-route.ts");
   const call = async (state: string) => String((await s.db.get(s.db.k.insertInto("remote_calls").values({
     step: "review", stage: 1, prompt_id: "task.review", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state,
     since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
   }).returning("id")))!.id);
-  const slots = async () => ({ calling: (await liveRunLanes(s.db, Date.now())).map((l) => l.calling), pending: (await loadRouteView(s.db, Date.now())).pending.get("bob") ?? 0 });
+  const slots = async () => {
+    const lanes = await liveRunLanes(s.db, Date.now()), { pending } = await loadRouteView(s.db, Date.now());
+    return { calling: lanes.map((l) => l.calling), elsewhere: lanes.map((l) => l.elsewhere), bob: pending.get("bob") ?? 0, eve: pending.get("eve") ?? 0 };
+  };
   // The workspace is ready and the run has made no main call: before its passes it is about to call.
   await noteRun(s.db, s.run.id, { workspaceId: "1" });
-  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
+  assert.deepEqual(await slots(), { calling: [true], elsewhere: [[]], bob: 1, eve: 0 });
   // Its pass calls are leased (counted among the leases) or done: it holds none of bob's free slots.
   const leased = await call("leased"), done = await call("done");
-  const calls: Record<string, { call: string; login?: string }> = { a: { call: leased, login: "bob" }, b: { call: done } };
+  const calls: Record<string, { call: string; login?: string }> = { a: { call: leased, login: "bob" }, b: { call: done, login: "eve" } };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
-  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  assert.deepEqual(await slots(), { calling: [false], elsewhere: [[]], bob: 0, eve: 0 });
   // A pass call still queued on bob's runner holds one.
   calls.c = { call: await call("queued") };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
-  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
-  // Queued on another login's runner, it is not bob's.
-  calls.c.login = "eve";
+  assert.deepEqual(await slots(), { calling: [true], elsewhere: [[]], bob: 1, eve: 0 });
+  // Queued on another login's runner, it holds one of that login's, not bob's.
+  calls.c.login = "Eve";
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
-  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  assert.deepEqual(await slots(), { calling: [false], elsewhere: [["Eve"]], bob: 0, eve: 1 });
+  // The pass router counts the review's queued call on eve once: the view already holds it, and the session's placed calls name it again.
+  const task = (await loadTask(s.db, s.task.id))!;
+  const routed = await loadPassView(s.db, task, new Map([["eve", 1]]));
+  assert.deepEqual({ bob: routed.pending.get("bob") ?? 0, eve: routed.pending.get("eve") ?? 0 }, { bob: 0, eve: 1 });
+  // A call the session placed that its pass record does not name yet is counted on top.
+  assert.equal((await loadPassView(s.db, task, new Map([["eve", 2]]))).pending.get("eve"), 2);
+  // Two pass calls its record names queued on bob, of which the session has placed only one (after a restart): both count.
+  calls.d = { call: await call("queued") };
+  calls.e = { call: await call("queued"), login: "bob" };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  // The general view, with no placed calls, counts both on bob as well.
+  assert.deepEqual({ ...await slots(), calling: undefined, elsewhere: undefined }, { calling: undefined, elsewhere: undefined, bob: 2, eve: 1 });
+  const both = await loadPassView(s.db, task, new Map([["bob", 1], ["eve", 1]]));
+  assert.deepEqual({ bob: both.pending.get("bob") ?? 0, eve: both.pending.get("eve") ?? 0 }, { bob: 2, eve: 1 });
   await s.t.close();
 });
 

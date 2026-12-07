@@ -22,6 +22,7 @@ test("incremental sync stops at the first old item and requests no further page"
 
 // ---- search-based incremental sync ----
 import { mkdtempSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { reconcileRepo, runSync } from "../src/mirror.ts";
 import { setHomeOwner } from "../src/repos.ts";
@@ -171,6 +172,42 @@ test("a poll slower than its time budget stops with its cursor saved, and the ch
   assert.equal((await db.all(db.k.selectFrom("items").select("number"))).length, all.length);
 });
 
+test("a chore that never ends leaves the chores after it their time, and one with too little left is skipped by name", async (t) => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const lines: string[] = [];
+  t.mock.method(console, "log", (...a: unknown[]) => { lines.push(a.map(String).join(" ")); });
+  const stuck: string[] = [];
+  // The run's clock is the test's: it moves only when the "next" chore says time passed.
+  let clock = 0;
+  let lateRan = false;
+  await syncPass(db, fakeClient([]), opts, {
+    reason: async () => null, stuck, deadline: 300, floorMs: 100, now: () => clock,
+    chores: [
+      { name: "slow", run: () => new Promise<void>(() => {}) },
+      { name: "next", run: async () => { lines.push("next ran"); clock = 250; } },
+      { name: "late", run: async () => { lateRan = true; }, skipped: async () => { lines.push("late waited"); } },
+    ],
+  });
+  assert.deepEqual(stuck, ["slow"]);
+  const slow = lines.findIndex((l) => l.startsWith("slow: still running"));
+  const next = lines.indexOf("next ran");
+  const late = lines.findIndex((l) => l.startsWith("late: skipped"));
+  assert.ok(slow >= 0 && slow < next, "the next chore ran after the slow one was left behind");
+  assert.ok(next < late, "the chore with too little time left was logged as skipped");
+  assert.ok(!lateRan, "a skipped chore does not run");
+  assert.ok(lines.indexOf("late waited") > late, "a skipped chore still waits for its work in progress");
+});
+
+test("the deps chore runs before the activity chore, and again after it", async () => {
+  const { syncChores } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const names = syncChores(db, fakeClient([]), { remaining: 0 }, { run: async () => {}, idle: async () => {} }).map((c) => c.name);
+  assert.ok(names.includes("activity") && names.indexOf("deps") >= 0);
+  assert.ok(names.indexOf("deps") < names.indexOf("activity"));
+  assert.ok(names.slice(names.indexOf("activity") + 1).some((n) => n.startsWith("deps")), "the heads the activity read picks are read in the same run");
+});
+
 test("a catch-up cut at the budget after a finished poll is reported as the catch-up, not as a stopped poll", async () => {
   const { syncPass } = await import("../src/mirror.ts");
   const { db } = await scratch();
@@ -229,6 +266,160 @@ test("a per-repo poll past its budget stops between repos, reads the first one, 
   const cursor = await loadSyncState(db);
   assert.equal(cursor.full_sync_cursor, "tracked|a", "the cursor stays after the last repo finished");
   assert.equal(cursor.org_high_water, null);
+});
+
+test("a search request that fails with a transient error past the budget is not retried: the poll stops and the chores still run", async () => {
+  const { syncPass, Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  // More items than a page holds, so the poll needs a second request.
+  const all: Indexed[] = Array.from({ length: 70 }, (_, i) => node(i % 2 ? "a" : "b", i + 1, "OPEN", at(i * 5)));
+  const c = searchClient(all);
+  const query = c.query;
+  let calls = 0;
+  c.query = async (q, v) => { if (++calls > 1) throw new Transient("502 bad gateway"); return query(q, v); };
+  let depsRan = false;
+  // The budget runs out while the second request is under way, so its failure is what meets the budget.
+  await syncPass(db, c, { ...opts, pastBudget: () => calls > 1 }, {
+    reason: async () => "test", chores: [{ name: "deps", run: async () => { depsRan = true; } }], stuck: [],
+  });
+  assert.equal(calls, 2, "the failed request was not retried, so no backoff ran either");
+  assert.ok(depsRan, "the deps chore ran after the stopped poll");
+  const run = (await db.get(db.k.selectFrom("sync_runs").select(["ended_at", "mode", "error"])))!;
+  assert.ok(run.ended_at, "the run is finished");
+  assert.equal(run.error, null, "a stop is no error");
+  assert.match(String(run.mode), /stopped/);
+  const stored = (await db.all(db.k.selectFrom("items").select("number"))).length;
+  assert.ok(stored > 0 && stored < all.length, "the first page is kept, the rest left to the next run");
+  assert.equal((await loadSyncState(db)).polled_at, null, "a stopped poll does not count as a poll");
+});
+
+test("a per-repo read that fails with a transient error past the budget is a budget stop, not a failed repo", async () => {
+  const { Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  await saveSyncState(db, { org_high_water: null });
+  const conn = (nodes: unknown[], hasNextPage = false) => ({ nodes, pageInfo: { hasNextPage, endCursor: hasNextPage ? "next" : null } });
+  let thrown = false;
+  let afterThrow = 0;
+  const read: string[] = [];
+  const c = {
+    spent: 0, remaining: 4000 as number | null,
+    async query(q: string, v: Record<string, unknown>) {
+      if (thrown) afterThrow++;
+      if (q.includes("repositoryOwner")) {
+        const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
+        return { repositoryOwner: { repositories: { nodes: [repo("a"), repo("b")], pageInfo: { hasNextPage: false, endCursor: null } } } };
+      }
+      if (!read.includes(String(v.name))) read.push(String(v.name));
+      // Repo b answers only the smallest page, and says there is more; the request for the next one fails.
+      const b = v.name === "b";
+      if (b && v.after) { thrown = true; throw new Transient("502 bad gateway"); }
+      if (b && Number(v.first) > 10) throw new Transient("query too heavy");
+      const open = (v.states as string[]).includes("OPEN");
+      return { repository: { issues: conn(open ? [node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")] : [], b), pullRequests: conn([]) } };
+    },
+  };
+  const high = async () => (await db.all(db.k.selectFrom("repos").select(["name", "high_water"]).orderBy("name"))).map((x) => ({ ...x }));
+  const before = await high();
+  const r = await runSync(db, c, { ...opts, pastBudget: () => thrown }, new Date("2026-11-02T10:05:00Z"));
+  assert.equal(r.mode, "per-repo");
+  assert.ok(r.stopped);
+  assert.deepEqual(read, ["a", "b"]);
+  assert.equal(afterThrow, 0, "no request follows the failed one");
+  assert.deepEqual((await high())[1], before[1], "the half-read repo keeps its high water");
+  const errors = await db.all(db.k.selectFrom("sync_repo_errors").select("repo").where("repo", "=", "b"));
+  assert.equal(errors.length, 0, "the stop is not recorded as a failure of the repo");
+  const state = await loadSyncState(db);
+  assert.equal(state.org_high_water, null);
+  assert.equal(state.polled_at, null);
+});
+
+test("a search where every request fails past the budget ends the run with the error, not as a stop", async () => {
+  const { syncPass, Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  let calls = 0;
+  const c = { spent: 0, remaining: 4000 as number | null, async query(): Promise<never> { calls++; throw new Transient("502 bad gateway"); } };
+  await assert.rejects(syncPass(db, c, { ...opts, pastBudget: () => calls > 1 }, { reason: async () => "test", chores: [], stuck: [] }), /502/);
+  const run = (await db.get(db.k.selectFrom("sync_runs").select("error")))!;
+  assert.match(String(run.error), /502/);
+});
+
+test("a repo read where every request fails past the budget is recorded as a failed repo, after the page size was halved", async () => {
+  const { Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const sizes: number[] = [];
+  const c = { spent: 0, remaining: 4000 as number | null, async query(_q: string, v: Record<string, unknown>): Promise<never> { sizes.push(Number(v.first)); throw new Transient("502 bad gateway"); } };
+  const r = await runSync(db, c, { ...opts, trackedOnly: true, pastBudget: () => true }, new Date("2026-11-02T10:05:00Z"));
+  assert.ok(r.stopped);
+  assert.ok(sizes.length > 1 && sizes.at(-1)! < sizes[0], "halving costs no wait, so the budget does not refuse it");
+  const errors = await db.all(db.k.selectFrom("sync_repo_errors").select(["repo", "kind"]));
+  assert.deepEqual(errors.map((e) => ({ ...e })), [{ repo: "a", kind: "transient" }]);
+});
+
+test("no request is sent after a backoff sleep that ran past the budget", async (t) => {
+  const { Transient } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The mirror imports `sleep` by name: the mocked timer reaches it only once the builtin's exports are synced.
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.timers.reset(); syncBuiltinESMExports(); });
+  let calls = 0;
+  let slept = false;
+  const c = { spent: 0, remaining: 4000 as number | null, async query(): Promise<never> { calls++; throw new Transient("502 bad gateway"); } };
+  const run = assert.rejects(runSync(db, c, { ...opts, pastBudget: () => slept }, new Date("2026-11-02T10:05:00Z")), /502/);
+  // The second request fails at the smallest page size, so a sleep follows it; the budget runs out during that sleep.
+  while (calls < 2) await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  slept = true;
+  t.mock.timers.runAll();
+  await run;
+  assert.equal(calls, 2);
+});
+
+test("a per-repo pass stopped at the budget is an error when every repo it read failed, and no error when one read worked", async () => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const perRepo = (fail: boolean) => {
+    const read: string[] = [];
+    const c = {
+      spent: 0, remaining: 4000 as number | null, read,
+      async query(q: string, v: Record<string, unknown>) {
+        if (q.includes("repositoryOwner")) {
+          const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
+          return { repositoryOwner: { repositories: { nodes: [repo("a"), repo("b")], pageInfo: { hasNextPage: false, endCursor: null } } } };
+        }
+        if (!read.includes(String(v.name))) read.push(String(v.name));
+        if (fail) throw new Error("boom");
+        const open = (v.states as string[]).includes("OPEN");
+        return { repository: { issues: conn(open ? [node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")] : []), pullRequests: conn([]) } };
+      },
+    };
+    return c;
+  };
+  const run = async (db: Db) => (await db.get(db.k.selectFrom("sync_runs").select(["ended_at", "mode", "error"])))!;
+
+  // Every read fails, and the budget stops the pass after the first repo.
+  {
+    const { db } = await scratch();
+    await saveSyncState(db, { org_high_water: null });
+    const c = perRepo(true);
+    await assert.rejects(syncPass(db, c, { ...opts, pastBudget: () => c.read.length > 0 }, { reason: async () => "test", chores: [], stuck: [] }), /boom/);
+    assert.deepEqual(c.read, ["a"], "the budget stopped the pass after the first repo");
+    const r = await run(db);
+    assert.ok(r.ended_at, "the run is finished");
+    assert.match(String(r.error), /boom/, "a pass whose every read failed is an error");
+  }
+
+  // The first read works, then the budget stops the pass: a clean stop.
+  {
+    const { db } = await scratch();
+    await saveSyncState(db, { org_high_water: null });
+    const c = perRepo(false);
+    await syncPass(db, c, { ...opts, pastBudget: () => c.read.length > 0 }, { reason: async () => "test", chores: [], stuck: [] });
+    assert.deepEqual(c.read, ["a"]);
+    const r = await run(db);
+    assert.equal(r.error, null, "a stop is no error");
+    assert.match(String(r.mode), /per-repo, stopped at the time budget/);
+  }
 });
 
 test("sync stores the text hashes the planner compares", async () => {
