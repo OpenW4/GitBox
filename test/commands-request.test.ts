@@ -501,7 +501,7 @@ test("a weight word beside a command sets the weight with the work, whether the 
   const sequence = availableEntries().find((e) => e.kind === "sequence" && e.of.join() === "review,implement")!;
   const routed = issue();
   const viaJev = { choose: async () => ({ [sequence.name]: 0.95, "none of these": 0.02 }), translate: async () => null, score: async () => null };
-  const r = await send("please review and implement this, low", routed, {}, { readers: viaJev });
+  const r = await send("please review and implement the change, low", routed, {}, { readers: viaJev });
   assert.equal(r.kind, "applied");
   assert.deepEqual([routed.now().row.goal, routed.now().row.afterReview], ["review", "implement"]);
   assert.ok(routed.now().row.weight < rowOf().weight);
@@ -510,7 +510,7 @@ test("a weight word beside a command sets the weight with the work, whether the 
   // Haiku's plan with no weight of its own gets it too.
   const haiku = issue();
   const viaHaiku = { choose: async () => ({ "none of these": 0.9 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "review" as const }, { skill: "implement" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.95 };
-  await send("please review and implement this, low", haiku, {}, { readers: viaHaiku });
+  await send("please review and implement the change, low", haiku, {}, { readers: viaHaiku });
   assert.equal(haiku.now().row.afterReview, "implement");
   assert.ok(haiku.now().row.weight < rowOf().weight);
 });
@@ -631,6 +631,15 @@ test("free text answering a plan question changes the plan on every surface, wit
   const yes = planned();
   await send("implement", yes, {}, { readers });
   assert.equal(yes.now().row.goal, "implement");
+  // Short approvals and `implement this` answer the question and implement; they start no plan revision.
+  for (const approval of ["implement this", "great, implement", "sure", "👍", "lgtm 👍"]) {
+    const ok = planned();
+    await send(approval, ok, {}, { readers });
+    assert.equal(ok.now().row.goal, "implement", approval);
+    const answer = ok.events[0];
+    assert.equal(answer?.kind === "answer" && answer.questionId, 8, approval);
+    assert.ok(!ok.tasks.some((x) => x.kind === "plan"), approval);
+  }
   const why = planned();
   const q = await send("ask why the parser moves?", why, {}, { readers });
   assert.deepEqual(q.kind === "applied" && q.reading.commands.map((c) => c.word === "do" && c.form), ["read-only"]);

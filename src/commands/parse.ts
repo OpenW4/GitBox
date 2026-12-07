@@ -4,7 +4,7 @@
 //
 //   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`
 //   investigate and implement         (investigate, implement and merge);
-//                                     `it` after a command word is the item (plan it, then implement it)
+//                                     `it` or `this` after a command word is the item (plan it, then implement this)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
 //   merge urgent / implement weight 3 a weight after a command word, in the same list item (statedWeight finds these for the router)
@@ -430,7 +430,7 @@ function weightOf(low: string): number | null {
   return n >= WEIGHT_MIN && n <= WEIGHT_MAX ? n : null;
 }
 
-/** The command a bare command word names, `it` after it allowed ("plan it"); null for anything else. */
+/** The command a bare command word names, `it` or `this` after it allowed ("plan it", "implement this"); null for anything else. */
 function bareCommand(low: string): CommandPart | null {
   // "plan it", "review it": the item the message is on, as "merge it" is.
   const c = commandOf(low) ?? commandOf(low.replace(OBJECT, ""));
@@ -442,8 +442,8 @@ function bareCommand(low: string): CommandPart | null {
 /** Work that runs before a merge, never after it. */
 const AFTER_MERGE: ReadonlySet<string> = new Set(["review", "investigate", "plan", "implement", "fix-up", "fix"]);
 
-/** The item as a command word's object: "plan it", "implement it". */
-const OBJECT = /\s+it$/;
+/** The item as a command word's object: "plan it", "implement this". */
+const OBJECT = /\s+(?:it|this)$/;
 
 /** Part numbers written as digits or `#n`, joined by spaces or written as a range (`1-3`); null for anything else. */
 function partNumbers(arg: string): number[] | null {

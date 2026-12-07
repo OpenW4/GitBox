@@ -376,12 +376,12 @@ export function entryNamed(text: string): RegistryEntry | null {
   return REGISTRY.find((e) => e.name === s || e.id === s || ("word" in e && e.word === s)) ?? REGISTRY.find((e) => e.aliases.includes(s)) ?? null;
 }
 
-/** Answers that run the open recommendation as it stands, lower case and without punctuation. */
+/** Answers that run the open recommendation as it stands, lower case and without punctuation; the plain 👍 counts as one. */
 export const YES_WORDS: readonly string[] = [
-  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue",
+  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue", "sure", "great", "👍",
 ];
-/** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks". */
-export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx"];
+/** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks", "lgtm 👍". */
+export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx", "👍"];
 
 export const WEIGHT_HELP: readonly { word: string; weight: string }[] = [
   { word: "urgent", weight: tk("10, first in every queue") },
