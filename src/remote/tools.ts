@@ -61,7 +61,7 @@ const REFERENCE_TOOLS = [
 const CONSUMER_TOOLS = [
   {
     name: "consumer_uses",
-    description: `Where the tracked repositories that depend on this repository (its downstream consumers) use some of its public items. Give public item names, as paths (crate::color::to_hex) or identifiers (to_hex). Returns, per consumer, the commit it pins this repository to, its default branch head, the number of uses of each item on that branch and up to ${HITS_MAX} file:line hits. Matching is by text: the last segment of each name as a whole word.`,
+    description: `Where the tracked repositories that depend on this repository (its downstream consumers) use some of its public items. Give public item names, as paths (crate::color::to_hex) or identifiers (to_hex). Returns, per consumer, the commit it pins this repository to (or, when no pin resolves to a commit, the ref it pins, such as a branch name), its default branch head, the number of uses of each item on that branch and up to ${HITS_MAX} file:line hits. Matching is by text: the last segment of each name as a whole word.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["items"],
       properties: {
@@ -147,12 +147,12 @@ async function reference(db: Db, lease: TaskLease, name: string, raw: unknown): 
 }
 
 /** Serves the uses of the lease repo's public items in its consumers (src/deps/consumers.ts). */
-async function consumers(db: Db, lease: TaskLease, raw: unknown): Promise<ToolResult> {
+async function consumers(db: Db, lease: TaskLease, raw: unknown, signal?: AbortSignal): Promise<ToolResult> {
   const a = object(raw, ["items"]);
   const names = itemNames(a.items);
   if (typeof names === "string") throw new BadArgs(names);
   if (!lease.repo) return { text: "this call names no repository whose consumers it may read", isError: true };
-  return { text: await consumerUses(db, lease.repo, names, consumerOptions) };
+  return { text: await consumerUses(db, lease.repo, names, { ...consumerOptions, signal }) };
 }
 
 // One worker for the item tools of this process; it opens the snapshot on its first call. A read can wait up to the
@@ -165,7 +165,7 @@ const items = (name: string, raw: unknown): Promise<ToolResult> => itemsThread.c
 /** The runner's worker API, for a dashboard that does not share the runner's disk (AUTOCRAFT_RUNNER_URL); null: the files are local. */
 export const runnerUrl = (env: NodeJS.ProcessEnv = process.env): string | null => envVar("RUNNER_URL", env)?.replace(/\/+$/, "") || null;
 
-/** Tool calls the runner answers within this; the item and reference tools read files and an index, and the consumer tools stop searching at their own time limit (SEARCH_MS) below it. */
+/** Tool calls the runner answers within this; the item and reference tools read files and an index, and the consumer tools stop waiting for a checkout or a search at their own time limit (SEARCH_MS) below it. */
 const RUNNER_TOOL_TIMEOUT_MS = 60_000;
 
 /** Runs an item, reference or consumer tool on the runner, which checks the lease again. */
@@ -196,7 +196,7 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
     if (runner && (server === ITEM_SERVER || server === REFERENCE_SERVER || server === CONSUMERS_SERVER)) return await runnerTool(runner, secret, server, name, raw, opts.signal);
     if (server === ITEM_SERVER) return await items(name, raw);
     if (server === REFERENCE_SERVER) return await reference(db, lease, name, raw);
-    if (server === CONSUMERS_SERVER) return await consumers(db, lease, raw);
+    if (server === CONSUMERS_SERVER) return await consumers(db, lease, raw, opts.signal);
     const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now())))?.id === lease.id;
     return await relayWorkspaceCall(db, { id: lease.id, runId: lease.runId }, name, raw, { live, ...opts });
   } catch (e) {

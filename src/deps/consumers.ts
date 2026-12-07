@@ -22,8 +22,8 @@ export const FILE_BYTES_MAX = 1024 * 1024;
 export const HITS_MAX = 40;
 /** The time one call may spend on checkouts and searches; consumers not reached by then are named as not searched. */
 export const SEARCH_MS = 40_000;
-/** Directories never searched: version control, build output and installed packages. */
-const SKIPPED_DIRS = new Set([".git", "target", "node_modules"]);
+/** Directories never searched: version control and installed packages. A checkout holds only tracked files, so a directory named `target` is source and is searched. */
+const SKIPPED_DIRS = new Set([".git", "node_modules"]);
 
 const IDENT = "[A-Za-z_][A-Za-z0-9_]*";
 const NAME = new RegExp(`^(?:${IDENT})(?:(?:::|\\.)${IDENT})*$`);
@@ -75,22 +75,25 @@ export function itemNames(raw: unknown): ItemName[] | string {
 export type Hit = { file: string; line: number; word: string };
 /**
  * A search's result: the whole-word uses per identifier, the first `hits` (at most HITS_MAX), and whether the hits were cut, the
- * file cap or the time limit stopped the walk (`filesCut`, `timeCut`).
+ * file cap or the time limit stopped the walk (`filesCut`, `timeCut`). `unreadable` counts the directories and files that could
+ * not be read and so are not in the counts; `rootUnreadable`: the checkout's own directory could not be read.
  */
-export type Uses = { counts: Map<string, number>; hits: Hit[]; hitsCut: boolean; filesCut: boolean; timeCut: boolean };
+export type Uses = { counts: Map<string, number>; hits: Hit[]; hitsCut: boolean; filesCut: boolean; timeCut: boolean; unreadable: number; rootUnreadable: boolean };
 
-export type SearchCaps = { files?: number; fileBytes?: number; hits?: number; deadline?: number };
+/** `deadline` is a time of `now` (default Date.now); `signal` stops the walk when aborted (reported as the time limit). */
+export type SearchCaps = { files?: number; fileBytes?: number; hits?: number; deadline?: number; now?: () => number; signal?: AbortSignal };
 
 const escape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * The whole-word uses of `words` in the checkout at `dir`: no identifier character on either side of a match. Skips .git, target
- * and node_modules, symlinks, files over the byte cap and binary files (a NUL byte), and stops after the file cap or the deadline.
+ * The whole-word uses of `words` in the checkout at `dir`: no identifier character on either side of a match. Skips .git and
+ * node_modules, symlinks, files over the byte cap and binary files (a NUL byte), and stops after the file cap or the deadline.
  */
 export async function searchUses(dir: string, words: readonly string[], caps: SearchCaps = {}): Promise<Uses> {
   const filesMax = caps.files ?? FILES_MAX, bytesMax = caps.fileBytes ?? FILE_BYTES_MAX, hitsMax = caps.hits ?? HITS_MAX;
   const counts = new Map(words.map((w) => [w, 0]));
-  const out: Uses = { counts, hits: [], hitsCut: false, filesCut: false, timeCut: false };
+  const out: Uses = { counts, hits: [], hitsCut: false, filesCut: false, timeCut: false, unreadable: 0, rootUnreadable: false };
+  const now = caps.now ?? Date.now;
   if (!words.length) return out;
   const re = new RegExp(`(?<![A-Za-z0-9_])(?:${[...words].sort((a, b) => b.length - a.length).map(escape).join("|")})(?![A-Za-z0-9_])`, "g");
   let files = 0;
@@ -100,7 +103,11 @@ export async function searchUses(dir: string, words: readonly string[], caps: Se
     let entries;
     try {
       entries = await readdir(at, { withFileTypes: true });
-    } catch { continue; }
+    } catch {
+      out.unreadable++;
+      if (at === dir) out.rootUnreadable = true;
+      continue;
+    }
     entries.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
     for (const e of entries) {
       const path = join(at, e.name);
@@ -110,7 +117,7 @@ export async function searchUses(dir: string, words: readonly string[], caps: Se
       }
       if (!e.isFile()) continue;
       if (files >= filesMax) { out.filesCut = true; return out; }
-      if (caps.deadline !== undefined && Date.now() > caps.deadline) { out.timeCut = true; return out; }
+      if (caps.signal?.aborted || (caps.deadline !== undefined && now() > caps.deadline)) { out.timeCut = true; return out; }
       files++;
       let text: string;
       try {
@@ -118,7 +125,10 @@ export async function searchUses(dir: string, words: readonly string[], caps: Se
         const buf = await readFile(path);
         if (buf.subarray(0, 8192).includes(0)) continue;
         text = buf.toString("utf8");
-      } catch { continue; }
+      } catch {
+        out.unreadable++;
+        continue;
+      }
       if (!words.some((w) => text.includes(w))) continue;
       const file = relative(dir, path);
       text.split("\n").forEach((line, i) => {
@@ -141,7 +151,23 @@ export function pinnedOf(pins: readonly DepPin[]): string[] {
 }
 
 /** A checkout of a consumer's default branch at `head`, or null when it cannot be made. */
-export type ConsumerDeps = { checkout(repo: string, branch: string, head: string): Promise<string | null>; now?: () => number };
+export type ConsumerDeps = { checkout(repo: string, branch: string, head: string): Promise<string | null>; now?: () => number; signal?: AbortSignal };
+
+/**
+ * `work`'s result, or LATE once `ms` have passed or `signal` is aborted. The work itself is not stopped (a checkout cannot be
+ * aborted); it goes on in the background, and a finished checkout stays cached for the next call.
+ */
+const LATE = Symbol("late");
+function within<T>(work: Promise<T>, ms: number, signal?: AbortSignal): Promise<T | typeof LATE> {
+  return new Promise<T | typeof LATE>((resolve, reject) => {
+    const done = (): void => { clearTimeout(timer); signal?.removeEventListener("abort", stop); };
+    const stop = (): void => { done(); resolve(LATE); };
+    const timer = setTimeout(stop, Math.max(0, ms));
+    if (signal?.aborted) return stop();
+    signal?.addEventListener("abort", stop, { once: true });
+    work.then((v) => { done(); resolve(v); }, (e: unknown) => { done(); reject(e); });
+  });
+}
 
 /** What the tool says of one consumer. */
 function consumerText(c: Consumer, names: readonly ItemName[], uses: Uses | null, why: string | null): string {
@@ -155,6 +181,7 @@ function consumerText(c: Consumer, names: readonly ItemName[], uses: Uses | null
   if (uses.hitsCut) lines.push(`  [only the first ${uses.hits.length} uses are listed; the counts are whole]`);
   if (uses.filesCut) lines.push("  [the search stopped at its file limit; the counts cover only the files read]");
   if (uses.timeCut) lines.push("  [the search stopped at its time limit; the counts cover only the files read]");
+  if (uses.unreadable) lines.push(`  [${uses.unreadable} ${uses.unreadable === 1 ? "directory or file" : "directories and files"} could not be read; the counts leave them out]`);
   return lines.join("\n");
 }
 
@@ -174,12 +201,18 @@ export async function consumerUses(db: Db, repo: string, names: readonly ItemNam
   const parts: string[] = [];
   for (const c of consumers) {
     let uses: Uses | null = null, why: string | null = null;
-    if (now() > deadline) why = "the call's time limit was reached first; ask again for fewer items";
+    const late = "the call's time limit was reached first; ask again for fewer items";
+    if (now() > deadline || deps.signal?.aborted) why = late;
     else if (!c.defaultBranch) why = "its default branch is not known";
     else {
-      const dir = await deps.checkout(c.repo, c.defaultBranch, c.head).catch(() => null);
-      if (!dir) why = `no checkout of ${c.head} could be made`;
-      else uses = await searchUses(dir, words, { deadline });
+      // The checkout counts against the call's time too: a fetch that outlasts the deadline is left behind, not waited for.
+      const dir = await within(deps.checkout(c.repo, c.defaultBranch, c.head).catch(() => null), deadline - now(), deps.signal);
+      if (dir === LATE) why = late;
+      else if (!dir) why = `no checkout of ${c.head} could be made`;
+      else {
+        uses = await searchUses(dir, words, { deadline, now, signal: deps.signal });
+        if (uses.rootUnreadable) { uses = null; why = `its checkout of ${c.head} could not be read`; }
+      }
     }
     parts.push(consumerText(c, names, uses, why));
   }

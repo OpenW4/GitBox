@@ -297,10 +297,10 @@ export type Investigation = {
   reason?: string;
 };
 
-/** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
 /** A consumer that a change breaks and how many uses of the broken items it has (TaskResult.breaks). */
 export type Break = { consumer: string; uses: number };
 
+/** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
 export type TaskResult = {
   summary: string;
   /** `replied`: the reply text, posted on the item's conversation and on the surface that asked. */

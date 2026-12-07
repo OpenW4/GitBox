@@ -5,7 +5,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -156,13 +156,19 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
   return out;
 }
 
-/** The result of the item's newest full review that replied or asked a decision; null when it has none. 1 statement. */
-export async function latestFullReview(db: Db, item: ItemKey): Promise<TaskResult | null> {
+/**
+ * The consumers the pull request's newest full review that replied or asked a decision at the pull request's current head (the
+ * mirror's) found the change breaks; null when there is no such review or it lists none, so a push leaves no stale line. The result
+ * is parsed only when it mentions `breaks`. 1 statement.
+ */
+export async function latestBreaks(db: Db, item: ItemKey): Promise<Break[] | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("tasks").select("result").where("repo", "=", item.repo).where("number", "=", item.number)
-    .where("kind", "=", "review").where("state", "=", "done").where(kx.inList(db, "outcome", ["replied", "needs-decision"]))
-    .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "=", "full")])).orderBy("id", "desc").limit(1), { label: "task.latestFullReview" });
-  return r ? parse<TaskResult | null>(r.result, null) : null;
+  const r = await q.get(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
+    .select("t.result").where("t.repo", "=", item.repo).where("t.number", "=", item.number)
+    .where("t.kind", "=", "review").where("t.state", "=", "done").where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
+    .where((eb) => eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")])).whereRef("t.head_at_start", "=", "i.head_oid").orderBy("t.id", "desc").limit(1), { label: "task.latestBreaks" });
+  if (!r?.result?.includes('"breaks"')) return null;
+  return parse<TaskResult | null>(r.result, null)?.breaks ?? null;
 }
 
 /**

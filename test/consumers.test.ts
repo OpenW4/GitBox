@@ -88,11 +88,11 @@ test("a public repo's tasks see only public consumers; a private repo's see priv
   }
 });
 
-test("the use search counts whole words only, outside version control, build output, binaries and oversized files", async () => {
+test("the use search counts whole words only, outside version control, installed packages, binaries and oversized files", async () => {
   const dir = tree({
     "src/a.rs": "let x = to_hex(1);\nlet y = to_hexa(2) + my_to_hex(3); // calls to_hex\n",
     ".git/objects/x": "to_hex",
-    "target/debug/b.rs": "to_hex",
+    "src/target/b.rs": "to_hex",
     "node_modules/m/i.js": "to_hex",
     "assets/blob.bin": Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(" to_hex ")]),
     "big/gen.rs": `to_hex\n${"x".repeat(FILE_BYTES_MAX)}`,
@@ -101,8 +101,8 @@ test("the use search counts whole words only, outside version control, build out
   assert.ok(Array.isArray(names));
   assert.deepEqual(names.map((n) => n.word), ["to_hex"], "a path searches its last segment");
   const got = await searchUses(dir, names.map((n) => n.word));
-  assert.equal(got.counts.get("to_hex"), 2);
-  assert.deepEqual(got.hits.map((h) => `${h.file}:${h.line}`), ["src/a.rs:1", "src/a.rs:2"]);
+  assert.equal(got.counts.get("to_hex"), 3, "a source directory named target is searched");
+  assert.deepEqual(got.hits.map((h) => `${h.file}:${h.line}`).sort(), ["src/a.rs:1", "src/a.rs:2", "src/target/b.rs:1"]);
   assert.ok(!got.hitsCut && !got.filesCut && !got.timeCut);
   assert.ok((await searchUses(dir, ["to_hex"], { files: 0 })).filesCut, "the file cap stops the walk and says so");
 });
@@ -128,4 +128,23 @@ test("past the hit cap the count stays whole and the answer says the list is cut
   } finally {
     consumerOptions.checkout = was;
   }
+});
+
+test("a checkout that outlasts the call's limit or a caller that gives up leaves the consumer named as not searched; unreadable paths are said", async () => {
+  const db = await world("public");
+  const was = consumerOptions.checkout;
+  consumerOptions.checkout = () => new Promise<string | null>(() => {});
+  try {
+    const stopped = new AbortController();
+    const waiting = callTaskTool(db, lease("libs"), "secret", CONSUMERS_SERVER, "consumer_uses", { items: ["to_hex"] }, { local: true, signal: stopped.signal });
+    stopped.abort();
+    const r = await waiting;
+    assert.match(r.text, /photo-app[\s\S]*Not searched: the call's time limit/, "a checkout that never ends does not hold the call");
+  } finally {
+    consumerOptions.checkout = was;
+  }
+  const gone = await searchUses(join(SCRATCH, "consumers-missing-dir"), ["to_hex"]);
+  assert.ok(gone.rootUnreadable && gone.unreadable === 1, "a checkout root that cannot be read is not a count of zero");
+  const late = await searchUses(tree({ "a.rs": "to_hex" }), ["to_hex"], { deadline: 5, now: () => 10 });
+  assert.ok(late.timeCut, "the search's deadline is read on the given clock");
 });

@@ -1521,8 +1521,8 @@ export type View = {
   /** An issue's newest investigation of its bug (review scope `investigate`); null or absent for a PR and an issue never investigated. */
   investigation?: ViewInvestigation | null;
   /**
-   * A pull request's downstream consumers that its newest full review found the change breaks, with their uses (TaskResult.breaks);
-   * null or absent when it found none or the item is an issue.
+   * A pull request's downstream consumers that its newest full review at the current head found the change breaks, with their uses (TaskResult.breaks);
+   * null or absent when it found none, the head has no full review or the item is an issue.
    */
   breaks?: Break[] | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];

@@ -2,9 +2,9 @@
 import type { Db } from "../db/index.ts";
 import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
 import { itemId, proposalOf } from "./contract.ts";
-import type { Task, TaskResult } from "../task/contract.ts";
+import type { Break, Task } from "../task/contract.ts";
 import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
-import { latestFullReview, liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
+import { latestBreaks, liveTasks, planTasksOf, runsOf } from "../data/task/index.ts";
 import { currentPlan, planRevisions } from "../task/plan.ts";
 import { newestInvestigation } from "../task/investigate.ts";
 import { liveBoundCalls, loadWorkspaces } from "../data/build/index.ts";
@@ -96,10 +96,10 @@ const waitsOnCi = (row: ItemRow): boolean => row.state === "waiting" && row.wait
  * median of each repo with an item waiting on CI, read once for the batch.
  */
 async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>, medians: ReadonlyMap<string, number | null>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; hold: RunHold }> {
-  const [question, tasks, history, queue, planned, review] = await Promise.all([
+  const [question, tasks, history, queue, planned, breaks] = await Promise.all([
     openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues),
     row.kind === "issue" ? planTasksOf(db, row.item) : Promise.resolve([] as Task[]),
-    row.kind === "pr" ? latestFullReview(db, row.item) : Promise.resolve(null),
+    row.kind === "pr" ? latestBreaks(db, row.item) : Promise.resolve(null),
   ]);
   const task = shownTask(tasks);
   const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : waitsOnCi(row) ? (medians.has(row.item.repo) ? medians.get(row.item.repo) ?? null : await ciMedianMsOf(db, row.item.repo)) : null;
@@ -113,7 +113,7 @@ async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<
       link: row.kind === "issue" ? (row.prNumber !== null ? { repo: row.item.repo, number: row.prNumber } : null) : await issueOfPr(db, row.item),
       history,
       planTasks: planned,
-      fullReview: review,
+      breaks,
       now: o.now ?? new Date().toISOString(),
       ciMedianMs,
       reviewed: row.kind === "pr" && row.state === "idle" && row.goal === null ? await fullReviewedAtHead(db, row.item) : false,
@@ -167,9 +167,9 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
 
 /**
  * The view from loaded rows. Pure. `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksOf), for its plan and
- * its investigation. `fullReview`: a PR's newest full review's result (latestFullReview), for the consumers it found the change breaks.
+ * its investigation. `breaks`: the consumers a PR's newest full review at its current head found the change breaks (latestBreaks).
  */
-export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; fullReview?: TaskResult | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"] }): View {
+export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; breaks?: Break[] | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"] }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
@@ -210,7 +210,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     plan: last ? { rev: last.rev, head: last.head, plan: last.plan, current: current?.taskId === last.taskId } : null,
     planned: row.kind === "issue" && open && row.goal !== null && current !== null && row.prNumber === null,
     investigation: inv ? { taskId: inv.taskId, head: o.planTasks?.find((x) => x.id === inv.taskId)?.headAtStart ?? null, investigation: inv.investigation } : null,
-    breaks: row.kind === "pr" && o.fullReview?.breaks?.length ? o.fullReview.breaks : null,
+    breaks: row.kind === "pr" && o.breaks?.length ? o.breaks : null,
     history: history.map((h) => ({ at: h.at, kind: h.kind, actor: h.actor, line: h.line })),
   };
 }
