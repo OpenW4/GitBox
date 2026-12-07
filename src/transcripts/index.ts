@@ -11,7 +11,7 @@
 //    (optional _TRANSCRIPT_PREFIX).
 // With neither, transcripts are off: bundles do not ask Task Runners for them and nothing is stored.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
@@ -100,23 +100,23 @@ async function put(store: ActiveStore, key: string, body: Uint8Array): Promise<v
   if (store.kind === "s3") return await putObject(store.bucket, key, body, "application/gzip");
   const p = localPath(store.dir, key);
   if (!p) throw new Error("bad transcript key");
-  mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+  await mkdir(dirname(p), { recursive: true, mode: 0o700 });
   const tmp = `${p}.${randomBytes(4).toString("hex")}.tmp`;
-  writeFileSync(tmp, body, { mode: 0o600 });
-  renameSync(tmp, p);
+  await writeFile(tmp, body, { mode: 0o600 });
+  await rename(tmp, p);
 }
 
 async function get(store: ActiveStore, key: string): Promise<Uint8Array | null> {
   if (store.kind === "s3") return await getObject(store.bucket, key);
   const p = localPath(store.dir, key);
   if (!p) return null;
-  try { return readFileSync(p); } catch (e) { if ((e as { code?: string }).code === "ENOENT") return null; throw e; }
+  try { return await readFile(p); } catch (e) { if ((e as { code?: string }).code === "ENOENT") return null; throw e; }
 }
 
 async function del(store: ActiveStore, key: string): Promise<void> {
   if (store.kind === "s3") return await deleteObject(store.bucket, key);
   const p = localPath(store.dir, key);
-  if (p) rmSync(p, { force: true });
+  if (p) await rm(p, { force: true });
 }
 
 // ---- writing --------------------------------------------------------------------

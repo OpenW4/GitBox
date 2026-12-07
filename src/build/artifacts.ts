@@ -2,7 +2,7 @@
 // build_artifacts. The bytes are untrusted. Their type comes from sniffing
 // them, only a few kinds are accepted, and nothing here ever executes or
 // renders them.
-import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, rmSync } from "node:fs";
+import { mkdir, readFile, rename, rm, stat, unlink } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { dataDir } from "../db.ts";
@@ -56,9 +56,9 @@ export function absolute(rel: string): string | null {
   return full.startsWith(root + sep) ? full : null;
 }
 
-export function tempPath(taskId: number): string {
+export async function tempPath(taskId: number): Promise<string> {
   const dir = join(artifactDir(), String(taskId));
-  mkdirSync(dir, { recursive: true });
+  await mkdir(dir, { recursive: true });
   return join(dir, `.upload-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 }
 
@@ -74,9 +74,9 @@ export class ArtifactError extends Error {
 export async function storeArtifact(db: Db, taskId: number, name: string, tmp: string): Promise<{ bytes: number; contentType: string }> {
   try {
     if (!NAME_RE.test(name)) throw new ArtifactError(400, "artifact names are 1 to 100 letters, digits, dots, underscores or hyphens");
-    const bytes = statSync(tmp).size;
+    const bytes = (await stat(tmp)).size;
     if (bytes === 0) throw new ArtifactError(400, "the artifact is empty");
-    const type = sniff(readFileSync(tmp));
+    const type = sniff(await readFile(tmp));
     if (!type) throw new ArtifactError(415, "only PNG, JSON, JUnit XML and UTF-8 text artifacts are accepted");
     const rel = fileFor(taskId, name);
     const stored = await addArtifact(db, { taskId, name, bytes, contentType: type, file: rel }, { maxCount: MAX_ARTIFACTS_PER_TASK, maxBytes: MAX_TASK_ARTIFACT_BYTES });
@@ -85,25 +85,23 @@ export async function storeArtifact(db: Db, taskId: number, name: string, tmp: s
       if (stored.refused === "ended") throw new ArtifactError(409, "this task is not running");
       throw new ArtifactError(413, stored.refused === "count" ? `at most ${MAX_ARTIFACTS_PER_TASK} artifacts per task` : "the task's artifacts would exceed 200 MB");
     }
-    renameSync(tmp, join(artifactDir(), rel));
+    await rename(tmp, join(artifactDir(), rel));
     return { bytes, contentType: type };
   } catch (e) {
-    try {
-      unlinkSync(tmp);
-    } catch { /* already moved or gone */ }
+    await unlink(tmp).catch(() => { /* already moved or gone */ });
     throw e;
   }
 }
 
 /** Deletes the artifact files and rows of tasks. */
 export async function removeArtifacts(db: Db, taskIds: number[]): Promise<void> {
-  removeArtifactDirs(await removeArtifactRows(db, taskIds));
+  await removeArtifactDirs(await removeArtifactRows(db, taskIds));
 }
 
 /** Deletes the artifact directories of tasks whose rows are gone. */
-export function removeArtifactDirs(taskIds: number[]): void {
+export async function removeArtifactDirs(taskIds: number[]): Promise<void> {
   for (const id of taskIds) {
     const dir = absolute(String(id));
-    if (dir) rmSync(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true });
   }
 }

@@ -118,7 +118,13 @@ both("candidates are in-scope items of outside authors with their admission and 
 
 both("a follow-up issue AutoCraft filed for a PR counts as an item of the PR's author", async (db) => {
   const q = queryDb(db);
-  await seed(db, [{ number: 20, author: "eve" }, { number: 21, author: "pipeline-user", kind: "issue" }]);
+  await seed(db, [{ number: 20, author: "eve" }, { number: 21, author: "pipeline-user", kind: "issue" }, { number: 19, author: "mallory", at: iso(30) }]);
+  // PR 19 only commented on the issue (its follow-up was the same defect): that makes it no follow-up of PR 19.
+  const comment = { item: { repo: "app", number: 19 }, as: null, key: "followup:app#19:part:1", kind: "open-issue", title: "t", body: "b" };
+  await q.run(q.k.insertInto("main.effects").values({
+    repo: "app", number: 19, kind: "open-issue", effect_key: comment.key, payload: JSON.stringify(comment), state: "done", next_at: iso(3), created_at: iso(3), done_at: iso(3),
+    result: JSON.stringify({ number: 21, url: "https://example.test/app/issues/21#issuecomment-1", commented: true }),
+  }));
   const effect = { item: { repo: "app", number: 20 }, as: null, key: "followup:app#20:part:1", kind: "open-issue", title: "t", body: "b" };
   await q.run(q.k.insertInto("main.effects").values({
     repo: "app", number: 20, kind: "open-issue", effect_key: effect.key, payload: JSON.stringify(effect), state: "done", next_at: iso(2), created_at: iso(2), done_at: iso(2),
