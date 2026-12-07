@@ -3,14 +3,14 @@
 // whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
 // before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
-import { guardLand, liveOf } from "../../github/guard.ts";
+import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
-import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
+import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { heldForTriage } from "./ci.ts";
@@ -83,21 +83,64 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
 /**
  * A landing whose push went through but whose records were not written (the pass stopped in between): `mainHead` is the tip of a car
  * of the stack. That car and every car below are recorded landed with no push. A car of one left from a landing that never pushed
- * is superseded, so its PR goes back to the queue. Returns the train after.
+ * is superseded, so its PR goes back to the queue. Then a merge check left as success on a commit that is not on the default branch,
+ * of a PR that is not merged (a stop between the post and the push, or a reopen that failed), goes back in progress
+ * (reopenUnlanded). Returns the train after.
  */
 export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string): Promise<Train> {
+  if (ctx.dryRun) return train;
   const stack = stackOf(train);
   const top = stack.findIndex((c) => c.tip === mainHead && c.tip !== c.base);
-  if (top >= 0 && !ctx.dryRun) {
+  let after = train;
+  if (top >= 0) {
     ctx.log(`merge ${ctx.repo}: ${stack[top]!.branch} is on the default branch; recorded as landed`);
-    return await record(ctx, train, stack.slice(0, top + 1), mainHead);
+    after = await record(ctx, train, stack.slice(0, top + 1), mainHead);
+  } else {
+    const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
+    if (stale.length) {
+      const at = ctx.now.toISOString();
+      await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
+      for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
+      after = { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
+    }
   }
-  const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
-  if (!stale.length || ctx.dryRun) return train;
-  const at = ctx.now.toISOString();
-  await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
-  for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
-  return { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
+  // Cleanup only: a failure here never ends the pass.
+  try {
+    await reopenUnlanded(ctx, mainHead);
+  } catch (e) {
+    ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
+  }
+  return after;
+}
+
+/**
+ * Puts back in progress each of the repo's merge checks left as success (src/data/merge/checks.ts openSuccessMergeChecks) whose
+ * commit is not on the default branch: no landing in a pass runs now, so none of them is about to be pushed. A commit already on
+ * the default branch landed (its PR may only wait for the mirror to show it merged) and is left alone. A write that fails is logged
+ * and left for the next pass.
+ */
+async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
+  const open = await openSuccessMergeChecks(ctx.db, ctx.repo);
+  if (!open.length) return;
+  const repo = ctx.repo;
+  const left: typeof open = [];
+  await ctx.git.init();
+  for (const c of open) {
+    if (c.head === mainHead) continue;
+    // A check that cannot tell (a commit missing from the cache) reopens: an in-progress check on a landed commit is only cosmetic.
+    if ((await ctx.git.git(["merge-base", "--is-ancestor", c.head, mainHead])).code === 0) continue;
+    left.push(c);
+  }
+  if (!left.length) return;
+  // Taking back AutoCraft's own success is cleanup: no switch holds it.
+  const g = await guardRepo(ctx.db, repo, "close-own", "pipeline");
+  if ("refused" in g) throw new Error(g.refused);
+  const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
+  for (const c of left) {
+    if (!(await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: c.number, head: c.head, details: { unlanded: true } }, ctx.log))) continue;
+    ctx.log(`  ${repo}#${c.number}: the "${MERGE_CHECK_NAME}" check was success on ${short(c.head)}, which did not land; put back in progress`);
+    await noteTakenBack(ctx.db, ctx.now.toISOString(), { repo, number: c.number });
+  }
 }
 
 /** Carries out the plan: the fast-forward, the cars below cancelled and recorded merged, the member events. Returns the train after. */
@@ -192,8 +235,9 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing
     // waits: a refusal of the app's permissions asks a person, any other failure is tried again by the next pass.
     const checked = (await mergeCheckOn(ctx.db, repo)) ? { number: plan.kind === "single" ? plan.item.number : topCar.pr?.number ?? topCar.members[topCar.members.length - 1]!.number } : null;
-    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out before a
-    // push that went through puts the check back in progress.
+    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out of this
+    // call before a push that went through tries to put the check back in progress. A reopen that fails, or a stop between the post
+    // and the push, leaves the success to the status pass (src/merge/check.ts wantedCheck) and to the next pass's landedAlready.
     const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     if (checked) {
       const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });

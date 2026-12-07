@@ -52,8 +52,8 @@ type AnyGrant = Guarded | Grant | GuardedFiling;
 /** A grant covers writes to its own repo (and, for a PR or item grant, its own number); a write elsewhere is a bug. */
 function covers(g: AnyGrant, repo: string, number?: number, o: { closeOwn?: true } = {}): void {
   if (g.repo !== repo || (number !== undefined && "number" in g && g.number !== number)) throw new Error(`the guard covers ${g.repo}${"number" in g ? `#${g.number}` : ""}, not ${repo}${number === undefined ? "" : `#${number}`}`);
-  // A close-own grant passes every switch, so it makes no other write.
-  if (g.scope === "repo" && g.need === "close-own" && !o.closeOwn) throw new Error("a grant to close AutoCraft's own pull request allows no other write");
+  // A close-own grant passes every switch, so it makes no write but the cleanup ones that ask for it.
+  if (g.scope === "repo" && g.need === "close-own" && !o.closeOwn) throw new Error("a grant to clean up AutoCraft's own work allows no other write");
 }
 
 /** A push to the pipeline's own branch and a new PR are made only under the grants of the steps that open the pipeline's own PRs. */
@@ -1327,7 +1327,8 @@ const checkRunIdOf = (r: ExecResult): string | null => {
  * so the write always takes an installation token, whatever the instance's identity. `checkRunId` of the result: the run's id.
  */
 export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, o: CheckRunWrite, details: Details = {}): Promise<ExecResult & { checkRunId: string | null }> {
-  covers(g, o.repo, g.scope === "pr" ? o.number : undefined);
+  // In progress is the one check write of a close-own grant: it takes back a success of AutoCraft's own.
+  covers(g, o.repo, g.scope === "pr" ? o.number : undefined, o.status === "in_progress" ? { closeOwn: true } : {});
   if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a check run needs a full commit id");
   const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
   const body = {

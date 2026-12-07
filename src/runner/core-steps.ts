@@ -865,8 +865,8 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
-  // Merge checks a status pass missed: rows changed after their check was written, approved items with no open check, and
-  // open checks in repos whose check was turned off.
+  // Merge checks a status pass missed: rows changed after their check was written, approved items with no open check, open
+  // checks in repos whose check was turned off, and successes left on items not merged (src/merge/check.ts SUCCESS_GRACE_MS).
   await queueMergeCheckEffects(db, now, { sweep: true }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
