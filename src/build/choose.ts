@@ -13,7 +13,7 @@ export type FitTask = { id: number; repo: string; step: string; warmKey: string 
 /**
  * Whether an environment has room for a task it would claim (the pod launcher's cluster capacity): "fit" claims it, "misfit"
  * leaves it queued for want of room now while later tasks that fit are still taken (backfill; the first misfit is the head, whose
- * room is held once it has waited ChooseOptions.holdAfterMs), "skip" passes over a task this environment can never run but
+ * room is held once it has waited ChooseOptions.holdAfterMs, when a node could take it), "skip" passes over a task this environment can never run but
  * another may, and `fail` ends the task at once with that summary (no environment can run it).
  */
 export type ClaimFit = (t: FitTask) => Promise<"fit" | "misfit" | "skip" | { fail: string }>;
@@ -28,9 +28,10 @@ export type ChooseOptions = {
   free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number;
   /**
    * Holds room for the head (the first task `fit` called a misfit) once it was queued at least `holdAfterMs` before `nowMs`, before
-   * any later task is tried, so only tasks that fit beside it are taken. Called with what `fit` was given.
+   * any later task is tried, so only tasks that fit beside it are taken. Called with what `fit` was given. Returns whether room was
+   * held: false when no node could take the head even when empty, and then later tasks take any free room.
    */
-  hold?: (t: FitTask) => void | Promise<void>;
+  hold?: (t: FitTask) => boolean | Promise<boolean>;
   holdAfterMs?: number;
 };
 export type Chosen = {
@@ -119,12 +120,12 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       const ft: FitTask = { id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan };
       const f = await o.fit(ft);
       if (f === "misfit") {
-        // Backfill: later tasks that fit are still taken. The head's room is held for it once it has waited long enough.
+        // Backfill: later tasks that fit are still taken. The head's room is held for it once it has waited long enough, if a
+        // node could take it.
         if (!out.head) {
           out.head = { id: t.id, held: false };
           if (o.hold && o.holdAfterMs !== undefined && o.nowMs - Date.parse(t.queuedAt) >= o.holdAfterMs) {
-            await o.hold(ft);
-            out.head.held = true;
+            out.head.held = await o.hold(ft);
           }
         }
         continue;

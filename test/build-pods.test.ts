@@ -533,6 +533,32 @@ test("under cluster capacity, a small task backfills behind a head that does not
   kube.nodes = [];
 });
 
+test("under cluster capacity, a head that only a cordoned node could run holds no room: the health text does not say so and a small task is claimed", async () => {
+  const cordoned = { ...node("node-big", "64"), spec: { unschedulable: true } };
+  kube.nodes = [node("node-a", "6"), cordoned];
+  const reserveMinutes = 30;
+  await writeSetting(db, "build_head_reserve_minutes", String(reserveMinutes));
+  const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
+  const a = await simple();
+  await capacityPass();
+  assert.equal((await queued(a)).state, "running");
+  // Sized from the CPU request, the head asks for more than node-a holds even when empty; only the cordoned node could run it.
+  const head = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  await db.run(db.k.updateTable("build_tasks").set({ queued_at: new Date(clock - (reserveMinutes + 1) * 60_000).toISOString() }).where("id", "=", head));
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
+  const small = await simple();
+  await capacityPass();
+  assert.equal((await queued(head)).state, "queued", "the head does not fit on the ready node");
+  assert.equal((await queued(small)).state, "running", "no room is held for it, so a small task takes the free room");
+  assert.doesNotMatch((await health())?.text ?? "", /held/);
+
+  await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [head, small]));
+  await capacityPass();
+  assert.equal(kube.pods.size, 0);
+  await deleteSetting(db, "build_head_reserve_minutes");
+  kube.nodes = [];
+});
+
 test("under cluster capacity, a node the build namespace's other pods fill is not picked; the run follows the node its task pod lands on", async () => {
   kube.nodes = [node("node-a", "16"), node("node-b", "8")];
   const workspace: Pod = {

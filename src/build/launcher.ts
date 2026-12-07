@@ -12,7 +12,8 @@
 // workspace pass that follows sizes its pool from the same view (sharedCapacity), so builds and workspaces book the same
 // room; Kubernetes priority classes still decide who yields. A task that does not fit (the first is the
 // head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
-// room is held each pass, so only tasks that fit beside it are claimed until it starts. It sees no pod of another namespace, so a
+// room is held each pass (unless no schedulable node could take it even when empty), so only tasks that fit beside it are claimed
+// until it starts. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
@@ -356,12 +357,14 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     } : undefined;
     // The head's room, once it has waited build_head_reserve_minutes: held in the view, once per pass, so no environment that
     // shares it claims a task that would take that room.
-    const hold = async (t: FitTask): Promise<void> => {
-      if (!view || "error" in view) return;
+    const hold = async (t: FitTask): Promise<boolean> => {
+      if (!view || "error" in view) return false;
       const res = await requestFor(t);
       // Checked after the await, so an environment that shares the view never holds the same task twice.
       if (!view.held.has(t.id)) view.held.set(t.id, view.cap.hold(res) !== null);
-      if (waiting?.id === t.id) waiting.held = view.held.get(t.id) === true;
+      const held = view.held.get(t.id) === true;
+      if (waiting?.id === t.id) waiting.held = held;
+      return held;
     };
     if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
     // One at a time: a claim that cannot start goes back to the queue before the next is taken.

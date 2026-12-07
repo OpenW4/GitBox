@@ -161,6 +161,7 @@ export const SETTINGS = {
   /**
    * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
    * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * When no schedulable node could take the head even when empty, no room is held and smaller tasks still take any free room.
    * 0 holds the room at once. Read at every launcher pass.
    */
   buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
