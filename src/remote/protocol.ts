@@ -113,7 +113,7 @@ export type Claim = {
   wait?: number;
   /**
    * Protocol 6 only: the helper can hand steer messages to a running call (TaskBundle.steer). The server makes a lease steerable
-   * only for a claude claim and a call whose `claude` hints stream JSON output.
+   * only for a claude claim from a helper of STEER_HELPER (calls.ts) or newer, and a call whose `claude` hints stream JSON output.
    */
   steer?: boolean;
 };

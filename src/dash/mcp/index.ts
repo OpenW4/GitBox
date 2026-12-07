@@ -30,7 +30,7 @@ import { reader, veiled } from "../api/v2/common.ts";
 import { loadLaneState } from "../../data/jobs/index.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "../../runner/scale.ts";
 import { idleText } from "../../sched/idle.ts";
-import { callStatus, claimableCalls } from "../../remote/calls.ts";
+import { callStatus, claimableCalls, STEER_HELPER } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
 import * as aw from "../../build/agent-workspaces.ts";
 import { agentBuildQueue, agentBuildQueueText } from "../../build/agent-build-slots.ts";
@@ -499,7 +499,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "steer_model_call",
-    description: `Sends a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message, which the agent takes in at its next step, and the call's transcript shows it with your user as the sender. The runner picks it up with its next heartbeat (within ${HEARTBEAT_S} seconds) and writes it only while the agent still takes input; the reply says it was queued, not that the agent took it, and a message that arrives after the agent gave its answer is never written. Only a call running on a Task Runner that can steer (Claude Code, a runner of protocol 6 or later) takes one; for any other, and for a call that is not running, the reply says it was not delivered and why. Operators, and maintainers with write access to every repository of the call.`,
+    description: `Sends a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message, which the agent takes in at its next step, and the call's transcript shows it with your user as the sender. The runner picks it up with its next heartbeat (within ${HEARTBEAT_S} seconds) and writes it only while the agent still takes input; the reply says it was queued, not that the agent took it, and a message that arrives after the agent gave its answer is never written. Only a call running on a Task Runner that can steer (Claude Code, a runner of protocol 6 or later and of version ${STEER_HELPER} or newer) takes one; for any other, and for a call that is not running, the reply says it was not delivered and why. Operators, and maintainers with write access to every repository of the call.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["id", "text"],
       properties: { id: { type: "integer", minimum: 1, description: "The model call id, as list_model_calls showed it while the call waited." }, text: { type: "string", description: `The message, at most ${STEER_TEXT_MAX} characters.` } },
