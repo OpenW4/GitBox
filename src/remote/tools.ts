@@ -8,7 +8,8 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
 import { finished, PassThrough, Readable } from "node:stream";
 import { dirname, join } from "node:path";
-import { fixupDir, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { exec, fixupDir, Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
+import { repairClone, SourceArchiveError, type RepairFetch } from "../build/clone-repair.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { TOOLS as ITEM_TOOLS, type ToolResult } from "../itemtools/server/tools.ts";
 import type { ItemsCall } from "./items-worker.ts";
@@ -260,7 +261,7 @@ const gitOk = (args: string[], env: NodeJS.ProcessEnv): Promise<boolean> =>
  * Instruction files stay in; the helper removes them. Without the clones on this disk (`runnerUrl`, unless `local`) the
  * runner streams it, authenticated by the lease's `secret`.
  */
-export async function archiveOf(lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal } = {}): Promise<Readable | null> {
+export async function archiveOf(lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal; repairFetch?: RepairFetch } = {}): Promise<Readable | null> {
   if (!lease.mounts.some((m) => m.kind === "tarball" && m.repo === repo && m.sha === sha)) return null;
   const runner = opts.local ? null : runnerUrl();
   if (runner) {
@@ -294,7 +295,9 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
   const out = new PassThrough();
   let git: ChildProcess | undefined, held = false;
   const release = (): void => { if (held) { held = false; archiveSlotDone(); } };
-  out.on("close", () => { if (git && git.exitCode === null) git.kill(); });
+  // `stopped`: the stream closed before git ended, so this process ends git (its failure is not the clone's).
+  let stopped = false;
+  out.on("close", () => { if (git && git.exitCode === null && git.signalCode === null) { stopped = true; git.kill(); } });
   void (async () => {
     await archiveSlot();
     held = true;
@@ -305,13 +308,27 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
     // A failed copy (disk full, the directory gone) is dropped; the client still gets its stream.
     let sinkFailed = false;
     sink.on("error", () => { sinkFailed = true; rmSync(tmp, { force: true }); });
-    git = spawn("git", [...HARDENING, "archive", "--format=tar", sha], { env, stdio: ["ignore", "pipe", "ignore"] });
+    git = spawn("git", [...HARDENING, "archive", "--format=tar", sha], { env, stdio: ["ignore", "pipe", "pipe"] });
+    // Git's last lines, its reason when it fails.
+    let err = "";
+    git.stderr!.on("data", (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4096)));
+    const failed = (fallback: string) => new SourceArchiveError(repo, sha, err.trim().split("\n").filter((l) => l.trim()).pop() ?? fallback);
     git.stdout!.pipe(out, { end: false });
     git.stdout!.pipe(sink);
-    git.on("error", () => { out.destroy(new Error("git archive failed")); sink.destroy(); rmSync(tmp, { force: true }); release(); });
-    git.on("close", (code) => {
+    git.on("error", (e) => { out.destroy(failed(e.message)); sink.destroy(); rmSync(tmp, { force: true }); release(); });
+    git.on("close", (code, signal) => {
       release();
-      if (code !== 0) { out.destroy(new Error("git archive failed")); sink.destroy(); rmSync(tmp, { force: true }); return; }
+      if (code !== 0) {
+        out.destroy(failed(signal ? `git was killed by ${signal}` : `exit ${code} with no output`));
+        sink.destroy();
+        rmSync(tmp, { force: true });
+        // The client went away and the close handler above killed git: the clone is not known to be broken.
+        if (stopped) return;
+        // A stream already begun cannot start again: this request fails with git's reason, and a clone that lacks objects of the
+        // commit is repaired meanwhile (src/build/clone-repair.ts), so the next request archives the whole tree.
+        void repairClone(new Git(exec, fixupDir(), repo), repo, sha, opts.repairFetch ? { fetch: opts.repairFetch } : {}).catch((e: unknown) => console.error(`clone repair of ${repo}@${sha.slice(0, 8)} after a failed archive: ${(e as Error).message}`));
+        return;
+      }
       out.end();
       // The pipe ends the sink with git's output; the copy is kept only when every byte was written.
       finished(sink, (err) => {

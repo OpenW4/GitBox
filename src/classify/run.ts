@@ -177,18 +177,18 @@ export async function pool<T>(jobs: (() => Promise<T>)[], width: number | ((next
         used = [...units].filter((u) => !u.called).length;
       }
       const i = free <= 0 ? undefined : width.mayNotCall ? pending[0] : await findSeq(pending, async (x) => await width.room(x) - used > 0);
-      if (i !== undefined) { used++; launch(i); continue; }
+      if (i !== undefined) { used++; void launch(i); continue; }
       if (!running.size) {
         const any = await findSeq(pending, takenBy);
         if (any === undefined) break;
         used++;
-        launch(any);
+        void launch(any);
         continue;
       }
     } else {
       const room = typeof width === "number" ? width - running.size : Math.min(await width(pending[0]!), free);
       if (room > 0 || !running.size) {
-        launch(pending[0]!);
+        void launch(pending[0]!);
         continue;
       }
     }

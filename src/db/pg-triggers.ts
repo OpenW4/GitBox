@@ -34,6 +34,7 @@ import { takeoverHoursPg, TAKEOVER_HOURS_VERSION } from "./takeover-hours.ts";
 import { buildClassAutoPg, BUILD_CLASS_AUTO_VERSION } from "./build-class-auto.ts";
 import { backfillRefusalsPg } from "./refused-runs.ts";
 import { backfillRunTokensPg } from "./run-tokens.ts";
+import { backfillItemSessionsPg } from "./item-session-flags.ts";
 import { PG_SCHEMA_GENERATION } from "./pg-generation.ts";
 import { builtAfterCopy, copyStatePg, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE } from "./state-copy.ts";
 
@@ -269,6 +270,7 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "features", run: () => featuresRepoOnlyPg(client) });
     await m.step({ label: "refused runs", table: "agent_runs", run: () => backfillRefusalsPg(client) });
     await m.step({ label: "run tokens", table: "agent_runs", run: () => backfillRunTokensPg(client) });
+    await m.step({ label: "item session turns", table: "remote_calls", run: () => backfillItemSessionsPg(client) });
     await m.step({ label: "optional checks", table: "settings", run: () => sonarOptionalPg(client) });
     await m.step({ label: "sonarcloud prefix in optional checks", table: "settings", run: () => sonarPrefixPg(client) });
     await m.step({ label: "repo switches", table: "tracked_repos", run: () => repoSwitchPg(client) });

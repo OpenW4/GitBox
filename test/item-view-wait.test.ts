@@ -26,16 +26,20 @@ async function seed(w: World): Promise<void> {
   const task = "INSERT INTO tasks (repo, number, kind, scope, requested_by, requested_via, state, created_at) VALUES ('app', ?, 'review', 'full', 'op', 'github', 'queued', ?)";
   await run(task, 1, at(1));
   await run(task, 2, at(2));
-  // The build claim: the older task of a lower priority claims after both of priority 0.
+  // The build claim: the older task of a lower priority claims after both of priority 0. The oldest task of all, a PR build of an
+  // untracked repo, is one no environment takes, so it is not counted.
   const ci = (head: string) => JSON.stringify({ head, running: 0, total: 0, build: true });
   await run(waiting, 3, at(0), 5, "ci", "head:c3", at(3), ci("c3"), at(3));
   await run(waiting, 4, at(0), 5, "ci", "head:c4", at(3), ci("c4"), at(3));
   await run(waiting, 5, at(0), 5, "ci", "head:c5", at(3), ci("c5"), at(3));
-  const build = "INSERT INTO build_tasks (step, repo, number, head_sha, requires, priority, plan, state, queued_at) VALUES ('pr-build', 'app', ?, ?, '{}', ?, '[]', 'queued', ?)";
-  await run(build, 5, "c5", -5, at(3));
-  await run(build, 4, "c4", 0, at(4));
-  await run(build, 3, "c3", 0, at(5));
-  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, created_at) VALUES ('pods', 'Pods', 'remote', 1, 2, 'k', ?)", at(0));
+  const build = "INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES ('pr-build', ?, ?, ?, 'b', '{}', ?, '[]', 'queued', ?)";
+  await run(build, "lib", 1, "l1", 0, at(2));
+  await run(build, "app", 5, "c5", -5, at(3));
+  await run(build, "app", 4, "c4", 0, at(4));
+  await run(build, "app", 3, "c3", 0, at(5));
+  const caps = JSON.stringify({ os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 100, display: false, gpu: false, toolchains: [] });
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, created_at) VALUES ('pods', 'Pods', 'remote', 1, 2, 'k', ?, ?)", caps, at(0));
+  await run("INSERT INTO main.settings (key, value) VALUES ('build_feature:pr-builds:app', 'on')");
   // The workspace pool's claims: a freed slot re-checks them in repo and number order, so the line counts them.
   await run(waiting, 6, at(0), 5, "pod", "workspace:app", at(9), JSON.stringify({ pool: "workspace" }), at(9));
   await run(waiting, 7, at(0), 5, "pod", "workspace:app", at(6), JSON.stringify({ pool: "workspace" }), at(6));
@@ -61,6 +65,7 @@ test("each waiting task reads its place in its resource's queue, in the dispatch
   assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => v(n)!.wait!.resource), ["runner", "runner", "build", "build", "build", "workspace", "workspace", "github"]);
   assert.ok(placeOf(v(2)) < placeOf(v(1)), "the heavier item's task is routed first though it is newer");
   assert.ok(placeOf(v(4)) < placeOf(v(3)) && placeOf(v(3)) < placeOf(v(5)), "builds claim by priority, then the oldest task");
+  assert.match(v(4)!.wait!.text, /next of 3/, "a task no environment takes is not counted");
   for (const n of [6, 7]) assert.match(v(n)!.wait!.text, /2 waiting for a slot/, "claims for a workspace slot are counted, not placed in a queue");
   assert.ok(placeOf(v(8)) > 1, "the write tried again first is ahead");
   assert.equal(v(10)?.wait, null, "an author's wait has no queue");
