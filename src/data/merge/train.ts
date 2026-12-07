@@ -276,12 +276,19 @@ const REQUIRED_CARS = 10;
  */
 export async function loadRequiredCheckNames(db: Db, repo: string): Promise<Set<string>> {
   const q = queryDb(db);
+  return requiredCheckNamesFrom(await q.all(requiredCheckNamesQuery(db, repo), { label: "merge.requiredCheckNames" }));
+}
+
+/** loadRequiredCheckNames' statement. */
+export function requiredCheckNamesQuery(db: Db, repo: string) {
+  const q = queryDb(db);
   const cars = q.k.selectFrom("merge_car_checks").select("batch_id").distinct().where("repo", "=", repo).where("role", "=", "required")
     .orderBy("batch_id", "desc").limit(REQUIRED_CARS);
-  const rows = await q.all(q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required")
-    .where("batch_id", "in", cars), { label: "merge.requiredCheckNames" });
-  return new Set(rows.map((r) => r.name));
+  return q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required").where("batch_id", "in", cars);
 }
+
+/** The names of requiredCheckNamesQuery's rows. */
+export const requiredCheckNamesFrom = (rows: readonly unknown[]): Set<string> => new Set((rows as { name: string }[]).map((r) => r.name));
 
 /** The stored checks of cars `ids`, by car, in name order. 1 statement. */
 export async function loadCarChecks(db: Db, ids: readonly number[]): Promise<Map<number, CarCheck[]>> {
@@ -424,10 +431,17 @@ export async function markCarBranchesGone(db: Db, repo: string, ids: readonly nu
 export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; number: number; head: string }[]): Promise<Map<string, Ejection & { car: number }>> {
   if (!heads.length) return new Map();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"])
-    .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head")], heads.map((h) => [h.repo, h.number, h.head]), ["text", "bigint", "text"]))
-    .where("batch_id", "is not", null).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "wrong")]))
-    .orderBy("at").orderBy("id"), { label: "merge.ejectionsAt" });
+  return ejectionsFrom(await q.all(ejectionsQuery(db).where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head")], heads.map((h) => [h.repo, h.number, h.head]), ["text", "bigint", "text"])),
+    { label: "merge.ejectionsAt" }));
+}
+
+/** loadEjectionsAt's statement before its choice of heads: the ejections with a car the train did not find wrong, oldest first. */
+export const ejectionsQuery = (db: Db) => queryDb(db).k.selectFrom("merge_ejections").select(["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"])
+  .where("batch_id", "is not", null).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "wrong")]))
+  .orderBy("at").orderBy("id");
+
+/** The rows of ejectionsQuery by `<repo>#<n>@<head>`: the newest at each head. */
+export function ejectionsFrom(rows: readonly { id: number; repo: string; number: number; head: string; batch_id: number | null; at: string; source: string; reason: string | null; outcome: string | null }[]): Map<string, Ejection & { car: number }> {
   const out = new Map<string, Ejection & { car: number }>();
   // Oldest first, so a newer ejection replaces an older one at the same head.
   for (const r of rows) {

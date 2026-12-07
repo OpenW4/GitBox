@@ -13,11 +13,15 @@ export async function loadQuiet(db: Db, refs: Ref[]): Promise<Set<Ref>> {
   if (refs.length === 0) return new Set();
   const q = queryDb(db);
   const out = new Set<Ref>();
-  for (const chunk of kx.chunks(refs)) {
-    for (const r of await q.all(q.k.selectFrom(kx.refPairs(db, chunk, "rp")).select(["rp.repo", "rp.number"]).where((eb) => quietPrExpr(eb, "rp.repo", "rp.number")))) out.add(`${r.repo}#${r.number}`);
-  }
+  for (const chunk of kx.chunks(refs)) for (const r of quietFrom(await q.all(quietQuery(db, chunk)))) out.add(r);
   return out;
 }
+
+/** loadQuiet's statement for one chunk of refs. */
+export const quietQuery = (db: Db, refs: readonly Ref[]) => queryDb(db).k.selectFrom(kx.refPairs(db, refs, "rp")).select(["rp.repo", "rp.number"]).where((eb) => quietPrExpr(eb, "rp.repo", "rp.number"));
+
+/** The refs of quietQuery's rows. */
+export const quietFrom = (rows: readonly { repo: string; number: number }[]): Set<Ref> => new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
 
 /** All quiet PRs, optionally of one repo: findings landing or landed by the quiet route, and closed quiet PRs whose finding is not yet published or dismissed. 1 statement. */
 export async function listQuietPrs(db: Db, f?: { repo?: string }): Promise<Set<Ref>> {

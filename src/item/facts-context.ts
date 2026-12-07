@@ -8,14 +8,36 @@
 // What no topic covers in full (a runner's heartbeat, an environment's last contact, workspace call times, the live item
 // sessions the workspace pool counts) is kept for a short time instead (`kept`): it is read again when its topics' counters
 // moved, when KEEP_MS passed, or when the caller's clock is KEEP_MS from the one it was read for, as the runner snapshot's cache
-// does (src/data/runners/snapshot-cache.ts). Inside any transaction, a read one too, it is read afresh. A session that ends or
+// does (src/data/runners/snapshot-cache.ts). Inside any transaction, a read one too, it is read afresh, unless the caller hands
+// in what it read before the transaction (src/item/facts.ts FactsDeps.kept: a step's reduce takes the routing view, environments
+// and pool its preload read, except where a run's end frees a slot, src/runner/core-steps.ts finish). A session that ends or
 // goes live can so be seen up to KEEP_MS late outside one; a claim of a slot checks again inside its write.
 import type { Db } from "../db/index.ts";
 import { CONTEXT_PARTS, readFactsContext, type ContextPart, type PartRead } from "../data/item/index.ts";
 import { configOf, stageLimitsOf, trackedReposOf, tripsOf, type Config, type LimitRow, type StageDefaults, type TrackedRepo, type TripRow } from "../data/control/index.ts";
 import { countMerges } from "../data/merge/index.ts";
-import { onSnapshotDrop } from "../data/runners/index.ts";
+import { onSnapshotDrop, routeColumns } from "../data/runners/index.ts";
+import { envsColumns, envsOf, POD_STATES, type WorkspaceStateName } from "../data/build/index.ts";
+import type { ExtraRead } from "../data/item/index.ts";
+import { routeNeeds, routeViewFrom } from "../runner/core-route.ts";
 import { outsideJob } from "../runner/job-scope.ts";
+import { slotUseColumns, type slotUseOf } from "../data/task/index.ts";
+
+const SLOT_USE_NAMES = ["workspaces", "runs", "sessions", "runTasks"] as const;
+
+/**
+ * The workspace states that hold a slot of the session environment (src/item/facts.ts workspacePool): requested ones too, which
+ * start as soon as they can. A ready one holds it only while it runs or is about to run something (src/build/workspace-idle.ts):
+ * the launcher parks an idle one when another waits for its slot. A parked one holds it only while the launcher is about to resume
+ * it (resumingParked).
+ */
+export const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
+
+/** The workspace states workspacePool reads: SLOT_STATES and the parked ones, of which it counts those about to resume. */
+export const POOL_STATES: WorkspaceStateName[] = [...SLOT_STATES, "parked"];
+
+/** The rows of slotUseColumns(db, POOL_STATES) read in another statement (the facts context's), for workspacePool. */
+export type SlotUseRows = Parameters<typeof slotUseOf>[0];
 
 /** The topics whose counters move with each part's table (the tables' trigger sources, src/data/<module>/triggers.ts). */
 const PART_TOPICS: Record<ContextPart, readonly string[]> = {
@@ -43,16 +65,21 @@ const ALL_TOPICS = [...new Set([...Object.values(PART_TOPICS).flat(), ...Object.
 
 type Part = { seqs: Record<string, number>; rows: Record<string, unknown>[]; since?: string };
 type Kept = { at: number; nowMs: number; seqs: Record<string, number>; value: Promise<unknown> };
-type State = { parts: Partial<Record<ContextPart, Part>>; kept: Map<KeptRead, Kept> };
+type State = { parts: Partial<Record<ContextPart, Part>>; kept: Map<KeptRead, Kept>; drops: number };
 
 const states = new WeakMap<Db, State>();
-const stateOf = (db: Db): State => states.get(db) ?? states.set(db, { parts: {}, kept: new Map() }).get(db)!;
+const stateOf = (db: Db): State => states.get(db) ?? states.set(db, { parts: {}, kept: new Map(), drops: 0 }).get(db)!;
 
 const rowsOf = <T>(part: Part | undefined): T[] => (part?.rows ?? []) as T[];
 
 // A runner status, cool-off, pick, lease or setting changed in this process, which drops the runner snapshot: the routing view,
-// built from it, is read again.
-onSnapshotDrop((db) => { states.get(db)?.kept.delete("route"); });
+// built from it, is read again. A drop is counted too: a route view read in a statement that was running then is not kept.
+onSnapshotDrop((db) => {
+  const st = states.get(db);
+  if (!st) return;
+  st.kept.delete("route");
+  st.drops++;
+});
 
 /** Repo row columns the facts read. */
 export type ContextRepo = { name: string; default_branch: string | null; visibility: string | null };
@@ -79,7 +106,18 @@ export type FactsContext = {
   seqs: Readonly<Record<string, number>>;
   /** Read inside a write transaction: nothing of this load is kept. */
   inWrite: boolean;
+  /** The kept reads this load's statement read (`fold`), for keptRead to give at the clock they were read for. */
+  folded: Partial<Record<KeptRead, { nowMs: number; value: Promise<unknown> }>>;
+  /** The workspace slot use rows this load's statement read (`fold.pool`), for the pool's kept read; null when not read. */
+  slotUse: SlotUseRows | null;
 };
+
+/**
+ * Kept reads a facts load reads in its context statement: `route` (loadRouteView) and `envs` (the enabled environments), at
+ * `nowMs`, and the rows of `pool` (the workspace slot use, which workspacePool maps with the environments the load uses). Each is
+ * read only when keptRead would read it: what is kept for it is older than KEEP_MS, or a counter of its topics moved.
+ */
+export type ContextFold = { nowMs: number; route: boolean; envs: boolean; pool: boolean };
 
 /**
  * The context of one facts load: one statement, which reads the parts whose topics moved since they were kept (all of them the
@@ -88,7 +126,7 @@ export type FactsContext = {
  * `named`: the repos and setting keys the caller reads. Inside a write transaction, where nothing is kept, only their rows of
  * those two parts are read.
  */
-export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults; mergedSince: (limits: Map<string, LimitRow>) => string | null; named?: { repos: readonly string[]; settings: readonly string[] } }): Promise<FactsContext> {
+export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults; mergedSince: (limits: Map<string, LimitRow>) => string | null; named?: { repos: readonly string[]; settings: readonly string[] }; fold?: ContextFold }): Promise<FactsContext> {
   const st = stateOf(db), inWrite = db.inTransaction("write");
   // The limits kept only guess the day start: the count is checked against the limits read.
   const guess = o.mergedSince(stageLimitsOf(rowsOf(st.parts.limits), o.limitDefaults));
@@ -101,7 +139,27 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
     const names = !inWrite ? undefined : part === "repos" ? o.named?.repos : part === "settings" ? o.named?.settings : undefined;
     return [{ part, topics, ...(reused.has(part) ? { unless: kept!.seqs } : {}), ...(since !== undefined ? { since } : {}), ...(names ? { names } : {}) }];
   });
-  const { seqs, rows } = await readFactsContext(db, reads, ALL_TOPICS);
+  // Kept reads are neither used nor kept inside any transaction (keptRead).
+  const inTx = db.inTransaction(), drops = st.drops;
+  const folds = o.fold ? await foldReads(db, st, inTx, o.fold) : [];
+  const { seqs, rows, extra } = await readFactsContext(db, reads, ALL_TOPICS, folds.flatMap((f) => f.extra));
+  const folded: FactsContext["folded"] = {};
+  let slotUse: SlotUseRows | null = null;
+  if (o.fold?.pool) {
+    const r = Object.fromEntries(SLOT_USE_NAMES.map((n) => [n, extra[`pool_${n}`] ?? null])) as SlotUseRows;
+    if (r.workspaces !== null) slotUse = r;
+  }
+  for (const f of folds) {
+    // A kept value is shared by every job of the process: decoded as no job's, as keptRead loads it.
+    const value = inTx ? f.decode(extra) : outsideJob(() => f.decode(extra));
+    if (!value) continue;
+    folded[f.what] = { nowMs: o.fold!.nowMs, value };
+    // The read may never be awaited (keptRead is not reached when the load returns early or another read of its wave fails): its
+    // failure is then handled here, and keptRead's callers still see it.
+    void value.catch(() => undefined);
+    // The route view is not kept when the runner snapshot dropped while the statement ran: what it read is older than the drop.
+    if (!inTx && !(f.what === "route" && st.drops !== drops)) keep(st, f.what, o.fold!.nowMs, seqs, value);
+  }
   const parts: Partial<Record<ContextPart, Part>> = {};
   for (const r of reads) {
     const read = rows[r.part];
@@ -122,25 +180,70 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
     trips: tripsOf(rowsOf(parts.trips)),
     limits,
     appSlug: rowsOf<{ slug: string | null }>(parts.app)[0]?.slug ?? null,
-    merged, seqs, inWrite,
+    merged, seqs, inWrite, folded, slotUse,
   };
 }
 
+type Fold = { what: KeptRead; extra: ExtraRead[]; decode: (rows: Record<string, Record<string, unknown>[] | null>) => Promise<unknown> | null };
+
 /**
- * `load()`, or what it gave within KEEP_MS before for a clock within KEEP_MS of `nowMs`, while the counters `ctx` read for its
- * topics are the ones it was read at. A failed read is not kept. Inside a transaction, a read one too, it reads and keeps
- * nothing: a transaction that waited for a read queued behind its own connection would never end.
+ * The kept reads of `fold` keptRead would read now, as extra columns of the context statement: read always when nothing kept is
+ * within KEEP_MS (inside any transaction too, where nothing kept is used), else only when a counter of the read's topics moved.
+ * Each decodes to null when its columns were not read.
+ */
+async function foldReads(db: Db, st: State, inTx: boolean, fold: ContextFold): Promise<Fold[]> {
+  const wall = Date.now(), out: Fold[] = [];
+  const unlessOf = (what: KeptRead): Record<string, number> | undefined => {
+    const k = inTx ? undefined : st.kept.get(what);
+    return k && wall - k.at < KEEP_MS && Math.abs(fold.nowMs - k.nowMs) < KEEP_MS ? k.seqs : undefined;
+  };
+  const extraOf = (what: KeptRead, cols: Record<string, ExtraRead["col"]>): ExtraRead[] => {
+    const unless = unlessOf(what);
+    return Object.entries(cols).map(([name, col]) => ({ name: `${what}_${name}`, col, topics: KEPT_TOPICS[what], ...(unless ? { unless } : {}) }));
+  };
+  const colsOf = (what: KeptRead, names: readonly string[], all: Record<string, Record<string, unknown>[] | null>) =>
+    Object.fromEntries(names.map((n) => [n, all[`${what}_${n}`] ?? null]));
+  if (fold.route) {
+    const needs = await routeNeeds(db, fold.nowMs), cols = routeColumns(db, fold.nowMs, needs), names = Object.keys(cols);
+    out.push({ what: "route", extra: extraOf("route", cols), decode: (all) => {
+      const rows = colsOf("route", names, all);
+      return rows.creds === null ? null : routeViewFrom(db, fold.nowMs, needs, rows);
+    } });
+  }
+  if (fold.pool) out.push({ what: "pool", extra: extraOf("pool", slotUseColumns(db, POOL_STATES)), decode: () => null });
+  if (fold.envs) {
+    const cols = envsColumns(db, { enabled: true });
+    out.push({ what: "envs", extra: extraOf("envs", cols), decode: (all) => {
+      const rows = colsOf("envs", Object.keys(cols), all);
+      return rows.envs === null ? null : Promise.resolve(envsOf(rows.envs, rows.running ?? [], rows.logSteps ?? [], fold.nowMs));
+    } });
+  }
+  return out;
+}
+
+/** Keeps `value` as the kept read `what` for the clock `nowMs`, at the counters `seqs`; a failed read is not kept. */
+function keep(st: State, what: KeptRead, nowMs: number, seqs: Readonly<Record<string, number>>, value: Promise<unknown>): void {
+  const entry: Kept = { at: Date.now(), nowMs, seqs: pick(seqs, KEPT_TOPICS[what]), value };
+  st.kept.set(what, entry);
+  void value.catch(() => { if (st.kept.get(what) === entry) st.kept.delete(what); });
+}
+
+/**
+ * What `ctx`'s statement read for `what` at the clock `nowMs` (ContextFold); else `load()`, or what it gave within KEEP_MS before for
+ * a clock within KEEP_MS of `nowMs`, while the counters `ctx` read for its topics are the ones it was read at. A failed read is not
+ * kept. Inside a transaction, a read one too, it reads and keeps nothing: a transaction that waited for a read queued behind its
+ * own connection would never end.
  */
 export function keptRead<T>(db: Db, ctx: FactsContext, what: KeptRead, nowMs: number, load: () => Promise<T>): Promise<T> {
+  const folded = ctx.folded[what];
+  if (folded && folded.nowMs === nowMs) return folded.value as Promise<T>;
   if (db.inTransaction()) return load();
   const st = stateOf(db), topics = KEPT_TOPICS[what], wall = Date.now();
   const k = st.kept.get(what);
   if (k && wall - k.at < KEEP_MS && Math.abs(nowMs - k.nowMs) < KEEP_MS && topics.every((t) => k.seqs[t] === ctx.seqs[t])) return k.value as Promise<T>;
   // Shared by every job of the process: read as no job's (src/runner/job-scope.ts).
   const value = outsideJob(load);
-  const entry: Kept = { at: wall, nowMs, seqs: pick(ctx.seqs, topics), value };
-  st.kept.set(what, entry);
-  void value.catch(() => { if (st.kept.get(what) === entry) st.kept.delete(what); });
+  keep(st, what, nowMs, ctx.seqs, value);
   return value;
 }
 

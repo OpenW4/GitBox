@@ -15,16 +15,16 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
 import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
-import { loadPermissionDenials } from "../data/access/index.ts";
-import { countQueuedInteractive, loadRunnerSnapshot, noteDrops, noteRoomSeen, STATUS_FRESH_MS, type CoolRunner, type UserSettings } from "../data/runners/index.ts";
+import { runnerDenialsOf } from "../data/access/index.ts";
+import { countQueuedInteractive, loadRunnerSnapshot, readRouteRows, snapshotFrom, type RouteNeeds, noteDrops, noteRoomSeen, STATUS_FRESH_MS, type CoolRunner, type UserSettings } from "../data/runners/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
-import { liveRunLanes, queuedRouteCands } from "../data/task/index.ts";
+import { queuedRouteCands, runLanesOf } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { loadTrackedRepos, readConfig } from "../data/control/index.ts";
-import { ensurePrompts } from "../data/prompts/index.ts";
+import { configOf, heldSettings, loadTrackedRepos, readConfig } from "../data/control/index.ts";
+import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
-import { acceptedModels, tierOfModel } from "../remote/mode.ts";
+import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { canWriteOf, freeSlotsOf, freshReady, heldUntil, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
@@ -33,7 +33,8 @@ import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
 import { outsideJob } from "./job-scope.ts";
 import { bandOfScore, DEFAULT_SCORE_CTX, score, taskInput, type ScoreCtx } from "../sched/score.ts";
-import { loadScoreContext, withRunnerUnits } from "../sched/score-read.ts";
+import { loadScoreContext, SCORE_SETTING_KEYS, scoreReads, withRunnerUnits } from "../sched/score-read.ts";
+import { envsOf } from "../data/build/index.ts";
 
 const lower = (s: string) => s.toLowerCase();
 const person = (login: string | undefined | null): login is string => !!login && login !== AUTO_RULE;
@@ -58,14 +59,45 @@ export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, strin
  * and takes no slot. `placed`: the queued pass calls of task `taskId`'s run by login (loadPassRouter); that run's pass calls queued
  * on its own login count one each, and of `placed` only the part the run does not already hold is added, so no call counts twice.
  */
-export async function loadRouteView(db: Db, nowMs: number, o: { placed?: { taskId: number; calls: ReadonlyMap<string, number> } } = {}): Promise<RouteView> {
-  const [snapshot, accepted, runs, , score] = await db.together(() => Promise.all([
-    loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
-    acceptedModels(db),
-    liveRunLanes(db, nowMs),
-    ensurePrompts(db),
-    loadScoreContext(db, nowMs),
-  ]));
+export async function loadRouteView(db: Db, nowMs: number, o: RouteViewOpts = {}): Promise<RouteView> {
+  const needs = await routeNeeds(db, nowMs);
+  return await routeViewFrom(db, nowMs, needs, await readRouteRows(db, nowMs, needs), o);
+}
+
+export type RouteViewOpts = { placed?: { taskId: number; calls: ReadonlyMap<string, number> } };
+
+/** What a route view read at `nowMs` reads beside its fixed queries (RouteNeeds), with the settings a settings snapshot holds. */
+export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined };
+
+/** The needs of a route view read at `nowMs`: what the settings snapshot and the caches of the prompts and the score do not hold. */
+export async function routeNeeds(db: Db, nowMs: number): Promise<RouteReadNeeds> {
+  const [models, sched] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS)]);
+  const prompts = promptsRead(db);
+  return {
+    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS)], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
+    models, sched,
+  };
+}
+
+/**
+ * The view of a route view read's rows (readRouteRows, or the same columns in another statement): the runner snapshot with the
+ * denials of live runner logins and no started work, the accepted models, the live run lanes and the score's context, each by its
+ * loader's mapper; the prompts cache keeps what was read for it.
+ */
+export async function routeViewFrom(db: Db, nowMs: number, needs: RouteReadNeeds, rows: Readonly<Record<string, Record<string, unknown>[] | null>>, o: RouteViewOpts = {}): Promise<RouteView> {
+  const all = (name: string): Record<string, unknown>[] => rows[name] ?? [];
+  const stored = new Map(all("settings").map((r) => [r.key as string, r.value as string | null] as const));
+  if (needs.prompts) holdPrompts(db, needs.prompts, Number(all("promptsSeq")[0]?.seq ?? 0), rows.prompts ?? null);
+  const [, score] = await Promise.all([
+    needs.prompts ? undefined : ensurePrompts(db),
+    loadScoreContext(db, nowMs, {
+      ...(rows.estimates ? { estimates: rows.estimates } : {}), ...(rows.odds ? { odds: rows.odds } : {}),
+      ...(rows.envs ? { envs: envsOf(rows.envs, all("envTasks"), all("envLogSteps"), nowMs) } : {}), cfg: configOf(needs.sched ?? stored),
+    }),
+  ]);
+  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")));
+  const accepted = modelsOf((needs.models ?? stored).get(REMOTE_MODELS_KEY) ?? undefined).accepted;
+  const runs = runLanesOf(all("lanes"), all("queued"), nowMs);
   const counted = pendingOf(runs);
   if (o.placed) addPlaced(counted.pending, runs.filter((r) => r.taskId === o.placed!.taskId), o.placed.calls);
   return { snapshot, accepted, ...counted, now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };

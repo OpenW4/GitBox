@@ -1,11 +1,14 @@
 // Reads and writes of tasks and task_runs (design 8.1), on SQLite and Postgres. T1.2. Sessions: ./sessions.ts (T1.5).
+import type { AliasedExpression } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { liveSessionsQuery, sessionRowsOf } from "./sessions.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
@@ -74,14 +77,21 @@ export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<strin
   const out = new Map<string, Task[]>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", part)).where("state", "in", ["queued", "running"]).orderBy("id"));
-    for (const r of rows) {
-      const t = taskOf(r as TaskDbRow);
-      const list = out.get(keyOf(t.item));
-      if (list) list.push(t);
-      else out.set(keyOf(t.item), [t]);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) tasksFrom(await q.all(liveTasksQuery(db, part)), out);
+  return out;
+}
+
+/** The live tasks of `pairs`, oldest first (liveTasksMany's statement). */
+export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).where("state", "in", ["queued", "running"]).orderBy("id");
+
+/** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
+export function tasksFrom(rows: readonly unknown[], out = new Map<string, Task[]>()): Map<string, Task[]> {
+  for (const r of rows) {
+    const t = taskOf(r as TaskDbRow);
+    const list = out.get(keyOf(t.item));
+    if (list) list.push(t);
+    else out.set(keyOf(t.item), [t]);
   }
   return out;
 }
@@ -145,19 +155,19 @@ export async function tasksOfMany(db: Db, items: readonly ItemKey[], o: { limit:
   const out = new Map<string, Task[]>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom((eb) => eb.selectFrom("tasks as t").select([...kx.cols("tasks", "t"), (e) => e.fn.agg<number>("row_number").over((w) => w.partitionBy(["t.repo", "t.number"]).orderBy("t.id", "desc")).as("rn")])
-      .where(kx.refIn(db, "t", part)).as("s"))
-      .select(TASK_COLS.map((c) => `s.${c}` as const)).where("s.rn", "<=", o.limit).orderBy("s.id"), { label: "task.tasksOfMany" });
-    for (const r of rows) {
-      const t = taskOf(r as unknown as TaskDbRow);
-      const list = out.get(keyOf(t.item));
-      if (list) list.push(t);
-      else out.set(keyOf(t.item), [t]);
-    }
-  }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) tasksFrom(await q.all(tasksWindowQuery(db, part, o.limit), { label: "task.tasksOfMany" }), out);
   return out;
 }
+
+/** Every task of `pairs`, oldest first (tasksOf's statement over a set, without a limit). */
+export const tasksAllQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).orderBy("id");
+
+/** The latest `limit` tasks of each of `pairs`, oldest first (tasksOfMany's statement). */
+export const tasksWindowQuery = (db: Db, pairs: readonly (readonly [string, number])[], limit: number) =>
+  queryDb(db).k.selectFrom((eb) => eb.selectFrom("tasks as t").select([...kx.cols("tasks", "t"), (e) => e.fn.agg<number>("row_number").over((w) => w.partitionBy(["t.repo", "t.number"]).orderBy("t.id", "desc")).as("rn")])
+    .where(kx.refIn(db, "t", pairs)).as("s"))
+    .select(TASK_COLS.map((c) => `s.${c}` as const)).where("s.rn", "<=", limit).orderBy("s.id");
 
 /**
  * The newest done code review (kind `review`, no post-merge, fix-check, issue or investigation scope, not failed) of each PR that started at
@@ -364,40 +374,92 @@ const pushRow = <T>(m: Map<string, T[]>, key: string, row: T): void => { const l
  * item, so up to 9 statements for 10,000 items with full chains).
  */
 export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedAt: string | null = null): Promise<Map<string, Partial<Record<TriesKey, Tries>>>> {
-  const out = new Map<string, Partial<Record<TriesKey, Tries>>>();
-  if (!specs.length) return out;
+  if (!specs.length) return new Map();
   const q = queryDb(db);
-  const tasksBy = new Map<string, TriesTaskRow[]>(), runsBy = new Map<string, TriesRunRow[]>();
+  const tasks: unknown[] = [], runs: unknown[] = [];
   for (const part of kx.chunks(specs)) {
     const want = kx.valuesTable(db, part.map((s) => ({ repo: s.item.repo, number: s.item.number, head: s.head, since: s.since })), { repo: "text", number: "bigint", head: "text", since: "text" }, "k");
     const pairs = part.map((s): [string, number] => [s.item.repo, s.item.number]);
-    // Each item's scope (triesAt): at its head (any head when null), created since `since`, or with a run that ended since (no
-    // bound when null); live tasks always. With head and since both null, every task of the item.
-    const scoped = (eb: any) => eb.or([
-      eb.and([
-        eb.or([eb("k.head", "is", null), eb("t.head_at_start", "=", eb.ref("k.head"))]),
-        eb.or([eb("k.since", "is", null), eb("t.created_at", ">=", eb.ref("k.since")),
-          eb.exists(eb.selectFrom("task_runs as e").select(eb.lit(1).as("one")).whereRef("e.task_id", "=", "t.id").whereRef("e.ended_at", ">=", "k.since"))]),
-      ]),
-      eb("t.state", "in", ["queued", "running"]),
-    ]);
-    const tasks = q.k.selectFrom("tasks as t").innerJoin(want, (j) => j.onRef("k.repo", "=", "t.repo").onRef("k.number", "=", "t.number"))
-      .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
-      .where(kx.refIn(db, "t", pairs)).where(scoped).orderBy("t.id");
-    const runs = q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").innerJoin(want, (j) => j.onRef("k.repo", "=", "t.repo").onRef("k.number", "=", "t.number"))
-      .select(["t.repo", "t.number", "r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
-      // Only infra ends need their data here (movedEnd): an outcome end's holds its whole result.
-      .select((eb) => eb.case().when("r.end_kind", "=", "infra").then(eb.ref("r.end_data")).else(null).end().as("end_data"))
-      .where(kx.refIn(db, "t", pairs)).where(scoped).orderBy("r.id");
-    const [taskRows, runRows] = await Promise.all([q.all(tasks, { label: "task.triesAtMany.tasks" }), q.all(runs, { label: "task.triesAtMany.runs" })]);
-    for (const r of taskRows) pushRow(tasksBy, `${r.repo}#${Number(r.number)}`, r as unknown as TriesTaskRow);
-    for (const r of runRows) pushRow(runsBy, `${r.repo}#${Number(r.number)}`, r as unknown as TriesRunRow);
+    const t = triesQueries(db, want, pairs);
+    const [taskRows, runRows] = await Promise.all([q.all(t.tasks, { label: "task.triesAtMany.tasks" }), q.all(t.runs, { label: "task.triesAtMany.runs" })]);
+    for (const r of taskRows) tasks.push(r);
+    for (const r of runRows) runs.push(r);
   }
+  const out = triesOfMany({ tasks, runs }, specs, releasedAt);
+  await carryOwnChains(db, specs.flatMap((s) => (s.head === null ? [] : [{ item: s.item, head: s.head, since: s.since, out: out.get(keyOf(s.item))! }])));
+  return out;
+}
+
+/** The rows of triesQueries and the carry queries, as triesFromRows reads them. */
+export type TriesRows = { tasks: readonly unknown[]; runs: readonly unknown[]; own?: readonly unknown[]; carry?: readonly unknown[] };
+
+/**
+ * triesAtMany's statements for the tasks and runs in scope: `want` is a table named `k` with each item's repo, number, head and
+ * since; `pairs` the same items.
+ */
+export function triesQueries(db: Db, want: AliasedExpression<{ repo: string | null; number: number | null; head: string | null; since: string | null }, "k">, pairs: readonly (readonly [string, number])[]) {
+  const q = queryDb(db);
+  // Each item's scope (triesAt): at its head (any head when null), created since `since`, or with a run that ended since (no
+  // bound when null); live tasks always. With head and since both null, every task of the item.
+  const scoped = (eb: any) => eb.or([
+    eb.and([
+      eb.or([eb("k.head", "is", null), eb("t.head_at_start", "=", eb.ref("k.head"))]),
+      eb.or([eb("k.since", "is", null), eb("t.created_at", ">=", eb.ref("k.since")),
+        eb.exists(eb.selectFrom("task_runs as e").select(eb.lit(1).as("one")).whereRef("e.task_id", "=", "t.id").whereRef("e.ended_at", ">=", "k.since"))]),
+    ]),
+    eb("t.state", "in", ["queued", "running"]),
+  ]);
+  const tasks = q.k.selectFrom("tasks as t").innerJoin(want, (j) => j.onRef("k.repo", "=", "t.repo").onRef("k.number", "=", "t.number"))
+    .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.state", "t.outcome", "t.result", "t.trigger", "t.tries", "t.head_at_start", "t.created_at", "t.ended_at"])
+    .where(kx.refIn(db, "t", pairs)).where(scoped).orderBy("t.id");
+  const runs = q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").innerJoin(want, (j) => j.onRef("k.repo", "=", "t.repo").onRef("k.number", "=", "t.number"))
+    .select(["t.repo", "t.number", "r.id", "r.task_id", "r.end_kind", "r.outcome", "r.layer", "r.fault", "r.error", "r.ended_at"])
+    // Only infra ends need their data here (movedEnd): an outcome end's holds its whole result.
+    .select((eb) => eb.case().when("r.end_kind", "=", "infra").then(eb.ref("r.end_data")).else(null).end().as("end_data"))
+    .where(kx.refIn(db, "t", pairs)).where(scoped).orderBy("r.id");
+  return { tasks, runs };
+}
+
+/** AutoCraft's own updates of `pairs`, the rows ownChainOf follows (carryOwnChains' first statement). */
+export const ownChainQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("tasks as t").select(["t.repo", "t.number", "t.head_at_start", "t.pushed_head"])
+    .where(kx.refIn(db, "t", pairs)).where("t.state", "=", "done")
+    .where("t.kind", "in", ["update", "conflict"]).where("t.requested_by", "is", null).where("t.pushed_head", "is not", null).orderBy("t.id");
+
+/**
+ * The tasks carryOwnChain may read for each item of `want` (a table named `k` with repo, number and head): its done CI fixes and
+ * updates at its head or at a head one of its own updates started from, a superset of the heads of its chain. Oldest first.
+ */
+export function carryCandidatesQuery(db: Db, want: AliasedExpression<{ repo: string | null; number: number | null; head: string | null }, "k">, pairs: readonly (readonly [string, number])[]) {
+  const q = queryDb(db);
+  return q.k.selectFrom("tasks as t").innerJoin(want, (j) => j.onRef("k.repo", "=", "t.repo").onRef("k.number", "=", "t.number"))
+    .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
+    .where(kx.refIn(db, "t", pairs)).where("k.head", "is not", null).where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"])
+    .where((eb) => eb.or([eb("t.head_at_start", "=", eb.ref("k.head")), eb("t.head_at_start", "in", ownChainQuery(db, pairs).clearSelect().clearOrderBy()
+      .select("t.head_at_start").where("t.repo", "=", kx.ref<string>("k.repo")).where("t.number", "=", kx.ref<number>("k.number")))]))
+    .orderBy("t.id");
+}
+
+/** triesAtMany from its rows: triesOfRows of each spec, then, with `own` and `carry` given, carryOwnChain of each spec with a head. */
+export function triesOfMany(rows: TriesRows, specs: readonly TriesSpec[], releasedAt: string | null): Map<string, Partial<Record<TriesKey, Tries>>> {
+  const out = new Map<string, Partial<Record<TriesKey, Tries>>>();
+  const tasksBy = new Map<string, TriesTaskRow[]>(), runsBy = new Map<string, TriesRunRow[]>();
+  for (const r of rows.tasks as (TriesTaskRow & { repo: string; number: number | string })[]) pushRow(tasksBy, `${r.repo}#${Number(r.number)}`, r);
+  for (const r of rows.runs as (TriesRunRow & { repo: string; number: number | string })[]) pushRow(runsBy, `${r.repo}#${Number(r.number)}`, r);
   for (const s of specs) {
     const key = keyOf(s.item);
     out.set(key, triesOfRows(tasksBy.get(key) ?? [], runsBy.get(key) ?? [], s.head, s.since, releasedAt));
   }
-  await carryOwnChains(db, specs.flatMap((s) => (s.head === null ? [] : [{ item: s.item, head: s.head, since: s.since, out: out.get(keyOf(s.item))! }])));
+  if (rows.own && rows.carry) {
+    const ownBy = new Map<string, OwnRow[]>(), carryBy = new Map<string, CarryRow[]>();
+    for (const r of rows.own as (OwnRow & { repo: string; number: number | string })[]) pushRow(ownBy, `${r.repo}#${Number(r.number)}`, r);
+    for (const r of rows.carry as (CarryRow & { repo: string; number: number | string })[]) pushRow(carryBy, `${r.repo}#${Number(r.number)}`, r);
+    for (const s of specs) {
+      if (s.head === null) continue;
+      const key = keyOf(s.item), chain = ownChainOf(ownBy.get(key) ?? [], s.head), heads = new Set([s.head, ...chain]);
+      carryOwnChain((carryBy.get(key) ?? []).filter((t) => t.head_at_start !== null && heads.has(t.head_at_start)), s.head, s.since, chain, out.get(key)!);
+    }
+  }
   return out;
 }
 
@@ -594,9 +656,7 @@ async function carryOwnChains(db: Db, items: readonly { item: ItemKey; head: str
   const q = queryDb(db);
   const ownBy = new Map<string, OwnRow[]>(), rowsBy = new Map<string, CarryRow[]>();
   for (const part of kx.chunks(items.map((i): [string, number] => [i.item.repo, i.item.number]))) {
-    const own = await q.all(q.k.selectFrom("tasks as t").select(["t.repo", "t.number", "t.head_at_start", "t.pushed_head"])
-      .where(kx.refIn(db, "t", part)).where("t.state", "=", "done")
-      .where("t.kind", "in", ["update", "conflict"]).where("t.requested_by", "is", null).where("t.pushed_head", "is not", null).orderBy("t.id"), { label: "task.carryOwnChains.own" });
+    const own = await q.all(ownChainQuery(db, part), { label: "task.carryOwnChains.own" });
     for (const r of own) pushRow(ownBy, `${r.repo}#${Number(r.number)}`, r as OwnRow);
   }
   const chains = items.map((i) => ownChainOf(ownBy.get(keyOf(i.item)) ?? [], i.head));
@@ -829,9 +889,14 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
 /** Whether a run ended on AutoCraft's own fault (FaultEnd) after `after`, or ever when `after` is null. */
 export async function ownFaultAfter(db: Db, after: string | null): Promise<boolean> {
   const q = queryDb(db);
-  let sel = q.k.selectFrom("task_runs").select("id").where((eb) => eb.or([eb("fault", "=", "own"), eb("layer", "=", "harness")])).where("end_kind", "=", "infra");
+  return (await q.get(ownFaultQuery(db, after))) !== undefined;
+}
+
+/** ownFaultAfter's statement: one row while such a run exists. */
+export function ownFaultQuery(db: Db, after: string | null) {
+  let sel = queryDb(db).k.selectFrom("task_runs").select("id").where((eb) => eb.or([eb("fault", "=", "own"), eb("layer", "=", "harness")])).where("end_kind", "=", "infra");
   if (after !== null) sel = sel.where("ended_at", ">", after);
-  return (await q.get(sel.limit(1))) !== undefined;
+  return sel.limit(1);
 }
 
 /** The runs that ended on AutoCraft's own fault (FaultEnd) at or after `since`, newest task first, one per task. */
@@ -939,18 +1004,54 @@ export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<
 
 /** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
 export async function unplacedRunTasks(db: Db): Promise<Map<number, Task>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("id", "in", q.k.selectFrom("task_runs").select("task_id")
-    .where("ended_at", "is", null).where("runner_login", "is not", null).where("workspace_id", "is", null)));
-  return new Map(rows.map((r) => { const t = taskOf(r as TaskDbRow); return [t.id, t] as const; }));
+  return unplacedRunTasksOf(await queryDb(db).all(unplacedRunTasksQuery(db)));
 }
+
+const unplacedRunTasksQuery = (db: Db) => {
+  const k = queryDb(db).k;
+  return k.selectFrom("tasks").select(TASK_COLS).where("id", "in", k.selectFrom("task_runs").select("task_id")
+    .where("ended_at", "is", null).where("runner_login", "is not", null).where("workspace_id", "is", null));
+};
+const unplacedRunTasksOf = (rows: readonly Record<string, unknown>[]): Map<number, Task> =>
+  new Map(rows.map((r) => { const t = taskOf(r as unknown as TaskDbRow); return [t.id, t] as const; }));
 
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
 export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun[]> {
-  const q = queryDb(db);
-  let sel = q.k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
+  return liveRunsOf(await queryDb(db).all(liveRunsQuery(db, o)));
+}
+
+const liveRunsQuery = (db: Db, o?: { runner?: string }) => {
+  let sel = queryDb(db).k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
   if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
-  return (await q.all(sel.orderBy("id"))).map((r) => runOf(r as RunDbRow));
+  return sel.orderBy("id");
+};
+const liveRunsOf = (rows: readonly Record<string, unknown>[]): TaskRun[] => rows.map((r) => runOf(r as unknown as RunDbRow));
+
+/** What the session environment's slot use reads (src/item/facts.ts workspacePool). */
+export type SlotUse = { workspaces: Map<number, WorkspaceRow>; runs: TaskRun[]; sessions: ItemSession[]; runTasks: Map<number, Task> };
+
+/**
+ * The slot use of environment `env` in one statement: its workspaces in `states`, the live runs, the live item sessions and the
+ * tasks of the runs not placed yet.
+ */
+export async function loadSlotUse(db: Db, env: string, states: readonly WorkspaceStateName[]): Promise<SlotUse> {
+  return slotUseOf(await kx.readColumns(db, slotUseColumns(db, states, env), "task.loadSlotUse"), env);
+}
+
+/**
+ * The queries of loadSlotUse as columns (`kx.readColumns`), for a statement that reads them beside its own; without `env`, the
+ * workspaces of every environment, which slotUseOf narrows to one.
+ */
+export function slotUseColumns(db: Db, states: readonly WorkspaceStateName[], env?: string) {
+  return { workspaces: envWorkspacesQuery(db, states, env), runs: liveRunsQuery(db), sessions: liveSessionsQuery(db), runTasks: unplacedRunTasksQuery(db) };
+}
+
+/** The slot use of environment `env` from slotUseColumns' rows. Pure. */
+export function slotUseOf(r: Readonly<Record<keyof ReturnType<typeof slotUseColumns>, readonly Record<string, unknown>[] | null>>, env: string): SlotUse {
+  return {
+    workspaces: workspacesOf((r.workspaces ?? []).filter((w) => w.env_id === env)), runs: liveRunsOf(r.runs ?? []), sessions: sessionRowsOf(r.sessions ?? []),
+    runTasks: unplacedRunTasksOf(r.runTasks ?? []),
+  };
 }
 
 /** How long a claimed run with no workspace and no call yet counts as about to call (liveRunLanes): its pod normally starts within it. */
@@ -968,26 +1069,60 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * is slow to start, or that works between calls (a build, a check, a push) is not calling. `taskId`: the run's task. `ownQueued`:
  * how many of its pass calls are queued on its own login (0 for a run with a main call or no pass calls).
  */
-export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[]; ownQueued: number }[]> {
+export async function liveRunLanes(db: Db, nowMs: number): Promise<RunLane[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select((eb) => ["r.task_id as task_id", "r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
-      // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
-      eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
-    .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
-  // Each run's pass calls (task_runs.pass_record), with the login each was placed on; only runs with no main call read them.
-  const passCalls = rows.map((r) => {
-    if (r.call_id) return [];
-    const calls = parse<Partial<PassRecord> | null>(r.pass_record as string | null, null)?.calls;
-    return calls && typeof calls === "object"
-      ? Object.values(calls).flatMap((c) => (c && typeof c.call === "string" && /^\d{1,15}$/.test(c.call) ? [{ id: Number(c.call), login: c.login ?? null }] : []))
-      : [];
-  });
-  const callIds = [...new Set([...rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])), ...passCalls.flatMap((cs) => cs.map((c) => c.id))])];
-  const queued = new Set<number>();
-  for (const part of kx.chunks(callIds)) {
-    for (const c of await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", part, "bigint")).where("state", "=", "queued"))) queued.add(Number(c.id));
-  }
+  const rows = await q.all(liveRunLanesQuery(db));
+  const callIds = laneCallIds(rows);
+  const queued: Record<string, unknown>[] = [];
+  for (const part of kx.chunks(callIds)) queued.push(...await q.all(q.k.selectFrom("main.remote_calls").select("id").where(kx.inList(db, "id", part, "bigint")).where("state", "=", "queued")));
+  return runLanesOf(rows, queued, nowMs);
+}
+
+/** A live run as liveRunLanes gives it. */
+export type RunLane = { taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[]; ownQueued: number };
+
+/**
+ * The queries of liveRunLanes in one statement's columns (`kx.readColumns`): `lanes` the runs, `queued` the queued calls among
+ * every call a live run names (its main call, or the calls of its pass record), which runLanesOf narrows to the ones it reads.
+ */
+export function runLanesColumns(db: Db) {
+  const k = queryDb(db).k;
+  // task_runs.call_id and the pass record hold call ids as text.
+  const live = (eb: kx.Eb) => kx.schemaEb(eb).selectFrom("task_runs as lr").where("lr.ended_at", "is", null).where("lr.runner_login", "is not", null);
+  const pass = kx.jsonObjectValues(db, "pr.pass_record", "$.calls", "call", "pc");
+  return {
+    lanes: liveRunLanesQuery(db),
+    queued: k.selectFrom("main.remote_calls as c").select("c.id").where("c.state", "=", "queued").where((eb) => eb.or([
+      eb("c.id", "in", live(eb).select(kx.digitsInt(db, "lr.call_id", 15).as("v")).where("lr.call_id", "is not", null)),
+      eb("c.id", "in", kx.schemaEb(eb).selectFrom("task_runs as pr").crossJoin(pass.from).select(kx.digitsInt(db, pass.value, 15).as("v"))
+        .where("pr.ended_at", "is", null).where("pr.runner_login", "is not", null).where("pr.call_id", "is", null)),
+    ])).orderBy("c.id"),
+  };
+}
+
+const liveRunLanesQuery = (db: Db) => queryDb(db).k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
+  .select((eb) => ["r.task_id as task_id", "r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
+    // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
+    eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
+  .where("r.ended_at", "is", null).where("r.runner_login", "is not", null);
+
+// Each run's pass calls (task_runs.pass_record), with the login each was placed on; only runs with no main call read them.
+const passCallsOf = (rows: readonly Record<string, unknown>[]): { id: number; login: string | null }[][] => rows.map((r) => {
+  if (r.call_id) return [];
+  const calls = parse<Partial<PassRecord> | null>(r.pass_record as string | null, null)?.calls;
+  return calls && typeof calls === "object"
+    ? Object.values(calls).flatMap((c) => (c && typeof c.call === "string" && /^\d{1,15}$/.test(c.call) ? [{ id: Number(c.call), login: c.login ?? null }] : []))
+    : [];
+});
+
+const laneCallIds = (rows: readonly Record<string, unknown>[]): number[] =>
+  [...new Set([...rows.flatMap((r) => (r.call_id ? [Number(r.call_id)] : [])), ...passCallsOf(rows).flatMap((cs) => cs.map((c) => c.id))])];
+
+/** The live runs of liveRunLanes from its rows and the queued calls read (`queued` may name calls no run names). Pure. */
+export function runLanesOf(rows: readonly Record<string, unknown>[], queuedRows: readonly Record<string, unknown>[], nowMs: number): RunLane[] {
+  const passCalls = passCallsOf(rows);
+  const named = new Set(laneCallIds(rows));
+  const queued = new Set(queuedRows.map((c) => Number(c.id)).filter((id) => named.has(id)));
   return rows.map((r, i) => {
     const own = (r.login as string).toLowerCase(), passes = passCalls[i]!;
     const waiting = passes.filter((c) => queued.has(c.id));
@@ -1002,6 +1137,7 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: num
     };
   });
 }
+
 /**
  * The newest run of each running task when that run has ended: its end was written but the reducer has not applied it (a
  * lost `run-ended` or `run-lost`). The task step hands each end to the reducer again; the event keys make that idempotent.

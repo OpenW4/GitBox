@@ -42,22 +42,42 @@ export function loadRunnerSnapshot(db: Db, now: number, deps?: SnapshotDeps): Pr
 
 async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<RunnerSnapshot> {
   const q = queryDb(db);
-  const iso = new Date(now).toISOString();
+  const cols = snapshotColumns(db, now);
   const [creds, settingRows, cooled, leases, started, denials] = await db.together(() => Promise.all([
-    q.all(runnerCredentials(db, now).orderBy("t.id")),
-    q.all(q.k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
-      .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso))),
-    q.all(q.k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now)),
-    q.all(q.k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
+    q.all(cols.creds), q.all(cols.userSettings), q.all(cols.cooled), q.all(cols.leases),
+    deps.started(db, now),
+    deps.denials(db, { runners: true }, now),
+  ]));
+  return snapshotFrom({ creds, userSettings: settingRows, cooled, leases }, now, startedOf(started), denials);
+}
+
+/** The queries of the snapshot's own rows, for a statement that reads them beside its own (`kx.readColumns`); snapshotFrom maps them. */
+export function snapshotColumns(db: Db, now: number) {
+  const k = queryDb(db).k;
+  const iso = new Date(now).toISOString();
+  return {
+    creds: runnerCredentials(db, now).orderBy("t.id"),
+    userSettings: k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
+      .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso)),
+    cooled: k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now),
+    leases: k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when("c.for_login", "is not", null).then(1).else(0).end()), eb.lit(0)).as("bound"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.or([eb("c.prompt_id", "like", TASK_PROMPT_LIKE), eb("c.prompt_id", "=", ASK_PROMPT)])).then(1).else(0).end()), eb.lit(0)).as("asks"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(eb.and([eb("c.for_login", "is", null), eb("c.fallback_login", "is", null), eb.not(onInteractiveSlots(db, eb, "c"))])).then(1).else(0).end()), eb.lit(0)).as("yielding")])
-      .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"])),
-    deps.started(db, now),
-    deps.denials(db, { runners: true }, now),
-  ]));
+      .where("c.state", "=", kx.literal("leased")).groupBy(["c.token_id", "c.user_login", "c.own_lane"]),
+  };
+}
+
+type SnapshotRows = { [K in keyof ReturnType<typeof snapshotColumns>]: readonly Record<string, unknown>[] };
+
+/** The snapshot of snapshotColumns' rows, the started work and the denials (`deps.denials`' map) read with them. Pure. */
+export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWork, denials: ReadonlyMap<string, unknown>): RunnerSnapshot {
+  type Cred = Parameters<typeof runnerRowOf>[0];
+  type Lease = { token_id: number | null; user_login: string | null; own_lane: number; n: number; beat: number | null; interactive: number; bound: number; asks: number; yielding: number };
+  const creds = rows.creds as unknown as Cred[], leases = rows.leases as unknown as Lease[];
+  const cooled = rows.cooled as unknown as { token_id: number; until: number; reason: string | null }[];
   const logins = [...new Set(creds.map((r) => r.login))];
 
   const perToken = new Map<number, { leased: number; own: number; yielding: number; beat: number | null }>();
@@ -89,9 +109,9 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     return { ...row, leased: t?.leased ?? 0, yielding: t?.yielding ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
   });
   return {
-    at: now, runners, settings: settingsByLogin(settingRows, logins),
+    at: now, runners, settings: settingsByLogin(rows.userSettings as never, logins),
     cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
-    denied: new Set(denials.keys()), leasedByLogin, started: startedOf(started),
+    denied: new Set(denials.keys()), leasedByLogin, started,
   };
 }
 

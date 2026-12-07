@@ -255,10 +255,15 @@ export async function loadRepoErrors(db: Db): Promise<RepoErrorRow[]> {
 
 /** Sync time of each item's last read. */
 export async function loadItemReads(db: Db, keys: KeySource): Promise<Map<RefKey, string>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_reads as r").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "r.repo").onRef("kk.number", "=", "r.number")).select(["r.repo", "r.number", "r.synced_at"]));
-  return new Map(rows.map((r) => [refKey(r.repo, Number(r.number)), r.synced_at]));
+  return itemReadsFrom(await queryDb(db).all(itemReadsQuery(db, keys)));
 }
+
+/** loadItemReads' statement. */
+export const itemReadsQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("main.item_reads as r").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "r.repo").onRef("kk.number", "=", "r.number")).select(["r.repo", "r.number", "r.synced_at"]);
+
+/** The rows of itemReadsQuery by ref. */
+export const itemReadsFrom = (rows: readonly unknown[]): Map<RefKey, string> =>
+  new Map((rows as { repo: string; number: number; synced_at: string }[]).map((r) => [refKey(r.repo, Number(r.number)), r.synced_at]));
 
 /** A webhook delivery the delivery check asked GitHub to send again. */
 export type Redelivery = { guid: string; asked: number; asked_at: string | null };

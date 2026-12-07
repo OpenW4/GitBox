@@ -12,7 +12,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, preloadFacts, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder, type Preload } from "./facts.ts";
 import { readWaitState, waitHolds } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
@@ -105,6 +105,8 @@ export type ReduceDeps = {
   prefetchSensitive: typeof prefetchSensitive;
   /** An open PR's failed head logs and unseen workflow diffs from GitHub and git into the loader's caches, before the transaction. */
   prefetchReads: typeof prefetchReads;
+  /** With the facts statement, the item's facts loaded before the transaction, which the prefetches and the step's loads read (prepareStep). */
+  preloadFacts: typeof preloadFacts;
   /** The tracked repos' names, which a command's autorepin target is read against. */
   trackedRepos: (db: Db) => Promise<string[]>;
 };
@@ -130,7 +132,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   loadFacts, refreshFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseEjection, readPins, prefetchSensitive, prefetchReads,
+  releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts,
   trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at) => stopTasks(db, ids, at),
@@ -194,8 +196,21 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
  * `afterCommit: "background"` (a person's command, who waits for the answer) it returns once the transaction committed, and what
  * the commit queued (re-checks of other items, the step's late reads) runs after it (Db.settled).
  */
-export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background" }): Promise<Reduced> {
-  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), undefined, true, o?.afterCommit);
+export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background"; pre?: Preload | null }): Promise<Reduced> {
+  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), undefined, true, o?.afterCommit, undefined, o?.pre ?? undefined);
+}
+
+/**
+ * What a step reads before its transaction, for a caller that reduces an item inside its own write (a claim, a run's end): with
+ * the facts statement, the item's facts load (preloadFacts) and a rule-approved head's sensitive-content check; hand the result
+ * to reduceItem's `pre`. `pre`: a load of the item made just before, which serves in place of another. Null without the facts
+ * statement.
+ */
+export async function prepareStep(db: Db, item: ItemKey, at: string, o: { pre?: Preload; deps?: Partial<ReduceDeps> } = {}): Promise<Preload | null> {
+  const d = depsOf(o.deps);
+  const pre = o.pre ?? (await d.preloadFacts(db, item, at));
+  if (pre) await d.prefetchSensitive(db, item, { now: at, pre });
+  return pre;
 }
 
 /** Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. */
@@ -1530,7 +1545,7 @@ function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background", woken?: RecheckKey): Promise<Reduced> {
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background", woken?: RecheckKey, given?: Preload): Promise<Reduced> {
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.
@@ -1553,17 +1568,30 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, `the wait on ${woken.kind} ${woken.ref} holds`), changed: false, line: null };
     }
   }
+  // With the facts statement, the item's facts are loaded once before the transaction (a caller's own transaction hands its
+  // load in, prepareStep): the prefetches read the item's rows from it, and the step's loads in the transaction take its
+  // routing view, environments and pool (FactsDeps.kept).
+  const pre = given ?? (db.inTransaction() ? null : await d.preloadFacts(db, item, at, pins?.size ? { pins } : {}));
   // Git and GitHub are read before the transaction: the sensitive-content check of a rule-approved head (GitHub); a step inside a
   // caller's transaction reads it unread.
-  if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at });
+  if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at, ...(pre ? { pre } : {}) });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
-  const headRead = await d.prefetchReads(db, item);
+  const headRead = await d.prefetchReads(db, item, pre ? { pre } : {});
   // And, for someone else's push, which start heads of the running reviews the new head holds (git): a review goes on when it
   // holds its own, and a failed read counts as a rewrite.
   const kept = event?.kind === "head-moved" && !event.own ? await d.reviewStartsUnder(db, item, event.head).catch(() => new Set<string>()) : undefined;
   const later = new Map<string, () => Promise<unknown>>();
+  // The routing view, environments and pool are read once per step, before its transaction. None is under the item's lock: the
+  // step's write holds the item's domain, and these rows (Task Runners, calls, environments, workspaces) belong to none it
+  // holds. On Postgres a read of them inside it adds nothing to one just before it (src/db/write-mode.ts): under its domains'
+  // locks the write runs READ COMMITTED, where the read is one more snapshot, and as a serializable write a conflict on these
+  // rows would only run the step again on newer ones. next() reads them only for what a queued task waits on (a
+  // runner, a pod), which a later re-check reads again; the facts read the routing view up to AHEAD_KEEP_MS old outside any
+  // transaction too (src/runner/core-route.ts cachedAhead), and the one check that must see the latest workspaces, a claim's
+  // slot, reads them again under the slots' lock (workspaceSlotFree).
   const factsDeps = {
-    ...(pins?.size ? { pins } : {}), headRead, readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
+    ...(pins?.size ? { pins } : {}), headRead, ...(pre?.kept ? { kept: pre.kept } : {}),
+    readLater: (k: string, read: () => Promise<unknown>) => { if (!later.has(k)) later.set(k, read); },
   };
   // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
   const after = async () => {

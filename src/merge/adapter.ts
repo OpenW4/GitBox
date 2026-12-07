@@ -143,13 +143,15 @@ export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; app
  */
 export async function mergeCallLive(db: Db, started: MergeStarted): Promise<boolean> {
   const call = started.call;
-  if (call.by === "job") {
-    const j = (await loadJobs(db, [call.job.id])).get(call.job.id);
-    return !!j && j.state === "running" && Number(j.resumes) === call.job.resumes;
-  }
+  return mergeCallLiveOf(started, call.by === "job" ? (await loadJobs(db, [call.job.id])).get(call.job.id) : undefined, call.by === "job" ? undefined : await getBatch(db, call.batch));
+}
+
+/** mergeCallLive of the call's job row (a `job` call) or car row (a `batch` call), as read. */
+export function mergeCallLiveOf(started: MergeStarted, job: { state: string; resumes: number | string } | undefined, car: { state: string } | undefined): boolean {
+  const call = started.call;
+  if (call.by === "job") return !!job && job.state === "running" && Number(job.resumes) === call.job.resumes;
   // A car lands from an active state; once it ended, the call's result is in the car row (merged) or it is lost.
-  const b = await getBatch(db, call.batch);
-  return !!b && ACTIVE_BATCH.includes(b.state);
+  return !!car && (ACTIVE_BATCH as readonly string[]).includes(car.state);
 }
 
 /**

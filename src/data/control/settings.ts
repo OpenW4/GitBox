@@ -554,6 +554,16 @@ export async function loadControl(db: Db): Promise<ControlSnapshot> {
 /** The Config of stored settings rows, by stored key (repo keys as `<name>:<repo>`). */
 export const configOf = (rows: ReadonlyMap<string, string | null>): Config => makeConfig((k) => rows.get(k) ?? undefined);
 
+/**
+ * The settings snapshot's whole map of stored values (withSettingsSnapshot), as `setting` and `readConfig` read them inside one:
+ * the caller takes the `keys` it needs from it. Undefined outside a snapshot, where they read the table (settingsQuery), and when a
+ * key of `keys` is live (read from the table on every use, never from the snapshot).
+ */
+export const heldSettings = (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => snapshotOf(db, ...keys);
+
+/** The rows of `keys`, for a statement that reads them beside its own; configOf reads them. */
+export const settingsQuery = (db: Db, keys: readonly string[]) => queryDb(db).k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", [...keys]));
+
 /** Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). */
 export async function freshConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
   const q = queryDb(db);
