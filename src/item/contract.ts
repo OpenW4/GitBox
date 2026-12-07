@@ -671,6 +671,13 @@ export type ItemRow = {
   requests: TaskSpec[];
   /** Set exactly while next() returns `merge`: the merge queue is these rows (`queueOf`, src/merge/adapter.ts). */
   mergeQueued: MergeQueued | null;
+  /**
+   * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
+   * merge limit) or for its pins not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
+   * Any other result clears it. Absent or null: none.
+   */
+  mergePaused?: MergeQueued | null;
   /** From MergeEvent `merge-started` until its result, a head move, or the facts finding the call lost (I2). */
   mergeStarted: MergeStarted | null;
   /** From MergeEvent `refused` or `needs-resolution` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */
