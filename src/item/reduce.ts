@@ -916,6 +916,7 @@ function cannotText(c: CannotBlock): string {
   if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule === "diff-unread") return `${c.detail}. AutoCraft tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`;
   if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released or once the failing layer recovers, and goes on at a new head.`;
+  if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule !== "protected-file") return c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
@@ -1212,7 +1213,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const said = f.n ?? Math.max(0, ...before) + 1 + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
-    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: "listed" };
+    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
     added.push((approved && f.blocking) || ((fixUp || (approved && recommends(said))) && !f.placement) ? plan(part) : part);
   });
@@ -1494,6 +1495,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
     }
     const notes: string[] = [];
+    // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.
+    const lows: string[] = [];
+    // Those not filed because another follow-up of the item points to the same place: noted too, as they may be other defects.
+    const samePlaces: string[] = [];
     let row1 = it.row;
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
@@ -1594,7 +1599,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
-      effects.push(...await postMergeEffects(db, item, task.id, end.result));
+      effects.push(...await postMergeEffects(db, item, task.id, end.result, lows, samePlaces));
     }
     let queued = row2.mergeQueued;
     let started = false;
@@ -1690,7 +1695,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at)));
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
@@ -1721,7 +1726,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (moved && gaveUp && original.wait?.kind === "github" && original.wait.detail.what === "deps") {
       notes.push(`the dependency pins at ${gaveUp.head.slice(0, 7)} could not be read (${gaveUp.fails} tries): it goes on with the pins CI built`);
     }
-    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
+    if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
+    if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
+    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0;
     const refused = it.refused;
     // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
     const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";

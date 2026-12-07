@@ -415,26 +415,30 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
 
 /**
  * Ends a run and applies its end to the item in one transaction, so the item is never working without a claimed run (I2).
- * When the reducer fails, the end
- * is written alone and its event is sent again by the next task step (the ended run of a running task). False when the
- * run had ended.
+ * When that write fails, the end is written alone and its event is sent again by the next task step (the ended run of a
+ * running task). An implementation that opened a PR then first tries the late hand-over (handLate) again with its end, in a
+ * write of its own under the same locks, so the instructions that came after the push still reach the PR and the issue marks
+ * them handed when the event applies; only when that write fails too is the end written as it came. False when the run had
+ * ended.
  */
 async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
   const event = endEvent(task, runId, end, at);
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
+  const locks = [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])];
   try {
     const wrote = await db.write(async () => {
       const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
       if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event);
       return true;
-    }, { locks: [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])] });
+    }, { locks });
     if (wrote) await readMoved(db, task, end, at);
     return wrote;
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
-    if (!(await endRun(db, runId, end, { at }))) return false;
+    if (!(await endAlone(db, task, runId, end, at, opened, locks))) return false;
+    // The event reads the run's end as written (loadRun), so the parts the retried hand-over handed reach the issue's reduce.
     try {
       await emit(db, event);
     } finally {
@@ -442,6 +446,22 @@ async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string
     }
     return true;
   }
+}
+
+/**
+ * The run's end written without its event (finish's fallback); false when the run had ended. For an implementation that opened
+ * PR `opened`, the late hand-over is made again in the same write, under the issue's and the PR's locks; when that write fails,
+ * it is logged and the end is written as it came.
+ */
+async function endAlone(db: Db, task: Task, runId: number, end: RunEnd, at: string, opened: number | undefined, locks: string[]): Promise<boolean> {
+  if (opened !== undefined) {
+    try {
+      return await db.write(async () => endRun(db, runId, await handLate(db, task.item, end, at), { at }), { locks });
+    } catch (e) {
+      console.error(`core: instructions on ${itemId(task.item)} since its push not handed to #${opened}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return await endRun(db, runId, end, { at });
 }
 
 /**
