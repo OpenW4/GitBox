@@ -50,6 +50,7 @@ const ALLOWED: Record<string, string> = {
   "build/workspace-move.ts:failedAt": KEYED,
   "build/workspace-move.ts:warmStatuses": CACHE,
   "build/workspace-fetch.ts:seedFetches": KEYED,
+  "build/workspace-fetch.ts:ownRows": KEYED,
   "build/workspace-host.ts:modes": CACHE,
   "build/workspace-relay.ts:sessions": KEYED,
   "classify/run.ts:runner": TEST,
