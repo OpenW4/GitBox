@@ -14,6 +14,8 @@ import { loadItems } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { savePairVerdicts, type PairKey, type PairVerdictPut } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";
+import { hasConnectionLost, isConflict, isConnectionLost, isLockTimeout, isStatementTimeout } from "../db/errors.ts";
+import { isFenced } from "../db/fence.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** The two items of a pair, as its call names them. */
@@ -72,6 +74,14 @@ export type CheckOptions = {
 export type CheckCounts = { checked: number; jev: number; haiku: number; haikuAlone: number; verdicts: Record<string, number>; unanswered: number };
 
 type Verdicted = { key: PairKey; jev: number | null; haiku: PairVerdict | null; verdict: PairVerdict };
+
+/**
+ * Whether a failed store failed for the whole write rather than for one of its rows: a lock, statement or answer that timed out,
+ * a conflict, a lost connection or a fenced writer. Writing each entry again on its own would fail each the same way, after
+ * the same wait.
+ */
+const failsWhole = (e: unknown): boolean =>
+  isLockTimeout(e) || isConflict(e) || hasConnectionLost(e) || isConnectionLost(e) || isStatementTimeout(e) || isFenced(e);
 
 /**
  * Stores the verdicts and the kept-answer changes in one write; the canonical item of each duplicate comes from one load of its
@@ -144,7 +154,11 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
    * more than one write: each waits on the job's one pool connection, and a queue of writes there outlasts any wait.
    */
   const writeQueued = async (): Promise<void> => {
-    /** Writes `group` in one store and resolves its callers. When the store fails, a lone entry's caller is rejected; a larger group is left for the caller to retry. */
+    /**
+     * Writes `group` in one store and resolves its callers; false when the store failed and the group is left for the caller to
+     * retry. A failed store rejects every caller at once when the group is a lone entry or the error fails the whole write
+     * (failsWhole).
+     */
     const writeGroup = async (group: typeof queued): Promise<boolean> => {
       const rows = group.flatMap((b) => b.rows);
       const settled = new Set(rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)));
@@ -153,8 +167,9 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
       try {
         await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
       } catch (e) {
-        if (group.length === 1) group[0]!.reject(e);
-        return false;
+        if (group.length > 1 && !failsWhole(e)) return false;
+        for (const b of group) b.reject(e);
+        return true;
       }
       for (const ref of drop) keep.delete(ref);
       for (const ref of unsettled) keep.add(ref);
@@ -167,7 +182,8 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
     };
     while (queued.length) {
       const batch = queued.splice(0);
-      // A failed batch is written again one entry at a time, so one bad row rejects only its own caller.
+      // A batch that failed for one of its rows is written again one entry at a time, so one bad row rejects only its own caller.
+      // A batch that failed whole (a timeout, a conflict, a lost connection) was rejected whole: each entry would fail the same way.
       if (!await writeGroup(batch)) for (const b of batch.length > 1 ? batch : []) await writeGroup([b]);
     }
     writing = null;
