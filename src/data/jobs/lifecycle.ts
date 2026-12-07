@@ -127,7 +127,7 @@ export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind; 
   const q = queryDb(db);
   const at = nowIso();
   // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
-  const one = async (part: typeof rows, crash: boolean) => await q.all(q.k.updateTable("jobs")
+  const batch = async (part: typeof rows, crash: boolean) => await q.all(q.k.updateTable("jobs")
     .set((eb) => ({
       state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
       dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
@@ -139,9 +139,17 @@ export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind; 
     .$if(crash, (b) => b.where("crash_resumes", "<", MAX_RESUMES)).where("requested_by", "<>", "cli")
     .where((eb) => eb.or([eb("error", "is", null), eb.and([eb.not(kx.like(db, "error", eb.val("stopped: ran past %"))), eb.not(kx.like(db, "error", eb.val("stopped: no progress for %")))])]))
     .returning(["id", "resumes", "crash_resumes", "log_path", "dispatched_at"]));
-  const graceful = rows.filter((r) => r.kind !== "crash"), crash = rows.filter((r) => r.kind === "crash");
-  const run = async () => [...(graceful.length ? await one(graceful, false) : []), ...(crash.length ? await one(crash, true) : [])];
-  return graceful.length && crash.length ? await db.write(run) : await run();
+  // One statement per 500 rows: a guarded row binds four parameters (leaseKept).
+  const parts = [
+    ...kx.batches(rows.filter((r) => r.kind !== "crash")).map((part) => [part, false] as const),
+    ...kx.batches(rows.filter((r) => r.kind === "crash")).map((part) => [part, true] as const),
+  ];
+  const run = async () => {
+    const out: Awaited<ReturnType<typeof batch>> = [];
+    for (const [part, crash] of parts) out.push(...await batch(part, crash));
+    return out;
+  };
+  return parts.length > 1 ? await db.write(run) : await run();
 }
 
 /** One job end markEnded writes; with `lease`, it is written only while that lease is kept (leaseKept). */
