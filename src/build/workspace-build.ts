@@ -33,10 +33,10 @@ import { repoSizing } from "./sizing.ts";
 import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
-import { haltMove, finishMoved, moveNote, moveWait, watchBuild, watched } from "./workspace-move.ts";
+import { haltMove, finishMoved, moveNote, moveWait, remakeWait, remakingCalls, watchBuild, watched } from "./workspace-move.ts";
 import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, WORKSPACE_CLASS, type BuildPodSize } from "./workspace-pods.ts";
 import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
-import { cleanOutput, execHelper, getWorkspace, splitHeader, type WsRaw } from "./workspaces.ts";
+import { cleanOutput, execHelper, getWorkspace, splitHeader, type WorkspaceRow, type WsRaw } from "./workspaces.ts";
 
 const POLL_MS = 2000;
 
@@ -228,7 +228,7 @@ export async function resumeMoved(io: BuildIo, n: number): Promise<void> {
 // create together, and the call per workspace whose create the namespace's quota holds back (it has no pod yet).
 const lanes = new Map<number, Promise<unknown>>();
 const quotaHeld = new Map<number, number>();
-async function inLane<T>(id: number, f: () => Promise<T>): Promise<T> {
+export async function inLane<T>(id: number, f: () => Promise<T>): Promise<T> {
   const prev = lanes.get(id) ?? Promise.resolve();
   const mine = prev.catch(() => {}).then(f);
   lanes.set(id, mine);
@@ -243,6 +243,37 @@ async function inLane<T>(id: number, f: () => Promise<T>): Promise<T> {
 const quotaRefused = (e: unknown): boolean => e instanceof KubeError && e.status === 403 && /exceeded quota/i.test(e.message);
 /** A pod create refused because the cluster has no such priority class. */
 const noPriorityClass = (e: unknown): boolean => e instanceof KubeError && /no PriorityClass with name/i.test(e.message);
+
+/** A build call as its pod runs it (buildCallOf): call number, limit, working directory, command text and stdin file on the volume. */
+export type BuildCall = { n: number; limitSec: number; cwd: string; command: string; stdinFile: string | null };
+
+/**
+ * The on-node build pod of `call` of workspace `w`: its name (buildPodName), its spec (the workspace's images, the repository's
+ * build size, the CI layout and an agent workspace's label and priority class) and `create`, which makes it, at the workspace's
+ * priority on a cluster without the agent build pods' class. startBuildPod makes a command's pod with it, and the mover
+ * (workspace-move.ts) makes the pod again when a move falls back to the workspace's node. Why not, when the workspace is not
+ * ready or its environment has no image.
+ */
+export async function onNodeBuildPod(db: Db, w: WorkspaceRow, s: KubeSettings, call: BuildCall): Promise<{ name: string; spec: ReturnType<typeof workspaceBuildPodSpec>; agent: string | null; create(api: KubeApi, ns: string): Promise<void> } | string> {
+  if (w.state !== "ready" || !w.pod || !w.pvc) return `the workspace is ${w.state}`;
+  const images = workspaceImages(s, envVar("IMAGE") ?? null, w.toolchain);
+  if (typeof images === "string") return images;
+  const name = buildPodName(w.pod, call.n);
+  const size = buildSize(s, await repoSizing(db, w.repo));
+  const agent = agentLoginOf(w);
+  const ci = ciLayoutOf(w);
+  const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ci ? { ci } : {}), ...call, size, ...(agent !== null && { agent }) });
+  // A cluster without the agent build pods' priority class runs them at the workspace's.
+  const create = async (api: KubeApi, ns: string): Promise<void> => {
+    try {
+      await api.createPod(ns, spec);
+    } catch (e) {
+      if (agent === null || !noPriorityClass(e)) throw e;
+      await api.createPod(ns, { ...spec, spec: { ...spec.spec, priorityClassName: WORKSPACE_CLASS } });
+    }
+  };
+  return { name, spec, agent, create };
+}
 
 /**
  * A heavy shell command: call number, limit, working directory, command text and stdin, as the shell tool got them. `stdinKept`:
@@ -288,27 +319,15 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
   if (!at) return failed(`there is no workspace ${io.workspaceId}`);
   const { w, s, ns } = at;
   if (w.state !== "ready" || !w.pod || !w.pvc) return failed(`the workspace is ${w.state}`);
-  const images = workspaceImages(s, envVar("IMAGE") ?? null, w.toolchain);
-  if (typeof images === "string") return failed(images);
-  const name = buildPodName(w.pod, c.n);
-  const size = buildSize(s, await repoSizing(io.db, w.repo));
-  let stdinFile: string | null = c.stdinKept ? `/work/.ws/tmp/build-${c.n}.in` : null;
-  if (c.stdin !== undefined) {
-    stdinFile = `/work/.ws/tmp/build-${c.n}.in`;
+  const stdinFile: string | null = c.stdinKept || c.stdin !== undefined ? `/work/.ws/tmp/build-${c.n}.in` : null;
+  const pod = await onNodeBuildPod(io.db, w, s, { n: c.n, limitSec: c.limitSec, cwd: c.cwd, command: c.command, stdinFile });
+  if (typeof pod === "string") return failed(pod);
+  if (c.stdin !== undefined && stdinFile) {
     const put = await execHelper(io.db, io.api, w.id, ["put", stdinFile], { stdin: Buffer.from(c.stdin), maxOut: 64 * 1024, timeoutMs: 60_000 });
     if (put.header?.kind !== "ok") return failed(`the command's stdin could not be written for its build pod: ${put.header?.kind === "error" ? put.header.message : put.error ?? "no answer"}`);
   }
-  const agent = agentLoginOf(w);
-  const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ciLayoutOf(w) ? { ci: ciLayoutOf(w)! } : {}), n: c.n, limitSec: c.limitSec, cwd: c.cwd, command: c.command, stdinFile, size, ...(agent !== null && { agent }) });
-  // A cluster without the agent build pods' priority class runs them at the workspace's.
-  const create = async (): Promise<void> => {
-    try {
-      await io.api.createPod(ns, spec);
-    } catch (e) {
-      if (agent === null || !noPriorityClass(e)) throw e;
-      await io.api.createPod(ns, { ...spec, spec: { ...spec.spec, priorityClassName: WORKSPACE_CLASS } });
-    }
-  };
+  const { name, agent } = pod;
+  const create = () => pod.create(io.api, ns);
   const made = (): BuildStarted => ({ ns, name, ...(agent !== null && { slot: true as const }) });
   const reseed = buildReseeds.get(w.id) ?? 0;
   let out: BuildStarted | BuildFailure | Bounded | null = null;
@@ -334,6 +353,8 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
           const held = quotaHeld.get(w.id);
           const others = await callsRunning(io, pods.filter((p) => live(p) && p.metadata.name !== name));
           if (held !== undefined && held !== c.n) others.push(held);
+          // A call whose mover makes its on-node pod again has no live pod meanwhile, yet holds the workspace's one build pod.
+          for (const r of remakingCalls(io)) if (r !== c.n && !others.includes(r)) others.push(r);
           if (others.length) {
             // Still in line (or holding a granted slot until the other pod ends): the row's last ask moves on.
             if (agent !== null) await keepAgentBuildSlot(io.db, w.id, c.n);
@@ -407,9 +428,10 @@ export async function startBuildPod(io: BuildIo, c: BuildCommand, onWait: OnWait
 
 /**
  * Waits until build pod `name` runs its command (or ended), naming each wait through `onWait`. No limit of its own: a pod the
- * node has no room for waits until the scheduler places it. Fails when the pod is gone, its image cannot be pulled, or the
- * workspace left the pod the build pod was made for. `waitedMs`: how long it waited, 0 when it was already running. At `until`
- * (ms) a pod still waiting is left to start on its own and the wait is handed back (Bounded).
+ * node has no room for waits until the scheduler places it. Fails when the pod is gone (other than while a move makes it
+ * again, remakeWait), its image cannot be pulled, or the workspace left the pod the build pod was made for. `waitedMs`: how
+ * long it waited, 0 when it was already running. At `until` (ms) a pod still waiting is left to start on its own and the wait
+ * is handed back (Bounded).
  */
 export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, until = Infinity, now: () => number = Date.now): Promise<{ waitedMs: number; lastWait: string | null } | BuildFailure | Bounded> {
   const from = now();
@@ -429,7 +451,15 @@ export async function awaitBuildStart(io: BuildIo, n: number, onWait: OnWait, un
       await pause(POLL_MS);
       continue;
     }
-    if (!found) return failed("the build pod is gone before the command started (the workspace was parked or ended, or the pod was deleted)");
+    if (!found) {
+      const remaking = remakeWait(io, n);
+      if (remaking === null) return failed("the build pod is gone before the command started (the workspace was parked or ended, or the pod was deleted)");
+      lastWait = remaking;
+      if (now() >= until) return { bound: remaking };
+      await onWait(remaking);
+      await pause(POLL_MS);
+      continue;
+    }
     const why = buildCallWait(io, n, found);
     if (why === null) return { waitedMs: lastWait === null ? 0 : now() - from, lastWait };
     const pull = [...(found.pod.status?.initContainerStatuses ?? []), ...(found.pod.status?.containerStatuses ?? [])].find((x) => PULL_REASONS.has(x.state?.waiting?.reason ?? ""));
@@ -472,14 +502,15 @@ export async function markKilled(io: BuildIo, n: number): Promise<WsRaw> {
  * Stops the command of call `n` in its build pod: `ws kill` there while the pod runs (a moved pod's call end is then copied
  * back to the workspace, and any other pod of the call deleted). When the pod still waits, or its helper gives no status (the
  * call not started yet, a lost exec), every pod of the call is deleted at once and the call marked killed on the volume, so it
- * never runs on and its status says so. "none": the call has no live build pod. A move under way stops first.
+ * never runs on and its status says so. "none": the call has no live build pod. A move under way stops first; a call it left
+ * with no pod (haltMove) is marked killed too.
  */
 export async function stopBuildCall(io: BuildIo, n: number): Promise<WsRaw | "none"> {
-  await haltMove(io, n);
+  const podless = await haltMove(io, n);
   const at = await where(io);
   if (!at) return "none";
   const pods = (await io.api.listPods(at.ns, buildSelector(io.workspaceId, n))).filter((p) => !p.metadata.deletionTimestamp && live(p));
-  if (!pods.length) return "none";
+  if (!pods.length) return podless ? await markKilled(io, n) : "none";
   const running = pods.find((p) => p.metadata.labels?.[MOVED_LABEL] && p.status?.phase === "Running") ?? pods.find((p) => p.status?.phase === "Running");
   if (running) {
     try {
