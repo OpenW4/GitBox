@@ -144,18 +144,29 @@ export async function loadCallResult(db: Db, id: number, workspaceId?: number): 
     .$if(workspaceId !== undefined, (b) => b.where("workspace_id", "=", workspaceId!)))) ?? null;
 }
 
+/** How far back countStartDeadlines looks for the start of the current run of start-deadline failures. */
+export const START_DEADLINE_LOOKBACK_MS = 24 * 3600_000;
+
 /**
- * Tool calls that failed at a start deadline and finished at or after `sinceIso`, by where: their exec into the pod did not start
- * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). 1 statement.
+ * Tool calls that failed at a start deadline in the `windowMs` before `nowMs`, by where: their exec into the pod did not start
+ * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). `since`: when the
+ * current run of such failures began, the oldest failure reached walking back from the newest while each is less than `windowMs`
+ * before the next, read back up to START_DEADLINE_LOOKBACK_MS; null with none in the window. 1 statement.
  */
-export async function countStartDeadlines(db: Db, sinceIso: string): Promise<{ exec: number; relay: number }> {
+export async function countStartDeadlines(db: Db, nowMs: number, windowMs: number): Promise<{ exec: number; relay: number; since: string | null }> {
   const q = queryDb(db);
   const start = (eb: any) => kx.jsonText(db, eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end(), "$.start");
   const rows = await q.all(q.k.selectFrom("main.workspace_calls")
-    .select((eb) => [start(eb).as("start"), eb.fn.countAll<number>().as("n")] as const)
-    .where("state", "=", "failed").where("finished_at", ">=", sinceIso).groupBy((eb) => start(eb)));
-  const out = { exec: 0, relay: 0 };
-  for (const r of rows) if (r.start === "exec" || r.start === "relay") out[r.start] = Number(r.n);
+    .select((eb) => ["finished_at", start(eb).as("start")] as const)
+    .where("state", "=", "failed").where("finished_at", ">=", new Date(nowMs - START_DEADLINE_LOOKBACK_MS).toISOString())
+    .where((eb) => eb(start(eb), "in", ["exec", "relay"])).orderBy("finished_at", "desc"));
+  const out = { exec: 0, relay: 0, since: null as string | null };
+  const times = rows.flatMap((r) => r.finished_at === null ? [] : [{ at: r.finished_at, ms: Date.parse(r.finished_at), start: r.start }]);
+  for (const r of times) if (r.ms >= nowMs - windowMs && (r.start === "exec" || r.start === "relay")) out[r.start]++;
+  if (!out.exec && !out.relay) return out;
+  let i = 0;
+  while (i + 1 < times.length && times[i]!.ms - times[i + 1]!.ms < windowMs) i++;
+  out.since = times[i]!.at;
   return out;
 }
 

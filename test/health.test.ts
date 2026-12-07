@@ -27,6 +27,36 @@ test("healthz answers while the process is up; readyz follows the database", asy
   }
 });
 
+test("the workspace-start check's since is when the current run of start-deadline failures began", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const { computeChecks } = await import("../src/health-checks.ts");
+  const { START_DEADLINE_WINDOW_MS } = await import("../src/data/views/health.ts");
+  try {
+    const nowMs = Date.now(), min = 60_000, ago = (ms: number) => new Date(nowMs - ms).toISOString();
+    const check = async () => (await computeChecks(db, nowMs)).find((c) => c.id === "workspace-start")!;
+    const fail = async (msAgo: number, result: object) => await db.run(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: 1, tool: "shell", args: "{}", state: "failed", result: JSON.stringify(result), created_at: ago(msAgo + 1000), finished_at: ago(msAgo) }));
+    assert.equal((await check()).state, "ok", "no failures");
+    await fail(10 * min, { start: "relay" });
+    const one = await check();
+    assert.equal(one.state, "warn", "one recent failure");
+    assert.ok(Date.parse(one.since!) > nowMs - START_DEADLINE_WINDOW_MS, "one failure has not been on for the whole window");
+    const isolated = 5 * 60 * min;
+    for (const m of [40, 80, 110]) await fail(m * min, { start: "exec" });
+    await fail(isolated, { start: "exec" });
+    await fail(20 * min, { text: "some other failure" });
+    const run = await check();
+    assert.equal(run.state, "warn");
+    assert.ok(Date.parse(run.since!) < nowMs - START_DEADLINE_WINDOW_MS, "failures closer together than the window go back past it");
+    assert.ok(Date.parse(run.since!) > nowMs - isolated, "the run stops at a gap as long as the window");
+    const inWindow = [10, 40, 80, 110, 300].filter((m) => m * min <= START_DEADLINE_WINDOW_MS).length;
+    assert.equal(run.count, inWindow, "the count is of the window's start-deadline failures");
+  } finally {
+    await t.close();
+  }
+});
+
 test("the job-workers check warns while jobs wait under job_host workers with no worker running, for a worker over its limits, and for a job no running worker can read", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
