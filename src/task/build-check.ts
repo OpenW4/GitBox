@@ -1,6 +1,7 @@
 // The gate's build-pod steps (design 3.2 steps 3 and 4): the licences of new dependencies (cargo metadata) and the lint (rustfmt
 // and clippy on the changed files and crates) each run as a build task on a fresh build pod, never in the session's pod. The
-// gate waits for the task's end as an event (src/data/build/ended.ts), with no timer, and then reads its result.
+// gate waits for the task's end as an event (src/data/build/ended.ts) and also reads the task again every PARK_LOOK_MS, which
+// keeps the job process alive and sees an end another process wrote on SQLite (no NOTIFY there); then it reads the result.
 // In a repo with no CI (design Q5) AutoCraft's build and test is the check: the gate runs it on every push, and a PR head no
 // gated push made gets its own build task (`queueBuildCheck`, sent as a `build-check` effect), whose end the facts read.
 import type { Db } from "../db/index.ts";
@@ -60,7 +61,8 @@ const METADATA_SCRIPT = `cargo metadata --format-version 1 > /out/${METADATA_ART
 const execution = scoped(() => ({ began: new Date().toISOString(), read: new Set<number>() }));
 
 /**
- * Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again. In a task run
+ * Resolves once build task `id` is in a terminal state or gone: each end signal (or any-task wake) reads it again, and so does
+ * the wait on its own every PARK_LOOK_MS whether or not it can park, with a timer that keeps the process alive. In a task run
  * whose job parks (src/runner/park.ts) the wait parks on the task's end: at once while the task is queued (the build queue waits
  * for tens of minutes), after PARK_AFTER_MS once it runs, with a `wake_at` backstop that grows with the job's parks. A park from
  * a wait beside it (the gate's lint and build-test) waits for this task's end too. The end wakes the job, and its resumed run
@@ -81,7 +83,7 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
       done = true;
       off();
       beside();
-      if (timer) clearInterval(timer);
+      clearInterval(timer);
       if (e !== undefined) reject(e);
       else {
         execution().read.add(id);
@@ -107,9 +109,11 @@ export async function awaitBuildTask(db: Db, id: number): Promise<void> {
     };
     // Subscribed before the first read, so an end between the two is not missed.
     const off = onTaskEnded(db, (ended) => { if (ended === null || ended === id) check(); });
-    // Parkable: looks again on its own, so the wait parks once it ran long enough, or at once when its job stops or parked.
-    const timer = park ? setInterval(() => { if (!busy && !done) void look().catch(finish); }, PARK_LOOK_MS) : null;
-    timer?.unref();
+    // Reads the task again on its own, parkable or not: an end another process wrote reaches no end signal on SQLite (no
+    // NOTIFY, and the runner's wakeWaiters only reaches its own process), and the referenced timer keeps the job process alive
+    // while the wait is pending, where an empty event loop would exit it (code 13). A parkable wait also parks here once it ran
+    // long enough, or at once when its job stops or parked.
+    const timer = setInterval(() => { if (!busy && !done) check(); }, PARK_LOOK_MS);
     check();
   });
   if (stage !== null) await markTaskRead(db, id, stage);

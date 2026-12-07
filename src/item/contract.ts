@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -40,9 +40,10 @@ export type By = {
   at: string;
   via: Via;
   /**
-   * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head they saw). A person's
-   * later start or approval moves it; a `do`, an answer that approves nothing and AutoCraft's own pushes never do. A carry needs it
-   * at the carried head (src/item/reduce.ts carries).
+   * On a PR's `started` and `approved`: the head a person's start or merge approval was given at (the head their surface showed,
+   * else the head in the facts the start accepted). A person's later start or approval moves it, and so does a yes to a question
+   * that offers to carry the PR (the question's head); a `do`, another answer that approves nothing and AutoCraft's own pushes never
+   * do. A carry needs it at the carried head (src/item/reduce.ts carries).
    */
   head?: string;
 };
@@ -241,8 +242,11 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
  * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
  * retry series and tells the item when it answers or the series runs out.
+ * `what: "mirror"` with `until`: the checks at `head` are not read yet (CiFacts `unread`), and `until` is when the report bound
+ * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
+ * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -311,11 +315,12 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
  * Nor has a wait for the default branch (ci `main`) while the repo's red-main PR is open or opening: that PR and its health
  * check carry the delay. Without one (the repo has no Fix red main approval) nothing of AutoCraft's ends the wait, so it keeps
- * the kind's bound.
+ * the kind's bound. A mirror wait (github) with `until` in its detail is Delayed at that time instead of the kind's bound.
  */
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
+  if (wait.kind === "github" && wait.detail.what === "mirror" && wait.detail.until) return "until";
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
@@ -415,6 +420,10 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
+ * `ci-unread`: the checks at the head could not be read (CiFacts `unread`) within the report bound after the head was seen, or
+ * after a yes; a reading at the head or a new head ends it.
+ */
+/**
  * `ci-stuck`: a check the repo requires, or a job in a workflow run where another job failed, stayed pending past the settle bound
  * after the one restart of the head's workflow runs (CiFacts.stuck), or the restart failed.
  */
@@ -445,7 +454,7 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * none (MergeFacts.unbuildable): no conflict task starts onto it at that head. Asked once per base, head and default branch head; it
  * holds while they stay, and after it the PR only waits in the merge queue until the queue's base or the head moves.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable";
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -485,9 +494,11 @@ export type Cause =
    * which names the conflict task that found the base. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources` and `base-unbuildable`, the default branch's head when it was asked.
-   * `base`: on `base-unbuildable`, the merge train car base that takes no resolution.
+   * `base`: on `base-unbuildable`, the merge train car base that takes no resolution. `carry`: on a `fork-workflows` or
+   * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
+   * accepts the refused head, which carrying needs; the question recommends it.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; base?: string; layer?: InfraLayer };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; base?: string; layer?: InfraLayer; carry?: true };
 
 export type QuestionOption = { label: string; commands: Command[] };
 
@@ -518,7 +529,7 @@ export type Question = {
   item: ItemKey;
   kind: QuestionKind;
   text: string;
-  /** What a yes runs. */
+  /** What a yes runs; empty for a refused push whose yes carries the PR instead (Cause `cannot` `carry`; src/item/reduce.ts carryOnYes). */
   recommendation: Command[];
   options: QuestionOption[];
   cause: Cause;
@@ -917,6 +928,8 @@ export type CiFacts = {
   seenAt?: string;
   /** The repo's median CI time (src/data/item/ci-duration.ts); null without history. */
   medianMs?: number | null;
+  /** The repo's last failed CI read (its stored `ci` pass fault, src/runner/core-pass-faults.ts), only while the head is unread. */
+  readError?: string;
   /**
    * The `restart-ci` effects sent at this head (design 5.1): how many (the next one's key), and the newest one the outbox did
    * not skip (an item asking or parked skips it): pending, done with the runs it found and those it reran, or failed for good.
@@ -1177,15 +1190,16 @@ export type OffDefaultPin = {
   refs: string[];
   /** `off`: GitHub says it is not on the branch; `checking`: no answer yet; `failed`: none through the infra retry series (held as off). */
   check: "off" | "checking" | "failed";
-  /** Moves of the upstream's default branch after which it was still off (OFF_DEFAULT_MOVES). */
+  /** Moves of the upstream's default branch after which it was still off, or GitHub still gave no answer (OFF_DEFAULT_MOVES). */
   moves: number;
   branches?: string[];
   merged?: { number: number; commit: string };
   repinRan?: boolean;
 };
 /**
- * Moves of an upstream's default branch without a pinned commit after which the PR's maintainers are asked how to go on: by
- * then the commit is unlikely to get there (a tag on a release branch, a squash-merged PR the mirror did not link).
+ * Moves of an upstream's default branch without a pinned commit, or without GitHub's answer for it, after which the PR's
+ * maintainers are asked how to go on: by then the commit is unlikely to get there (a tag on a release branch, a squash-merged
+ * PR the mirror did not link), or GitHub to compare it (a commit a force push dropped).
  */
 export const OFF_DEFAULT_MOVES = 3;
 /**
@@ -1512,9 +1526,9 @@ export type View = {
   people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
   /**
    * `offGithub`: the router's proposal of a message sent on another surface, whose text quotes that message: it stays off the
-   * public GitHub status comment.
+   * public GitHub status comment. `carries`: a yes carries the PR (Cause `cannot` `carry`), so `yesRuns` is empty and `yesLine` says the carry.
    */
-  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true } | null;
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**
@@ -1538,6 +1552,11 @@ export type View = {
   planned: boolean;
   /** An issue's newest investigation of its bug (review scope `investigate`); null or absent for a PR and an issue never investigated. */
   investigation?: ViewInvestigation | null;
+  /**
+   * A pull request's downstream consumers that its newest full review at the current head found the change breaks, with their uses (TaskResult.breaks);
+   * null or absent when it found none, the head has no full review or the item is an issue.
+   */
+  breaks?: Break[] | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
 

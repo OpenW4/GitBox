@@ -39,7 +39,7 @@ export const PARK_BACKOFF_MAX_MS = scaled(2 * 3600_000);
 export const PARKED_EXIT = 76;
 /** Least time between two looks of one park point, once it may park. */
 const LOOK_MS = scaled(15_000);
-/** How often a wait that only an event ends looks whether it should park (src/task/build-check.ts awaitBuildTask). */
+/** How often the gate's wait for a build task reads its task again and looks whether it should park (src/task/build-check.ts awaitBuildTask). */
 export const PARK_LOOK_MS = LOOK_MS;
 /** The steps whose runs park: task runs only; every other wait stays in its process. */
 const PARKING_STEPS = new Set(["task"]);

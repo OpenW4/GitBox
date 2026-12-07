@@ -113,7 +113,7 @@ const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft carries GitHub issues
 The loop:
 1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (body, comments, CI), with refresh or max_age_minutes read from GitHub again first.
-3. Act: command sends your user's own words to the item ("review and merge", or "yes" to accept the open recommendation). A command runs only on an unambiguous instruction; an unclear text runs nothing and the reply says what was understood. Pass asked with the question id get_item showed when you answer a question. Send a command only when your user asked for it.
+3. Act: command sends your user's own words to the item ("review and merge", or "yes" to accept the open recommendation). A command runs only on an unambiguous instruction; an unclear text runs nothing and the reply says what was understood. Pass asked with the question id get_item showed when you answer a question. On a pull request, pass head with the head get_item showed (the full commit id), for one item only: a start accepts that head, so commits after it get a delta review. Send a command only when your user asked for it.
 4. Follow up: call get_item again to see what the command started.
 You can also work the item with your user on their machine: check out the code, build, run, compare with the reference app, read the discussion. Explain what you find and let the user decide. The result of a fix-up belongs on GitHub (a suggestion or commit on the pull request), made by your user.
 
@@ -148,8 +148,10 @@ const MODEL_PICK_INSTRUCTIONS = ` pick_model_call reserves a call for your user'
 // ---- arguments ------------------------------------------------------------
 
 class BadArgs extends Error {}
-type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts";
+type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts" | "head";
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** A pull request's head as get_item gives it: a full commit id. */
+const HEAD = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 function args(raw: unknown, spec: Record<string, Kind>, required: string[] = []): Record<string, string | number | boolean> {
   if (raw === undefined || raw === null) raw = {};
@@ -207,6 +209,7 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     if (typeof v !== "string") throw new BadArgs(`"${k}" must be a string`);
     const s = t === "repo" ? v.slice(v.lastIndexOf("/") + 1) : v;
     if (t === "repo" && !REPO.test(s)) throw new BadArgs(`"${k}" must be a repository name such as "photocraft"`);
+    if (t === "head" && !HEAD.test(s)) throw new BadArgs(`"${k}" must be the full commit id get_item gave as head`);
     if ((t === "id" || t === "cursor" || t === "item") && (s.length > 300 || /[\0-\x1f]/.test(s))) throw new BadArgs(`"${k}" is not valid`);
     if (t === "text" && s.length > COMMAND_TEXT_MAX) throw new BadArgs(`"${k}" is ${s.length} characters, over the ${COMMAND_TEXT_MAX} characters a command takes`);
     if (t === "steer" && (!s.trim() || s.length > STEER_TEXT_MAX)) throw new BadArgs(`"${k}" must be a message of 1 to ${STEER_TEXT_MAX} characters`);
@@ -225,6 +228,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 // ---- tools ------------------------------------------------------------------
 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
+const HEAD_HELP = "With item, on a pull request: the head get_item gave, the one your user saw. A start or merge approval accepts that head, and commits pushed after it are reviewed first. Without it, the head AutoCraft has now.";
 const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line.`;
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
@@ -322,7 +326,7 @@ export const TOOLS = [
 export const WORKFLOW_READ_TOOLS = [
   {
     name: "get_item",
-    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, and the last 10 history entries. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
+    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, the last 10 history entries, and a pull request's head (null for an issue), to send as head of command or run_skill. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
     inputSchema: { type: "object", additionalProperties: false, required: ["item"], properties: { item: { type: "string", description: ITEM_HELP } } },
     annotations: { readOnlyHint: true },
   },
@@ -372,6 +376,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
         items: { type: "array", minItems: 1, maxItems: ITEMS_MAX, items: { type: "string" }, description: ITEMS_HELP },
         text: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "The command in words, e.g. \"fix-up and merge\", \"urgent\", \"yes\", \"drop 2\". Send only what your user chose." },
         asked: { type: "string", maxLength: 40, description: "With an answer to a recommendation: the question id get_item gave with the recommendation your user read. An answer to one that was replaced since runs nothing." },
+        head: { type: "string", pattern: "^[0-9a-f]{40}([0-9a-f]{24})?$", description: HEAD_HELP },
         dry_run: { type: "boolean", description: "Show what the text would run (the commands in order, their tasks and each item's confirmation or refusal) and change nothing. Free text is still read, by a model when the parser cannot." },
       },
     },
@@ -389,6 +394,7 @@ export const WORKFLOW_COMMAND_TOOLS = [
         instructions: { type: "string", maxLength: COMMAND_TEXT_MAX, description: "Your user's words, passed on as written: instructions for fix-up, fix, implement, merge or do; the question for ask; words for the author for ask author; the reason for close (completed, not planned, duplicate of <item>); the weight for weight (urgent, high, low or 1-10); the pull request for autorepin and ignore." },
         parts: { type: "array", items: { type: "integer", minimum: 1 }, description: "Part numbers of the item's plan, for fix-up, fix and drop." },
         approveMerge: { type: "boolean", description: "Also approve the merge: review becomes review and merge, fix-up fix-up and merge, implement implement and merge." },
+        head: { type: "string", pattern: "^[0-9a-f]{40}([0-9a-f]{24})?$", description: HEAD_HELP },
         dry_run: { type: "boolean", description: "Show what the skill would run (its commands in order, their tasks and the item's confirmation or refusal) and change nothing." },
       },
     },
@@ -1211,15 +1217,16 @@ async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { item: "item", items: "items", text: "text", asked: "text", dry_run: "flag" }, ["text"]);
+  const a = args(raw, { item: "item", items: "items", text: "text", asked: "text", head: "head", dry_run: "flag" }, ["text"]);
   if (a.asked !== undefined && !/^\d{1,12}$/.test(a.asked as string)) throw new BadArgs(`"asked" must be the question id get_item gave`);
   const items = itemsArg(a);
   if (a.asked !== undefined && a.items !== undefined) throw new BadArgs(`"asked" answers one item's question; send it with "item"`);
+  if (a.head !== undefined && a.items !== undefined) throw new BadArgs(`"head" is one pull request's head; send it with "item"`);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
   return { text: WRITE_REFUSAL.test(text) ? text + PERMISSION_HINT : text };
 }
 
@@ -1253,12 +1260,13 @@ async function withdrawMessage(env: McpEnv, raw: unknown): Promise<ToolResult> {
 
 async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const a = args(raw, { item: "item", items: "items", skill: "id", instructions: "text", parts: "parts", approveMerge: "flag", dry_run: "flag" }, []);
+  const a = args(raw, { item: "item", items: "items", skill: "id", instructions: "text", parts: "parts", approveMerge: "flag", head: "head", dry_run: "flag" }, []);
   const items = itemsArg(a);
+  if (a.head !== undefined && a.items !== undefined) throw new BadArgs(`"head" is one pull request's head; send it with "item"`);
   const user = await env.user(true);
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers start skills; ${user.login} is a ${user.role}`);
   if (a.skill === undefined) {
-    if (a.instructions !== undefined || a.parts !== undefined || a.approveMerge !== undefined || a.dry_run !== undefined) throw new BadArgs(`name the skill: without "skill", run_skill only lists the skills that fit the item`);
+    if (a.instructions !== undefined || a.parts !== undefined || a.approveMerge !== undefined || a.head !== undefined || a.dry_run !== undefined) throw new BadArgs(`name the skill: without "skill", run_skill only lists the skills that fit the item`);
     if (items.length !== 1) throw new BadArgs(`without "skill", run_skill lists the skills that fit one item; give "item"`);
     const r = items[0]!;
     await needVisible(env.db, reqOf(user), r.repo);
@@ -1271,6 +1279,7 @@ async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
     ...(a.instructions !== undefined ? { instructions: a.instructions as string } : {}),
     ...(a.parts !== undefined ? { parts: a.parts as unknown as number[] } : {}),
     ...(a.approveMerge !== undefined ? { approveMerge: a.approveMerge as boolean } : {}),
+    ...(a.head !== undefined ? { head: a.head as string } : {}),
     ...(a.dry_run === true ? { dryRun: true } : {}),
   });
   if (!res.ok) throw new BadArgs(res.line);

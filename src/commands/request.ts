@@ -240,6 +240,13 @@ async function factsOrRead(db: Db, s: RequestStore, o: RequestOptions, key: Item
 }
 const sameItem = (a: ItemKey, b: ItemKey): boolean => a.repo === b.repo && a.number === b.number;
 
+/**
+ * The head the person saw (Request.head) as it applies to `key`: a request written on an item (`on`) saw that item's head only,
+ * so another item its text names gets none; a request with no such item (Discord's, whose head is of the one item it acts on)
+ * gives it to the item it acts on.
+ */
+const headOn = (req: Request, key: ItemKey): string | null => (req.head && (!req.on || sameItem(req.on, key)) ? req.head : null);
+
 /** The tracked repo a written name (`name` or `owner/name`) is, or null. */
 function trackedRepo(tracked: ReadonlySet<string>, written: string): string | null {
   const [owner, name] = written.includes("/") ? written.split("/", 2) as [string, string] : [null, written];
@@ -633,7 +640,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
     // The first item's message holds what the reading needs besides the text.
     const needs = {
       ...(targets.length > 1 ? { items: targets.map((x) => x.key) } : {}), ...(req.replyTo ? { replyTo: req.replyTo } : {}), ...(req.replyAuthor ? { replyAuthor: req.replyAuthor } : {}),
-      ...(req.questionId !== undefined ? { questionId: req.questionId } : {}), ...(req.head ? { head: req.head } : {}),
+      ...(req.questionId !== undefined ? { questionId: req.questionId } : {}), ...(targets.length === 1 && headOn(req, first) ? { head: req.head! } : {}),
     };
     // The messages and their job in one write; a message recorded already (a replayed request) is not recorded or queued again.
     await s.write(db, async () => {
@@ -869,9 +876,9 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   if (!ok.ok) return { ok: false, code: "not-applicable", line: ok.line };
   const question = open;
   const head = facts.kind === "pr" ? facts.github.head : null;
-  // The head the person saw is the one a start accepts and records (By.head); a surface that gives none (Discord, an agent)
-  // accepts the head in the facts and records none.
-  const seen = facts.kind === "pr" ? req.head ?? null : null;
+  // The head the person saw is the one a start accepts and records (By.head); a request that gives none accepts and records the
+  // head in the facts.
+  const seen = facts.kind === "pr" ? headOn(req, key) : null;
   const applied = applyCommands(row, commands, by, {
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
     holds: holdsOf(facts), implementationPr: implementationPrOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),

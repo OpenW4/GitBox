@@ -47,18 +47,26 @@ export const jobStateOf = (eb: kx.AnyEb, jobIdRef: kx.Ex): AliasableExpression<s
 export const resumingJobs = (db: Db) => queryDb(db).k.selectFrom("main.jobs").select("id").where("state", "in", ["queued", "waiting"]).where("resumes", ">", 0);
 
 /**
- * The remote call in `callIdRef` is one an open task run waits on (task_runs.call_id, which holds the id as text). A task run
- * outlives the job that ran it: the task's next job goes on from the run's call (src/runner/core-steps.ts taskStep), so a job's end
- * or a runner restart leaves these calls, their agent runs and their replies alone. The run's own end or loss withdraws its call.
+ * The remote call in `callIdRef` is one an open task run waits on: its last call (task_runs.call_id, which holds the id as text),
+ * or a pass call its passes record names (task_runs.pass_record calls, a review in its passes). A task run outlives the job that
+ * ran it: the task's next job goes on from the run's call or its passes' calls (src/runner/core-steps.ts taskStep), so a job's end
+ * or a runner restart leaves these calls, their agent runs and their replies alone. The run's own end or loss withdraws them.
  */
-export const openRunCall = (db: Db, eb: kx.AnyEb, callIdRef: kx.Ex): AliasableExpression<SqlBool> =>
-  eb(kx.bytewise(db, eb.cast<string>(kx.exprOf(eb, callIdRef), "text")), "in", kx.schemaEb(eb).selectFrom("main.task_runs as tro").select("tro.call_id").where("tro.ended_at", "is", null).where("tro.call_id", "is not", null));
+export const openRunCall = (db: Db, eb: kx.AnyEb, callIdRef: kx.Ex): AliasableExpression<SqlBool> => {
+  const id = kx.bytewise(db, eb.cast<string>(kx.exprOf(eb, callIdRef), "text"));
+  const pass = kx.jsonObjectValues(db, "trp.pass_record", "$.calls", "call", "trc");
+  return eb.or([
+    eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as tro").select("tro.call_id").where("tro.ended_at", "is", null).where("tro.call_id", "is not", null)),
+    eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as trp").crossJoin(pass.from).select(kx.bytewise(db, pass.value).as("call")).where("trp.ended_at", "is", null).where("trp.pass_record", "is not", null).where(pass.value, "is not", null)),
+  ]);
+};
 
 /**
  * A `remote_calls` row (unaliased in the enclosing statement) of an earlier run of a resumed job that has not ended: it waits for adoption, with
  * no caller polling it. While the job waits in the queue its queued and leased calls count (a requeue of a woken job's call must not lose it to the gone-expiry);
  * Every open call of a parked job counts: the job parked on it and its wake comes back for it.
- * So does a leased call an open task run waits on whose job ended (openRunCall): the task's next job takes it.
+ * So does a leased call an open task run waits on whose job ended (openRunCall: its last call, or a pass call its passes record
+ * names): the task's next job takes it.
  */
 export const earlierRunCall = (db: Db, eb: kx.AnyEb): AliasableExpression<SqlBool> => eb.or([
   eb.exists(kx.schemaEb(eb).selectFrom("main.jobs as j").select(one(eb)).where("j.id", "=", kx.ref<number>("remote_calls.job_id")).where("j.resumes", ">", 0)

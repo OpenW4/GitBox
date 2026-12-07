@@ -1,6 +1,6 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
-import { delayedAfter, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
+import { delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -52,6 +52,18 @@ export function commandText(c: Command): string {
 
 export function commandsText(commands: Command[]): string {
   return commands.length ? commands.map(commandText).join(", then ") : "nothing";
+}
+
+/**
+ * What a yes to the question does: carrying the PR for a refused push that offers it (Cause `cannot` `carry`), else its
+ * recommendation. A refused push asked before the offer, with nothing recommended, may still carry (carryOnYes reads the
+ * question's rule, not its flag), so its line says that rather than "nothing".
+ */
+export function yesText(question: Pick<Question, "recommendation" | "cause">): string {
+  const cause = question.cause;
+  if (cause.kind === "cannot" && cause.carry) return t("carry it to a pull request of AutoCraft's own");
+  if (cause.kind === "cannot" && (cause.rule === "fork-workflows" || cause.rule === "cannot-push") && !question.recommendation.length) return t("carry it to a pull request of AutoCraft's own when the pull request can be carried, else nothing");
+  return commandsText(question.recommendation);
 }
 
 /**
@@ -333,7 +345,9 @@ function waitDraft(wait: Wait): Draft {
           const reason = d.reason ? ` (${oneLine(d.reason, 120)})` : "";
           return shown(said(t("AutoCraft cannot push to the author's fork{reason}: it opens a pull request of its own that keeps the author's commits, and closes this one; the work goes on there.", { reason }), t("Carried to a pull request of AutoCraft's own")));
         }
-        case "mirror": return said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
+        case "mirror": return d.until
+          ? said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives, or at {until} when a person is asked.", { until: when(d.until) }), t("Waiting for the mirror to catch up with GitHub"))
+          : said(t("Waiting for the mirror to catch up with GitHub; ends when the next sync arrives."), t("Waiting for the mirror to catch up with GitHub"));
         case "deps": return said(t("Waiting for the mirror to read the dependency pins of the head from GitHub; ends when they are read, or after {n} failed reads, when it goes on without them.", { n: DEPS_GIVE_UP_FAILS }), t("Waiting for the mirror to read the dependency pins of the head from GitHub"));
         case "dep-default": {
           const commit = d.pin?.commit.slice(0, 7) ?? "";
@@ -341,7 +355,7 @@ function waitDraft(wait: Wait): Draft {
           if (d.hidden || !d.pin) return shown(said(t("Waiting for the pinned commit {commit} to reach an integration branch of a private repository; ends when it does (checked each time its default branch moves, and every {minutes} minutes).", { commit, minutes }), t("Waiting for {commit} to reach an integration branch of a private repository", { commit })));
           const repo = d.pin.repo;
           const where = d.branches?.length ? t("the default branch of {repo} or {branches}", { repo, branches: d.branches.join(", ") }) : t("the default branch of {repo}", { repo });
-          if (d.unchecked) return shown(said(t("Waiting for the pinned commit {commit} to reach {where}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, or with ignore {repo}@{commit}.", { commit, repo, where }), t("Waiting for {commit} to reach {where} (could not be checked)", { commit, where })));
+          if (d.unchecked) return shown(said(t("Waiting for the pinned commit {commit} to reach {where}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, with ignore {repo}@{commit}, or with a question to the maintainers once the default branch of {repo} has moved {n} times without an answer.", { commit, repo, where, n: OFF_DEFAULT_MOVES }), t("Waiting for {commit} to reach {where} (could not be checked)", { commit, where })));
           return shown(said(t("Waiting for the pinned commit {commit} to reach {where}; ends when it does (checked each time the default branch moves, and every {minutes} minutes), when a pull request holding it merges, or with ignore {repo}@{commit}.", { commit, repo, where, minutes }), t("Waiting for {commit} to reach {where}", { commit, where })));
         }
         case "dep-check": {
@@ -465,6 +479,7 @@ function cannotWhy(rule: string | null): string {
     case "ci-stuck": return t("A check at this head stays pending");
     case "ci-unrun": return t("AutoCraft CI could not run at this head");
     case "ci-undiagnosed": return t("A failing check has no readable log");
+    case "ci-unread": return t("The checks at this head could not be read");
     case "diff-unread": return t("The diff at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
@@ -478,7 +493,7 @@ export function questionLine(question: Question, locale?: string): string {
 }
 
 function questionSaid(question: Question): Draft {
-  const yes = commandsText(question.recommendation);
+  const yes = yesText(question);
   const ends = t("ends when a maintainer answers.");
   const text = oneLine(question.text);
   const head = { text: plain(text), yes: plain(yes) };
@@ -506,7 +521,8 @@ export function delayed(wait: Wait, now: string, ciMedianMs: number | null): boo
   if (bound === null || bound === "follows-item") return false;
   const nowMs = Date.parse(now);
   if (bound === "until") {
-    const until = "until" in wait && typeof wait.until === "string" ? Date.parse(wait.until) : NaN;
+    const at = "until" in wait ? wait.until : wait.kind === "github" ? wait.detail.until : undefined;
+    const until = typeof at === "string" ? Date.parse(at) : NaN;
     return Number.isFinite(until) && nowMs >= until;
   }
   const elapsed = nowMs - Date.parse(wait.since);
