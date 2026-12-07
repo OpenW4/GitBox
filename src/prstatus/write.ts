@@ -131,14 +131,16 @@ const byPerson = (login: string | null | undefined): boolean => !!login && login
 
 /**
  * What the write needs of the item, as the queue pass stored it in the effect: whether a person started or approved it, whether
- * the line is final (merged or closed), and whether it is an issue. A row queued before they were stored reads the item's row.
+ * the line is final (merged or closed), and whether it is an issue. A row queued before they were stored reads the item's row, and so
+ * does a final one: the item may have been reopened since, and its comment must then be rendered again, not kept as final.
  */
 async function statusFlagsOf(db: Db, e: StatusEffect): Promise<{ person: boolean; final: boolean; issue: boolean }> {
-  if (e.person !== undefined && e.final !== undefined && e.issue !== undefined) return { person: e.person, final: e.final, issue: e.issue };
+  if (e.person !== undefined && e.final === false && e.issue !== undefined) return { person: e.person, final: false, issue: e.issue };
   const it = await loadItemRow(db, e.item);
+  const closed = it?.state === "merged" || it?.state === "closed";
   return {
     person: e.person ?? (byPerson(it?.started?.login) || byPerson(it?.approved?.login)),
-    final: e.final ?? (it?.state === "merged" || it?.state === "closed"),
+    final: e.final === true ? !it || closed : (e.final ?? closed),
     issue: e.issue ?? it?.kind === "issue",
   };
 }

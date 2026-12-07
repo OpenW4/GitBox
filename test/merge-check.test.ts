@@ -10,7 +10,7 @@ import { installFactsDeps } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import { postMergeSuccess, queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
-import { dueEffects } from "../src/data/effects/index.ts";
+import { claimEffects, dueEffects } from "../src/data/effects/index.ts";
 import { loadMergeCheck } from "../src/data/merge/index.ts";
 import { guardRepo } from "../src/github/guard.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -182,4 +182,45 @@ test("a queue pass replaces a pending write, and a stale in-progress write does 
   assert.deepEqual(await sendDue(w, exec, after), [{ posted: true }]);
   assert.equal(calls.at(-1)?.body?.status, "in_progress");
   assert.equal((await loadMergeCheck(w.db, "app", 1))?.status, "in_progress");
+});
+
+test("a queued in-progress write is sent in no repo whose queue runs dry or whose check went off, and not for an item that left the queue or moved to another head", async () => {
+  const w = await setup();
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(80 + calls.length); };
+  const queued = async (): Promise<EffectRow> => {
+    assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+    return (await dueEffects(w.db, T1, 50))[0]!;
+  };
+  const send = async (row: EffectRow) => writeMergeCheck(w.db, row.effect as never, row, { exec, mint: async () => "installation-token" });
+  const row = await queued();
+
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_dry_run:app', 'on')").run();
+  assert.equal((await send(row)).posted, false, "dry run");
+  await w.db.prepare("DELETE FROM settings WHERE key = 'merge_dry_run:app'").run();
+  await w.db.prepare("DELETE FROM settings WHERE key = 'merge_check:app'").run();
+  assert.equal((await send(row)).posted, false, "check off");
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('merge_check:app', 'on')").run();
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run("9".padEnd(40, "9"));
+  assert.equal((await send(row)).posted, false, "another head");
+  await w.db.prepare("UPDATE items SET head_oid = ? WHERE repo = 'app' AND number = 1").run(HEAD);
+  await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
+    merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T1);
+  assert.equal((await send(row)).posted, false, "on hold with no check posted");
+  assert.equal(calls.length, 0, "GitHub gets no call");
+});
+
+test("a queue pass does not supersede a write an outbox run has claimed, and the new write waits for it", async () => {
+  const w = await setup();
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  const [first] = await dueEffects(w.db, T1, 50);
+  assert.equal((await claimEffects(w.db, [first!.id], T1, "2026-01-02T00:10:00.000Z")).size, 1);
+  await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 1").run(inCar(HEAD));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "a claimed write keeps its place");
+  await w.db.prepare("UPDATE effects SET next_at = ? WHERE id = ?").run(T1, first!.id);
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1, "a pass that finds the claimed row due again may replace it");
+  assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "pending" }], "its claim is still on it");
+  const newer = (await w.rows("SELECT id FROM effects WHERE state = 'pending' AND id > ?", first!.id)) as { id: number }[];
+  assert.equal(newer.length, 1);
+  assert.ok(!(await dueEffects(w.db, T1, 50)).some((r) => r.id === newer[0]!.id), "the newer write waits for the claimed one");
 });

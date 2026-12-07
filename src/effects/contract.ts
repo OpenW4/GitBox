@@ -29,9 +29,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
   /**
    * The item's "AutoCraft merge" check run (src/merge/check.ts): in progress while it is queued, neutral once it left. Its writer
    * sends the payload as queued, or skips it when the posted check shows it is stale. Set by the queue pass (absent on rows
-   * queued before they were added): `final`, no write after this one; `person`, a person started or approved the item.
+   * queued before they were added): `final`, the check is complete and stays so while the item and the repo's check are as they are
+   * (the queue pass writes again once the item is queued again or the repo's check is turned back on); `person`, a person started or
+   * approved the item; `seen`, the `updatedAt` of the posted check the pass saw (null: none), by which a check written since is told.
    */
-  | { kind: "merge-check"; head: string; status: "in_progress" | "success" | "neutral"; text: string; final?: boolean; person?: boolean }
+  | { kind: "merge-check"; head: string; status: "in_progress" | "success" | "neutral"; text: string; final?: boolean; person?: boolean; seen?: string | null }
   /**
    * A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. A message's reply
    * (ReplyEvent) also carries every item's line and what a follow records: on Discord its thread follows the items that ran.

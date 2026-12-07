@@ -4,6 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import type { Effect, EffectRow, EffectState } from "../../effects/contract.ts";
+import type { ItemKey } from "../../item/contract.ts";
 
 type Raw = { id: number; payload: string; state: string; tries: number; next_at: string; created_at: string; done_at: string | null; error: string | null; result: string | null };
 
@@ -18,7 +19,8 @@ const ONE_PENDING: readonly Effect["kind"][] = ["status-comment", "merge-check"]
 /**
  * Inserts the effects as pending, in their order (ids grow with it), and returns the ids of those added; an effect whose key
  * exists already is skipped (id 0 is never returned). One status comment and one merge check per item: an older one still
- * waiting would overwrite the new state with a stale one, so it is settled as superseded. 2 statements per 1,000 effects.
+ * waiting would overwrite the new state with a stale one, so it is settled as superseded, unless a run has claimed it (it is being
+ * sent; the new one is held back until it settles). 2 statements per 1,000 effects.
  */
 export async function insertEffects(db: Db, effects: Effect[], at: string): Promise<number[]> {
   if (!effects.length) return [];
@@ -47,7 +49,9 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
       await q.run(k.updateTable("main.effects").from(v)
         .set((eb: any) => ({ state: "done", done_at: at, result: eb.ref("v.result") }))
         .where((eb: any) => eb.and([eb("effects.repo", "=", eb.ref("v.repo")), eb("effects.number", "=", eb.ref("v.number")), eb("effects.kind", "=", eb.ref("v.kind")),
-          eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("v.id"))])));
+          eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("v.id")),
+          // A row a run has claimed is being sent: it settles itself, and the newer row waits for it (dueEffects).
+          eb.or([eb("effects.leased_until", "is", null), eb("effects.leased_until", "<=", at)])])));
     }
   });
   return ids.sort((a, b) => a - b);
@@ -95,12 +99,20 @@ export async function releaseEffects(db: Db, rows: readonly { id: number; nextAt
     .where((eb: any) => eb.and([eb("effects.id", "=", eb.ref("v.id")), eb("effects.state", "=", "pending"), eb("effects.leased_until", "=", leaseUntil)])))));
 }
 
-/** The payload of each item's (`repo#number`) newest pending effect of `kind`. 1 statement. */
-export async function pendingEffects(db: Db, kind: Effect["kind"]): Promise<Map<string, Effect>> {
+/**
+ * The payload of each of `items`' (`repo#number`) newest pending effect of `kind`, with its `nextAt` (a row that is claimed, backing off
+ * after a failure or held by a limit has it after now). Other items' rows are not read. 1 statement per 1,000 items.
+ */
+export async function pendingEffects(db: Db, kind: Effect["kind"], items: readonly ItemKey[]): Promise<Map<string, { effect: Effect; nextAt: string }>> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "repo", "number", "payload"]).where("state", "=", "pending").where("kind", "=", kind).orderBy("id"));
-  // Ordered by id: a newer row of the item replaces an older one.
-  return new Map(rows.map((r) => [`${r.repo}#${Number(r.number)}`, JSON.parse(r.payload) as Effect] as const));
+  const out = new Map<string, { effect: Effect; nextAt: string }>();
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "repo", "number", "payload", "next_at"]).where("state", "=", "pending").where("kind", "=", kind)
+      .where(kx.refIn(db, "effects", part)).orderBy("id"));
+    // Ordered by id: a newer row of the item replaces an older one.
+    for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { effect: JSON.parse(r.payload) as Effect, nextAt: r.next_at });
+  }
+  return out;
 }
 
 /**
