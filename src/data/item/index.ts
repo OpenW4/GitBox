@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
@@ -254,21 +255,40 @@ export async function writeItemRow(db: Db, row: ItemRow, version: number): Promi
   });
 }
 
-/** The items waiting on any of the keys (index item_state_wait). */
-export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<ItemKey[]> {
+/**
+ * Sets the wait detail of many waiting rows in one statement per 500, each only while its version is still `version` (a
+ * compare-and-set that takes only the rows' locks), bumping it and `updated_at`. Returns the ids (`repo#number`) of the rows
+ * written: a row another write changed since it was read is left as it is.
+ */
+export async function writeWaitDetails(db: Db, rows: readonly { item: ItemKey; version: number; detail: unknown }[], at: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(rows, 500)) {
+    const v = kx.valuesTable(db, part.map((r) => ({ r: r.item.repo, n: r.item.number, was: r.version, detail: JSON.stringify(r.detail) })), { r: "text", n: "bigint", was: "bigint", detail: "text" }, "v");
+    const done = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_state").from(v)
+      .set((eb) => ({ wait_detail: eb.ref("v.detail"), updated_at: at, version: eb("version", "+", 1) }))
+      .whereRef("repo", "=", "v.r").whereRef("number", "=", "v.n").whereRef("version", "=", "v.was").where("state", "=", "waiting")
+      .returning(["repo", "number"]))));
+    for (const r of done) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
+  }
+  return out;
+}
+
+/** The items waiting on any of the keys (index item_state_wait), each with the key its wait matched. */
+export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<{ item: ItemKey; on: RecheckKey }[]> {
   if (!keys.length) return [];
   const q = queryDb(db);
   const seen = new Set<string>();
-  const out: ItemKey[] = [];
+  const out: { item: ItemKey; on: RecheckKey }[] = [];
   const distinct = [...new Map(keys.map((k) => [`${k.kind}\u0000${k.ref}`, [k.kind, k.ref] as const])).values()];
   for (const part of kx.chunks(distinct)) {
-    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number"]).where("state", "=", "waiting")
+    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_ref"]).where("state", "=", "waiting")
       .where(kx.tupleIn(db, ["wait_kind", "wait_ref"], part, ["text", "text"])).orderBy("repo").orderBy("number"));
     for (const r of rows) {
       const item = { repo: r.repo, number: Number(r.number) };
       if (!seen.has(keyOf(item))) {
         seen.add(keyOf(item));
-        out.push(item);
+        out.push({ item, on: { kind: r.wait_kind, ref: r.wait_ref } as RecheckKey });
       }
     }
   }
@@ -424,6 +444,13 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
     ]));
   }
   return (await q.all(sel.orderBy("s.repo").orderBy("s.number"))).map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, line: r.line ?? null }));
+}
+
+/** Whether any item row changed after `since` (null: any row at all). 1 statement. */
+export async function anyItemChangedSince(db: Db, since: string | null): Promise<boolean> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").select("s.number").$if(since !== null, (b) => b.where("s.updated_at", ">", since!)).limit(1));
+  return rows.length > 0;
 }
 
 /** The layers that items wait on in an infra wait. */

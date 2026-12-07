@@ -117,7 +117,7 @@ const isoS = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 const CORE_USER = "core";
 
 /**
- * A push to the default branch of a repo with a merge queue or cars in flight: an `effects` job now, so its merge pass sees the new
+ * A push to the default branch of a repo with a merge queue or cars in flight: a `merge` job now, so its merge pass sees the new
  * head (an outside push rebuilds the train on it, the train's own landing is confirmed) without waiting for the queue poll. A job
  * already queued takes it. A failure is logged; the queue poll is the backstop.
  */
@@ -125,7 +125,7 @@ async function wakeMergePass(db: Db, repo: string): Promise<void> {
   try {
     const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
     if (!queued.includes(repo) && !cars.includes(repo)) return;
-    await enqueueJobs(db, [{ step: "effects", params: {}, repo: null, by: CORE_USER }]);
+    await enqueueJobs(db, [{ step: "merge", params: {}, repo: null, by: CORE_USER }]);
   } catch (e) {
     console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }

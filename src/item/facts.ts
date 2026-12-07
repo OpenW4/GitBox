@@ -15,8 +15,8 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
-import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, unplacedRunTasks } from "../data/task/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAt, triesAtMany, unplacedRunTasks } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -120,6 +120,9 @@ let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
 const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
+
+/** Whether a layer's health check passes now, as the facts read it (FactsDeps.layerHealthy): the wait check reads it too. */
+export const layerHealthyNow = (layer: HealthLayer, db: Db): Promise<boolean> => (installed.layerHealthy ?? realLayerHealthy)(layer, db);
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -547,6 +550,8 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[]): ReviewFacts["fixCheck
  * the approval had a fix-check that finished reading, pass or fail (fixesChecked; checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
  * the merge waits for (preMergeOf; `quiet`: a quiet PR gets none). `reviewDone`: goal review, a full review done since the goal
  * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review.
+ * `recommendation` comes from the newest full review that replied or gave one, since a delta review gives none; `lastReviewTaskId`
+ * is the newest review of any scope, so a newer delta review still replaces the question it asked.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
  * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
@@ -557,6 +562,10 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const full = reviews.filter((t) => t.scope === "full");
   const covers = (t: Task) => { const h = coveredHead(t); return h !== null && checkedOwnPath(row, edges, tasks, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
+  // A reply without a recommendation supersedes an older review's.
+  const answered = full.find((t) => t.outcome === "replied" || t.result?.recommendation);
+  const recommended = answered?.result?.recommendation ? answered : undefined;
+  const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length);
   const preMerge = preMergeOf(row, head, tasks, edges, quiet);
   const fixCheck = fixCheckOf(row, tasks);
   return {
@@ -571,7 +580,10 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
-    recommendation: reviews[0]?.result?.recommendation ?? null,
+    recommendation: recommended?.result?.recommendation ?? null,
+    recommendationTaskId: recommended?.id ?? null,
+    ...(recommended && tasks.some((t) => t.id > recommended.id && madeParts(t)) && { fixedSince: true as const }),
+    ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
 }
@@ -859,9 +871,10 @@ function closeRefused(effects: readonly EffectRow[], item: ItemKey, pr: number |
 }
 
 /**
- * Where the merge train last placed the PR at `head`, as its `ci` wait keeps it (next.ts mergeHold writes the place the reducer
- * read from a `car-place` event): the close rule's wait while it waits in the queue, or its car's place while it is still in that
- * car (`car`: MergeFacts.batch). Null when the wait holds none.
+ * Where the merge train last placed the PR at `head`, as its `ci` wait keeps it (a `car-place` event's place, written there by
+ * the reducer through next.ts mergeHold, or directly by place.ts applyPlaces where only the wait's detail moves): the close rule's
+ * wait while it waits in the queue, or its car's place while it is still in that car (`car`: MergeFacts.batch). Null when the wait
+ * holds none.
  */
 export function placeOf(row: ItemRow, head: string, car: number | null): CarPlace | null {
   const w = row.wait;
@@ -870,6 +883,17 @@ export function placeOf(row: ItemRow, head: string, car: number | null): CarPlac
   const c = w.detail.car;
   if (car !== null && w.ref === refs.batch(car) && c) return { in: "car", car, index: c.index, of: c.of, minutesLeft: c.minutesLeft };
   return null;
+}
+
+/** What MergeFacts.batch reads from a car's row and `checks`, which holds the stored checks of the car's PR: its PR, rerun and CI. */
+export function carReading(
+  row: { repo: string; pr_number: number | null; pr_url: string | null; ci_reruns?: number | null; commit_sha: string } | undefined,
+  checks: ReadonlyMap<string, Parameters<typeof batchCi>[0]>, optional: readonly string[],
+): Pick<NonNullable<MergeFacts["batch"]>, "pr" | "rerun" | "ci"> {
+  return {
+    ...(row?.pr_number != null && row.pr_url ? { pr: { number: Number(row.pr_number), url: row.pr_url } } : {}), ...(Number(row?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
+    ...batchCi(row?.pr_number != null ? checks.get(keyOf({ repo: row.repo, number: row.pr_number })) : undefined, row?.commit_sha, optional),
+  };
 }
 
 /** The fork-run facts at a head from ci_run_approvals: runs waiting, and the identity's approval refused (RUNS_DENIED). */
@@ -1321,6 +1345,29 @@ export function offDefaultPins(pins: readonly DepPin[], head: string, ignored: r
   return [...out.values()];
 }
 
+/**
+ * The runner routes of an item's work (Facts.runner, Facts.ownRunners): the runners' room once the queued tasks ahead are bound,
+ * less the item's own (core-route.ts viewFor); for each person who asked for its live or requested work, their own runner; for
+ * each model kind, the item's route. `quiet`: the item is a quiet pull request; `redMain`: it is a red-main PR. Pure.
+ */
+export function itemRoutes(ahead: AheadView, row: ItemRow, live: LiveTasks, o: { quiet: boolean; redMain: boolean }): Pick<Facts, "runner" | "ownRunners"> {
+  const repo = row.item.repo;
+  const snapshot = viewFor(ahead, keyOf(row.item), row);
+  const ownRunners: Record<string, RunnerFacts> = {};
+  // Who asked for the item's work of each kind: their work goes past background calls on the shared runners too.
+  const askers: Partial<Record<TaskKind, string>> = {};
+  for (const s of [live.pushing?.task, ...live.readOnly.map((x) => x.task), ...row.requests])
+    if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) {
+      ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, repo, s.kind, s.scope, { quiet: o.quiet, row });
+      askers[s.kind] ??= s.requestedBy.login;
+    }
+  const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
+  // A `do` next() starts is the automatic autorepin of a found link or a review takeover, both routed as fix-ups (a person's own
+  // `do` reads ownRunners).
+  for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo, kind, redMain: o.redMain, asker: askers[kind] ?? null, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
+  return { runner, ownRunners };
+}
+
 /** A live or requested autorepin's upstream pull request and the branch its merge must reach, as its task names them. */
 type RepinOf = { upstream: ItemKey; via: string | null };
 /** The upstreams of the autorepins among these tasks and specs (TaskTrigger.upstream). */
@@ -1494,7 +1541,34 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
       }
     }
   }
-  const read = needReader(db, g, deps, repoReads);
+  const facts = await assembleRounds(g, deps, needReader(db, g, deps, repoReads));
+  // One item's facts can be assembled again after a step's own writes (refreshFacts): only its own rows are read again.
+  if (g.present.length === 1 && facts.size === 1) {
+    const k = g.present[0]!, key = keyOf(k);
+    const refresh = async (dbNow: Db, row: ItemRow): Promise<Facts | null> => {
+      // A row change the shared reads depend on, or an ejection whose reading follows the item's tasks, needs them read again.
+      if (keyOf(row.item) !== key || !sameShared(g.rows.get(key)!, row) || g.aloneOf.has(key)) return null;
+      const head = row.kind === "pr" ? g.prs.get(key)?.item.head_oid ?? null : null;
+      const [liveNow, question, tasks, effects, t] = await dbNow.together(() => Promise.all([
+        liveTasksMany(dbNow, [k]), openQuestion(dbNow, k), tasksOf(dbNow, k, { limit: TASK_WINDOW }), effectsOf(dbNow, k), triesAt(dbNow, k, head, row.triesSince, g.releasedAt),
+      ]));
+      const liveList = liveNow.get(key) ?? [];
+      const repinList = repinsOf([...liveList, ...row.requests]);
+      // The autorepins' upstreams were read for the tasks before the writes: others need the shared reads again.
+      if (JSON.stringify(repinList) !== JSON.stringify(g.repinOf.get(key) ?? [])) return null;
+      const again: Gathered = {
+        ...g, rows: new Map([[key, row]]), live: new Map([[key, liveList]]), openQuestions: new Map(question ? [[key, question]] : []),
+        ownTasks: new Map([[key, tasks]]), ownEffects: new Map([[key, effects]]), tries: new Map([[key, t]]), later: repoWideNeeds(g.later),
+      };
+      return (await assembleRounds(again, deps, needReader(dbNow, again, deps, repoReads))).get(key) ?? null;
+    };
+    for (const f of facts.values()) refreshers.set(f, refresh);
+  }
+  return facts;
+}
+
+/** The facts of `g`'s items, in rounds of conditional reads made with `read`, in present order. */
+async function assembleRounds(g: Gathered, deps: FactsDeps, read: (needs: Need[]) => Promise<void>): Promise<Map<string, Facts>> {
   // An item whose assembly asks for nothing it does not hold is complete: its facts stay, and later rounds assemble the rest.
   const done = new Map<string, Facts>();
   for (let pending = g.present; pending.length;) {
@@ -1506,6 +1580,14 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
     pending = missed;
   }
   return new Map(g.present.flatMap((k) => (done.has(keyOf(k)) ? [[keyOf(k), done.get(keyOf(k))!] as const] : [])));
+}
+
+/**
+ * The conditional reads of a load that a refresh keeps: those of the repo or the instance (health, CI times, required checks, read
+ * errors). Those of the item follow its own rows and are read again.
+ */
+function repoWideNeeds(later: ReadonlyMap<string, unknown>): Map<string, unknown> {
+  return new Map([...later].filter(([key]) => /^(healthy|ci-times|required|read-error):/.test(key)));
 }
 
 /** The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. */
@@ -1885,7 +1967,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   const itemFacts = (k: ItemKey): Facts | null => {
     const key = keyOf(k), row = rowOf(k);
     const question = openQuestions.get(key) ?? null, tasks = ownTasks.get(key) ?? [], effects = ownEffects.get(key) ?? [];
-    const t = tries.get(key) ?? {};
+    const t = tries.get(key) ?? {}, liveList = live.get(key) ?? [], repinList = repinOf.get(key) ?? [];
     // The layers this item's tries last failed on, while their health check still fails.
     const infra: Partial<Record<HealthLayer, string>> = {};
     for (const x of Object.values(t)) {
@@ -1894,27 +1976,14 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
       if (!l || !HEALTH_LAYERS.includes(l) || infra[l] !== undefined) continue;
       if (!ask({ kind: "healthy", layer: l })) infra[l] = x.lastEndedAt ?? now;
     }
-    const liveTasks = liveOf(live.get(key) ?? []);
-    // The runners' room once the queued tasks ahead are bound, less this item's own (core-route.ts viewFor).
-    const snapshot = viewFor(ahead, key, row);
-    const ownRunners: Record<string, RunnerFacts> = {};
-    // Who asked for the item's work of each kind: their work goes past background calls on the shared runners too.
-    const askers: Partial<Record<TaskKind, string>> = {};
-    for (const s of [liveTasks.pushing?.task, ...liveTasks.readOnly.map((x) => x.task), ...row.requests])
-      if (s?.requestedBy && s.requestedBy.login !== AUTO_RULE) {
-        ownRunners[s.requestedBy.login] ??= ownRunner(snapshot, s.requestedBy.login, k.repo, s.kind, s.scope, { quiet: quiet.has(key), row });
-        askers[s.kind] ??= s.requestedBy.login;
-      }
+    const liveTasks = liveOf(liveList);
     const isRedMain = redHeads.has(key);
-    const runner: Partial<Record<TaskKind, RunnerFacts>> = {};
-    // A `do` next() starts is the automatic autorepin of a found link or a review takeover, both routed as fix-ups (a person's own
-    // `do` reads ownRunners).
-    for (const kind of MODEL_KINDS) runner[kind] = runnerRoute(snapshot, { row, repo: k.repo, kind, redMain: isRedMain, asker: askers[kind] ?? null, ...(kind === "do" && AUTOREPIN_TRIGGER.routeAs ? { routeAs: AUTOREPIN_TRIGGER.routeAs } : {}) });
+    const { runner, ownRunners } = itemRoutes(ahead, row, liveTasks, { quiet: quiet.has(key), redMain: isRedMain });
     const paused = pausesOf({ row, repo: k.repo, repoOn: tracked.get(k.repo)?.on ?? false, pipelineOn: cfg.pipelineEnabled, outside: outside.has(key), trips: tripSet, mergeLimit: mergeLimitHit, endsBreaker: isRedMain });
     const defaultBranch = repoRows.get(k.repo)?.default_branch ?? "";
     const commented = commentStats.get(key)?.newest ?? null;
     const repins: Record<string, RepinFacts> = {};
-    for (const r of repinOf.get(key) ?? []) repins[itemId(r.upstream)] ??= { item: r.upstream, ...repinWaits(deps, r, upstreams.get(keyOf(r.upstream))?.state, row.wait) };
+    for (const r of repinList) repins[itemId(r.upstream)] ??= { item: r.upstream, ...repinWaits(deps, r, upstreams.get(keyOf(r.upstream))?.state, row.wait) };
     const itemHead = headOfItem(k);
     const linkFacts = linkFactsOf(k, row, tasks, itemHead);
     const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(key), readyAt: pool.readyAt.get(k.repo) });
@@ -2055,8 +2124,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
-        id: membership.batchId, ref: membership.branch, ...(batchRow?.pr_number != null && batchRow.pr_url ? { pr: { number: Number(batchRow.pr_number), url: batchRow.pr_url } } : {}), ...(Number(batchRow?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
-        ...batchCi(batchRow?.pr_number != null ? batchChecks.get(keyOf({ repo: batchRow.repo, number: batchRow.pr_number })) : undefined, batchRow?.commit_sha, optionalOf(k.repo)),
+        id: membership.batchId, ref: membership.branch, ...carReading(batchRow, batchChecks, optionalOf(k.repo)),
       } : null,
       place: placeOf(row, head, membership?.batchId ?? null),
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",
@@ -2114,6 +2182,29 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     }
   }
   return out;
+}
+
+/** How each single-item load assembles its item again after the step's writes (refreshFacts). */
+const refreshers = new WeakMap<Facts, (db: Db, row: ItemRow) => Promise<Facts | null>>();
+
+/**
+ * The fields of an item's row that loadFactsMany's shared reads depend on: which mirror rows, links, autorepin upstreams, author
+ * comments, permissions, red-main state, build tasks and wait graph it reads. The rest only feeds the item's own assembly.
+ */
+function sameShared(a: ItemRow, b: ItemRow): boolean {
+  const pick = (r: ItemRow) => JSON.stringify([r.kind, r.goal, r.prNumber, r.after ?? [], r.ignored, r.approved, r.started, r.redMain, r.parked, r.carriedFrom ?? null]);
+  return pick(a) === pick(b);
+}
+
+/**
+ * The facts of the item `prior` (a single-item loadFacts in this step) after the step's own writes, with its new row: its live
+ * tasks, open question, task window, effects and tries are read again in one wave and the item assembled again over the shared
+ * reads `prior` was built from. Null when those reads must be made again (a row change they depend on, other autorepins, an
+ * ejection, facts that were not loaded so): the caller loads the facts in full.
+ */
+export async function refreshFacts(db: Db, prior: Facts, row: ItemRow): Promise<Facts | null> {
+  const refresh = refreshers.get(prior);
+  return refresh ? await refresh(db, row) : null;
 }
 
 /** How many of an item's newest tasks the facts read of a pull request. */

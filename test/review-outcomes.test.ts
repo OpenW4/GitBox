@@ -51,7 +51,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: HEAD, state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
-    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 12, recommendation: null },
+    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 12, recommendation: null, recommendationTaskId: null },
     merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
     ...over,
   };
@@ -188,7 +188,7 @@ test("a change of any size is reviewed: a diff over one read runs the review and
 test("a review that finds the PR incomplete asks its author at once and waits for their push", () => {
   const rec = { text: "Wire the new panel into the settings page.", commands: [{ word: "ask-author" as const, words: "Please wire the panel into settings." }] };
   const started = row({ goal: "review", started: MIRA });
-  const f = pr({ row: started, review: { ...pr().review, recommendation: rec } });
+  const f = pr({ row: started, review: { ...pr().review, recommendation: rec, recommendationTaskId: 12 } });
   const n = next(f);
   assert.equal(n.type, "wait");
   if (n.type !== "wait") return;
