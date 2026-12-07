@@ -195,7 +195,7 @@ The frontend in `web/` talks to `/api/`; the wire types are `web/src/api/types.t
 | `GET /api/model-queue?repo=&step=&person=&runner=` (queued model calls, the Task Runner counts and the caller's picks; `person` and `runner`, for maintainers and operators, keep the calls picked by or bound to that person or that Task Runner's owners); `POST /api/model-queue/<id>/pick`, `/unpick` | anyone signed in reads, with fewer fields for viewers; maintainers and operators pick; audited as `remote-pick`, `remote-unpick` |
 | `PUT /api/me/settings` `{reserve?, repos?, manualOnly?, runnerPrivate?, fixRedMain?, fixRedMainRepos?, setupDismissed?}` | maintainers and operators; audited as `usage-reserve`, `my-repos`, `interactive-slots`, `manual-only`, `runner-private`, `fix-red-main` (`setupDismissed`, the setup banner's Dismiss, is not audited); the `settings` and `settings set` commands do the same through MCP |
 | `POST /api/signout` | anyone signed in |
-| `GET /api/similar/<repo>/<n>?limit=` (nearest items across the tracked repos, with score; default 10, at most 50), `/api/search?q=&mode=semantic` (search by meaning, same hits plus a score) | anyone signed in; 503 until `autocraft-server embed` has run |
+| `GET /api/similar/<repo>/<n>?limit=` (nearest items across the tracked repos, with score; default 10, at most 50), `/api/search?q=&mode=semantic` (search by meaning, optionally limited to one visible tracked repo with `repo=<name>`) | anyone signed in; 503 until `autocraft-server embed` has run |
 
 ### MCP Connector
 
