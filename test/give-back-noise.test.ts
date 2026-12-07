@@ -75,7 +75,7 @@ test("step-failing and retries: runs that ended on a source over its size limit 
   assert.deepEqual(groups.map((g) => g.key), [], "source-size ends raise no group");
 });
 
-test("step-failing (autocraft#1038): a give-back counts only when its task ended without running again, once the infra backoff has passed", () => {
+test("step-failing (autocraft#1038): unless it is part of a streak of giveBacksInRow, a give-back counts only when its task was not queued again, once the infra backoff has passed", () => {
   // Three tasks given back once each, whose retries waited for runner room or a workspace slot well past the backoff, then ran and ended done.
   const waited = runsOf();
   for (let t = 1; t <= 3; t++) {
@@ -92,19 +92,19 @@ test("step-failing (autocraft#1038): a give-back counts only when its task ended
   pending.back(3, 1, NOW - 2 * H + 2 * M, { taskState: "cancelled" });
   assert.deepEqual(stepFailing(pending.runs), [], "give-backs of tasks still queued or cancelled are no step failure");
 
-  // Three give-backs long ago with no next run, of tasks that are done or running: the calls did not go on.
+  // Three give-backs long ago with no next run, of tasks still running: their ends were not applied, so no retry was queued.
   const lost = runsOf();
-  lost.back(1, 1, NOW - 2 * H);
-  lost.back(2, 1, NOW - 2 * H + M);
+  lost.back(1, 1, NOW - 2 * H, { taskState: "running" });
+  lost.back(2, 1, NOW - 2 * H + M, { taskState: "running" });
   lost.back(3, 1, NOW - 2 * H + 2 * M, { taskState: "running" });
-  assert.equal(stepFailing(lost.runs).length, 1, "give-backs whose tasks ended without running again are reported");
+  assert.equal(stepFailing(lost.runs).length, 1, "give-backs whose tasks were not queued again are reported");
 
-  // The same three, but the latest ended just now: its retry may still start, so it does not count yet.
+  // The same three, but the latest ended just now: its end may still be applied, so it does not count yet.
   const fresh = runsOf();
-  fresh.back(1, 1, NOW - 2 * H);
-  fresh.back(2, 1, NOW - 2 * H + M);
-  fresh.back(3, 1, NOW - 10_000);
-  assert.deepEqual(stepFailing(fresh.runs), [], "a give-back whose retry may still start is not reported yet");
+  fresh.back(1, 1, NOW - 2 * H, { taskState: "running" });
+  fresh.back(2, 1, NOW - 2 * H + M, { taskState: "running" });
+  fresh.back(3, 1, NOW - 10_000, { taskState: "running" });
+  assert.deepEqual(stepFailing(fresh.runs), [], "a give-back whose end may still be applied is not reported yet");
 });
 
 both("giveBackCheck: a quota-held runner's give-backs name quota-held, also once its give-backs cooled it off", async ({ db }) => {
