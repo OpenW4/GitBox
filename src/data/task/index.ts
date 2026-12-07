@@ -487,7 +487,7 @@ type RunDbRow = {
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
   merged_default: string | null;
 };
-/** Every column but pass_record, which only a resumed try reads (loadPassRecord), and steer_record, which only a review run's steering reads, before and after each of its turns and at its end (loadSteerRecord). */
+/** Every column but pass_record and steer_record, read on their own where wanted: pass_record by a try that resumes or goes on from an earlier run, and to withdraw a run's calls (loadPassRecord); steer_record by a review run's steering, before and after each of its turns and at its end, and by a try that would go on from that run's passes (loadSteerRecord). */
 const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record" && c !== "steer_record");
 
 /** What `end_data` holds for an outcome end: the parts of a RunEnd the table has no column for. `error` holds a failed end's `why`. */

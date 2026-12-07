@@ -15,7 +15,7 @@ import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
+  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
   runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, loadStagesOf, restartStage,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
@@ -872,16 +872,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const docs = files.filter(isDocFile);
     // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
     // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches. A try after an infrastructure
-    // end (not one at a head the PR had left) goes on from the passes the earlier run kept: those that reported are not asked
-    // again, and with their candidates merged the integrator runs at once. Its calls are not taken back, and the tree flags are
-    // not carried over, since this workspace is freshly seeded.
+    // end goes on from what an earlier run kept (carriedRecord).
     if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
     let book: PassBook | null = null;
     if (kind.passes) {
-      const prev = (await runsOf(db, task.id)).filter((r) => r.id < run.id).at(-1);
-      const kept = prev?.end?.end === "infra" && prev.end.movedTo === undefined ? await loadPassRecord(db, prev.id) : null;
-      book = passBook(db, run.id, { plan: kept?.plan ?? null, calls: {} });
-      if (kept?.plan != null) await book.flush();
+      const kept = await carriedRecord(db, task, run, kind);
+      book = passBook(db, run.id, kept ?? { plan: null, calls: {} });
+      if (kept) await book.flush();
     }
     const pc = book ? passContext(ws, session, input, files, await podBase(ws, seed.ref), book) : null;
     const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
@@ -921,6 +918,26 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
   }
+}
+
+/**
+ * The passes record a fresh try starts from after infrastructure ends (not one at a head the PR had left): what the kind carries
+ * (KindModule.carryPasses) of the newest plan an earlier run saved, going back over such runs, since one may have ended before it
+ * wrote its record. No calls are taken back, and `restored` is left out, as this workspace is freshly seeded; `treeChanged` stays
+ * with the passes it describes. Null when there is nothing to carry, or when the run that saved the plan was steered to a head
+ * that changes the diff: its candidates may point at code this tree does not hold.
+ */
+async function carriedRecord(db: Db, task: Task, run: TaskRun, kind: KindModule): Promise<PassRecord | null> {
+  for (const prev of (await runsOf(db, task.id)).filter((r) => r.id < run.id).reverse()) {
+    if (prev.end?.end !== "infra" || prev.end.movedTo !== undefined) return null;
+    const record = await loadPassRecord(db, prev.id);
+    if (record?.plan == null) continue;
+    const steer = await loadSteerRecord(db, prev.id);
+    if (steer && !steer.unchanged) return null;
+    const plan = kind.carryPasses?.(record.plan) ?? null;
+    return plan === null ? null : { plan, calls: {}, ...(record.treeChanged && { treeChanged: true }) };
+  }
+  return null;
 }
 
 /** A span in whole minutes, at least 1, for the reason a pass is cut. */
