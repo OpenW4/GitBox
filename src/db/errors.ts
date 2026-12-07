@@ -17,6 +17,14 @@ export function isConflict(e: unknown): boolean {
   return c === "40001" || c === "40P01";
 }
 
+/**
+ * Whether `e` is a Postgres query_canceled (57014), which a statement fails with once it ran past statement_timeout: running it
+ * again would wait out the same limit.
+ */
+export function isStatementTimeout(e: unknown): boolean {
+  return pgCode(e) === "57014";
+}
+
 /** The error a statement fails with when its answer did not come within the limit (src/db/postgres.ts answerWithin): the connection is closed. */
 export class AnswerTimeout extends Error {}
 
