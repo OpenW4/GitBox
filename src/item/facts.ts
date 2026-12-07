@@ -519,13 +519,15 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
 }
 
 /**
- * ReviewFacts.fixCheck: on a PR approved for merge, the oldest of AutoCraft's fix-ups that owes a check (owesCheck), pushed on the
- * way to `head` by our own pushes, that no fix-check read yet.
+ * ReviewFacts.fixCheck: on a PR approved for merge, the oldest of AutoCraft's fix-ups that owes a check (owesCheck) that no fix-check
+ * read yet, while its push still holds: one of its parts is still fixed at the head it pushed. Someone else's push on top of it
+ * leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts droppedPushes).
  */
-function fixCheckOf(row: ItemRow, head: string, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
+function fixCheckOf(row: ItemRow, tasks: readonly Task[]): ReviewFacts["fixCheck"] {
   if (row.goal !== "merge" || row.approved === null) return undefined;
   const checked = fixesChecked(tasks);
-  const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && reachedByOwn(edges, t.pushedHead, head))
+  const holds = (t: Task): boolean => row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
+  const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && holds(t))
     .sort((a, b) => a.id - b.id)[0];
   return due ? { fixTask: due.id, parts: [...(due.trigger.parts ?? [])] } : undefined;
 }
@@ -534,7 +536,7 @@ function fixCheckOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * Checks 8–11 from the item's tasks. `fullCovered`: a full review done since the goal started; every later head is either
  * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
  * accepted delta review at a head the current head is reached from by our own pushes alone, where each of our fix-ups since
- * the approval passed a fix-check (checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
+ * the approval had a fix-check that finished reading, pass or fail (fixesChecked; checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
  * the merge waits for (preMergeOf; `quiet`: a quiet PR gets none). `reviewDone`: goal review, a full review done since the goal
  * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
@@ -548,7 +550,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const covers = (t: Task) => { const h = coveredHead(t); return h !== null && checkedOwnPath(row, edges, tasks, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
   const preMerge = preMergeOf(row, head, tasks, edges, quiet);
-  const fixCheck = fixCheckOf(row, head, tasks, edges);
+  const fixCheck = fixCheckOf(row, tasks);
   return {
     ...(preMerge && { preMerge }),
     ...(fixCheck && { fixCheck }),

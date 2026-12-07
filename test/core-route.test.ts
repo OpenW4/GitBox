@@ -68,13 +68,14 @@ test("a runner takes a task only while it can run it: a maintainer's, claiming, 
 });
 
 test("the reviews that hold an approved PR's merge, before it and of AutoCraft's fix-ups, take the approved lane; the post-merge review does not", () => {
+  const post = task(1, "review", { scope: "post-merge" });
+  const notApproved = row(1, { approved: null, goal: "review" });
   for (const scope of ["pre-merge", "fix-check"] as const) {
     const t = task(1, "review", { scope });
-    assert.equal(claimClass(t, row(1)), 0, scope);
-    assert.equal(schedBand(t, row(1)), 1, scope);
-    assert.ok(schedBand(t, row(1, { approved: null, goal: "review" })) < 1, `${scope} of a PR not approved for merge`);
+    assert.ok(claimClass(t, row(1)) < claimClass(post, row(1)), `${scope} is claimed before the post-merge review`);
+    assert.ok(schedBand(t, row(1)) > schedBand(post, row(1)), `${scope} ranks above the post-merge review`);
+    assert.ok(schedBand(t, row(1)) > schedBand(t, notApproved), `${scope} of a PR not approved for merge`);
   }
-  assert.ok(schedBand(task(1, "review", { scope: "post-merge" }), row(1)) < 1);
 });
 
 test("slots count every lease and every task bound to the login that has no lease yet", () => {

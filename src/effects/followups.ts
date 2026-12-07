@@ -198,15 +198,20 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
  * (`reviewed`), it is due only when the merge landed more than that head: AutoCraft's CI fix of the merge car (`carFixed`) or a
  * conflict resolution made on AutoCraft's side (`combined`); it then carries `reviewed` and reads only that difference. Without
  * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
- * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. Null: not due.
+ * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. A review part still
+ * planned at the merge (a finding no fix-up made before a hand merge) also makes it due, and it then reads the whole change.
+ * Null: not due.
  */
 export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}): Promise<{ reviewed?: string } | null> {
   void mergedSha;
   if (!row.approved || await quiet(db, row.item)) return null;
   const tasks = await tasksOf(db, row.item);
   if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
-  if (o.reviewed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
-  return o.carFixed || changedSinceApproval(row, tasks) ? {} : null;
+  // A review part still planned at the merge (a pre-merge finding no fix-up made yet) is not filed by followUpEffects: the
+  // post-merge review reads the whole change then, so that finding is filed or fixed from its result.
+  const unfixed = !!o.reviewed && row.parts.some((p) => p.state === "planned" && p.source === "review");
+  if (o.reviewed && !unfixed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
+  return o.carFixed || unfixed || changedSinceApproval(row, tasks) ? {} : null;
 }
 
 /** What happened to a post-merge finding's automatic fix: started, or why not. Stored in the filing effect's result, which the cap counts. */

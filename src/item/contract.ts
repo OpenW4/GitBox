@@ -134,11 +134,15 @@ export type Part = {
   /**
    * How many checks of AutoCraft's fix-ups (fix-check reviews) found this part not actually made: 1 plans it again; at 2 the fix
    * failed twice (src/item/reduce.ts fixCheckEnds), and a failed-twice question asked about it holds while the part is planned.
+   * A part a check itself added from a finding that named no part counts the chain: one more than the parts the check targeted.
    */
   checkFailed?: number;
+  /** What the last check of a fix-up found not made, in its words: the fix that makes the part again reads it. */
+  notMade?: string;
   /**
-   * Planned only because the full review of an item approved for merge recommended fixing it (it does not block): a fix of it
-   * that will not be tried again at the head lists it again, as a follow-up, and the merge goes on.
+   * Planned only because a review of an item approved for merge recommended fixing it (it does not block): the full review's
+   * recommendation names it, or the pre-merge review found it in a file the PR changes. A fix of it that will not be tried again
+   * at the head lists it again, as a follow-up, and the merge goes on.
    */
   recommended?: true;
   filedIn?: string;
@@ -479,8 +483,9 @@ export type Cause =
   /**
    * `onMain`: of an ejected PR's CI fix on the moved default branch (TaskTrigger.onMain), whose tries count under `ci-fix:main`.
    * `batch`: of a CI fix for the merge batch the PR failed alone in (TaskTrigger.failedBatch), as opposed to the PR's own red CI.
+   * `checked`: of a fix whose fix-up checks found a part not made twice (Part.checkFailed), not of failed tries.
    */
-  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string; onMain?: true; batch?: number }
+  | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string; onMain?: true; batch?: number; checked?: true }
   /**
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.

@@ -25,9 +25,13 @@ test("a head is accepted through our own pushes only: someone else's commit unde
   assert.equal(reachedByOwn([...edges, { from: "x", to: "d" }], "a", "d"), false);
   // Our fix-up after the approval keeps the full review covering the head only once its fix-check read it, which next() starts
   // first; the author's push never does.
-  const unchecked = reviewFacts(row(), "c", [task(1, {}), fix], edges);
+  const made = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "fixed" as const, fixedAt: "b" }];
+  const unchecked = reviewFacts(row({ parts: made }), "c", [task(1, {}), fix], edges);
   assert.equal(unchecked.finalCovered, false);
   assert.deepEqual(unchecked.fixCheck, { fixTask: 2, parts: [1] });
+  // Someone else's push on top of the fix-up leaves the check owed while its parts stay fixed; a push taken away planned them again.
+  assert.deepEqual(reviewFacts(row({ parts: made }), "x", [task(1, {}), fix], edges).fixCheck, { fixTask: 2, parts: [1] });
+  assert.equal(reviewFacts(row({ parts: made.map((p) => ({ ...p, state: "planned" as const })) }), "x", [task(1, {}), fix], edges).fixCheck, undefined);
   const check = task(3, { scope: "fix-check", headAtStart: "c", trigger: { fixTask: 2, parts: [1] } });
   const checked = reviewFacts(row(), "c", [task(1, {}), fix, check], edges);
   assert.equal(checked.finalCovered, true);

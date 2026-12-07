@@ -1756,9 +1756,12 @@ describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () 
     const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const, checkFailed: 2 }];
     const question: Question = {
       id: 3, item: { repo: REPO, number: 7 }, kind: "failed-twice", text: "Fix failed twice", recommendation: [], options: [], state: "open", askedAt: NOW,
-      cause: { kind: "failed-twice", head: "aaa1111", task: "fix", taskId: 50 }, taskId: 50, inbox: [],
+      cause: { kind: "failed-twice", head: "aaa1111", task: "fix", taskId: 50, checked: true }, taskId: 50, inbox: [],
     };
     assert.equal(causeHolds(question, pr({ row: approved({ parts }), review: covered, question })), true);
+    // A question about the fix's own failed tries goes by its tries, whatever the parts' check count.
+    const tries = { ...question, cause: { kind: "failed-twice" as const, head: "aaa1111", task: "fix" as const, taskId: 50 } };
+    assert.equal(causeHolds(tries, pr({ row: approved({ parts }), review: covered, question: tries })), false);
     assert.equal(causeHolds(question, pr({ row: approved({ parts: [{ ...parts[0]!, state: "fixed" as const }] }), review: covered, question })), false);
   });
 });

@@ -804,8 +804,17 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       // conflict does not start again, and the PR goes back to the merge queue, which asks again onto its current base.
       if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
       // A fix that found its parts already made at this head marks them fixed there, as a push would.
-      const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
+      // A part the check of an earlier fix-up found not made is not marked on that claim: no push means no second check, so the
+      // claim counts as one more failed check and the part stays planned (twice: the fix stops).
+      const claimed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
+      const rejected = new Set(row.parts.filter((p) => claimed.has(p.n) && p.state === "planned" && p.checkFailed).map((p) => p.n));
+      const fixed = new Set([...claimed].filter((n) => !rejected.has(n)));
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
+      if (rejected.size) {
+        row.parts = row.parts.map((p) => (rejected.has(p.n) ? { ...p, checkFailed: (p.checkFailed ?? 0) + 1 } : p));
+        const twice = row.parts.filter((p) => rejected.has(p.n) && (p.checkFailed ?? 0) >= 2).map((p) => p.n);
+        checkStops(it, task, twice, task.id, `it found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} already made, which its check had found not made`);
+      }
       describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
       // nobody: its dismissal or its question says what it found.
@@ -1230,28 +1239,50 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
  * (`Finding.part`) plans that part again: the first time with `checkFailed` 1, so check 12 sends one more fix-up. A part whose check
  * failed before has failed twice, and its fix stops as one that failed twice does (fixStops): a part planned only as recommended is
  * listed again as a follow-up and the merge goes on; any other asks failed-twice about the fix, a question that holds while such a
- * part stays planned (next.ts causeHolds). A finding that names no part is a defect of the fix-up's own diff: a new blocking part,
- * planned (addFindings).
+ * part stays planned (next.ts causeHolds). A finding that restates a targeted part (its title, file and line) names it. A finding that
+ * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
+ * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
+ * (`notMade`) for the fix-up that makes it again.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
-  const findings = result.findings ?? [];
-  const loose = findings.filter((f) => f.part === undefined);
-  if (loose.length) addFindings(row, task, { ...result, findings: loose });
-  const named = new Set(findings.flatMap((f) => (f.part !== undefined ? [f.part] : [])));
-  if (!named.size) return;
+  const targeted = new Set(task.trigger.parts ?? []);
+  const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
+  // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
+  const restated = new Map(row.parts.filter((p) => targeted.has(p.n) && p.state !== "dropped").map((p) => [partKey(p), p.n] as const));
+  const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
   const twice: number[] = [];
+  const loose = findings.filter((f) => f.part === undefined);
+  if (loose.length) {
+    // A part a check added is itself checked once its fix-up is made: a chain of loose findings counts one more `checkFailed` at
+    // each link, so the second link stops as a part found not made twice does.
+    const depth = 1 + Math.max(0, ...row.parts.filter((p) => targeted.has(p.n)).map((p) => p.checkFailed ?? 0));
+    const had = new Set(row.parts.map((p) => p.n));
+    addFindings(row, task, { ...result, findings: loose });
+    row.parts = row.parts.map((p) => {
+      if (had.has(p.n) || p.state !== "planned") return p;
+      if (depth >= 2) twice.push(p.n);
+      return { ...p, checkFailed: depth };
+    });
+  }
+  // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
+  const reasons = new Map<number, string>();
+  for (const f of findings) if (f.part !== undefined) reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
   row.parts = row.parts.map((p) => {
-    if (!named.has(p.n) || p.state === "dropped") return p;
+    if (!reasons.has(p.n) || p.state === "dropped") return p;
     const failed = (p.checkFailed ?? 0) + 1;
     if (failed >= 2) twice.push(p.n);
-    return { ...p, state: "planned", checkFailed: failed };
+    return { ...p, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
   });
+  checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
+}
+
+/** The fix whose parts failed twice a check of its fix-up (or its claim of a part a check found not made) stops like one that failed twice. */
+function checkStops(it: Intent, task: Pick<Task, "headAtStart">, twice: number[], taskId: number, why: string): void {
   if (!twice.length) return;
   const fix = { kind: "fix" as const, scope: null, instruction: null, trigger: { parts: twice }, headAtStart: task.headAtStart };
-  if (!fixStops(row, fix, { kind: "failed-twice", own: false })) return;
-  const why = `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`;
-  it.failedTwice = { ask: failedTwiceAsk(fix, task.trigger.fixTask ?? task.id, why), own: false };
+  if (!fixStops(it.row, fix, { kind: "failed-twice", own: false })) return;
+  it.failedTwice = { ask: failedTwiceAsk(fix, taskId, why, false, true), own: false };
 }
 
 /**
@@ -1273,8 +1304,8 @@ function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean)
 }
 
 /**
- * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because the
- * full review recommended them are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
+ * A task that stops at this head, and what its fix's recommended parts become: the parts of a fix's scope planned only because a
+ * review recommended them (the full review's recommendation, or a pre-merge finding in a file the PR changes) are listed again (follow-ups; the merge goes on), and the return says whether the stop still asks.
  * - `cannot` (only a person can clear what stops it): recommended parts alone ask nothing; beside other parts, a fix with a try
  *   left (`triesLeft`) goes on with those only, so a blocker that needs the file asks then (the file may have been needed only
  *   for a part now listed).

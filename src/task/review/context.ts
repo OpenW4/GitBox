@@ -190,7 +190,7 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
     const beyond = reviewed ? await landedBeyond(task, deps, m.text) : null;
     if (!reviewed || beyond === null) {
       const unread = reviewed ? `The pull request's diff at ${short(reviewed)}, which the review before the merge read, could not be read, so check all of what the merge landed.` : null;
-      return { ...fixes, text: [unread, fixes.text].filter(Boolean).join(" ") || null, diff: m.text };
+      return { ...fixes, text: [unread, fixes.text].filter(Boolean).join(" ") || null, diff: m.text, ...(reviewed && { whole: true as const }) };
     }
     const what = beyond
       ? `${PR_DIFF_PATH} holds only what the merge landed beyond the pull request's diff at ${short(reviewed)}, which the review before the merge read: hunks it did not have, and its hunks marked "(gone)" that did not land.`
@@ -229,7 +229,7 @@ async function fixCheckContext(db: Db, task: Task, deps: ReviewContextDeps): Pro
   const d = await ownDelta(db, task, fix.headAtStart, fix.pushedHead, deps);
   const between = `fix task ${fix.id}, from ${short(fix.headAtStart)} to ${short(fix.pushedHead)}`;
   if ("unseparated" in d) {
-    return { text: `The own diff of ${between} could not be told apart from the rest of the pull request (${d.unseparated}). Judge the commits between the two heads in /work/src (git diff ${short(fix.headAtStart)} ${short(fix.pushedHead)}).`, files: [] };
+    return { text: `The own diff of ${between} could not be told apart from the rest of the pull request (${d.unseparated}). Judge the commits between the two heads (${short(fix.headAtStart)} to ${short(fix.pushedHead)}) where /work/src has them; where it does not, judge the parts from the files at the head.`, files: [] };
   }
   if (!d.delta) return { text: `The own diff of ${between} leaves the pull request's diff as it was: say whether the parts are made at this head.`, files: [] };
   return { text: `${DELTA_PATH} holds the own diff of ${between}: what it changed in the pull request's diff. Files: ${filesLine(splitDiff(d.delta).map((f) => f.path))}.`, files: [{ path: DELTA_PATH, text: d.delta }] };

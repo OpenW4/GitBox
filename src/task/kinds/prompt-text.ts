@@ -61,7 +61,7 @@ export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId |
 export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string =>
   renderClaude(id, [{ ref: `${item.repo}#${item.number}`, task, repo_guidance: repoGuidance(item.repo) }]);
 
-const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state });
+const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state, ...(p.notMade && { checkFoundNotMade: p.notMade }) });
 
 /** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
 export function consumersLines(i: SessionInput): string[] {

@@ -1,7 +1,7 @@
 // Task kind `review` (design 3.3): eight scopes on a read-only session; `investigate` is the issue review of a bug, whose
 // recommendation the harness builds from its verdict (src/task/investigate.ts). Findings come back as parts (the reducer numbers them:
-// on an item approved for merge the blocking ones and those the full review's recommendation names for fixing are planned, the
-// rest listed and filed as follow-ups at the merge); a delta
+// on an item approved for merge the blocking ones, those the full review's recommendation names for fixing and the pre-merge
+// review's non-blocking ones in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
 import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
@@ -243,8 +243,9 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
 
 /**
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
- * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps only blocking findings, and a finding's `part` only
- * when the fix targeted that part.
+ * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
+ * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
+ * targeted that part.
  */
 function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
   if (scope === "pre-merge") {
@@ -253,7 +254,8 @@ function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], dif
   }
   if (scope === "fix-check") {
     const targeted = new Set(task.trigger.parts ?? []);
-    return findings.filter((f) => f.blocking).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
+    const names = (f: Finding): boolean => f.part !== undefined && targeted.has(f.part);
+    return findings.filter((f) => f.blocking || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
   }
   return findings.map(({ part: _p, ...f }) => f);
 }
@@ -278,6 +280,8 @@ function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?:
   if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text, 600) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Recommendation: fix the blocking problems above before the merge.");
+  // A pre-merge review's non-blocking findings in the PR's files are fixed in one fix-up before the merge (reduce.ts addFindings).
+  if (scope === "pre-merge" && (r.findings ?? []).some((f) => f.inPr && !f.placement)) return t("Recommendation: AutoCraft fixes the findings in this pull request's files before the merge.");
   return t("Recommendation: merge after CI passes.");
 }
 

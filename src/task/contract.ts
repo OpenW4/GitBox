@@ -811,6 +811,11 @@ export type TextProblem = { field: string; message: string; text: string };
  */
 export type KindContext = {
   text: string | null; files: { path: string; text: string }[]; diff?: string | null;
+  /**
+   * A post-merge review's: the diff is the whole merged change, though a pre-merge review covered a head (TaskTrigger.reviewed),
+   * because that head's diff could not be read.
+   */
+  whole?: true;
   /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
   upstreams?: string[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */

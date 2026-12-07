@@ -139,7 +139,7 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
           case "delta": return t("Reviewing the new commits");
           case "final": return t("Making the final check before the merge");
           case "post-merge": return t("Reviewing the merged change");
-          case "pre-merge": return t("Waiting for the pre-merge review");
+          case "pre-merge": return t("Reviewing the PR before the merge");
           case "fix-check": return t("Checking AutoCraft's fix-up");
           case "issue": return t("Reviewing the issue");
           case "investigate": return t("Investigating the bug");

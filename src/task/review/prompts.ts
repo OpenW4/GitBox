@@ -37,17 +37,28 @@ function partLine(p: Part): string {
   return `- ${p.n} [${p.state}${p.blocking ? ", blocking" : ""}] ${p.title}${at}`;
 }
 
+/** A part's line and its detail, which says what making it takes; the detail is untrusted text, placed as data. */
+function partWithDetail(p: Part): string {
+  const detail = p.detail?.trim();
+  return detail ? `${partLine(p)}\n  ${data(detail).replace(/\n/g, "\n  ")}` : partLine(p);
+}
+
+/** A part that asks only for a new title or description of the pull request is no change to the files, so the fix-up's diff cannot show it. */
+const DESCRIPTION_PARTS_NOTE = "A part that asks only for a change to the pull request's title or description is not a change to the files: the fix-up's diff cannot show it, so do not report it as not made.";
+
 const person = (login: string): boolean => login !== AUTO_RULE;
 
 /**
  * What a person already settled on the item: the merge approval (a maintainer's, not the automatic rule's), and the scope, which
  * an approval or a start at merge or implement settles (a start at review asks the review whether the change is wanted).
  */
-export function standingLines(s: ItemStanding | null | undefined): string[] {
+export function standingLines(s: ItemStanding | null | undefined, scope?: ReviewScope): string[] {
   if (!s) return [];
   const out: string[] = [];
   const approved = s.approved && person(s.approved.login) ? s.approved : null;
-  if (approved) out.push(`${approved.login} approved this item for merge on ${approved.at.slice(0, 10)}. Blocking findings are fixed before the merge; everything else becomes a follow-up issue. Do not ask whether to merge.`);
+  // A review before the merge says what becomes of the other findings in its own stage lines (stageLines).
+  const rest = scope === "pre-merge" ? "" : "; everything else becomes a follow-up issue";
+  if (approved) out.push(`${approved.login} approved this item for merge on ${approved.at.slice(0, 10)}. Blocking findings are fixed before the merge${rest}. Do not ask whether to merge.`);
   const settled = approved ?? (s.started && person(s.started.login) && s.goal !== null && s.goal !== "review" ? s.started : null);
   if (settled) out.push(`${settled.login} settled that this change belongs in the project. Do not ask about its scope or whether it is wanted, and do not recommend closing it for scope: judge the code only.`);
   return out;
@@ -131,20 +142,24 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
   const item = input.item;
   // The discussion is already fitted to its budget, maintainers' words first (src/task/review/discussion.ts).
   const comments = item.comments.map(entryText).join("\n");
-  const standing = standingLines(input.standing);
+  const standing = standingLines(input.standing, scope);
   const next = firstNewPart(input.parts);
   const parts = input.parts.filter((p) => p.state !== "dropped");
   // A fix-up's check reads only the fix-up's own diff and its parts (the context's text and DELTA_PATH).
   const narrow = scope === "fix-check";
-  const merged = task.trigger.reviewed ? `change the merge landed beyond ${short(task.trigger.reviewed)}` : "merged change";
+  // The head a pre-merge review covered, unless its diff could not be read: the whole merged change is then what the review gets.
+  const reviewed = input.context?.whole ? null : task.trigger.reviewed ?? null;
+  const merged = reviewed ? `change the merge landed beyond ${short(reviewed)}` : "merged change";
   const files = [
     ...(input.diff !== null && !narrow ? [`- ${PR_DIFF_PATH}: the ${scope === "post-merge" ? merged : `pull request's diff at ${to}`}`] : []),
     ...input.ciLogs.map((l) => `- ${l.path}: the log of the failing check ${l.check}`),
   ];
   const heads = headsLine(scope, from, to);
-  const stage = stageLines(scope, task.trigger.reviewed ?? null);
-  // The diff the review judges: a delta review's delta when it has one, else the PR's diff (or what the merge landed).
-  const judged = input.context?.files.find((f) => f.path === DELTA_PATH) ?? (input.diff !== null ? { path: PR_DIFF_PATH, text: input.diff } : null);
+  const stage = stageLines(scope, reviewed);
+  // The diff the review judges: a delta review's delta when it has one, else the PR's diff (or what the merge landed). A fix-up's
+  // check judges only the fix-up's own diff: with none it has no large change to work through.
+  const delta = input.context?.files.find((f) => f.path === DELTA_PATH);
+  const judged = narrow ? delta ?? null : delta ?? (input.diff !== null ? { path: PR_DIFF_PATH, text: input.diff } : null);
   const large = judged ? largeChangeNote(judged.path, judged.text) : null;
   const out = [
     `# ${TITLE[scope]}: ${task.item.repo}#${task.item.number}`,
@@ -153,7 +168,7 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
     ...extra,
     ...(standing.length ? [`## What a person settled\n\n${standing.join("\n")}`] : []),
     ...(context ? [`## The change to judge\n\n${context}`] : []),
-    ...(narrow ? [`## The parts the fix-up was meant to make\n\n${input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n)).map(partLine).join("\n") || "(none listed)"}`] : []),
+    ...(narrow ? [`## The parts the fix-up was meant to make\n\n${input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n)).map(partWithDetail).join("\n") || "(none listed)"}\n\n${DESCRIPTION_PARTS_NOTE}`] : []),
     ...((scope === "full" || scope === "final") && input.context?.investigation ? [`${BUG_SECTION}\n\n${data(input.context.investigation)}`] : []),
     ...(input.context?.upstreams?.length ? [`## Upstream repositories\n\n${task.item.repo} depends on these tracked repositories: ${input.context.upstreams.join(", ")}. A placement finding names one of them.`] : []),
     ...(files.length ? [`## Input files\n\n${files.join("\n")}`] : []),
