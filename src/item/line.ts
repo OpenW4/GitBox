@@ -484,6 +484,7 @@ function cannotWhy(rule: string | null): string {
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
+    case "lint-timeout": return t("Its lint keeps hitting its time limit");
     default: return t("Only a person can do the next step");
   }
 }
