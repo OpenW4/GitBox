@@ -157,29 +157,47 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
 }
 
 /**
- * The consumers the pull request's newest full review that replied or asked a decision at the pull request's current head (the
- * mirror's) found the change breaks; null when there is no such review or it lists none, so a push leaves no stale line. The result
- * is parsed only when it mentions `breaks`. 1 statement.
+ * The consumers each pull request's newest full review that replied or asked a decision at the pull request's current head (the
+ * mirror's) found the change breaks, by `repo#number`; a PR with no such review, or whose newest lists none, is absent, so a push
+ * leaves no stale line. Only the newest review's result is read, and parsed only when it mentions `breaks`. 1 statement per chunk.
  */
-export async function latestBreaks(db: Db, item: ItemKey): Promise<Break[] | null> {
+export async function latestBreaksOf(db: Db, prs: readonly ItemKey[]): Promise<Map<string, Break[]>> {
+  const out = new Map<string, Break[]>();
+  if (!prs.length) return out;
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
-    .select("t.result").where("t.repo", "=", item.repo).where("t.number", "=", item.number)
-    .where("t.kind", "=", "review").where("t.state", "=", "done").where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
-    .where((eb) => eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")])).whereRef("t.head_at_start", "=", "i.head_oid").orderBy("t.id", "desc").limit(1), { label: "task.latestBreaks" });
-  if (!r?.result?.includes('"breaks"')) return null;
-  return parse<TaskResult | null>(r.result, null)?.breaks ?? null;
+  for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
+    const newest = q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
+      .select((eb) => eb.fn.max("t.id").as("id")).where(kx.refIn(db, "t", part))
+      .where("t.kind", "=", "review").where("t.state", "=", "done").where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
+      .where((eb) => eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")])).whereRef("t.head_at_start", "=", "i.head_oid").groupBy(["t.repo", "t.number"]);
+    const rows = await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "result"]).where("id", "in", newest), { label: "task.latestBreaks" });
+    for (const r of rows) {
+      if (!r.result?.includes('"breaks"')) continue;
+      const breaks = parse<TaskResult | null>(r.result, null)?.breaks;
+      if (breaks) out.set(keyOf({ repo: r.repo, number: Number(r.number) }), breaks);
+    }
+  }
+  return out;
 }
 
 /**
- * The item's plan tasks and issue reviews (investigations included) that ended with a result, oldest first: what its plans, current
- * plan and investigation read (src/task/plan.ts, src/task/investigate.ts).
+ * Each item's plan tasks and issue reviews (investigations included) that ended with a result, oldest first, by `repo#number`: what
+ * its plans, current plan and investigation read (src/task/plan.ts, src/task/investigate.ts). An item with none is absent. 1
+ * statement per chunk.
  */
-export async function planTasksOf(db: Db, item: ItemKey): Promise<Task[]> {
+export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, Task[]>> {
+  const out = new Map<string, Task[]>();
+  if (!items.length) return out;
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number)
-    .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "in", ["issue", "investigate"])])])).orderBy("id"));
-  return rows.map((r) => taskOf(r as TaskDbRow));
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", part))
+      .where("state", "=", "done").where("outcome", "=", "replied").where((eb) => eb.or([eb("kind", "=", "plan"), eb.and([eb("kind", "=", "review"), eb("scope", "in", ["issue", "investigate"])])])).orderBy("id"));
+    for (const r of rows) {
+      const t = taskOf(r as TaskDbRow);
+      (out.get(keyOf(t.item)) ?? out.set(keyOf(t.item), []).get(keyOf(t.item))!).push(t);
+    }
+  }
+  return out;
 }
 
 /**
