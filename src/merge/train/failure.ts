@@ -769,21 +769,23 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
     }
     const started = await ctx.ci.rerunFailed(car, verdict.runIds);
     if (started === "again") {
-      const until = new Date(Date.parse(car.firstFailedAt ?? at) + RERUN_REFUSED_MAX_MS).toISOString().slice(11, 16);
+      // The bound counts from the car's first refused try, as rerunFailed stored it: this one, when none was refused before.
+      const refusedAt = (await loadCars(ctx.db, [car.id])).get(car.id)?.rerunRefusedAt ?? car.rerunRefusedAt ?? at;
+      const until = new Date(Date.parse(refusedAt) + RERUN_REFUSED_MAX_MS).toISOString().slice(11, 16);
       await note(`its CI failed (${why}); the rerun of its failed jobs was refused and is asked again until ${until} UTC, then counts as used`);
       return train;
     }
     if (started === "used") {
       // No rerun can start: the car is decided again as one whose rerun was used (a car of one ejects its PR), in this same pass.
-      const used: Car = { ...car, ciReruns: car.ciReruns + 1, ciRerunAt: null, summary: `its CI failed (${why}); its failed jobs could not be rerun, so its rerun counts as used` };
-      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: used.ciReruns, ciRerunAt: null, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob, summary: used.summary }, onlyIf: ACTIVE_BATCH }]);
+      const used: Car = { ...car, ciReruns: car.ciReruns + 1, ciRerunAt: null, rerunRefusedAt: null, summary: `its CI failed (${why}); its failed jobs could not be rerun, so its rerun counts as used` };
+      await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: used.ciReruns, ciRerunAt: null, rerunRefusedAt: null, firstFailedAt: car.firstFailedAt, failedJob: car.failedJob, summary: used.summary }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: ${used.summary}`);
       const next = await loadTrain(ctx.db, ctx.repo);
       // The PRs that were wrong were sent back above; the decision again must not send them back twice.
       const rest = { ...facts, wrong: [] };
       return applyVerdict(ctx, next, used, reading, rest, await verdictOf(ctx, next, used, reading, rest, idx), o);
     }
-    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, firstFailedAt: null, failedJob: null, summary: `its CI failed (${why}); its failed jobs are rerun once` }, onlyIf: ACTIVE_BATCH }]);
+    await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { ciReruns: car.ciReruns + 1, ciRerunAt: at, rerunRefusedAt: null, firstFailedAt: null, failedJob: null, summary: `its CI failed (${why}); its failed jobs are rerun once` }, onlyIf: ACTIVE_BATCH }]);
     ctx.log(`  ${car.branch}: ${why}; reran its failed jobs once`);
     return await loadTrain(ctx.db, ctx.repo);
   }

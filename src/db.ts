@@ -750,6 +750,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["task_runs", "no_log_checks", "TEXT"],
   // When a person last asked for a plain issue review, investigated before or not; `investigate` clears it (src/item/contract.ts ItemRow.reviewAskedAt).
   ["item_state", "review_asked_at", "TEXT"],
+  // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
+  // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
+  ["merge_batches", "rerun_refused_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
