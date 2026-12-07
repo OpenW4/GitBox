@@ -76,8 +76,8 @@ const SETTLE_MS = 2_000;
 /**
  * An item the mirror has no copy of that a person named: reads it from GitHub through the drain (readAfter, where any read at all
  * will do, so an item read before is not queued again), then looks for it with `load` for a moment. `pending`: the read did not
- * finish in `waitMs` or before `o.signal` aborted; else a null `found` means GitHub gave no copy, or the copy is of an item AutoCraft
- * does not take up. `o.tick` is paced over the read and the look that follows it together.
+ * finish in `waitMs`, or `o.signal` aborted before the read finished or before the item showed up; else a null `found` means GitHub
+ * gave no copy, or the copy is of an item AutoCraft does not take up. `o.tick` is paced over the read and the look that follows it together.
  */
 export async function readMissing<T>(db: Db, r: { repo: string; number: number }, load: () => Promise<T | null>, waitMs: number, o?: ReadWait): Promise<{ found: T | null; pending: boolean }> {
   const signal = o?.signal, beat = beatOf(o);
@@ -86,7 +86,10 @@ export async function readMissing<T>(db: Db, r: { repo: string; number: number }
   const until = Date.now() + SETTLE_MS;
   for (;;) {
     const found = await db.fresh(load);
-    if (found !== null || Date.now() >= until || signal?.aborted) return { found, pending: false };
+    if (found !== null) return { found, pending: false };
+    if (Date.now() >= until) return { found: null, pending: false };
+    // The caller left before the item core's row showed up: the item may still come, so this is no "no copy".
+    if (signal?.aborted) return { found: null, pending: true };
     beat();
     await pause(Math.min(200, Math.max(1, until - Date.now())), signal);
   }

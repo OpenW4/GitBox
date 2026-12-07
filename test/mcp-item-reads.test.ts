@@ -186,6 +186,29 @@ test("read_item stops waiting for its refresh when the client goes away, and say
   await db.run(db.k.deleteFrom("main.sync_requests"));
 });
 
+test("get_item on an item the mirror lacks stops waiting when the client goes away, and says the read is still pending", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  const gone = new AbortController();
+  gone.abort();
+  const env = { ...as("mia", "maintainer"), wait: { signal: gone.signal, tick: () => {} } };
+  // No read was made: the wait for it ends at once, and the request stays queued for the drain.
+  let started = Date.now();
+  const unread = await call("get_item", { item: "photocraft#8" }, env);
+  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  assert.equal(unread.isError, true);
+  assert.match(unread.text, /did not finish in time/);
+  assert.deepEqual(await requests(), ["photocraft#8"]);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // The read finished, but the item core's row has not shown up: the look for it ends at once too, as pending, not as "no copy".
+  await db.run(db.k.insertInto("main.item_reads").values({ repo: "photocraft", number: 9, synced_at: new Date().toISOString().replace(/\.\d+Z$/, "Z") }));
+  started = Date.now();
+  const settling = await call("get_item", { item: "photocraft#9" }, env);
+  assert.ok(Date.now() - started < 1_500, `waited ${Date.now() - started} ms`);
+  assert.equal(settling.isError, true);
+  assert.match(settling.text, /did not finish in time/);
+  await db.run(db.k.deleteFrom("main.item_reads").where("number", "=", 9));
+});
+
 test("readAfter calls tick while it waits longer than the tick interval", async () => {
   await db.run(db.k.deleteFrom("main.sync_requests"));
   let ticks = 0;
