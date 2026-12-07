@@ -260,9 +260,12 @@ describe("/autocraft do", () => {
     await editAfter(linked);
     await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
     await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
-    assert.match(await run("d4", "u70", "review: photocraft#4"), /no write access/);
+    // No check of nora's permission and an app that cannot read it: the reply says it could not be read, not that she has no write access.
+    assert.match(await run("d4", "u70", "review: photocraft#4"), /could not read nora's write access/);
+    await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "read", checked_at: new Date().toISOString() }));
+    assert.match(await run("d6", "u70", "review: photocraft#4"), /no write access/);
     assert.equal(await workflows(), 0);
-    await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+    await db.run(db.k.updateTable("main.repo_permissions").set({ permission: "write", checked_at: new Date().toISOString() }).where("login", "=", "nora").where("repo", "=", "photocraft"));
     await run("d5", "u70", "review: photocraft#4");
     assert.equal(await workflows(), 1);
   });

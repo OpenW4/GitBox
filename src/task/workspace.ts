@@ -11,7 +11,7 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
+import { latestSeedFetch, recordNoFetch, recordNoMirror, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
 import { CloneIncompleteError, isCloneIncompleteText, missingObjects, type RepairFetch } from "../build/clone-repair.ts";
@@ -293,7 +293,9 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
  * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
  * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
  * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
- * pod, which can fetch, stay the check.
+ * pod, which can fetch, stay the check. A tree that needs no fetch, or that cannot be fetched for want of a crate mirror, records a
+ * done or a failed no-mirror seed row (recordNoFetch, recordNoMirror), so the workspace's latest seed fetch row always follows the
+ * current tree: the tools' missing-crates note and a later `asSeeded` call read this tree's state, not an earlier one's.
  */
 export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string, o: { asSeeded?: boolean } = {}): Promise<DependencyFetch> {
   const db = env.db;
@@ -305,7 +307,11 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
     return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
   }
   const need = await seedFetchNeed(db, w, at);
-  if (need !== "fetch") return { state: need };
+  if (need !== "fetch") {
+    // The row says what this tree's crates are, so a row an earlier tree left (a no-mirror one) no longer speaks for it.
+    await (need === "no-mirror" ? recordNoMirror : recordNoFetch)(db, w.id, SRC, { ...(env.now && { now: env.now }) });
+    return { state: need };
+  }
   await env.stop?.();
   const row = await startSeedFetch(db, env.api, w, SRC, { ...(env.now && { now: env.now }), log: (line) => env.log(`${line} at ${short(at)}`) });
   return { state: "started", row, ...(node && { node: true }) };

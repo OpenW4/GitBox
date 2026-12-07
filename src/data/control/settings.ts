@@ -118,9 +118,10 @@ export const SETTINGS = {
    */
   callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
-   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
-   * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
-   * processes, with no room check. Read at every start pass.
+   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and,
+   * for a new task job, a Task Runner's room for its calls (a resumed one, woken after a park or a restart, starts without room);
+   * `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active processes, with no room check. Read at
+   * every start pass.
    */
   taskAdmission: reg<"jobs" | "inflight">("task_admission", "text", "jobs", { live: true, owner: "jobs", shown: false }, (r) => (r === "inflight" ? "inflight" : "jobs")),
   /** With task_admission `inflight`: the most task runs in flight at once (running, parked, or woken to resume). */
@@ -254,7 +255,8 @@ export const SETTINGS = {
   sessionCapMinutes: reg("session_cap_minutes", "int", SESSION_LIMIT_DEFAULTS.capMinutes, { owner: "core" }, (r) => intIn(r, 5, 12 * 60, SESSION_LIMIT_DEFAULTS.capMinutes)),
   /**
    * The full review's variant (src/task/review/variant.ts): `auto` (a plan by the diff's size, src/task/review/plan.ts), `baseline`
-   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval.
+   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval. A value that names no
+   * variant (a typo, bad JSON) is logged and the full review runs `auto`.
    */
   reviewVariant: reg("review_variant", "text", "auto", { owner: "core" }, (r) => r?.trim() || "auto"),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),

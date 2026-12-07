@@ -71,7 +71,7 @@ export function yesText(question: Pick<Question, "recommendation" | "cause">): s
  * clause without the details (the runner, counts in parentheses, what ends the wait). `pub` is what public surfaces (Discord, the
  * GitHub status comment and merge check) show: no internal login (a Task Runner owner's or a sign-in wait's; a wait on the author or a reviewer names that public
  * GitHub login on purpose), Task Runner, slot, quota, login-refresh, offline, pod, volume, workspace
- * environment or infrastructure detail, and nothing that changes at every check that settles. `head` and `pub` have no closing
+ * environment or infrastructure detail, no retry time, and nothing that changes at every check that settles. `head` and `pub` have no closing
  * punctuation: headline() and publicLine() add it.
  */
 export type Said = { line: string; head: string; pub: string };
@@ -236,7 +236,9 @@ function waitDraft(wait: Wait): Draft {
       }
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
-        return shown(said(t("{car} did not land ({reason}); it is tried again at {until}.", { car: carName(d, true), reason: oneLine(d.held, 160), until }), t("{car} is tried again at {until}", { car: carName(d, true), until })));
+        // Publicly without the time, which moves at every retry.
+        return said(t("{car} did not land ({reason}); it is tried again at {until}.", { car: carName(d, true), reason: oneLine(d.held, 160), until }), t("{car} is tried again at {until}", { car: carName(d, true), until }),
+          t("{car} is tried again", { car: carName(d, true) }));
       }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
         return shown(said(t("Rerunning the failed CI of {car}; ends when the rerun finishes.", { car: carName(d) }), t("Rerunning the failed CI of {car}", { car: carName(d) })));
@@ -460,14 +462,15 @@ function waitDraft(wait: Wait): Draft {
     }
     case "backoff": {
       const until = when(wait.until);
-      if ("merge" in wait.detail) return shown(said(t("The merge is tried again at {until} ({reason}).", { until, reason: wait.detail.merge }), t("The merge is tried again at {until}", { until })));
+      // A retry time moves at every retry, so the public forms below leave it out.
+      if ("merge" in wait.detail) return said(t("The merge is tried again at {until} ({reason}).", { until, reason: wait.detail.merge }), t("The merge is tried again at {until}", { until }), t("The merge is tried again"));
       // Publicly without the error, which can name infrastructure.
       const unreadSaid = (u: { head: string; error: string }): Draft => {
         const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
         return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }), t("The diff at {head} could not be read", { head }));
       };
       if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
-      if ("ci" in wait.detail) return shown(said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until })));
+      if ("ci" in wait.detail) return said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until }), t("AutoCraft CI could not run"));
       if (wait.detail.unread) return unreadSaid(wait.detail.unread);
       // Publicly without the layer.
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";

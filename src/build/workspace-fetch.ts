@@ -17,7 +17,8 @@
 // counts as ready (recordSeedFetch, then startSeedFetchOn), so no call that needs the dependencies runs in the tree before it;
 // a Rust tree whose crates are missing and that has no crate mirror gets a failed row instead (recordNoMirror), which tells the
 // session's first command that needs them (noMirrorNoted). The harness takes the launcher's row as the seed's fetch
-// (latestSeedFetch) instead of starting another.
+// (latestSeedFetch) instead of starting another. Its reseed records a row for every outcome: the running fetch, the failed
+// no-mirror row, or a done row when the tree needs no fetch (recordNoFetch), so the latest row always follows the current tree.
 //
 // The seed's fetch runs beside the session's model call: the call is made once the tree and the inputs are in place, and the
 // tools that need the dependencies (NEEDS_DEPENDENCIES) wait for the fetch first (seedFetchWait). Its running
@@ -69,9 +70,11 @@ export type FetchResult = { text: string; isError?: boolean; infra?: { layer: In
 /**
  * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
  * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
+ * `readOnly`: the session may not change the tree, so a Node fetch takes pnpm-lock.yaml as it is: no resolve, nothing written back.
+ * `limitMs`: the most the wait for the pod may take, counted from before an earlier pod is removed (FETCH_CALL_MS when unset); past
+ * it the pod is deleted and the call fails.
  */
-/** `readOnly`: the session may not change the tree, so a Node fetch takes pnpm-lock.yaml as it is: no resolve, nothing written back. */
-export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch"; readOnly?: boolean };
+export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch"; readOnly?: boolean; limitMs?: number };
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
@@ -216,7 +219,7 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
     return infraFailed("pod", `the fetch pod could not be started: ${cleanOutput(Buffer.from((e as Error).message ?? String(e))).slice(0, 300)}`);
   }
   try {
-    const pod = await finished(db, api, w, ns, name, started, o.pollMs ?? POLL_MS, now);
+    const pod = await finished(db, api, w, ns, name, started, o.limitMs ?? FETCH_CALL_MS, o.pollMs ?? POLL_MS, now);
     if (!("metadata" in pod)) return pod;
     const log = cleanOutput(Buffer.from(await api.podLog(ns, name, FETCH_CONTAINER, FETCH_LOG_TAIL + 1024).catch(() => "")));
     return { pod, log, ms: now() - started, w };
@@ -247,16 +250,22 @@ export const mirrorDown = (p: KPod): boolean => {
   return !!wait && wait.exitCode !== 0;
 };
 
-/** Waits until the fetch pod has ended; a failure says why it will not, all of them AutoCraft's layers. */
-async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, pollMs: number, now: () => number): Promise<KPod | FetchResult> {
+/** A time limit as a fetch failure names it: whole minutes in min, anything else in seconds. */
+const limitText = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} min` : seconds(ms));
+
+/**
+ * Waits until the fetch pod has ended, at most `limitMs` after `started`; a failure says why it will not, all of them AutoCraft's
+ * layers.
+ */
+async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, limitMs: number, pollMs: number, now: () => number): Promise<KPod | FetchResult> {
   const pause = () => new Promise((r) => setTimeout(r, pollMs));
   for (;;) {
     let pods: KPod[];
-    // A failed read (the API server busy or restarting) is read again until the call's deadline; the pod keeps running.
+    // A failed read (the API server busy or restarting) is read again until the call's limit; the pod keeps running.
     try {
       pods = await api.listPods(ns, fetchSelector(w.id));
     } catch (e) {
-      if (now() - started > FETCH_CALL_MS) return infraFailed("cluster", `the fetch pod could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
+      if (now() - started > limitMs) return infraFailed("cluster", `the fetch pod could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
       await pause();
       continue;
     }
@@ -272,7 +281,7 @@ async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name:
       const sched = p.status?.conditions?.find((c) => c.type === "PodScheduled" && c.status === "False");
       return infraFailed("pod", `the fetch pod did not start within ${FETCH_START_MS / 60_000} min${sched ? `: ${cleanOutput(Buffer.from(sched.message ?? sched.reason ?? "")).slice(0, 300)}` : ""}`);
     }
-    if (at - started > FETCH_CALL_MS) return infraFailed("network", `the fetch did not end within ${Math.round(FETCH_CALL_MS / 60_000)} min`);
+    if (at - started > limitMs) return infraFailed("network", `the fetch did not end within ${limitText(limitMs)}`);
     const cur = await getWorkspace(db, w.id).catch(() => w);
     if (cur?.state !== "ready" || cur.pod !== w.pod) return infraFailed("workspace", `the workspace was ${cur?.state ?? "removed"} during the fetch`);
     await pause();
@@ -448,6 +457,28 @@ export async function recordNoMirror(db: Db, workspaceId: number, dir: string, o
     workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir, mirror: "none" }), state: "failed", result: JSON.stringify({ output: NO_MIRROR_OUTPUT }),
     created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
   }]);
+  forgetEndedFetch(workspaceId);
+}
+
+/** Drops this process's record of a fetch of the workspace that ended, so a failure of an earlier tree is not told to a call that runs on a tree whose row says otherwise. */
+function forgetEndedFetch(workspaceId: number): void {
+  if (seedFetches.get(workspaceId)?.settled) seedFetches.delete(workspaceId);
+}
+
+const NO_FETCH_OUTPUT = "not fetched: the Cargo.lock files match the crates the workspace already holds";
+
+/**
+ * Records that the tree at `dir` in workspace `workspaceId` needs no fetch (seedFetchNeed `unchanged`): a seed fetch row done at
+ * once, so the workspace's latest seed fetch row (latestSeedFetch) follows this tree and not an earlier one's, such as a no-mirror
+ * row of a tree whose crates were missing. No call waits for it.
+ */
+export async function recordNoFetch(db: Db, workspaceId: number, dir: string, o: { now?: () => number } = {}): Promise<void> {
+  const iso = new Date((o.now ?? Date.now)()).toISOString();
+  await addWorkspaceCalls(db, [{
+    workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "done", result: JSON.stringify({ output: NO_FETCH_OUTPUT }),
+    created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
+  }]);
+  forgetEndedFetch(workspaceId);
 }
 
 const DROPPED = "failed: not started: ";
@@ -745,7 +776,8 @@ export async function seedFetchIdle(db: Db, workspaceId: number, o: { pollMs?: n
 
 /**
  * A seed fetch row as latestSeedFetch reads it. `noMirror`: recorded by recordNoMirror; `dropped`: recorded for a seed that did not
- * make the workspace ready (dropSeedFetch). No fetch ran for either.
+ * make the workspace ready (dropSeedFetch). No fetch ran for either, nor for a done row recorded for a tree that needed none
+ * (recordNoFetch), which reads as a fetch that succeeded.
  */
 export type SeedFetchRow = { id: number; state: string; output: string; noMirror: boolean; dropped: boolean };
 

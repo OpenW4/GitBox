@@ -66,7 +66,7 @@ import type { UpstreamClones } from "./upstreams.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** How a run that ended because its workspace stopped answering begins its error. */
-const WORKSPACE_STOPPED = "the workspace stopped answering";
+export const WORKSPACE_STOPPED = "the workspace stopped answering";
 /** The ends of a task its workspace stopping may cause; the next one is the work's outcome. */
 const WORKSPACE_STOPS_MAX = 2;
 /** How a run that ended because its last fetch_dependencies call failed in AutoCraft's infrastructure begins its error. */
@@ -480,19 +480,28 @@ const isDocFile = (f: InputFile): boolean => f.path.startsWith(`${REPO_DOCS_DIR}
 
 /** Asked of a session whose reply was not the report. */
 export const REPORT_MESSAGE = "Your last reply was not the JSON report. Do not use tools. Reply with only the JSON report object, as the instructions describe.";
+/** REPORT_MESSAGE as a new session reads it, after the task's prompt and SESSION_GONE_NOTE: it writes the report itself. */
+export const REPORT_FRESH_MESSAGE = "The earlier session's last reply was not the JSON report. Check the tree, finish the task as the instructions describe, and write the JSON report yourself.";
 /** Asked of a session whose reply a restart lost after it was read and before the try used it. */
 export const LOST_REPLY_MESSAGE = "AutoCraft restarted and lost your last reply before it read the report. Do not use tools. Reply with only the JSON report object again, as the instructions describe.";
 /** Asked of a session that reported `pushed` with a tree that holds no change. */
 export const NO_CHANGE_MESSAGE = "You reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or reply with the report that says what you found instead.";
+/** NO_CHANGE_MESSAGE as a new session reads it: the earlier session reported `pushed`, this one has written no report yet. */
+export const NO_CHANGE_FRESH_MESSAGE = "The earlier session reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or write the JSON report that says what you found instead.";
 
-/** The follow-up turn for a gate refusal: every problem, with its file and line where the gate named one. */
-export function refusalMessage(problems: GateProblem[]): string {
+/**
+ * The follow-up turn for a gate refusal: every problem, with its file and line where the gate named one. `fresh`: as a new
+ * session reads it (TurnRequest.fresh), which writes the report itself.
+ */
+export function refusalMessage(problems: GateProblem[], o: { fresh?: boolean } = {}): string {
   const lines = problems.map((p) => `- ${p.path ? `${p.path}${p.line ? `:${p.line}` : ""}: ` : ""}${p.detail} (${p.step}, ${p.code})`);
+  if (o.fresh) return `AutoCraft's checks refused the earlier session's change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then write the JSON report yourself. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
   return `AutoCraft's checks refused your change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then reply with the JSON report again. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
 }
 
-/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). */
-export function unusableMessage(why: string): string {
+/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). `fresh`: as for refusalMessage. */
+export function unusableMessage(why: string, o: { fresh?: boolean } = {}): string {
+  if (o.fresh) return `AutoCraft could not take the earlier session's change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then write the JSON report yourself. If the task cannot be done so, say so in the report with outcome failed.`;
   return `AutoCraft could not take your change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then reply with the JSON report again. If the task cannot be done so, say so in the report with outcome failed.`;
 }
 
@@ -1042,6 +1051,12 @@ export function continuedNote(limit: TurnStopLimit, note: string): string {
 }
 
 /**
+ * The note a follow-up turn's fresh prompt (TurnRequest.fresh) gives after the task's prompt: the session that took the earlier
+ * turns is gone (its resume was refused or withdrawn), so this one starts in the same tree, and the follow-up comes after it.
+ */
+export const SESSION_GONE_NOTE = "Note from AutoCraft: the session that took the earlier turns of this task is gone, and this is a new one. /work/src keeps its changes. Go on from where it was: check the tree with `git status` and `git diff --stat` before you continue, and run long builds and tests only as far as you need them. What AutoCraft asked of the earlier session follows.";
+
+/**
  * The run after a progress stop goes on where the stopped run was (design 3.5): the task's stop is pending (taskStops: its
  * last end that is not infra is a stop the retry rule let go on), its session is still the task's and live, and the stop's
  * workspace still holds the tree (a parked one resumes on its volume or from its checkpoint). The seed is that tree's commit,
@@ -1167,9 +1182,13 @@ async function givenParts(db: Db, task: Task, run: TaskRun, input: SessionInput,
   return parts;
 }
 
-/** Asked of a session whose report would post text the lint refused: every problem, then the whole report again. */
-export function lintMessage(problems: TextProblem[]): string {
+/**
+ * Asked of a session whose report would post text the lint refused: every problem, then the whole report again. `fresh`: as a
+ * new session reads it (TurnRequest.fresh), which writes the report itself and keeps the problems out of its texts.
+ */
+export function lintMessage(problems: TextProblem[], o: { fresh?: boolean } = {}): string {
   const lines = problems.map((p) => `- ${p.field}: ${p.message}`);
+  if (o.fresh) return `AutoCraft posts parts of the report, and the earlier session's report held texts it could not post:\n${lines.join("\n")}\n\nFinish the task as the instructions describe and write the JSON report yourself, keeping these problems out of its texts.`;
   return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts changed as each line asks and nothing else changed.`;
 }
 
@@ -1184,6 +1203,15 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
+  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and SESSION_GONE_NOTE: the
+  // turn's fresh prompt, sent when its session's resume is refused or withdrawn (turnCall). Empty for a session's first turn (its
+  // prompt is the task's prompt already), after a cut (which starts a new session itself) and for a lost reply (asked again,
+  // never in a fresh session). A later ask adds to the earlier ones: the new session hears of every refusal and lint problem.
+  let again: string[] = [];
+  const followUp = (text: string, freshText: string): void => {
+    prompt = text;
+    again.push(freshText);
+  };
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
   // so a replay that writes it again after a stop between the two adds none). The record names the commit it judged: a later
@@ -1250,7 +1278,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
     }
     refusals++;
-    prompt = refusalMessage(g.problems);
+    followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
     return null;
   };
   for (;;) {
@@ -1267,6 +1295,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       const ready = st.result ? st : await replayable(st);
       if (!ready) {
         prompt = LOST_REPLY_MESSAGE;
+        again = [];
         continue;
       }
       const out = await atGate(ready, end);
@@ -1281,6 +1310,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
       ...(prompt === LOST_REPLY_MESSAGE && resume !== null && { askAgain: true as const }),
+      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again.join("\n\n")}` }),
     });
     adopt = undefined;
     n++;
@@ -1298,20 +1328,21 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
         await noteRun(db, run.id, { addLoginCuts: 1 });
       }
       prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText))}`;
+      again = [];
       resume = null;
       continue;
     }
     let report = r.report;
     if (!report) {
       if (reportAsks++ >= 1) return failed(`the session's reply was not the report: ${r.error ?? "unreadable"}`);
-      prompt = REPORT_MESSAGE;
+      followUp(REPORT_MESSAGE, REPORT_FRESH_MESSAGE);
       continue;
     }
     if (kind.lint && report.outcome !== "failed") {
       const stage = lintAsks ? "fix" : "first";
       const problems = await kind.lint(db, task, report, { stage, statements: c.input.ownerStatements, login: run.runner?.login ?? null });
       if (problems.length && !lintAsks++) {
-        prompt = lintMessage(problems);
+        followUp(lintMessage(problems), lintMessage(problems, { fresh: true }));
         continue;
       }
       // What the fix turn did not clear is not posted.
@@ -1319,35 +1350,36 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     if (report.outcome === "failed") {
       // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
-      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, it
-      // is the work's outcome as reported, so the model's cost stays bounded.
+      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, the
+      // dependency fetch's rule below still applies, with its own cap, and else it is the work's outcome as reported, so the
+      // model's cost stays bounded.
       const callId = Number(r.callId), wsId = Number(ws.id);
-      // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
-      // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
-      // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
-      // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost stays
-      // bounded. This is checked before the workspace stopping, as the fetch rows are marked infra too and would otherwise
-      // read as the workspace having stopped.
-      const fetchDown = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
-      if (fetchDown) {
-        const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
-        if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
-          await c.stopIfEnded();
-          return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
-        }
-      } else {
-        // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
-        // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read,
-        // it is the work's outcome as reported.
-        const down = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId) ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
-        const earlier = down === null ? Infinity
-          : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
-        if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
+      const known = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId);
+      // The workspace stopping is checked first, whatever a dependency fetch did before it: workspaceStopped leaves out the
+      // fetch calls that failed in AutoCraft's infrastructure, so a streak of them reads as the fetch's failure below, while a
+      // workspace that stopped after one still ends on the workspace's layer.
+      const down = known ? await workspaceStoppedFor(db, wsId, callId).catch(() => null) : null;
+      if (down !== null) {
+        const earlier = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
+        if (earlier < WORKSPACE_STOPS_MAX) {
           await c.stopIfEnded();
           // `down.layer` is always `workspace` (see workspaceStopped). The run waits on that layer even when the calls' execs never
           // started: its check runs a command in the pod, so it also waits out a cluster exec outage that the cluster's check
           // (listing pods, an access review) passes.
           return { end: "infra", layer: down.layer, error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
+        }
+      }
+      // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
+      // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
+      // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
+      // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost
+      // stays bounded.
+      const fetchDown = known ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
+      if (fetchDown) {
+        const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
+        if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
+          await c.stopIfEnded();
+          return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
         }
       }
     }
@@ -1360,13 +1392,13 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
       if (emptyAsks++ >= 1) return failed("the session reported a change, but the tree holds none");
-      prompt = NO_CHANGE_MESSAGE;
+      followUp(NO_CHANGE_MESSAGE, NO_CHANGE_FRESH_MESSAGE);
       continue;
     }
     if ("fails" in change) return failed(change.fails);
     if ("unusable" in change) {
       if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
-      prompt = unusableMessage(change.unusable);
+      followUp(unusableMessage(change.unusable), unusableMessage(change.unusable, { fresh: true }));
       continue;
     }
     const data: GateStageData = {

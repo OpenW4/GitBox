@@ -696,11 +696,13 @@ export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Pro
 /**
  * The post-merge finding an issue follows up (src/effects/followups.ts postMergeEffects): the merged item and the finding's class,
  * from the filing effect whose result is the issue, so it needs no event and holds whoever implements the issue. Null when no
- * classed filing made the issue; `class` is absent for a filing that did not record one. 1 statement.
+ * classed filing made the issue; `class` is absent for a filing that did not record one. A classed post-merge filing always sits
+ * in the merged item's repo (the effect has no `repo`), which is the issue's repo, so only that repo's effects are read and the
+ * (repo, kind, created_at) index narrows them. 1 statement.
  */
 export async function postMergeFindingOf(db: Db, issue: ItemKey): Promise<{ merged: ItemKey; class?: FindingClass } | null> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("kind", "=", "open-issue").where("state", "=", "done")
+  const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("repo", "=", issue.repo).where("kind", "=", "open-issue").where("state", "=", "done")
     .where("result", "like", `%"number":${issue.number}%`).orderBy("id"));
   for (const r of rows) {
     const row = effectRowOf(r as EffectDbRow);

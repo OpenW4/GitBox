@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dropsWords } from "../src/commands/plan.ts";
 import { classifyText } from "../src/commands/classify.ts";
-import { parse, statedWeight } from "../src/commands/parse.ts";
+import { parse, parseComment, statedWeight } from "../src/commands/parse.ts";
 import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
 
 const words = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.map((x) => x.word) : [p.kind]);
@@ -153,10 +153,38 @@ test("after a close's colon, the words are its closing comment; words that doubt
   // A reason after the colon is the reason, as without the colon; words after it are the comment.
   assert.deepEqual(closeOf("close: duplicate of #12"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } } });
   assert.deepEqual(closeOf("close: duplicate of #12: same loader bug"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } }, comment: "same loader bug" });
-  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged"]) {
+  // The reason may also end at a comma or a space, and `dupe` or `dup` names a duplicate as `duplicate` does.
+  const dup12 = { as: "duplicate", of: { repo: null, number: 12 } };
+  assert.deepEqual(closeOf("close: duplicate of #12, same bug"), { word: "close", reason: dup12, comment: "same bug" });
+  assert.deepEqual(closeOf("close: duplicate of #12 same bug"), { word: "close", reason: dup12, comment: "same bug" });
+  assert.deepEqual(closeOf("close: dupe of #12"), { word: "close", reason: dup12 });
+  assert.deepEqual(closeOf("close: dup of photocraft#12"), { word: "close", reason: { as: "duplicate", of: { repo: "photocraft", number: 12 } } });
+  // A space after `completed` starts a sentence: the whole tail stays the comment.
+  for (const said of ["completed by #99", "completed the migration, see notes", "completed - shipped"]) {
+    assert.deepEqual(closeOf(`close: ${said}`), { word: "close", comment: said }, said);
+  }
+  // A comment after a duplicate's reason that names more items is the router's.
+  for (const many of ["duplicate of #12 and #13 too", "duplicate of #12, see #13", "duplicate of #12: see #13", "dup of #12 see issue 13"]) {
+    assert.equal(parse(`close: ${many}`).kind, "ambiguous", many);
+  }
+  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged", "duplicate of the loader issue"]) {
     assert.equal(parse(`close: ${unclear}`).kind, "ambiguous", unclear);
   }
   assert.deepEqual(closeOf("close: thanks"), { word: "close" }, "a tail of only thanks adds no comment");
+  // A command on a later line is the router's, not part of the comment; a line of prose stays in it.
+  for (const twoCommands of ["close: fixed by #121\nmerge photocraft#5", "close: fixed by #121\n\nmerge photocraft#5", "close as not planned: out of scope\nreview photocraft#5", "close: fixed by #121\nplease merge photocraft#5", "close: fixed by #121\nmerge photocraft#5 please", "close: fixed by #121\nmerge photocraft#5, thanks", "close:\nmerge photocraft#5", "close as completed:\nmerge photocraft#5", "close:\n\nmerge photocraft#5"]) {
+    assert.equal(parse(twoCommands, { repo: "photocraft" }).kind, "ambiguous", twoCommands);
+  }
+  for (const second of ["merge photocraft#5", "please merge photocraft#5"]) {
+    assert.equal(parseComment(`@autocraft close: fixed by #121\n@autocraft ${second}`, "autocraft", { repo: "photocraft" })?.kind, "ambiguous", second);
+  }
+  assert.deepEqual(closeOf("close:\nThe loader resumes correctly now."), { word: "close", comment: "The loader resumes correctly now." });
+  assert.deepEqual(closeOf("close: fixed by #121\nThe loader resumes correctly now."), { word: "close", comment: "fixed by #121\nThe loader resumes correctly now." });
+  // A sign-off of only thanks stays in the comment; a later line that is a yes or a weight is the router's.
+  assert.deepEqual(closeOf("close: fixed by #121\nThanks!"), { word: "close", comment: "fixed by #121\nThanks!" });
+  for (const line of ["ok", "LGTM", "lgtm, thanks", "low"]) {
+    assert.equal(parse(`close: fixed by #121\n${line}`, { repo: "photocraft" }).kind, "ambiguous", line);
+  }
   // A list after the colon is still the items to close.
   const listed = parse("close: photocraft#12 #15");
   assert.deepEqual(listed.kind === "commands" && listed.items.map((i) => i.number), [12, 15]);
@@ -214,6 +242,23 @@ test("a weight word after a command word sets the weight with the command; the r
   assert.equal(statedWeight("fix the low contrast"), null);
   assert.equal(statedWeight("please implement this, low, then urgent"), null, "two different weights state none");
   assert.equal(statedWeight("support three levels: high, medium, low"), null, "a list after a colon is the message's own words");
+
+  // Numbered plan parts with a weight after them, in the same list item, and bare numbers that continue them.
+  const numbered = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.flatMap((x) => ("part" in x ? [`${x.word} ${x.part}`] : [])) : []);
+  for (const [text, parts, weight] of [
+    ["fix 1 urgent", ["fix 1"], WEIGHT_WORDS.urgent], ["drop 2 low", ["drop 2"], WEIGHT_WORDS.low],
+    ["fix 1 and 3 urgent", ["fix 1", "fix 3"], WEIGHT_WORDS.urgent], ["fix parts 1 2 weight 3", ["fix 1", "fix 2"], 3],
+  ] as const) {
+    const p = parse(text);
+    assert.deepEqual(numbered(p), parts, text);
+    assert.equal(weightOf(p), weight, text);
+    assert.equal(statedWeight(text), weight, text);
+  }
+  // Words other than part numbers before the weight, two different weights, or numbers that continue no numbered fix stay unread.
+  for (const unread of ["fix the contrast low", "fix 1 in the header low", "fix 1 urgent, low", "fix 1 weight 11", "merge, 2 high", "fix 1, yes urgent, 3 low"]) {
+    assert.equal(parse(unread).kind, "ambiguous", unread);
+    assert.equal(statedWeight(unread), null, unread);
+  }
 });
 
 test("an after clause at the end of goal work names the items it waits for, and no other after is read", () => {

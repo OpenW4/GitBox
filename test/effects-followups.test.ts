@@ -127,6 +127,18 @@ test("a post-merge review's classed blocking findings, security and data loss to
   assert.ok(await loadItemRow(db, securityIssue), "the security issue is taken up for the automatic fix");
   assert.deepEqual(await postMergeFindingOf(db, securityIssue), { merged: ITEM, class: "security" }, "its fix finds the merged PR and the class");
   assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[3]!.title)! }), null, "an unclassed finding's issue is no automatic fix");
+  // A classed filing in another repo whose issue has the same numbers belongs to that repo's issues only.
+  const OTHER = { repo: "acme/other", number: 3 };
+  for (const num of [securityIssue.number, numbers.get(issues[3]!.title)!]) {
+    const other = { item: OTHER, as: null, key: `followup:${OTHER.repo}#${OTHER.number}:postmerge:${num}`, kind: "open-issue", title: "t", body: "b", regression: true, class: "regression" };
+    await q.run(q.k.insertInto("main.effects").values({
+      repo: OTHER.repo, number: OTHER.number, kind: "open-issue", effect_key: other.key, payload: JSON.stringify(other), state: "done", next_at: AT, created_at: AT, done_at: AT,
+      result: JSON.stringify({ number: num, url: "u" }),
+    }));
+    assert.deepEqual(await postMergeFindingOf(db, { repo: OTHER.repo, number: num }), { merged: OTHER, class: "regression" }, "the other repo's issue finds its own filing");
+  }
+  assert.deepEqual(await postMergeFindingOf(db, securityIssue), { merged: ITEM, class: "security" }, "another repo's filing does not answer for this repo's issue");
+  assert.equal(await postMergeFindingOf(db, { repo: ITEM.repo, number: numbers.get(issues[3]!.title)! }), null, "nor makes this repo's unclassed issue an automatic fix");
   // A later review of the item repeating a classed finding's text without its class files nothing again.
   const later = await postMergeEffects(db, ITEM, 6, { summary: "s", findings: [{ title: "Token printed in the log", detail: "Again.", blocking: false }] });
   assert.equal(later.length, 0, "the class prefix does not make the same finding new");
