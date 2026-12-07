@@ -158,6 +158,12 @@ test("after a close's colon, the words are its closing comment; words that doubt
     assert.deepEqual(closeOf(notPlanned), { word: "close", reason: { as: "not-planned" } }, notPlanned);
   }
   assert.deepEqual(closeOf("close: not planned: out of scope"), { word: "close", reason: { as: "not-planned" }, comment: "out of scope" });
+  // A reason may end with a full stop or exclamation mark.
+  for (const ended of ["close: not planned.", "close: Not planned!"]) {
+    assert.deepEqual(closeOf(ended), { word: "close", reason: { as: "not-planned" } }, ended);
+  }
+  assert.deepEqual(closeOf("close: completed."), { word: "close", reason: { as: "completed" } });
+  assert.deepEqual(closeOf("close: not planned.: out of scope"), { word: "close", reason: { as: "not-planned" }, comment: "out of scope" });
   assert.equal(parse("close: not planned: maybe later").kind, "ambiguous");
   for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged"]) {
     assert.equal(parse(`close: ${unclear}`).kind, "ambiguous", unclear);

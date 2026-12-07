@@ -244,9 +244,11 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   // of `close: not planned` doubts nothing.
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word)) && !r.items.length && !r.yes;
   const bare = closes && r.parts.some((p) => p.word === "close" && !p.reason);
-  const asWhole = bare ? readClose(`close ${tail}`) : null;
+  // A reason may end with a full stop or exclamation mark: `close: not planned.`
+  const unended = (s: string) => s.trim().replace(/\s*[.!]+$/, "");
+  const asWhole = bare ? readClose(`close ${unended(tail)}`) : null;
   const split = bare && !asWhole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
-  const named = asWhole ?? (split ? readClose(`close ${split[1]!}`) : null);
+  const named = asWhole ?? (split ? readClose(`close ${unended(split[1]!)}`) : null);
   const said = asWhole ? "" : named ? split![2]!.trim() : tail;
   // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router; after a
   // close's reason, only the comment after it is checked.
