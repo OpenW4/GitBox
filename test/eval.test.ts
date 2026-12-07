@@ -148,6 +148,30 @@ test("a build is slow only when it is both long and well over its own repo and s
   assert.deepEqual(slow, [`build:${builds[4]!.id}`]);
 });
 
+test("a task's start gap leaves out the queue wait for a busy Task Runner", () => {
+  const M = 60_000;
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [], firstCalls: [], podPhases: [] };
+  // A conflict task run whose workspace was seeded at `ready`, and its first call.
+  const run = (id: number, ready: number, call: Omit<EvalFacts["firstCalls"][number], "id">) => {
+    facts.taskRuns.push({ id, taskId: id, kind: "conflict", repo: "app", number: id, try: 1, claimedAt: iso(ready - 3 * M), endedAt: null, endKind: null, outcome: null, layer: null, error: null, workspaceId: id, firstCallId: 100 + id });
+    facts.firstCalls.push({ id: 100 + id, ...call });
+    facts.podPhases.push(
+      { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "created", startedAt: iso(ready - 2 * M), endedAt: null },
+      { kind: "workspace", refId: id, pod: `ws-${id}`, podCreatedAt: iso(ready - 2 * M), stage: null, phase: "seeded", startedAt: iso(ready), endedAt: null },
+    );
+  };
+  const t = NOW - 2 * H;
+  // Queued seconds after the workspace was ready, taken by the Task Runner 20 minutes later, running at once.
+  run(1, t, { state: "done", since: t + 10_000, leasedAt: t + 10_000 + 20 * M, startedAt: t + 10_000 + 20 * M + 5_000 });
+  // Queued 5 minutes after the workspace was ready and taken at once.
+  run(2, t, { state: "done", since: t + 5 * M, leasedAt: t + 5 * M, startedAt: t + 5 * M + 1_000 });
+  // Queued seconds after the workspace was ready and still queued 25 minutes later.
+  run(3, NOW - 25 * M, { state: "queued", since: NOW - 25 * M + 30_000, leasedAt: null, startedAt: null });
+  const groups = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "task-start-gap");
+  assert.deepEqual(groups.map((g) => [g.key, g.evidence.map((e) => e.id)]), [["task-start-gap:conflict", ["run:2"]]]);
+  assert.match(groups[0]!.evidence[0]!.note, /queued → taken by the Task Runner/);
+});
+
 const D = 24 * H;
 const BOT = "craft-bot";
 

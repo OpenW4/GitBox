@@ -350,7 +350,12 @@ function podStartSlow(out: Map<string, Group>, f: Facts): void {
   }
 }
 
-/** Task runs whose first model call started more than 2 minutes after the workspace was ready (or the claim, for a workspace ready before it). */
+/**
+ * Task runs whose first model call took more than 2 minutes in all to be queued after the workspace was ready (or the claim, for a
+ * workspace ready before it) and to start running once a Task Runner took it. The queue wait for a Task Runner is not counted: a
+ * call bound to a busy login waits for a slot by design, and a wait while a slot was free is task-waits-free-runner's. The note
+ * still shows it.
+ */
 function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS;
   const calls = new Map(f.firstCalls.map((c) => [c.id, c]));
@@ -361,13 +366,13 @@ function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
     const seeded = podsOf(phasesOf(workspaces, r.workspaceId)).flatMap((p) => p.seeded).filter((t) => t <= call.since);
     if (!seeded.length) continue;
     const claimed = Date.parse(r.claimedAt), ready = Math.max(claimed, ...seeded);
-    const start = call.startedAt ?? call.leasedAt ?? (call.state === "queued" ? now : null);
-    if (start === null || start - ready <= L.taskStartGapMs) continue;
+    const gap = (call.since - ready) + (call.leasedAt !== null && call.startedAt !== null ? call.startedAt - call.leasedAt : 0);
+    if (gap <= L.taskStartGapMs) continue;
     const parts = [`${ready === claimed ? "claim (workspace already ready)" : "workspace ready"} → call queued ${dur(call.since - ready)}`];
     if (call.leasedAt !== null) parts.push(`queued → taken by the Task Runner ${dur(call.leasedAt - call.since)}`);
     else parts.push(`still queued after ${dur(now - call.since)}`);
     if (call.leasedAt !== null && call.startedAt !== null) parts.push(`taken → running ${dur(call.startedAt - call.leasedAt)}`);
-    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"} ${dur(start - ready)} after ${ready === claimed ? "the claim" : "the workspace was ready"}: ${parts.join("; ")}`, ref: runRef(r) });
+    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"}; counted start gap ${dur(gap)} after ${ready === claimed ? "the claim" : "the workspace was ready"} (queue wait for a Task Runner not counted): ${parts.join("; ")}`, ref: runRef(r) });
   }
 }
 
