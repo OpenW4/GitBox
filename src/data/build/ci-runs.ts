@@ -151,7 +151,9 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
  * `stoppedAt`: where its build stopped. For a failure, the first failed step in plan order; when that step is in a parallel run
  * (src/build/pods.ts parallelRuns), the run's last step instead, so the run has one stop whichever of its steps failed (the steps
  * of a parallel run start together, so one that fails does not stop the others; nothing after the run runs). `stoppedRun`: that
- * run's step names, absent outside one, so a stop stored under another step of the run still matches it. With no failure,
+ * run's step names, absent outside one, so a stop stored under another step of the run still matches it. Both apply only when
+ * every step of the run has a result; when some never ran (a worker that stops at the first failed step, an evicted pod), the
+ * stop is the first failed step's own name. With no failure,
  * `stoppedAt` is the first step that has no result.
  *
  * `failed`: every failed step (a non-zero or missing exit, a timeout or out of memory) in plan order, each with the end of its own
@@ -171,7 +173,8 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
   const bad = task.results.filter((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled).sort((a, b) => at(a.step) - at(b.step));
   const done = new Set(task.results.map((x) => x.step));
   const first = bad[0];
-  const stoppedRun = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step)))?.map((i) => task.plan[i]!.name) : undefined;
+  const runSteps = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step)))?.map((i) => task.plan[i]!.name) : undefined;
+  const stoppedRun = runSteps?.every((s) => done.has(s)) ? runSteps : undefined;
   const stoppedAt = stoppedRun?.at(-1) ?? first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
   const failed: { step: string; text: string }[] = [];
   let left = o.maxBytes, cut = false;

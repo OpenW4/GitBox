@@ -148,7 +148,18 @@ both("loadCiStop reads every failed step of a parallel run with its own log and 
   const capped = (await loadCiStop(db, { repo: "app", head: "b".repeat(40), checkId: null, maxBytes: whole - 1 }))!;
   assert.equal(capped.cut, true);
   assert.ok(capped.failed.reduce((n, f) => n + Buffer.byteLength(f.text), 0) <= whole - 1);
-  return [two, later, capped];
+  // A run with a step that has no result (a worker that stops at the first failure) is not named as the stop: the failed step keeps its own name.
+  const [skipId] = await createTasks(db, [newTask(3, { headSha: "d".repeat(40), plan })]);
+  await claimTasks(db, "w1", [{ id: skipId! }], T0);
+  await appendTaskLogs(db, "w1", skipId!, "test-a", [`test-a log ${"x".repeat(40)}\n`]);
+  await finishTask(db, "w1", skipId!, { results: [result("lint", 0), result("test-a", 1)], summary: null, sandbox: null, failed: true });
+  const skipCi = await insertCiRun(db, { repo: "app", number: 3, head: "d".repeat(40), taskId: skipId!, at: T0 });
+  await updateCiRun(db, skipCi!, { state: "ended", endedAt: T0 });
+  const skipped = (await loadCiStop(db, { repo: "app", head: "d".repeat(40), checkId: null, maxBytes: 10_000 }))!;
+  assert.equal(skipped.stoppedAt, "test-a");
+  assert.equal(skipped.stoppedRun, undefined);
+  assert.deepEqual(skipped.failed.map((f) => f.step), ["test-a"]);
+  return [two, later, capped, skipped];
 });
 
 both("a task that loses its worker is requeued once, then failed; a cancelled one stays cancelled", async (db) => {
