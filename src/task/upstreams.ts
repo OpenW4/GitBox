@@ -26,12 +26,15 @@ export const UPSTREAM_DIR = "/work/deps";
 export const UPSTREAM_DEPTH = 200;
 /**
  * The clones' time in the script inside the pod, well inside the pod's deadline. The upstreams are cloned at once, each within it.
- * The session starts only after the clone pod ends, so it waits for the whole pod, at most UPSTREAM_WAIT_MS.
+ * The session starts only after the clone pod ends, so it waits for the whole pod, at most UPSTREAM_WAIT_MS. That wait counts
+ * from before an earlier clone pod is removed, so when removal or the pod's start is slow it can end before the script's time.
  */
 export const UPSTREAM_TOTAL_SEC = 180;
 /**
- * The most the session waits for the clone pod: the script's UPSTREAM_TOTAL_SEC and 90 s for removing an earlier clone pod, the
- * pod's start and the mirror wait. Past it the pod is deleted and the session starts without the clones, told they are missing.
+ * The most the session waits for the clone pod, counted from before an earlier clone pod is removed: the script's
+ * UPSTREAM_TOTAL_SEC and 90 s for that removal, the pod's start and the mirror wait. Those can take longer than 90 s together (the
+ * removal up to 60 s, the start up to FETCH_START_MS, the mirror wait up to 30 s), and then the wait ends before the script's own
+ * time is up. Past it the pod is deleted and the session starts without the clones, told they are missing.
  */
 export const UPSTREAM_WAIT_MS = UPSTREAM_TOTAL_SEC * 1000 + 90_000;
 /** The clone pod's name suffix: one per workspace, so a restarted job replaces an earlier clone pod (runMirrorPod `stable`). */
