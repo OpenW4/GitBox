@@ -6,7 +6,8 @@ import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/it
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
 import { guardReads, type GuardReads } from "../github/guard.ts";
-import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type HeldWrites, type WriteBudget } from "../github/write.ts";
+import { loadStatusCommentIds } from "../data/github/index.ts";
+import { flushHeld, releaseHeld, withEffectSend, writeBudget, writeHeld, type BudgetTarget, type HeldWrites, type WriteBudget } from "../github/write.ts";
 import { followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
@@ -54,13 +55,45 @@ export function outboxBatch(rows: readonly EffectRow[], db?: Db, o: { core?: boo
       ? (await memo("guard:repos", () => loadRepoGuards(db, repos))).get(repo) ?? { on: false, pipelineOn: false, mainFix: false }
       : await one.repoGate(repo)),
   };
-  return { rows, memo, reads, budget: writeBudget(db, rows.filter((r) => POSTS.includes(r.effect.kind)).map(postedOn)) };
+  return { rows, memo, reads, budget: writeBudget(db, () => budgetTargets(db, rows)) };
 }
 
-/** Kinds whose writes may create content on GitHub, the writes the budget paces: the round books a slot for each. */
+/** Kinds whose writes may create content on GitHub, the writes the budget paces: the round books a slot for each that makes one. */
 const POSTS: readonly EffectKind[] = ["comment", "reply", "ask-author", "close", "open-issue", "status-comment", "open-red-main-pr", "carry-pr"];
-/** The audit target whose owner the row's content is paced under. */
-const postedOn = (r: EffectRow): string => (r.effect.kind === "open-issue" && r.effect.repo ? r.effect.repo : itemId(r.effect.item));
+
+/**
+ * The paced writes the round's rows are expected to make, each with the audit target its owner is paced under. A row that makes
+ * none takes no slot: a close without a comment (the close itself is no content action), a reply that is not a GitHub comment,
+ * and a status comment that edits the one it posted before. A row refused by its guard cannot be known beforehand.
+ */
+async function budgetTargets(db: Db, rows: readonly EffectRow[]): Promise<BudgetTarget[]> {
+  const posts = rows.filter((r) => POSTS.includes(r.effect.kind));
+  const statuses = posts.filter((r) => r.effect.kind === "status-comment");
+  const posted = statuses.length ? await loadStatusCommentIds(db, statuses.map((r) => itemId(r.effect.item))) : new Map<string, string>();
+  const out: BudgetTarget[] = [];
+  const labelled = new Set<string>();
+  for (const r of posts) {
+    const e = r.effect;
+    if (e.kind === "close" && !e.comment) continue;
+    if (e.kind === "reply" && e.via !== "github") continue;
+    if (e.kind === "status-comment") {
+      if (posted.has(itemId(e.item))) continue;
+      out.push({ target: itemId(e.item), bulk: true });
+      continue;
+    }
+    // The issue is paced under the item's owner (createIssue's target); the follow-up label, made first in a repo that has none
+    // yet, under the filing repo's. One label slot per repo.
+    if (e.kind === "open-issue") {
+      const repo = e.repo ?? e.item.repo;
+      if (!labelled.has(repo)) {
+        labelled.add(repo);
+        out.push({ target: repo });
+      }
+    }
+    out.push({ target: itemId(e.item) });
+  }
+  return out;
+}
 
 /** Adds effects to the outbox (inside the reducer's transaction); an effect whose key is there already is not added again. */
 export async function enqueue(db: Db, effects: Effect[], at: string): Promise<number[]> {

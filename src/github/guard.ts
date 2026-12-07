@@ -244,13 +244,20 @@ export async function guardLabels(db: Db, ref: Ref, by: By, run: string): Promis
  */
 export type GuardReads = { core(): Promise<boolean>; itemRow(ref: Ref): Promise<ItemRow | null>; repoGate(repo: string): Promise<RepoGate> };
 
-/** The reads of one write: each read now, once. */
+/** The reads of one write: each read now, once; a read that failed is made again when asked again. */
 export function guardReads(db: Db): GuardReads {
-  let core: Promise<boolean> | undefined;
-  const rows = new Map<string, Promise<ItemRow | null>>(), gates = new Map<string, Promise<RepoGate>>();
-  const once = <T>(m: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => m.get(key) ?? m.set(key, load()).get(key)!;
+  const rows = new Map<string, Promise<ItemRow | null>>(), gates = new Map<string, Promise<RepoGate>>(), cores = new Map<string, Promise<boolean>>();
+  const once = <T>(m: Map<string, Promise<T>>, key: string, load: () => Promise<T>): Promise<T> => {
+    const known = m.get(key);
+    if (known) return known;
+    const p = load();
+    m.set(key, p);
+    // Not awaited on purpose: the caller awaits `p` and sees its error; this only forgets the failed read.
+    void p.catch(() => { if (m.get(key) === p) m.delete(key); });
+    return p;
+  };
   return {
-    core: () => (core ??= setting(db, SETTINGS.coreV2.name).then((v) => SETTINGS.coreV2.read(v) as boolean)),
+    core: () => once(cores, "core", () => setting(db, SETTINGS.coreV2.name).then((v) => SETTINGS.coreV2.read(v) as boolean)),
     itemRow: (ref) => once(rows, `${ref.repo}#${ref.number}`, () => loadItemRow(db, ref)),
     repoGate: (repo) => once(gates, repo, () => repoGate(db, repo)),
   };

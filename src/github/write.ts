@@ -201,26 +201,48 @@ export type WriteBudget = {
   release(): Promise<void>;
 };
 
-/** How long a booking is used: well inside the minute window, after which other writers no longer count it. */
+/**
+ * How long a booking is used before it is booked again. Its rows count for every other writer from the booking until it is
+ * released: in the minute window for 60 s, and in the hourly window until releasePace runs (a renewal releases the old booking
+ * first, the round's end the last). reservePace may take the key's whole remaining room, so a booking can leave other writers
+ * of the key little or no room for the round.
+ */
 const BOOKING_MS = 45_000;
 /** The latest booking time per key in this process, so two rounds never book a key at the same time (releasePace deletes by it). */
 const bookedAt = new Map<string, number>();
 
-export function writeBudget(db: Db, targets: readonly string[]): WriteBudget {
-  type Booking = { at: string; reserved: number; bulk: number; used: number };
+/** A write the round expects: its audit target, and whether it is a bulk write (BULK_ACTIONS). */
+export type BudgetTarget = { target: string; bulk?: boolean };
+
+/** `targets`: read once, at the first paced write of the round. */
+export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget[]>): WriteBudget {
+  type Booking = { at: string; reserved: number; bulk: number; used: number; usedBulk: number };
   const keys = new Map<string, Promise<Booking | null>>();
   const spoiled = new Set<string>();
   const made: { pace: { identity: string; owner: string }; at: string }[] = [];
-  const book = async (pace: WritePace, now: number): Promise<Booking | null> => {
+  // Per key, the writes the round has asked a slot for: what a renewal no longer books.
+  const asked = new Map<string, { normal: number; bulk: number }>();
+  let expected: Promise<readonly BudgetTarget[]> | undefined;
+  const book = async (pace: WritePace, now: number, old: Booking | null): Promise<Booking | null> => {
     const key = `${pace.identity}\t${pace.owner}`;
-    const t = Math.max(now, (bookedAt.get(key) ?? 0) + 1);
-    bookedAt.set(key, t);
-    const at = new Date(t).toISOString();
-    const want = targets.filter((x) => paceOwner(pace.identity, x) === pace.owner).length;
     try {
-      const r = await reservePace(db, pace, want, at);
+      // The old booking's writes count through their own audit rows: it is released first, so a renewal does not count it twice.
+      if (old?.reserved) {
+        await releasePace(db, pace, old.at);
+        const i = made.findIndex((m) => m.pace.identity === pace.identity && m.pace.owner === pace.owner && m.at === old.at);
+        if (i >= 0) made.splice(i, 1);
+      }
+      // A read that failed is made again by the next booking.
+      expected ??= targets().catch((err) => { expected = undefined; throw err; });
+      const mine = (await expected).filter((x) => paceOwner(pace.identity, x.target) === pace.owner);
+      const spent = asked.get(key) ?? { normal: 0, bulk: 0 };
+      const want = { normal: mine.filter((x) => !x.bulk).length - spent.normal, bulk: mine.filter((x) => x.bulk).length - spent.bulk };
+      const t = Math.max(now, (bookedAt.get(key) ?? 0) + 1);
+      bookedAt.set(key, t);
+      const at = new Date(t).toISOString();
+      const r = want.normal > 0 || want.bulk > 0 ? await reservePace(db, pace, want, at) : { reserved: 0, bulk: 0 };
       if (r.reserved) made.push({ pace: { identity: pace.identity, owner: pace.owner }, at });
-      return { at, ...r, used: 0 };
+      return { at, ...r, used: 0, usedBulk: 0 };
     } catch (e) {
       // The write goes the usual way, which reports the failure if it lasts.
       console.error(`github: no write budget booked for ${pace.identity} on ${pace.owner || "all owners"}: ${oneLine(String((e as Error).message ?? e))}`);
@@ -235,12 +257,20 @@ export function writeBudget(db: Db, targets: readonly string[]): WriteBudget {
       let b = known ? await known : null;
       // None yet, or too old to use: booked again. A booking that failed is not tried again this round.
       if (!known || (b && now - Date.parse(b.at) >= BOOKING_MS)) {
-        known = book(pace, now);
-        keys.set(key, known);
+        // A worker that held the same old booking may have renewed it while this one waited: its booking is used, not another.
+        const current = keys.get(key);
+        if (current && current !== known) known = current;
+        else {
+          known = book(pace, now, b);
+          keys.set(key, known);
+        }
         b = await known;
       }
-      if (!b || spoiled.has(key) || b.used >= (pace.bulk ? b.bulk : b.reserved)) return false;
+      const spent = asked.get(key) ?? asked.set(key, { normal: 0, bulk: 0 }).get(key)!;
+      if (pace.bulk) spent.bulk++; else spent.normal++;
+      if (!b || spoiled.has(key) || b.used >= b.reserved || (pace.bulk && b.usedBulk >= b.bulk)) return false;
       b.used++;
+      if (pace.bulk) b.usedBulk++;
       return true;
     },
     spoil(pace) {
@@ -249,7 +279,16 @@ export function writeBudget(db: Db, targets: readonly string[]): WriteBudget {
     async release() {
       const all = made.splice(0);
       keys.clear();
-      for (const m of all) await releasePace(db, m.pace, m.at);
+      // Each booking is deleted even when an earlier delete failed; the first failure is thrown after.
+      let failure: { e: unknown } | undefined;
+      for (const m of all) {
+        try {
+          await releasePace(db, m.pace, m.at);
+        } catch (e) {
+          failure ??= { e };
+        }
+      }
+      if (failure) throw failure.e;
     },
   };
 }
@@ -278,16 +317,29 @@ export function releaseHeld(held: HeldWrites): void {
   for (const h of held.splice(0)) untrack(h.id);
 }
 
-/** Records the held writes on their own (a send that ended without its settle), then releases them. */
+/**
+ * Records the held writes on their own (a send that ended without its settle), each in a statement of its own and released once
+ * recorded, so a failure of one leaves the others recorded. The first failure is thrown after all were tried.
+ */
 export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
-  try {
-    await writeHeld(db, held);
-  } finally {
-    releaseHeld(held);
+  let failure: { e: unknown } | undefined;
+  for (const h of held.splice(0)) {
+    try {
+      await finishWrite(db, h.id, h.details);
+    } catch (e) {
+      failure ??= { e };
+    } finally {
+      untrack(h.id);
+    }
   }
+  if (failure) throw failure.e;
 }
 
-/** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the key's lock); else how long to wait before the window frees. */
+/**
+ * Adds the `started` row of a write, when the key is under budget. A write on a slot of the round's booking (EffectSend budget)
+ * is inserted at once, with no count: the key's budget was checked when the slot was booked. Any other write of a paced key is
+ * added after counting the key's rows of the last hour under the key's lock; else it returns how long to wait before the window frees.
+ */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
   const identity = String(details.identity ?? "");
   const owner = paceOwner(identity, target, ownerArg);
@@ -414,6 +466,8 @@ async function begin(w: Writer, action: string, target: string, details: Details
       return id;
     }
     if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${String(details.identity)} on ${paceOwner(String(details.identity), target, owner) || "all owners"}`, r.wait);
+    // The wait may outlast a stop's patience (stopWrites): the send's held writes are recorded first and leave the writes in flight.
+    if (held?.length) await flushHeld(w.db, held);
     await sleep(r.wait);
   }
 }
@@ -421,7 +475,7 @@ async function begin(w: Writer, action: string, target: string, details: Details
 /**
  * Marks the row done or failed. `owes`: the caller may record what the write did next (false for all but the last row of a batch).
  * In an effect's send (EffectSend) the final details are held for the outbox's settle, which records them, and the write stays in
- * flight until then.
+ * flight until then; a failure naming a secondary rate limit is recorded at once, as it pauses the key for every writer.
  */
 async function finish(w: Writer, id: number, details: Details, error?: string, owes = true): Promise<void> {
   const d = error === undefined ? { ...details, state: "done" } : { ...details, state: "failed", error };
@@ -432,9 +486,11 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
   const final = owner === null ? d : { ...d, paceOwner: owner };
   const send = sending.getStore();
   if (send) {
-    if (owner !== null && error !== undefined && SECONDARY_LIMIT.test(error)) send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
-    // Not tracked (a write begun outside this send): recorded now.
-    if (f) {
+    const limited = owner !== null && error !== undefined && SECONDARY_LIMIT.test(error);
+    if (limited) send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+    // Recorded now: a write begun outside this send (not tracked), and a secondary-limit failure, whose row pauses the key
+    // for every writer (paceWait) and so cannot wait for the settle.
+    if (f && !limited) {
       send.held.push({ id, details: final });
       return;
     }
@@ -543,7 +599,9 @@ async function started<T>(w: Writer, identity: string, action: string, target: s
 }
 
 /**
- * Records the row first, runs the write, then marks the row done with `view`'s extra details or failed with the error.
+ * Records the row first, runs the write, then marks the row done with `view`'s extra details or failed with the error. In an
+ * effect's send (EffectSend) the final details are held for the outbox's settle instead, which records them (finish), except a
+ * failure naming a secondary rate limit, which is recorded at once.
  * With `once`, a write the job's earlier run made is not made again: its recorded result, or what GitHub shows of it, is returned.
  * An error from before the request is marked unsent; one of the bookkeeping after it is not.
  */
