@@ -96,7 +96,8 @@ export async function sessionEnv(db: Db): Promise<string> {
  * exited, which it fails when it can release it (seedFetchSettled); otherwise it waits for that row too. A lost
  * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
- * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet. A source over the repo's
+ * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet; a run woken before its
+ * first call keeps the seed that workspace was requested at (requestedBase), which is what makes it this seed. A source over the repo's
  * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
  * refused it: no other workspace is made for it.
  */
@@ -144,11 +145,11 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   };
 
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
-  // A workspace made in another toolchain than the repo's now (its image, its dependencies) is not taken again.
-  const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
-  const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  const { usable, toolchain } = await takenAgain(db, repo, cur);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
-  // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's.
+  // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's. A run woken before its
+  // first call asks for it at the commit it was requested at (src/task/session.ts pinnedSeed), so a default branch that moved
+  // meanwhile does not reseed its unused tree.
   let own = usable && run.own != null && run.own === String(cur!.id) && cur!.base_sha === at;
   if (own) {
     e.log(`item session ${session.id}: workspace ${cur!.id} goes on for the run that requested it (${cur!.state})`);
@@ -202,6 +203,28 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     break;
   }
   return { id: String(id), repo, head: at, dependencies: seeded.dependencies, ...(seeded.upstreams && { upstreams: seeded.upstreams }) };
+}
+
+/**
+ * Whether workspace row `cur` is taken again for a session of `repo`: the same repo, made in the toolchain the repo builds in now
+ * (its image, its dependencies), live, and not parked past its resume tries. `toolchain`: the repo's now, null with no row.
+ */
+async function takenAgain(db: Db, repo: string, cur: WorkspaceRow | undefined): Promise<{ usable: boolean; toolchain: string | null }> {
+  if (!cur) return { usable: false, toolchain: null };
+  const toolchain = (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain;
+  const usable = cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  return { usable, toolchain };
+}
+
+/**
+ * The commit workspace `id` was requested at, when it is the session's workspace and workspaceFor would take it again: the base a
+ * run woken before its first call keeps (src/task/session.ts pinnedSeed). Null when it is another, lost, or holds no commit.
+ */
+export async function requestedBase(db: Db, session: ItemSession, id: string): Promise<string | null> {
+  if (session.workspaceId !== id) return null;
+  const cur = await getWorkspace(db, Number(id));
+  if (!cur || !(await takenAgain(db, session.item.repo, cur)).usable) return null;
+  return cur.base_sha && SHA.test(cur.base_sha) ? cur.base_sha : null;
 }
 
 /** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
