@@ -92,9 +92,11 @@ test("two @postgres steps of one parallel run get different databases, which the
   assert.ok(ea.PGDATABASE && eb.PGDATABASE && ea.PGDATABASE !== eb.PGDATABASE, "each postgres step has a database of its own");
   for (const e of [ea, eb]) {
     assert.ok(e.DATABASE_URL!.endsWith(`/${e.PGDATABASE}`), "DATABASE_URL names the step's own database");
-    assert.equal(e.PGUSER, "postgres", "the step stays the superuser, which may create and drop databases");
+    assert.equal(new URL(e.DATABASE_URL!).username, e.PGUSER, "DATABASE_URL connects as the step's PGUSER");
   }
   const wait = pod.spec.initContainers.find((c) => c.name === "postgres-wait")!;
+  const createdAs = wait.command!.join(" ").match(/createdb .*?-U (\S+)/)?.[1];
+  assert.equal(createdAs, ea.PGUSER, "the user that creates the databases is the one the steps connect as, so they may drop and create databases too");
   assert.ok(wait.command!.includes(ea.PGDATABASE!) && wait.command!.includes(eb.PGDATABASE!), "the wait creates both databases before the run starts");
   const g = env(gate!);
   assert.equal("DATABASE_URL" in g || "PGDATABASE" in g, false, "a step without the flag gets no database");

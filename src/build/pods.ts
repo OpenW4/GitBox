@@ -508,10 +508,12 @@ const POSTGRES_ARGS = [
 ].flatMap((a) => ["-c", a]);
 const POSTGRES_WAIT_SEC = 120;
 // The image's init runs a server on its Unix socket only, then restarts it on TCP: an answer over TCP means the init is done.
-// Then it creates the databases its arguments name, one per `postgres` step of the pod.
+// Then it creates the databases its arguments name, one per `postgres` step of the pod; a createdb that does not answer within
+// POSTGRES_CREATE_SEC fails like one that errors, so a hang is reported with its termination message, not by the pod's deadline.
+const POSTGRES_CREATE_SEC = 60;
 const POSTGRES_WAIT = `i=0; until pg_isready -q -h 127.0.0.1 -p 5432 -U postgres -t 2; do i=$((i+1)); if [ "$i" -ge ${POSTGRES_WAIT_SEC} ]; then ` +
   `echo "the Postgres service did not accept connections within ${POSTGRES_WAIT_SEC} s" | tee /dev/termination-log >&2; exit 4; fi; sleep 1; done; ` +
-  `for d in "$@"; do createdb -h 127.0.0.1 -p 5432 -U postgres "$d" || { echo "could not create the database $d for a postgres step" | tee /dev/termination-log >&2; exit 5; }; done`;
+  `for d in "$@"; do timeout ${POSTGRES_CREATE_SEC} createdb -h 127.0.0.1 -p 5432 -U postgres "$d" || { echo "could not create the database $d for a postgres step" | tee /dev/termination-log >&2; exit 5; }; done`;
 
 /**
  * The Postgres sidecar of a pod with a `postgres` step and the wait after it, which also creates `databases` (one per `postgres`
