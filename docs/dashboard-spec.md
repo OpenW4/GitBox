@@ -188,7 +188,7 @@ A repo's page adds its **Repo guidance** (Markdown, one per repo, added to its r
 
 ### Downloads (`/downloads`)
 
-Release downloads, issues, merged pull requests and stars across the tracked apps (`GET /api/downloads?range=&app=`): platforms, processors, formats, versions and release health. The counts are GitHub's release downloads plus the pulls of each app's container image on GHCR (read from the package page, which has no API) and Docker Hub, counted as Linux Flatpak downloads of the app's newest release. Read only.
+Release downloads, issues, merged pull requests and stars across the tracked apps (`GET /api/downloads?range=&app=`): platforms, processors, formats, versions and release health. The counts are GitHub's release downloads plus the pulls of each app's container image on GHCR (read from the package page, which has no API) and Docker Hub, counted as Linux Flatpak downloads of the release that was the app's newest when they were read (pulls carry no version): a newer release counts only the pulls read since it appeared. The pulls of a release that is deleted, drafted or turned into a pre-release move to the app's newest one. While an app has only nightlies, its pulls count as nightly downloads and stay there after a full release appears. Read only.
 
 ### Audit log (`/audit`, operators and maintainers)
 
