@@ -844,6 +844,25 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
   });
 }
 
+/**
+ * Moves a queued task to running and inserts its run: null when the task was not queued (moveTask's guard), else the run. On
+ * Postgres one statement (the update as a CTE the insert reads), on SQLite the two statements in turn.
+ */
+export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun | null> {
+  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run) : null;
+  const q = queryDb(db);
+  return db.write(async () => {
+    const k = q.k as any;
+    const r = await q.get(k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"))
+      .insertInto("main.task_runs").columns(["task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
+      .expression((eb: any) => eb.selectFrom("m").select([
+        "m.id", eb.cast(eb.val(run.try), "integer").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
+        eb.cast(eb.val(run.callId), "bigint").as("call_id"), eb.cast(eb.val(run.workspaceId), "bigint").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
+      ])).returning(RUN_COLS));
+    return r ? runOf(r as RunDbRow) : null;
+  });
+}
+
 /** Ends a live run once; false when it had ended. */
 /** Ends an open run; false when it had ended. `turns` and `cost` replace what the run's turns added (noteRun) only when given. */
 export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns?: number; cost?: number; transcript?: string | null }): Promise<boolean> {
