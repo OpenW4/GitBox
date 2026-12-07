@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EMPTY_TREE, exec, Git } from "../src/github/git.ts";
+import { EMPTY_TREE, exec, Git, type Exec, type ExecResult } from "../src/github/git.ts";
 import { gate, type GateDeps } from "../src/task/gate.ts";
 import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
@@ -535,6 +535,64 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
     assert.equal(sha, pushed[0]!.commit);
     assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [r.conflicting, r.main], "the markers never reach the branch");
     assert.equal(await r.git.must(["cat-file", "blob", `${sha}:a.txt`]), "uno\ntwo\nthree\n");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a conflict run whose local git command is killed at its time limit ends as infra on the github layer; a real non-zero exit still fails as AutoCraft's own try", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await leased(db, "conflict", r.conflicting);
+    const killed: ExecResult = { code: 1, stdout: "", stderr: "", signal: "SIGTERM", ms: 300_000 };
+    const turns: TurnRequest[] = [];
+    const session: SessionDeps = {
+      async turn(o) { turns.push(o); return { callId: "1", report: { outcome: "pushed", summary: "Resolve a.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running",
+      workspace: {
+        workspaceFor: async () => { throw new Error("no workspace is started"); }, placeInputs: async () => {},
+        readChange: async () => { throw new Error("no change is read"); }, releaseWorkspace: async () => {},
+      },
+      recordGate: async () => {},
+      inputs: {
+        item: async () => ({ title: "Spanish numbers", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    /** Runs the conflict with git answering `answer` for the commands `pick` matches, and the real git for the rest; returns the end and every git command's arguments. */
+    const conflictWith = async (pick: (args: string[]) => boolean, answer: ExecResult) => {
+      const seen: string[][] = [];
+      const wrapped: Exec = async (cmd, args, opts) => { seen.push(args); return cmd === "git" && pick(args) ? answer : await exec(cmd, args, opts); };
+      const git = new Git(wrapped, root, "demo");
+      const end = await runConflict(db, task("conflict", r.conflicting), run, {
+        session, gate: gateSeams([], [], r.git), identity: async () => who, source: async () => ({ ...r.side(r.conflicting), git }),
+      });
+      return { end, seen };
+    };
+    const plainMergeBase = (args: string[]) => args.includes("merge-base") && !args.includes("--is-ancestor");
+
+    const base = await conflictWith(plainMergeBase, killed);
+    assert.ok(base.end.end === "infra" && base.end.layer === "github", "a killed merge-base is the github layer's, not a failed try");
+    assert.match(base.end.error, /git merge-base failed: killed by SIGTERM/);
+    assert.equal(turns.length, 0, "no session runs");
+
+    const ancestor = await conflictWith((args) => args.includes("--is-ancestor"), killed);
+    assert.ok(ancestor.end.end === "infra" && ancestor.end.layer === "github", "a killed ancestor check is not read as \"not an ancestor\"");
+    assert.ok(!ancestor.seen.some(plainMergeBase), "no second merge-base starts after a killed ancestor check");
+
+    const tree = await conflictWith((args) => args.includes("merge-tree"), killed);
+    assert.ok(tree.end.end === "infra" && tree.end.layer === "github", "a killed merge-tree is not read as a conflict");
+    assert.equal(turns.length, 0);
+
+    const exit = await conflictWith(plainMergeBase, { code: 128, stdout: "", stderr: "fatal: not a valid object name\n" });
+    assert.ok(exit.end.end === "outcome" && exit.end.outcome === "failed" && exit.end.own, "a real non-zero exit still fails the try as AutoCraft's own");
+    assert.match(exit.end.why, /git merge-base failed: fatal: not a valid object name/);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
