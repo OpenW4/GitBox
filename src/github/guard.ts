@@ -8,7 +8,7 @@ import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
 import type { Db } from "../db/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
+import { ejectionReleased, loadEjectionsAt, loadReleasedHeads } from "../data/merge/index.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { AUTO_RULE, runsAs, TERMINAL_STATES, type ItemRow } from "../item/contract.ts";
@@ -142,7 +142,7 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promis
 /**
  * The item core's grant for the merge of a PR in its merge queue (src/merge/adapter.ts): the core is on (setting core_v2), the PR is
  * queued at `head` (item_state.merge_head, which next() sets only while every merge rule holds), the merge train did not eject it
- * at that head as a culprit (an ejection not found wrong and not set aside, as the item core reads it), and it is still open there
+ * at that head as a culprit (an ejection not found wrong and not set aside at or after it, as the item core reads it), and it is still open there
  * on GitHub. It is made as the approver, or as the app for the automatic merge rule.
  */
 export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Live): Promise<Guarded<"merge"> | Refused> {
@@ -150,9 +150,11 @@ export async function guardQueuedMerge(db: Db, ref: Ref, head: string, live: Liv
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return { refused: `${name}: the item core is off` };
   const queued = await queuedAt(db, ref);
   if (!queued || queued.head !== head) return { refused: `${name}: not in the merge queue at ${short(head)}` };
-  // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or a person sets it aside.
+  // Held across passes and restarts: an ejected head lands only once the ejection is found wrong or set aside at or after it; a
+  // later ejection at the same head holds it again.
   const key = `${name}@${head}`;
-  if ((await loadEjectionsAt(db, [{ ...ref, head }])).has(key) && !(await loadReleasedHeads(db, [ref])).has(key)) {
+  const ejection = (await loadEjectionsAt(db, [{ ...ref, head }])).get(key);
+  if (ejection && !ejectionReleased(await loadReleasedHeads(db, [ref]), key, ejection)) {
     return { refused: `${name}: ejected from a merge car at ${short(head)}` };
   }
   const moved = await liveAt(ref, head, live);

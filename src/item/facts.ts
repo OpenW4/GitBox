@@ -24,7 +24,7 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -1236,9 +1236,17 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs, nowMs);
-  const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
-  return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
+  return poolTakes(envs, await workspacePool(db, envs, nowMs))({ item, pushes });
+}
+
+/**
+ * Whether the session environment's pool (`envs`, and `pool` as workspacePool read it) takes a model task now: podsOf's workspace
+ * fact for a pushing task, which an item among `pool.holders` reuses its ready workspace for, its readOnly fact for any other
+ * (the pod check of src/item/next.ts queuedHold). A misconfigured pool takes none. Pure.
+ */
+export function poolTakes(envs: readonly EnvRecord[], pool: { active: number; holders: ReadonlySet<string> }): (task: { item: ItemKey; pushes: boolean }) => boolean {
+  const free = podsOf(envs, { active: pool.active }), held = podsOf(envs, { active: pool.active, holds: true });
+  return ({ item, pushes }) => (pushes ? (pool.holders.has(keyOf(item)) ? held : free).workspace : free.readOnly ?? free.workspace);
 }
 
 /** The enabled environments workspaceSlotFree reads the slots of. */
@@ -1490,13 +1498,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
   const ours = new Set([...selfLogins].map(plainLogin));
-  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
+  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a
+  // set-aside covers only the ejections made before it, so a second ejection at the same head holds the PR again.
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
     const head = headOfItem(k);
     if (!head) continue;
     const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
-    if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
+    if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
   // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at

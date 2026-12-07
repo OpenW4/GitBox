@@ -88,12 +88,17 @@ export type RebuildOptions = {
   silent?: boolean;
   /**
    * The rebuild after a red car, or after a member left a car (pass.ts leftQueue, whether its CI started or not): the old cars'
-   * boundaries are not kept. Their PRs left in the queue and every other queued PR in no car are packed as waiting PRs
-   * (order.ts orderLayers as on a quiet close: layers of the car size within the runs left),
+   * boundaries are not kept. Their PRs left in the queue and every other queued PR in no car (none with `keepWaiting`) are packed
+   * as waiting PRs (order.ts orderLayers as on a quiet close: layers of the car size within the runs left),
    * and every rebuilt car but the one on top (`onTop`, whose parent is the old car its PRs come from) names the first old car as its
    * parent, so the ejections made from it are settled by the rebuilt cars.
    */
   pack?: boolean;
+  /**
+   * With `pack`: only the old cars' PRs are packed; the queued PRs in no car stay waiting, for the pass's close rule. A rebuild above
+   * a red car that keeps new cars off it (failure.ts holdsNewCarsOff) stacks no waiting PR on it.
+   */
+  keepWaiting?: boolean;
   /**
    * The PRs of one old car (`source`, a stack index: car `from` when absent) that go as one car of their own with that car as its
    * parent, with the fields `car` carries over: the red car moved to the top (failure.ts moveRed), or a moved car rebuilt again when
@@ -250,7 +255,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const rest = new Set(layers.flatMap((l) => l.members.map((m) => m.number)));
     const oldNumbers = new Set(old.flatMap((c) => c.members.map((m) => m.number)));
     const fresh = ctx.queue.filter((w) => !ctx.gone?.has(`${w.item.number}@${w.head}`)
-      && (rest.has(w.item.number) || (!inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number))));
+      && (rest.has(w.item.number) || (!o.keepWaiting && !inCar.has(w.item.number) && !oldNumbers.has(w.item.number) && !o.drop?.has(w.item.number))));
     const running = kept.filter((c) => c.prAt !== null).length;
     // The car on top (onTop) runs too: it takes one of the free slots, so the cars started never exceed the runs allowed.
     const free = ctx.params.runs - running - (o.onTop?.members.length ? 1 : 0);

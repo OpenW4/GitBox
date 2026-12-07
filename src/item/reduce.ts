@@ -1611,7 +1611,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
     if (it.release) {
       const r = it.release, key = { ...item, head: r.head };
-      await d.releaseEjection(db, r.by, key, r.batch, r.why);
+      await d.releaseEjection(db, r.by, key, r.batch, r.why, at);
       wrote = true;
       notes.push(`merge car ${r.batch} set aside (${r.why}); back in the merge queue`);
     }

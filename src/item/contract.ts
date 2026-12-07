@@ -1090,8 +1090,9 @@ export type MergeFacts = {
   /**
    * The newest car the train ejected the PR from at its current head as a culprit of the car's failure (merge_ejections; a
    * batch-era failed-alone batch counts the same): the car's tip whose CI failed, the tests that failed there (from its `ejected`
-   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's), or once the
-   * train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. `onMain`: once a CI fix of
+   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's) at or after the
+   * ejection, or once the train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. A later
+   * ejection at the same head shows again, whatever was set aside before it. `onMain`: once a CI fix of
    * the car ended at this head and the default branch moved past the car's base, that branch's head, which the next CI fix merges
    * the PR with in place of the base (TaskTrigger.onMain); null before then.
    */
@@ -1524,7 +1525,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * Resource events. `keys` are the re-check keys the emitter knows are affected:
  * - `item-moved`: `{ kind: "item", ref: "<repo>#<n>" }` of the item that moved (its dependants wait on it).
  * - `batch-changed`: `{ kind: "ci", ref: "batch:<id>" }` and `{ kind: "item", ref: "batch:<id>" }` (members and the cars
- *   behind it), and `{ kind: "ci", ref: "queue:<repo>" }` when a batch forms.
+ *   behind it). A batch that forms wakes no PR waiting on `queue:<repo>`: its members come by their `joined-car` merge events,
+ *   and a queued PR whose place changed by its `car-place` event.
  * - `main-ci`: `{ kind: "ci", ref: "main:<repo>" }`; also opens or closes the repo's red-main PR (src/item/red-main.ts).
  * - `main-moved`: `{ kind: "ci", ref: "main:<repo>" }`, once per new default-branch head whose CI has not ended (its `main-ci`
  *   follows when it does): a PR red with an older head's failures goes on at once (CiFacts.onDefault `newer`).

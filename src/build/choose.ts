@@ -69,11 +69,16 @@ function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
   return (inputs.repinMovers.get(t.id) ?? []).map((n) => `${t.repo}#${n}`);
 }
 
+/** `plan` with no step's `parallel` key: what an environment that runs its steps one after another runs. */
+const inOrder = (plan: TaskStep[]): TaskStep[] => plan.map(({ parallel: _, ...step }) => step);
+
 /**
  * Picks the oldest of the highest priority of `inputs.candidates` that the environment may run, at most
  * min(free, its slots minus the tasks it is running). A disabled, paused or unreported environment gets none.
  * With `fit`, a task without room now does not end the choice: later tasks that fit are picked in its place (backfill), and
  * once the first such task (the head) has waited `holdAfterMs`, `hold` keeps its room from them.
+ * A worker's pick of a plan with `parallel` steps carries that plan without them, since workers run steps in order; build pods
+ * (kubernetes) run a parallel run's steps at the same time and keep it.
  * The caller claims the picks with a compare-and-set.
  */
 export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promise<Chosen> {
@@ -93,6 +98,9 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
     // A worker's warm build fills its own warm dirs; build pods have none.
     if (kube && t.warmRole === "build" && t.step !== WARM_STEP) continue;
     let plan: TaskStep[] = t.plan;
+    // Only build pods run a parallel run's steps at the same time; a worker's claim stores the plan as it runs it, in order.
+    const ordered = !kube && plan.some((s) => s.parallel !== undefined);
+    if (ordered) plan = inOrder(plan);
     if (plan.some((s) => s.network === "mirror") && !kube?.crateMirror) continue;
     // A worker that holds the warm-snapshot signing key runs only default-branch code as it is: no PR, no patch, no merge batch.
     if (caps.warmSigner && (runsPrCode(t) || t.hasPatch)) continue;
@@ -141,7 +149,7 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       facts.active++;
       facts.newestClaimedAt = new Date(o.nowMs).toISOString();
     }
-    out.picks.push(t.step === WARM_STEP ? { id: t.id, head, base: base ?? undefined, plan } : { id: t.id });
+    out.picks.push(t.step === WARM_STEP ? { id: t.id, head, base: base ?? undefined, plan } : ordered ? { id: t.id, plan } : { id: t.id });
   }
   return out;
 }

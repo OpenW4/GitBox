@@ -351,9 +351,12 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (car.culpritCall !== null) {
     // The read ended before the car's rerun: its answer was used; the rerun failing again leaves no culprit.
     if (car.ciReruns > 0 || !calls) return facts;
-    const read = await calls.read(ctx.db, car.culpritCall, cars.flatMap((c) => c.members.map((m) => m.number)));
+    // The read goes by the PRs the call was asked about: a moved car (moveRed) carries a call asked over the failed cars that were
+    // above it, which are packed below it now, so its own cars are not all the call names.
+    const asked = (await calls.asked?.(ctx.db, car.culpritCall)) ?? cars.flatMap((c) => c.members.map((m) => m.number));
+    const read = await calls.read(ctx.db, car.culpritCall, asked);
     if (read.state === "waiting") return { ...facts, culprits: "asking" };
-    return { ...facts, culprits: culpritsOf(read, cars, ctx.log) };
+    return { ...facts, culprits: culpritsOf(read, asked, cars, ctx.log) };
   }
   if (!calls || belowRunning || ctx.dryRun) return facts;
   for (const c of aboveCars) await logOf(c);
@@ -899,11 +902,16 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
  */
 async function movedInTriage(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>): Promise<Car | null> {
   for (const c of stackOf(train)) {
-    if (!c.moved || c.fixAt === null || readings.get(c.id)?.state === "green" || ctx.now.toISOString() >= fixUntil(ctx, c.fixAt)) continue;
-    const task = await carFixTask(ctx, c);
-    if (task && (isLive(task) || (task.state === "done" && task.outcome === "pushed"))) return c;
+    if (readings.get(c.id)?.state !== "green" && await triageWaits(ctx, c)) return c;
   }
   return null;
+}
+
+/** Whether moved car `car`'s triage still runs, or made a fix it is about to be rebuilt with, within the car's wait. */
+async function triageWaits(ctx: PassCtx, car: Car): Promise<boolean> {
+  if (!car.moved || car.fixAt === null || ctx.now.toISOString() >= fixUntil(ctx, car.fixAt)) return false;
+  const task = await carFixTask(ctx, car);
+  return !!task && (isLive(task) || (task.state === "done" && task.outcome === "pushed"));
 }
 
 /**
@@ -938,6 +946,25 @@ async function redSince(ctx: PassCtx, car: Car): Promise<string> {
   return from.firstFailedAt ?? from.updatedAt;
 }
 const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.getTime() < Date.parse(await redSince(ctx, car)) + redHoldMs(ctx.params.ciMs);
+
+/**
+ * Whether red car `car` of `train`, as the last pass left it, keeps waiting PRs off it, as pass step 5 would: within its hold
+ * (redHolds), either it failed and waits for a car below that still runs (its stored summary is that wait's note, and a car below
+ * has no failed job yet), or it is a moved car whose triage still runs (movedInTriage). A moved car waits for the car below only
+ * once its own CI failed (its own first failed job): the note it carried over from the red car it moved from holds nothing before.
+ * Read before the pass's failure step, by a rebuild above it that would otherwise pack them (pass.ts leftQueue), so it reads stored
+ * facts, not the cars' readings: the note of a wait that ended holds nothing. The culprit call and the default branch's rerun hold no
+ * new car off a red car anywhere.
+ */
+export async function holdsNewCarsOff(ctx: PassCtx, train: Train, car: Car): Promise<boolean> {
+  const idx = train.cars.findIndex((c) => c.id === car.id);
+  if (idx < 0) return false;
+  if (car.moved && await triageWaits(ctx, car)) return await redHolds(ctx, car);
+  // A moved car carries no first failed job (outside.ts carryOf) until its own CI fails, so a carried note alone holds nothing.
+  if (car.summary !== WAIT_NOTE["below-running"] || car.burstId === null || car.firstFailedAt === null) return false;
+  if (!train.cars.slice(0, idx).some((c) => c.burstId !== null && c.firstFailedAt === null)) return false;
+  return await redHolds(ctx, car);
+}
 
 /**
  * The train after handleFailures, and the car known not to land as it is (`red`): its new failures stay while it waits for its
