@@ -5,7 +5,7 @@ import { loadWorkspacePass } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
 import { liveSessions, liveTasksMany } from "../data/task/index.ts";
 import type { ItemKey } from "../item/contract.ts";
-import { itemSessionOf, type WorkspaceRow } from "./workspaces.ts";
+import { itemSessionOf, RESUME_TRIES, type WorkspaceRow } from "./workspaces.ts";
 
 /** Grace past a background command's own limit before the launcher stops counting it as running (the helper's kill -k 5). */
 const BACKGROUND_GRACE_MS = 30_000;
@@ -24,6 +24,26 @@ export function callRunning(pass: WorkspacePass, id: number, now: number, tool?:
 /** The state of the remote call bound to the workspace while it is queued or leased (its session may still make tool calls), else null. */
 export function boundCall(pass: WorkspacePass, w: Pick<WorkspaceRow, "id">): "queued" | "leased" | null {
   return pass.bound.get(w.id) ?? null;
+}
+
+/** The state of the call a parked workspace resumes for (`bound`, boundCall), while it has resumes left, or null. */
+export const resumesFor = (w: Pick<WorkspaceRow, "resume_tries">, bound: "queued" | "leased" | null): "queued" | "leased" | null =>
+  w.resume_tries < RESUME_TRIES ? bound : null;
+
+/**
+ * Whether a parked workspace stays parked though its bound call is queued: an item session's, while `waitPark` (workspace_wait_park
+ * is on and the pool has requests waiting). It comes back once a Task Runner leases the call, or a session asks.
+ */
+export const waitHolds = (w: Pick<WorkspaceRow, "owner">, waitPark: boolean): boolean => waitPark && itemSessionOf(w) !== null;
+
+/**
+ * Whether the launcher brings a parked workspace back for its bound call (`bound`, boundCall): it has resumes left (resumesFor) and
+ * is not held while its call is only queued (waitHolds). The one rule the launcher (src/build/workspace-launch.ts advance) and the
+ * claim's slot count (src/item/facts.ts workspacePool, which counts such a row as holding a slot) share.
+ */
+export function resumePending(w: Pick<WorkspaceRow, "owner" | "resume_tries">, bound: "queued" | "leased" | null, waitPark: boolean): boolean {
+  const b = resumesFor(w, bound);
+  return b !== null && !(b === "queued" && waitHolds(w, waitPark));
 }
 
 /**
