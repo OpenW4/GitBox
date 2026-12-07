@@ -145,7 +145,7 @@ const CHECKPOINT_SH = diffScript("checkpoint");
  * What is in flight between passes. One state is shared by every environment's pass: each per-workspace entry swept at the end
  * of a pass carries the environment it belongs to, so a pass drops only its own environment's entries (sweepOwn), also when the
  * pass fails; the entries of an environment that gets no pass (deleted, or a warm writer) are dropped by workspacePass (sweepUnpassed).
- * `parking` is not swept by sweepOwn: park() removes its own entry when it ends; sweepUnpassed drops those of environments that got no pass.
+ * `parking` is not swept by sweepOwn: park() removes its own entry when it ends, on every way out, so no sweep drops it.
  */
 export class WorkspaceState {
   busy = new Map<number, Promise<void>>();
@@ -380,7 +380,7 @@ function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
 
 /** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
 function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parking]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
     for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
@@ -418,10 +418,11 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
  * one that got a call or a running task meanwhile keeps its pod. Its capacity-freed re-check lets the next pass start a waiting one.
  */
 async function yieldSlots(c: Ctx, rows: readonly WorkspaceRow[], waiting: number): Promise<void> {
-  const need = waiting - [...c.state.parking.values()].filter((p) => p.env === c.env.id).length;
-  if (need <= 0) return;
   // Ready by the rows read after this pass's moves, not only by the pass's own read.
   const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => w.id));
+  // A park whose row has left `ready` has already freed its slot, so it no longer counts.
+  const need = waiting - [...c.state.parking].filter(([id, p]) => p.env === c.env.id && ready.has(id)).length;
+  if (need <= 0) return;
   const idle = await idleReady(c.d.db, c.env.id, c.now(), c.pass);
   const take = c.pass.rows.filter((w) => ready.has(w.id) && idle.has(w.id) && !c.state.busy.has(w.id)).sort((a, b) => lastActive(a) - lastActive(b)).slice(0, need);
   for (const w of take) {
