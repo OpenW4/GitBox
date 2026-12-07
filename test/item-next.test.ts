@@ -891,6 +891,8 @@ describe("next() on a pull request", () => {
     const { applyCommands } = await import("../src/commands/apply.ts");
     const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
     const { insertTask, moveTask } = await import("../src/data/task/index.ts");
+    const { DEPS_GIVE_UP_FAILS } = await import("../src/deps/policy.ts");
+    const { OFF_DEFAULT_MOVES } = await import("../src/item/contract.ts");
     const db = await connectDb(":memory:");
     const H = "a".repeat(40), UP = "b".repeat(40), X = "3".repeat(40), MAIN = "c".repeat(40);
     await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
@@ -899,7 +901,8 @@ describe("next() on a pull request", () => {
       INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${MAIN}', 'main', 'green', '[]', '[]', '${NOW}', '${NOW}', '${NOW}', '${NOW}');
       INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
         ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('app', 9, 'pr', 'OPEN', '${H}', 'nine', 'acme/app', ''),
-        ('app', 11, 'pr', 'OPEN', '${H}', 'eleven', 'acme/app', ''), ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', '');`);
+        ('app', 11, 'pr', 'OPEN', '${H}', 'eleven', 'acme/app', ''), ('app', 13, 'pr', 'OPEN', '${H}', 'thirteen', 'acme/app', ''),
+        ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', '');`);
     const start = async (number: number) => {
       const item = { repo: "app", number };
       await ensureItemRow(db, item, "pr", NOW);
@@ -907,12 +910,13 @@ describe("next() on a pull request", () => {
       await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
       return item;
     };
-    const app5 = await start(5), app9 = await start(9), app11 = await start(11);
-    // A read of the head as the sync stores it: the pin, and whether lib's default branch holds its commit.
+    const app5 = await start(5), app9 = await start(9), app11 = await start(11), app13 = await start(13);
+    // A read of the head as the sync stores it: the pin, and whether lib's default branch holds its commit (null: GitHub gave
+    // no answer through the retry series).
     const toml = (rev: string) => `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${rev}" }\n`;
-    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean, moves?: number, merged?: { number: number; commit: string }) => {
+    const readAt = async (item: { repo: string; number: number }, rev: string, on: boolean | null, moves?: number, merged?: { number: number; commit: string }) => {
       const pins = readDeps(new Map([["Cargo.toml", toml(rev)]])).pins
-        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: MAIN, on, ...(moves ? { moves } : {}), ...(merged ? { merged } : {}) } }));
+        .map((p) => ({ ...p, onDefault: { upstream: "lib", main: on === null ? "" : MAIN, on, ...(on === null ? { fails: DEPS_GIVE_UP_FAILS, at: NOW } : {}), ...(moves ? { moves } : {}), ...(merged ? { merged } : {}) } }));
       await savePrDeps(db, item, { head: H, ecosystems: ["cargo"], pins, readAt: NOW });
       await computeLinks(db, item, NOW);
     };
@@ -936,6 +940,17 @@ describe("next() on a pull request", () => {
     await readAt(app9, X, false, 3);
     const stale = await decideAt(app9);
     assert.ok(stale.type === "ask" && stale.ask.cause.kind === "decision" && stale.ask.cause.rule === "pin-off-default", JSON.stringify(stale));
+
+    // A commit GitHub never compared: it waits, unchecked, until the default branch moved OFF_DEFAULT_MOVES times, then asks.
+    const GONE = "7".repeat(40);
+    await readAt(app13, GONE, null, OFF_DEFAULT_MOVES - 1);
+    const unchecked = await decideAt(app13);
+    assert.ok(unchecked.type === "wait" && unchecked.wait.kind === "github" && unchecked.wait.detail.what === "dep-default" && unchecked.wait.detail.unchecked === true, JSON.stringify(unchecked));
+    await readAt(app13, GONE, null, OFF_DEFAULT_MOVES);
+    const never = await decideAt(app13);
+    assert.ok(never.type === "ask" && never.ask.cause.kind === "decision" && never.ask.cause.rule === "pin-off-default", JSON.stringify(never));
+    assert.ok(never.ask.text.includes("could not compare"), never.ask.text);
+    assert.ok(never.ask.options?.some((o) => o.commands.some((c) => c.word === "ignore" && c.target === `lib@${GONE}`)), JSON.stringify(never.ask.options));
 
     // A pin on an open upstream PR waits on that PR; once it merged and the autorepin left the pin as it was, it asks.
     await readAt(app5, UP, false);

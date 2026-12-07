@@ -1,7 +1,7 @@
 // Rows of the self-evaluation (eval): what the detectors read and the stored causes.
 
 export type EvalCauseState = "new" | "investigated" | "filing" | "filed" | "declined";
-export type EvalVerdict = "defect" | "not-defect" | "failed";
+export type EvalVerdict = "defect" | "not-defect" | "detector-wrong" | "failed";
 
 /**
  * One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`,
@@ -44,14 +44,17 @@ export type EvalFacts = {
   audit: { rowid: number; at: string; action: string; target: string | null; error: string | null }[];
   merged: { repo: string; number: number; mergedAt: string; calls: number; costUsd: number; byPrompt: Record<string, number> }[];
   /**
-   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `steps` (each plan step's
-   * reported time) only for those that ended since `sinceMs`.
+   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `plan` (the names of the steps
+   * the task planned, sorted) for each of them, `steps` (each plan step's reported time) only for those that ended since `sinceMs`.
    */
-  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; steps: { step: string; durationMs: number }[] | null }[];
-  /** Item core task runs claimed since `sinceMs`, with their task's kind and item; `firstCallId` is the run's first model call. */
+  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; plan: string[]; steps: { step: string; durationMs: number }[] | null }[];
+  /**
+   * Item core task runs claimed since `sinceMs`, with their task's kind and item; `taskState` is the task's state now (queued,
+   * running, done or cancelled), not when the run ended; `firstCallId` is the run's first model call.
+   */
   taskRuns: {
     id: number; taskId: number; kind: string; repo: string; number: number; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
-    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null;
+    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null; taskState: string;
   }[];
   /** The first model calls of those runs (remote_calls; times in epoch ms). */
   firstCalls: { id: number; state: string; since: number; leasedAt: number | null; startedAt: number | null }[];

@@ -114,7 +114,7 @@ describe("checkout", () => {
     assert.equal(cut.end(), false);
   });
 
-  test("over the size cap, the least recently used checkouts go first and a held one stays", () => {
+  test("over the size cap, the least recently used checkouts go first and a held one stays", async () => {
     const root = join(dir, "lru");
     const now = Date.now();
     const make = (name: string, minutesAgo: number): string => {
@@ -129,9 +129,10 @@ describe("checkout", () => {
     const release = holdCheckouts([held]);
     const t = new Date(now - 20 * 60_000);
     utimesSync(held, t, t);
-    assert.equal(pruneCheckouts(root, 24 * 3600_000, now, 2500), 2);
+    assert.equal(await pruneCheckouts(root, 24 * 3600_000, now, 2500), 2);
     release();
     assert.deepEqual([oldest, held, mid, newest].map(existsSync), [false, true, false, true]);
+    assert.deepEqual([oldest, newest].map((d) => existsSync(`${d}.bytes`)), [false, true], "a removed checkout takes its byte count with it");
   });
 
 

@@ -56,8 +56,12 @@ export type HealthFacts = {
   surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
-  /** Workspace tool calls of the last START_DEADLINE_WINDOW_MS that hit a start deadline: of the exec into the pod, or of the relay. */
-  startDeadlines: { exec: number; relay: number };
+  /**
+   * Workspace tool calls of the last START_DEADLINE_WINDOW_MS that hit a start deadline: of the exec into the pod, or of the relay.
+   * `since`: the first failure of the current run (start-deadline failures less than START_DEADLINE_WINDOW_MS apart, however far back
+   * the run goes); null with none in the window.
+   */
+  startDeadlines: { exec: number; relay: number; since: string | null };
   /** The job workers and the jobs dispatched to them (src/data/jobs/workers.ts), and where jobs run (setting job_host). */
   jobWorkers: jobs.JobWorkerFacts & { host: "runner" | "workers" };
 };
@@ -128,7 +132,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     control.readConfig(db, [control.SETTINGS.coreV2.name, control.SETTINGS.jobHost.name]),
     q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind as kind", "wait_ref as ref", "wait_since as since", "wait_until as until", "wait_detail as detail"])
       .where("state", "=", "waiting").where("wait_kind", "is not", null).orderBy("wait_since")),
-    build.countStartDeadlines(db, new Date(nowMs - START_DEADLINE_WINDOW_MS).toISOString()),
+    build.countStartDeadlines(db, nowMs, START_DEADLINE_WINDOW_MS),
     jobs.loadJobWorkerFacts(db, nowMs),
   ]));
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.

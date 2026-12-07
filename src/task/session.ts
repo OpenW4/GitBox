@@ -750,6 +750,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         const prior = was !== "ended" ? earlier : from !== null && key !== undefined && book.record.calls[key]?.call === from ? book.record.calls[key] : undefined;
         let to = !o.sibling ? null : prior?.login ? { login: prior.login, as: prior.model ? { ...as, model: prior.model } : as } : from !== null ? (own ? { login: own, as } : null) : await routed(as, false);
         let r: TurnReply;
+        // The pass's latest queued call, and the one just given back whose place the next call takes in the run's record.
+        let queuedId: string | undefined;
+        let givenBack: string | undefined;
         for (let reroutes = 0; ; reroutes++) {
           const where = to;
           // A pass cut at the passes' time bound while it was being routed queues nothing.
@@ -758,6 +761,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           if (key !== undefined && where && adopt !== undefined) placedCalls.set(key, { call: adopt, login: where.login });
           const queued = key === undefined ? undefined : async (id: string): Promise<void> => {
             await book.note(key, id, where?.login, where?.as.model);
+            // A pass call is the run's first model call but not its call to resume (call_id): the start gap counts from it.
+            // A call asked again after the pass's was given back takes the given-back call's place, which never started.
+            if (givenBack !== undefined) await noteRun(db, run.id, { fellBack: { from: givenBack, to: id } });
+            else await noteRun(db, run.id, { firstCallId: id });
+            givenBack = undefined;
+            queuedId = id;
             if (where) placedCalls.set(key, { call: id, login: where.login });
             // Queued after the pass was cut: its turn ends at the call's first poll.
             const why = cut.get(key);
@@ -771,6 +780,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
             break;
           } catch (e) {
             if (!where || from !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
+            givenBack = queuedId;
           } finally {
             if (key !== undefined) placedCalls.delete(key);
           }
@@ -963,10 +973,21 @@ function passBook(db: Db, runId: number, record: PassRecord, earlier = false): P
   };
 }
 
-/** Withdraws a run's open call and its passes' open calls, before its try starts again elsewhere. */
-async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<void> {
-  const ids = [...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c.call)];
-  await withdrawCalls(db, ids.map((id) => ({ id: Number(id), reason })));
+/**
+ * Withdraws a run's open call and its passes' open calls: before its try starts again elsewhere, and when the run is lost
+ * (src/runner/core-steps.ts lose). Returns the ids it asked to withdraw, whatever their state, so the caller can clear their
+ * unread replies too.
+ */
+export async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<number[]> {
+  const ids = runCallIds(callId, record);
+  await withdrawCalls(db, ids.map((id) => ({ id, reason })));
+  return ids;
+}
+
+/** The ids of a run's last call and of the calls its passes record names, as numbers: the ones withdrawRunCalls asks to withdraw. */
+export function runCallIds(callId: string | null, record: PassRecord | null): number[] {
+  return [...new Set([...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c?.call)]
+    .filter((c): c is string => typeof c === "string").map(Number).filter((id) => Number.isSafeInteger(id)))];
 }
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
@@ -1040,7 +1061,8 @@ type First = { adopt: string } | { ask: string } | { gate: GateStageRow };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
- * gone: its job resumed after a restart, or the task's next job found the run's call still open (owner rule: deploys restart
+ * gone: its job resumed after a restart, or the task's next job found the run's call, or a pass call its passes record names,
+ * still open (src/runner/core-steps.ts openCallLeft; owner rule: deploys restart
  * without a drain, and jobs resume, reusing the calls already leased or submitted). The try goes on in that session, which a later
  * try's fresh session or a read-only form would otherwise leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
  * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again; that session
@@ -1119,7 +1141,7 @@ async function givenParts(db: Db, task: Task, run: TaskRun, input: SessionInput,
 /** Asked of a session whose report would post text the lint refused: every problem, then the whole report again. */
 export function lintMessage(problems: TextProblem[]): string {
   const lines = problems.map((p) => `- ${p.field}: ${p.message}`);
-  return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts rewritten in your own words and nothing else changed.`;
+  return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts changed as each line asks and nothing else changed.`;
 }
 
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
