@@ -252,8 +252,9 @@ export class Client {
   }
 }
 
-// Newest first, lazily: stopping early saves requests. Halves the page size on transient errors.
-async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: string, states: string[]): AsyncGenerator<Node[]> {
+// Newest first, lazily: stopping early saves requests. Halves the page size on transient errors. Once `stop()` is true (asked
+// before every retry: the halving and each sleep), a transient error ends the pages instead of being retried.
+async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: string, states: string[], stop?: () => boolean): AsyncGenerator<Node[]> {
   const query = itemsQuery(kind, detail);
   let size = detail === "full" ? FULL_PAGE : LIGHT_PAGE;
   let cursor: string | null = null;
@@ -264,6 +265,10 @@ async function* fetchPages(client: Querier, kind: Kind, detail: Detail, name: st
       data = await client.query(query, { owner: ownerOf(name), name, first: size, after: cursor, states });
     } catch (e) {
       if (!(e instanceof Transient)) throw e;
+      if (stop?.()) {
+        console.log(`  ${e.message}: past the time budget, not retried`);
+        return;
+      }
       if (size > MIN_PAGE) {
         size = Math.max(MIN_PAGE, size >> 1);
         console.log(`  ${e.message}: page size ${size}`);
@@ -443,42 +448,47 @@ const ownedBy = (n: Node, name: string): boolean => {
 
 const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 
-// Reads a repo's items, newest first, down to `cutoff` (everything when null). Moves no high water.
-async function readRepoSince(db: Db, client: Querier, name: string, cutoff: string | null): Promise<{ count: number; newest: string }> {
+// Reads a repo's items, newest first, down to `cutoff` (everything when null). Moves no high water. A transient error once
+// `pastBudget()` is true is not retried: the read ends there, `stopped`, with the pages stored so far kept.
+async function readRepoSince(db: Db, client: Querier, name: string, cutoff: string | null, pastBudget?: () => boolean): Promise<{ count: number; newest: string; stopped: boolean }> {
   let newest = "";
   let count = 0;
+  let stopped = false;
+  const stop = pastBudget ? (): boolean => (stopped ||= pastBudget()) : undefined;
   for (const kind of ["issue", "pr"] as const) {
     const passes: [Detail, string[]][] = [["full", ["OPEN"]], ["light", kind === "issue" ? ["CLOSED"] : ["CLOSED", "MERGED"]]];
     for (const [detail, states] of passes) {
       // Each page is stored with the time before its own request: a reading never passes for one made after it.
       let sentAt = iso(new Date());
-      for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states), cutoff)) {
+      for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states, stop), cutoff)) {
         await noteMissed(db, nodes.map((n: Node) => ({ repo: name, n })));
         await writePage(db, name, kind, detail, nodes, false, sentAt, client);
         sentAt = iso(new Date());
         count += nodes.length;
         for (const n of nodes) if (n.updatedAt > newest) newest = n.updatedAt;
       }
+      if (stopped) return { count, newest, stopped };
     }
   }
-  return { count, newest };
+  return { count, newest, stopped };
 }
 
 // high_water (`high` as the run began) is written only when the whole repo finished, so a crash leaves the repo incomplete.
-// `inside` runs in that write.
-async function syncRepo(db: Db, client: Querier, name: string, full: boolean, high: string | null, inside: () => Promise<void>): Promise<number> {
+// `inside` runs in that write. A read stopped at the budget (`pastBudget`, see readRepoSince) is not finished: nothing is written.
+async function syncRepo(db: Db, client: Querier, name: string, full: boolean, high: string | null, inside: () => Promise<void>, pastBudget?: () => boolean): Promise<{ count: number; stopped: boolean }> {
   // synced_at is the start of the sync: every item the sync read is at least as new as it (the pre-approved merge compares it with a push).
   const startedAt = iso(new Date());
   const cutoff = high && !full ? iso(new Date(new Date(high).getTime() - OVERLAP_MS)) : null;
-  const read = await readRepoSince(db, client, name, cutoff);
+  const read = await readRepoSince(db, client, name, cutoff, pastBudget);
   const count = read.count;
+  if (read.stopped) return { count, stopped: true };
   const newest = read.newest > (high ?? "") ? read.newest : (high ?? "");
   // The writer moves the high water only forward: an incremental sync may have moved it further while a full pass ran.
   await db.write(async () => {
     await markReposRead(db, [{ name, syncedAt: startedAt, highWater: newest || null }]);
     await inside();
   });
-  return count;
+  return { count, stopped: false };
 }
 
 // Which repos get their items synced: --repo names (any repo), else every repo
@@ -661,8 +671,8 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
 // Everything updated from `since` to `until`, oldest slice first, each slice in updatedAt order. `newest` is the largest
 // updatedAt returned (tracked repos or not), the next sync's starting point; null when nothing matched.
 // `progress(t)` runs in the write transaction of a page once every item updated before `t` is stored (see pageMark), so
-// a stopped run keeps what it finished. Once `pastBudget()` is true, no further request is sent (the first one always is):
-// the run returns `stopped` and leaves the repos' high water alone.
+// a stopped run keeps what it finished. Once `pastBudget()` is true, no further request is sent (the first one always is), nor
+// is a request that failed with a transient error retried: the run returns `stopped` and leaves the repos' high water alone.
 // `trackedOnly`: no org search; every tracked repo is read one by one under its own owner. `newest` is then `until` when every
 // repo was read (or cannot be read at all: not found, no access), not the newest item read: a repo without items has no high water
 // of its own, and only the window from `since` finds what changes in it. With `fromOwnHigh` (the poll, not the catch-up) a repo with
@@ -690,13 +700,19 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     return out.stopped;
   };
 
-  async function page(q: string, cursor: string | null): Promise<Node> {
+  /** A page of the search, or null when it failed with a transient error past the budget: the run stops instead of retrying. */
+  async function page(q: string, cursor: string | null): Promise<Node | null> {
     sent = true;
     for (;;) {
       try {
         return (await client.query(SEARCH_QUERY, { q, first: size, after: cursor })).search;
       } catch (e) {
         if (!(e instanceof Transient)) throw e;
+        // Asked before the halving and before each sleep: past the budget, no retry is sent.
+        if (over()) {
+          console.log(`  ${e.message}: past the time budget, not retried`);
+          return null;
+        }
         if (size > MIN_PAGE) size = Math.max(MIN_PAGE, size >> 1);
         else if (++failures > 6) throw e;
         else await sleep(Math.min(30_000 * failures, 300_000));
@@ -730,6 +746,7 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     const q = `${scope} updated:${iso(from)}..${iso(to)} sort:updated-asc`;
     let askedAt = Date.now();
     let conn = await page(q, null);
+    if (!conn) return;
     const seconds = Math.floor((to.getTime() - from.getTime()) / 1000);
     if (conn.issueCount > SEARCH_CAP && seconds >= 1) {
       const mid = new Date(from.getTime() + Math.floor(seconds / 2) * 1000);
@@ -744,9 +761,11 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
         if (over()) return;
         sent = true;
         try {
-          const r = await readRepoSince(db, client, name, iso(from));
-          await clearRepoFailure(db, name);
+          const r = await readRepoSince(db, client, name, iso(from), pastBudget);
           out.count += r.count;
+          // A read stopped at the budget is not a failure, and not finished either.
+          if (r.stopped) { out.stopped = true; return; }
+          await clearRepoFailure(db, name);
           if (r.newest > (repoNewest.get(name) ?? "")) repoNewest.set(name, r.newest);
           if (r.newest > (out.newest ?? "")) out.newest = r.newest;
         } catch (e) {
@@ -769,7 +788,9 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       for (const t of settledTimes(nodes, settledBefore)) if (t > (prev ?? "")) prev = t;
       if (over()) return;
       askedAt = Date.now();
-      conn = await page(q, conn.pageInfo.endCursor);
+      const next = await page(q, conn.pageInfo.endCursor);
+      if (!next) return;
+      conn = next;
     }
   }
 
@@ -789,7 +810,13 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
       // A repo that failed for a while has its own high water behind the window: read from there.
       const hw = rows.get(name)?.high_water;
       const own = hw ? new Date(new Date(hw).getTime() - OVERLAP_MS) : null;
-      const r = await readRepoSince(db, client, name, iso(own && (fromOwnHigh || own < from) ? own : from));
+      const r = await readRepoSince(db, client, name, iso(own && (fromOwnHigh || own < from) ? own : from), pastBudget);
+      // Stopped at the budget: what was stored counts, but the repo is neither read in full nor failed, and an older failure stays.
+      if (r.stopped) {
+        out.count += r.count;
+        out.stopped = true;
+        break;
+      }
       await clearRepoFailure(db, name);
       readInFull.add(name);
       transientRun = 0;
@@ -902,8 +929,8 @@ export function lowPriority(inner: Client, o: LowPriorityOpts): Querier {
 
 /**
  * `pastBudget`: true once the poll has used its time. It is asked before every GitHub request of the poll but the first of
- * the run, so each run moves the cursor; a poll past its budget stops there, keeps what it stored and leaves the rest to the
- * next run (see runSync).
+ * the run, so each run moves the cursor, and before every retry of a request that failed with a transient error; a poll past
+ * its budget stops there, keeps what it stored and leaves the rest to the next run (see runSync).
  * `trackedOnly` (AUTOCRAFT_SYNC_TRACKED_ONLY=1): a run without --repo or --all lists and searches no organization; it reads the
  * tracked repos one by one under their recorded owners, for the poll, the catch-up and the metadata refresh alike.
  */
@@ -1052,7 +1079,10 @@ async function refreshNamedRepos(db: Db, client: Querier, only: string[], tracke
 /** Repos the last per-repo pass skipped; the org high water waits for them. */
 let syncFailures = 0;
 
-/** Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos: `stopped`, the rest unread. */
+/**
+ * Reads the repos one by one. Past the budget (`opts.pastBudget`) it stops between two repos, or within one at a transient error
+ * it does not retry then: `stopped`, the rest unread.
+ */
 async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: string[], plan: SyncPlan): Promise<{ total: number; stopped: boolean }> {
   // A --repo run reads the metadata of the named repos only.
   const trackedOnly = trackedOnlyRun(opts);
@@ -1084,11 +1114,19 @@ async function syncPerRepo(db: Db, client: Querier, opts: SyncOpts, tracked: str
     const before = client.spent;
     let count: number;
     try {
-      count = await syncRepo(db, client, name, opts.full, plan.repos.get(name)?.high_water ?? null, async () => {
+      const r = await syncRepo(db, client, name, opts.full, plan.repos.get(name)?.high_water ?? null, async () => {
         if (plan.failing.has(name)) await clearRepoFailure(db, name);
         // The cursor stops at the first failure so the next full run redoes that repo.
         if (resumable && !failed) await saveSyncState(db, { full_sync_cursor: `${scope}|${name}` });
-      });
+      }, opts.pastBudget);
+      count = r.count;
+      // Stopped within the repo at the budget: a budget stop, not a failed repo; its high water and the cursor stay.
+      if (r.stopped) {
+        total += count;
+        stopped = true;
+        console.log(`${name}: stopped at the time budget after ${count} items`);
+        break;
+      }
     } catch (e) {
       await failRepo(db, client, name, e);
       failed++;
