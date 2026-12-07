@@ -24,7 +24,7 @@ const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
 const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
 const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
-const { beatJobWorker, claimJob } = await import("../src/data/jobs/index.ts");
+const { beatJobWorker, claimJob, removeJobWorker } = await import("../src/data/jobs/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
@@ -396,10 +396,15 @@ describe("runner", () => {
       await beat(2, now());
       await w.tick();
       assert.deepEqual(await dispatched(), [], "a worker over its limits claims nothing, so its free room takes nothing");
+      // A draining worker (a rolling update) with a running job: neither that job nor its free room takes the healthy worker's room.
+      await beatJobWorker(wDb, { id: "pod-d:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 1, room: 3, rss_mb: 100, lag_ms: 0, draining: true, over_since: null });
+      const drained = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "test-notes", params: "{}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-d:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
       await beat(2);
       await w.tick();
       const first = await dispatched();
-      assert.equal(first.length, 2, "dispatched up to the workers' room");
+      assert.equal(first.length, 2, "dispatched up to the healthy worker's room, beside a draining worker's running job");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", drained));
+      await removeJobWorker(wDb, "pod-d:1");
       assert.ok(first.every((r) => r.dispatch_rank !== null), "each with its place in the order");
       assert.equal(w.running.size, 0, "the runner runs nothing");
       assert.ok((await rows()).every((r) => r.state === "queued" && r.held_by === null), "and claims nothing");

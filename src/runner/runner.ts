@@ -706,10 +706,10 @@ export class Runner {
    *
    * Under job_host `workers` the pass starts nothing: each job it would start is dispatched to the job workers (dispatchJobs), which
    * claim them in this pass's order. Its job processes are the fresh workers' room (loadDispatchRoom), not the job cap, and with no
-   * ceiling of its own: task runs keep the in-flight limit under `inflight`. The running jobs, and the dispatched jobs no worker has
-   * claimed yet, take that room. A job already dispatched (a woken or resumed one keeps its dispatch) passes the room check and only
-   * takes its place in the order; each unclaimed Claude one holds a slot of the model queue's room, as a start does, and each new
-   * unclaimed task job is in flight. One whose step this build lacks is failed.
+   * ceiling of its own: task runs keep the in-flight limit under `inflight`. That room counts a draining or over-limit worker's
+   * running jobs and none of its free room. The running jobs, and the dispatched jobs no worker has claimed yet, take that room. A
+   * job already dispatched (a woken or resumed one keeps its dispatch) passes the room check and only takes its place in the order;
+   * each unclaimed Claude one holds a slot of the model queue's room, as a start does, and each new unclaimed task job is in flight. One whose step this build lacks is failed.
    */
   private async startJobs(read: TickReads): Promise<void> {
     this.admissionIdle = null;
@@ -762,7 +762,7 @@ export class Runner {
     // A dispatched job whose step this build lacks is failed here: no worker claims it, and the loop below skips dispatched jobs.
     const gone = new Set(workers ? queued.filter((q) => q.dispatched && !steps.has(q.step)).map((q) => q.id) : []);
     // Under `workers`: the dispatched jobs no worker has claimed yet run soon, so they count as running for the block rules and the
-    // room, beside the running jobs this runner does not run (the workers').
+    // room, beside the running jobs this runner does not run (the workers', a draining worker's among them, which the room includes).
     const unclaimed = workers ? queued.filter((q) => q.dispatched && !gone.has(q.id)) : [];
     for (const q of unclaimed) running.push({ id: q.id, step: q.step, state: "running", repo: q.repo, number: numberOfParams(q.params), params: q.params, items: null, requested_by: q.requested_by, resumes: q.resumes, cancel_requested_at: null, started_at: null, pid: null });
     let busy = workers ? running.filter((j) => !this.running.has(j.id)).length : 0;
