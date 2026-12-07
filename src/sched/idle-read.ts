@@ -124,8 +124,8 @@ function sessionEnv(envs: readonly EnvRecord[]): EnvRecord | null {
  * tasks), or, where the head of the queue did not fit at the launcher's last pass (EnvHeadWait), the default-size pods that would
  * within its slots. Only while tasks have waited over IDLE_WAIT_MS, an environment with free units runs the claim's own choice
  * (src/build/choose.ts chooseTasks) over its own inputs: a task it would take now and has not is idle-while-waiting. Behind a head
- * that did not fit, the tasks after the head are `kept`, not idle: the launcher backfills every task that fits beside the room it
- * holds for the head, so the ones left queued are those its fit rule keeps from that room. A task the claim's rules pass over is
+ * that did not fit, the tasks after the head are `kept`, not idle: the launcher backfills every task that fits in the room left (beside
+ * the head's room once it holds it, after build_head_reserve_minutes), so the ones left queued are those its fit rule keeps out. A task the claim's rules pass over is
  * not counted. The warm producer's environments are left out: their builds wait for their repo's interval.
  */
 async function buildEntry(db: Db, nowMs: number, envs: readonly EnvRecord[], waiting: number): Promise<{ idle: IdleEntry; kept: IdleEntry }> {
@@ -146,7 +146,7 @@ async function buildEntry(db: Db, nowMs: number, envs: readonly EnvRecord[], wai
     const queuedAt = new Map(inputs.candidates.map((t) => [t.id, t.queuedAt]));
     const waitedMs = (id: number): number => nowMs - Date.parse(queuedAt.get(id) ?? new Date(nowMs).toISOString());
     if (head) {
-      const rule = `does not fit beside the head of the build queue at the launcher's last pass (it needs ${Math.round(head.cpuM / 100) / 10} CPU, ${gib(head.memBytes)})`;
+      const rule = `does not fit beside the head of the build queue at the launcher's last pass (the head needs ${Math.round(head.cpuM / 100) / 10} CPU, ${gib(head.memBytes)})`;
       for (const p of chosen.picks.slice(1)) keptReqs.push({ waitedMs: waitedMs(p.id), rule });
       continue;
     }
