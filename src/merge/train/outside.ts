@@ -4,6 +4,7 @@
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { loadTask } from "../../data/task/index.ts";
+import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
@@ -99,6 +100,15 @@ export type RebuildOptions = {
 
 /** What a car built on top by a rebuild carries over from the red car it moved (RebuildOptions.onTop). */
 export type CarCarry = Pick<NewCar, "moved" | "fixAt" | "fixTask" | "culpritCall" | "ciReruns" | "ciRerunAt" | "summary">;
+
+/**
+ * The members held out of the queue only by a merge pause or unread pins at their car heads, in the pass's snapshot (PassCtx.paused)
+ * or as read now: a pause may start during the pass.
+ */
+export async function pausedMembers(ctx: PassCtx, members: readonly CarMember[]): Promise<CarMember[]> {
+  const now = await mergePausedRows(ctx.db, ctx.repo);
+  return members.filter((m) => ctx.paused?.get(m.number) === m.head || now.get(m.number) === m.head);
+}
 
 /**
  * Ends the stack's cars from index `from` up (their integration PRs closed with `why.text`, which cancels their runs, and the rows

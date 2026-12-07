@@ -87,12 +87,12 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       if (!await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
       let seen: Set<string>;
       try {
-        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's.
-        const rows = await mergeQueueRows(db, repo);
+        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
+        // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused). Item steps take
+        // no queue lease, so both are read in one snapshot: a PR whose pause starts or lifts meanwhile is in one of them.
+        const { rows, paused } = await db.read(async () => ({ rows: await mergeQueueRows(db, repo), paused: await mergePausedRows(db, repo) }));
         seen = new Set(rows.map(markOf));
         const queue = await rankedQueue(db, repo, rows);
-        // PRs a merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused).
-        const paused = await mergePausedRows(db, repo);
         const o: PassOptions = { emit: apply, log, dryRun: await mergeDryRun(db, repo), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}) };
         const pass = await trainPass(db, repo, queue.entries, o, deps.train);
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));

@@ -508,6 +508,21 @@ test("a landing refuses a car with a held member, held after the pass read its q
   await w.db.close();
 });
 
+test("a landing waits for a member paused after the pass read its queue, and rebuilds nothing", async () => {
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  await pause(w.db, 1, heads.get(1)!);
+  const { ci, calls } = fakeCi();
+  const events: MergeEvent[] = [];
+  const train = await loadTrain(w.db, REPO);
+  const after = await land(ctxOf(w, waiting, heads, ci, events), train, planLanding(train, new Set([cars[1]!.id]), m0));
+  assert.deepEqual(after, train, "no car is rebuilt");
+  assert.equal(await w.remoteMain(), m0, "the default branch did not move");
+  assert.deepEqual(calls, [], "no integration PR is closed");
+  assert.deepEqual(events, [], "the paused PR stays in its car");
+  await w.db.close();
+});
+
 test("an outside push whose head cannot be fetched keeps the old mark, and a train left on an old head is found stranded", async () => {
   const w = await world();
   const { m0, cars, waiting, heads } = await twoCars(w);

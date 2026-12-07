@@ -13,7 +13,7 @@ import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
-import { rebuildFrom, stackOf } from "./outside.ts";
+import { pausedMembers, rebuildFrom, stackOf } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
@@ -112,10 +112,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   if ("refused" in g) {
     ctx.log(`  ${repo}: not landed: ${g.refused}`);
     // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it. One held
-    // out of the queue only by a merge pause or unread pins at its car head (PassCtx.paused) stays: the landing waits for it.
+    // out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: the landing waits for it.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
-    if (cars[from]!.members.some((m) => m.number === g.number && ctx.paused?.get(m.number) === m.head)) {
+    if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
       ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; the landing waits until it is back in the merge queue`);
       return train;
     }

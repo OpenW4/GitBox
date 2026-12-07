@@ -49,7 +49,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { pausedMembers, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -757,6 +757,13 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
       await note(cancelled
         ? `its CI failed (${why}); its runs still going are cancelled, and its failed jobs are rerun once they ended`
         : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
+      return train;
+    }
+    // A paused member's car gets no grant for the rerun. That is no refusal of GitHub's: the rerun is not asked, so it neither
+    // counts as used nor runs out of time while the pause holds.
+    const held = await pausedMembers(ctx, car.members);
+    if (held.length) {
+      await note(`its CI failed (${why}); its failed jobs are rerun once ${list(held.map((m) => m.number))} ${held.length === 1 ? "is" : "are"} back in the merge queue after the merge pause`);
       return train;
     }
     const started = await ctx.ci.rerunFailed(car, verdict.runIds);

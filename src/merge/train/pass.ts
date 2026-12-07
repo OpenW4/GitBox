@@ -23,7 +23,7 @@ import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
 import { handleFailures, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, rebuildFrom, stackOf, stranded, type RebuildOptions } from "./outside.ts";
+import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, stackOf, stranded, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -329,6 +329,11 @@ async function startPending(ctx: PassCtx, train: Train, rebuild: RebuildOptions)
     if (tries > 0 && ctx.now.getTime() - Date.parse(car.updatedAt) < delay) continue;
     const at = ctx.now.toISOString();
     const r = await ctx.ci.start(car);
+    // A pause that started during the pass refuses the start (carGrant): it counts no start try either.
+    if (!r.ok && r.error === NOT_GRANTED && (await pausedMembers(ctx, car.members)).length) {
+      ctx.log(`  ${car.branch}: its CI starts once its PRs are back in the merge queue after the merge pause`);
+      continue;
+    }
     if (r.ok) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null }, onlyIf: ACTIVE_BATCH }]);
       train = { ...train, cars: train.cars.map((c) => (c.id === car.id ? { ...c, state: "open", pr: r.pr, fork: r.fork, prAt: r.at, summary: null } : c)) };

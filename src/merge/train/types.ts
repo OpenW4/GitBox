@@ -440,7 +440,8 @@ export type PassCtx = {
   gone?: ReadonlySet<string>;
   /**
    * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
-   * car keeps such a member at that head, unstarted and unlanded until it is queued again. Absent: none.
+   * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
+   * unstarted; one whose CI had started keeps running. Absent: none.
    */
   paused?: ReadonlyMap<number, string>;
   now: Date;
