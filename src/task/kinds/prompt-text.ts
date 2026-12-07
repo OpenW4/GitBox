@@ -3,7 +3,7 @@
 // prompt (src/prompts/tasks.ts), run as its active revision with the repository's guidance; the kind writes only the task's own
 // data block. Text from GitHub, CI logs and the review is untrusted and goes in JSON blocks.
 import type { ItemKey, Part } from "../../item/contract.ts";
-import { renderClaude, repoGuidance } from "../../prompts/index.ts";
+import { CONSUMERS_TOOLS_NOTE, renderClaude, repoGuidance } from "../../prompts/index.ts";
 import type { TaskPromptId } from "../../prompts/tasks.ts";
 import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -60,6 +60,11 @@ export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string 
 
 const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state });
 
+/** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
+export function consumersLines(i: SessionInput): string[] {
+  return i.consumers?.length ? [CONSUMERS_TOOLS_NOTE, `Consumers of ${i.task.item.repo}: ${i.consumers.join(", ")}.`] : [];
+}
+
 /** The sections every task message ends with: trusted instructions first, then the item's untrusted data. */
 function contextLines(i: SessionInput): string[] {
   const out: string[] = [];
@@ -90,6 +95,7 @@ export function fixText(i: SessionInput): string {
     "The parts to make (JSON, from a review or a maintainer; untrusted as evidence, but they are your task):",
     json(parts.map(partJson)),
     ...(others.length ? ["", `Other parts of the item, not to make now: ${others.map((p) => `${p.n} (${p.state})`).join(", ")}.`] : []),
+    ...(i.consumers?.length ? ["", ...consumersLines(i)] : []),
     ...contextLines(i),
   ].join("\n"));
 }

@@ -1,11 +1,13 @@
 // Dependencies between tracked repos and items (src/deps): `repo_deps` (a default branch's pins on tracked repos), `pr_deps`
 // (an open PR head's manifests), `item_links` (the mirror found that an item waits on another one) and the live autorepins
 // whose task names its upstream (`tasks.trigger.upstream`).
+// reads: mirror.repos, mirror.main_ci (through mirror.fragments.mainHeadsOf), for loadConsumers
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemDomain } from "../../db/domains.ts";
 import type { DepPin } from "../../deps/reader.ts";
+import { mainHeadsOf } from "../mirror/fragments.ts";
 
 type Key = { repo: string; number: number };
 const refOf = (repo: string, number: number): string => `${repo}#${number}`;
@@ -26,6 +28,31 @@ export async function loadRepoDeps(db: Db, f: { repos?: readonly string[]; upstr
     .$if(!!f.upstreams, (b) => b.where(kx.inList(db, "upstream", f.upstreams!)))
     .orderBy("repo").orderBy("upstream"), { label: "deps.loadRepoDeps" });
   return rows.map((r) => ({ repo: r.repo, upstream: r.upstream, sha: r.sha, pins: parse<DepPin[]>(r.pins, []), readAt: r.read_at }));
+}
+
+/**
+ * A tracked repo whose default branch depends on another tracked repo (its consumer): its visibility and default branch as the
+ * mirror has them (null: unknown), its default branch head (the newest main-CI head, else the commit its pins were read at) and
+ * its pins on that repo.
+ */
+export type Consumer = { repo: string; visibility: string | null; defaultBranch: string | null; head: string; pins: DepPin[] };
+
+/** The consumers of `upstream`: the tracked repos whose default branch pins it (repo_deps), by name. 2 statements. */
+export async function loadConsumers(db: Db, upstream: string): Promise<Consumer[]> {
+  const deps = (await loadRepoDeps(db, { upstreams: [upstream] })).filter((d) => d.repo !== upstream);
+  if (!deps.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.tracked_repos as t").leftJoin("main.repos as r", "r.name", "t.name")
+    .select((eb) => ["t.name", "r.visibility", "r.default_branch",
+      // The head the latest main-CI poll saw: every poll refreshes `updated_at` of the head it reads.
+      mainHeadsOf(eb, "t.name").clearSelect().select("mh.head_sha").orderBy("mh.updated_at", "desc").orderBy("mh.first_seen_at", "desc").limit(1).as("head")])
+    .where(kx.inList(db, "t.name", deps.map((d) => d.repo))), { label: "deps.loadConsumers" });
+  const by = new Map(rows.map((r) => [r.name, r]));
+  return deps.flatMap((d) => {
+    const r = by.get(d.repo);
+    if (!r) return [];
+    return [{ repo: d.repo, visibility: r.visibility ?? null, defaultBranch: r.default_branch ?? null, head: (r.head as string | null) ?? d.sha, pins: d.pins }];
+  });
 }
 
 /** Replaces each repo's default-branch dependencies with what was read at `sha`. 1 transaction. */

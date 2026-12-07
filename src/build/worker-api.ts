@@ -2,8 +2,8 @@
 // default 127.0.0.1:8981), separate from the dashboard. Workers authenticate with a bearer
 // key; every call refreshes the environment's heartbeat. Bodies are size-capped and
 // everything a worker sends is stored as data, never executed, rendered or put in a prompt.
-// Under /remote/ it also serves what a remote call reads from the runner's disk (the item and
-// reference tools, tarball mounts) to a dashboard that does not share that disk; those requests
+// Under /remote/ it also serves what a remote call reads from the runner's disk (the item,
+// reference and consumer tools, tarball mounts) to a dashboard that does not share that disk; those requests
 // carry the call's lease secret, checked here as the dashboard checks it.
 import { createWriteStream, unlinkSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -19,7 +19,7 @@ import { envVar } from "../env.ts";
 import type { Db } from "../db/index.ts";
 import { archiveOf, callTaskTool, taskLease } from "../remote/tools.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
-import { REFERENCE_SERVER } from "../remote/bundle.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { handleInternal } from "./internal-api.ts";
 import { rootSection } from "../loop-sections.ts";
 
@@ -144,7 +144,7 @@ export function handler(o: WorkerServerOptions) {
     if (!t) throw new Refusal(404, "no such endpoint");
     if (method !== "POST") throw new Refusal(405, "use POST");
     const server = t[1]!;
-    if (server !== ITEM_SERVER && server !== REFERENCE_SERVER) throw new Refusal(404, "the runner serves only the item and reference tools");
+    if (server !== ITEM_SERVER && server !== REFERENCE_SERVER && server !== CONSUMERS_SERVER) throw new Refusal(404, "the runner serves only the item, reference and consumer tools");
     if (!remoteTools.allow(String(lease.id))) throw new Refusal(429, "too many requests", { "retry-after": "60" });
     const args = await readJson(req, REMOTE_TOOL_BODY_LIMIT);
     const r = await callTaskTool(db, lease, secret, server, t[2]!, args, { local: true });

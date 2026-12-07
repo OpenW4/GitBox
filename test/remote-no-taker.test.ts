@@ -63,6 +63,64 @@ test("a call whose only taker went stale is withdrawn, its caller skips it, and 
   assert.equal(leaseSkips(), skips + 1);
 });
 
+test("an unbound call on a tier no ready Task Runner offers is marked and withdrawn with the tier reason", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-tier-")), "t.db"));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
+  await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
+  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  const t0 = Date.now();
+  const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
+  // Dave's runner is fresh and ready with free slots, but offers only the mid tier.
+  const ready = (at: number) => storeStatus(db, token, "dave", parseStatus({ slots: 4, busy: 0, readiness: "ready", harness: "claude", models: { mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+  await ready(t0);
+  const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1,
+    bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+  const sweep = async (at: number): Promise<number> => { await ready(at); await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "=", id)); return await sweepTakers(db, at); };
+  const row = async () => (await db.get(db.k.selectFrom("remote_calls").select(["state", "error", "no_taker_since"]).where("id", "=", id)))!;
+
+  const takes = takerTest(db, t0);
+  assert.equal(await takes({ prompt_id: "review.sonnet", repos: ["photocraft"], tier: "mid" }), true, "the runner takes a mid call there");
+  assert.equal(await takes({ prompt_id: "review.opus", repos: ["photocraft"], tier: "top" }), false, "but no top call");
+
+  assert.equal(await sweep(t0), 0);
+  assert.notEqual((await row()).no_taker_since, null, "no ready runner offers the top tier");
+  const t1 = t0 + NO_TAKER_MS;
+  assert.equal(await sweep(t1), 1);
+  const gone = await row();
+  assert.equal(gone.state, "failed");
+  assert.match(gone.error ?? "", /^no Task Runner can take calls on photocraft: .*top tier/);
+  await db.close();
+});
+
+test("a top call is not withdrawn for lack of the tier when a ready runner offers it but its settings exclude the call", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-tier-excluded-")), "t.db"));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));
+  for (const login of ["dave", "erin"]) {
+    await db.run(db.k.insertInto("access").values({ login, role: "maintainer" }));
+    await db.run(db.k.insertInto("repo_permissions").values({ login, repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  }
+  const t0 = Date.now();
+  const tokens = { dave: (await createToken(db, "dave", "helper", { kind: "runner" })).row.id, erin: (await createToken(db, "erin", "helper", { kind: "runner" })).row.id };
+  // Dave's runner offers top but is on Manual only; erin's takes the repo but offers only mid.
+  const ready = async (at: number) => {
+    await storeStatus(db, tokens.dave, "dave", parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+    await storeStatus(db, tokens.erin, "erin", parseStatus({ slots: 2, busy: 0, readiness: "ready", harness: "claude", models: { mid: "sonnet" }, reserve: { fiveHour: 0, weekly: 0 } }), at);
+  };
+  await ready(t0);
+  await setManualOnly(db, "dave", true);
+  const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1,
+    bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+  const sweep = async (at: number): Promise<number> => { await ready(at); await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "=", id)); return await sweepTakers(db, at); };
+
+  assert.equal(await sweep(t0), 0);
+  assert.equal(await sweep(t0 + NO_TAKER_MS), 1);
+  const gone = (await db.get(db.k.selectFrom("remote_calls").select(["state", "error"]).where("id", "=", id)))!;
+  assert.equal(gone.state, "failed");
+  assert.doesNotMatch(gone.error ?? "", /tier/);
+  assert.match(gone.error ?? "", /Manual only/);
+  await db.close();
+});
+
 test("a Manual only runner is no taker for an automatic call, which is withdrawn, but still takes the work its user started", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-manual-")), "t.db"));
   await db.run(db.k.insertInto("tracked_repos").values({ name: "deckcraft", pipeline: 1 }).onConflict((oc) => oc.column("name").doUpdateSet({ pipeline: 1 })));

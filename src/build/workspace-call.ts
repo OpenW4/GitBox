@@ -5,7 +5,7 @@ import type { CallLane } from "../data/runners/index.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
-import { REFERENCE_SERVER } from "../remote/bundle.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { enqueueCall, enqueueDomain } from "../remote/calls.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import { workspaceDomain } from "../db/domains.ts";
@@ -19,7 +19,7 @@ import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { diffStat, LIVE_STATES } from "./workspaces.ts";
 
 /** Servers a workspace session may have beside `workspace`. A function: these modules import each other, so a constant could be read before its module ran. */
-const extraServer = (name: string): boolean => name === ITEM_SERVER || name === REFERENCE_SERVER;
+const extraServer = (name: string): boolean => name === ITEM_SERVER || name === REFERENCE_SERVER || name === CONSUMERS_SERVER;
 
 export type WorkspaceCallRequest = {
   workspaceId: number;
@@ -40,7 +40,7 @@ export type WorkspaceCallRequest = {
   items: ItemRef[];
   level?: number;
   maxAttempts?: number;
-  /** Other per-lease servers: items, reference (with `referenceRepo`). */
+  /** Other per-lease servers: items, reference (with `referenceRepo`), consumers (of the repo of the first of `items`). */
   servers?: string[];
   referenceRepo?: string;
   /** Keep the harness session so a follow-up turn (`parentId`) can continue it. */
