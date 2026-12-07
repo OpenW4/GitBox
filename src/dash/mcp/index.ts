@@ -20,7 +20,7 @@ import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
-import { AUTOCRAFT_STATES, PRESETS, STEPS, withTerm, type StepValue } from "../../core/item-query.ts";
+import { AUTOCRAFT_STATES, isDay, parseItemQuery, PRESETS, STEPS, withTerm, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
@@ -301,7 +301,7 @@ export const TOOLS = [
   },
   {
     name: "search_items",
-    description: "The Items page's list: its search over the tracked issues and pull requests you may see, with the same results (latest state change first unless the view sorts otherwise). The arguments make the page's search text, returned as `q`. Each row gives the item, kind, title, AutoCraft state (as get_item names it) and state line, the step its live work is at, what it waits on (answer, author, runner, ci or another wait), when GitHub last updated it and its GitHub link. Use read_item for one in full, get_item for its workflow.",
+    description: "The Items page's list: its search over the tracked issues and pull requests you may see, with the same results (latest state change first unless the view sorts otherwise; with since, newest GitHub update first unless the query or view sorts). The arguments make the page's search text, returned as `q`. Each row gives the item, kind, title, AutoCraft state (as get_item names it) and state line, the step its live work is at, what it waits on (answer, author, runner, ci or another wait), when GitHub last updated it and its GitHub link. Use read_item for one in full, get_item for its workflow.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -313,7 +313,7 @@ export const TOOLS = [
         step: { type: "string", enum: STEP_VALUES, description: "Only items whose live work is at this step, e.g. review, fix-up, merge; recommend is an item back with its recommendation." },
         label: { type: "string", maxLength: 100, description: "Only items with this GitHub label; a comma list matches any of them." },
         author: { type: "string", description: "Only items opened by this GitHub login (exact, case aside)." },
-        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD. It filters each page, so a page can hold fewer rows than limit while `next` leads on." },
+        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
       },
@@ -1625,7 +1625,8 @@ function stepOfRow(row: ItemsRow): StepValue | null {
 
 /**
  * search_items: GET /api/v2/items with the arguments as the Items page's search text `q`, so it lists what the page lists to the
- * user, veiled as the page veils it. `since` filters the page's rows by GitHub's last update.
+ * user, veiled as the page veils it. `since` is the search's `updated:>=` qualifier, so the database pages by it; without a sort from
+ * the query or view it also sorts by GitHub's last update (`sort:activity`), newest first.
  */
 async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { query: "id", view: "id", repo: "repo", kind: "id", state: "id", step: "id", label: "id", author: "id", since: "id", limit: "limit", cursor: "cursor" });
@@ -1638,7 +1639,7 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (step !== undefined && !(STEP_VALUES as string[]).includes(step)) throw new BadArgs(`"step" must be one of ${STEP_VALUES.join(", ")}`);
   if (label !== undefined && (label.length > 100 || label.includes('"') || !label.trim())) throw new BadArgs(`"label" must be a label name of at most 100 characters, without quotes`);
   if (author !== undefined && !LOGIN.test(author)) throw new BadArgs(`"author" must be a GitHub login`);
-  if (since !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(since)) throw new BadArgs(`"since" must be a day, YYYY-MM-DD`);
+  if (since !== undefined && !isDay(since)) throw new BadArgs(`"since" must be a day, YYYY-MM-DD`);
   let q = [PRESETS.find((p) => p.id === view)?.query ?? "", query ?? ""].join(" ").trim();
   // Each argument replaces the term of its key the view or the query gave.
   if (a.repo !== undefined) q = withTerm(q, "repo", [a.repo as string]);
@@ -1647,15 +1648,18 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (step !== undefined) q = withTerm(q, "step", [step]);
   if (label !== undefined) q = withTerm(q, "label", [label.trim()]);
   if (author !== undefined) q = withTerm(q, "author", [author]);
+  if (since !== undefined) {
+    q = withTerm(q, "updated", [`>=${since}`]);
+    if (!parseItemQuery(q).sort.given) q = withTerm(q, "sort", ["activity"]);
+  }
   spend(env);
   const user = await env.user(false);
   const req = reqOf(user, { query: { q, limit: String((a.limit as number | undefined) ?? 10), cursor: a.cursor as string | undefined } });
   if (a.repo !== undefined) await needVisible(env.db, req, a.repo as string);
   const page = await v2Items.list(env.db, req);
   const r = await reader(env.db, req);
-  const shown = page.rows.filter((x) => since === undefined || (x.updatedAt !== null && x.updatedAt >= since));
-  const states = await loadItemRows(env.db, shown.filter((x) => !veiled(r, x.item)).map((x) => x.item));
-  const items = shown.map((x) => {
+  const states = await loadItemRows(env.db, page.rows.filter((x) => !veiled(r, x.item)).map((x) => x.item));
+  const items = page.rows.map((x) => {
     const ref = refText(x.item);
     const hide = veiled(r, x.item);
     const wait = states.get(ref)?.wait?.kind ?? null;
