@@ -1121,16 +1121,16 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const all = [...workspaces.values()];
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
+  const unplaced = unplacedRuns(runs);
+  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
+  const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
+  const rows = all.filter((w) => !idle.has(w.id));
   // The items whose live pushing session holds a ready workspace among the counted rows: their next task reuses it. An idle one
   // is not counted, so it gave its slot up: its item claims only while a slot is free, like any other.
   const holders = (): Set<string> => {
     const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
-  const unplaced = unplacedRuns(runs);
-  // Leaving idle ready workspaces out matters only once the count could reach the slots: below that, skip the idle check.
-  const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
-  const rows = all.filter((w) => !idle.has(w.id));
   const active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
   if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
