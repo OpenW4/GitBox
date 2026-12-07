@@ -482,6 +482,32 @@ test("the launcher's takeover fails a marked row a later seed row superseded, in
   assert.equal(failed.state, "failed");
   assert.match(failed.result!, /launcher restarted/);
   assert.equal(podsOf(later), 0);
+
+  // A Node workspace's row waits while the earlier launcher's offline install still runs in the workspace pod, or the check cannot tell.
+  const node = await workspace("plain");
+  await moveWorkspace(db, node, ["ready"], "ready", { toolchain: "node-24" });
+  const nodeRow = await leftRow(node);
+  let probe = 0;
+  const probing = Object.create(api) as KubeApi;
+  probing.exec = async (ns, pod, c, argv, o) => {
+    if (!argv.join(" ").includes("/proc/")) return await api.exec(ns, pod, c, argv, o);
+    return { exitCode: probe, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false };
+  };
+  const errors: unknown[] = [];
+  await adoptLauncherFetches(db, probing, [node], { fail: (_id, e) => errors.push(e) });
+  assert.equal((await rowOf(nodeRow)).held_by, "elsewhere-node:1", "the row stays with its holder while the install runs");
+  assert.equal(podsOf(node), 0, "and no second fetch starts beside it");
+  probe = 3;
+  await adoptLauncherFetches(db, probing, [node], { fail: (_id, e) => errors.push(e) });
+  assert.equal((await rowOf(nodeRow)).held_by, "elsewhere-node:1", "a check that cannot tell keeps the row too");
+  assert.equal(errors.length, 1);
+  assert.match(String(errors[0]), /could not tell/);
+  probe = 1;
+  await adoptLauncherFetches(db, probing, [node]);
+  assert.equal((await rowOf(nodeRow)).held_by, holderId(), "once no install runs, the launcher takes the row over");
+  assert.equal(await seedFetchWait(db, node), null);
+  assert.equal((await rowOf(nodeRow)).state, "done");
+  assert.equal(podsOf(node), 1);
 });
 
 test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {

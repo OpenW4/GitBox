@@ -479,7 +479,9 @@ export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow,
  * launcher leaves the row to the job from then on.
  *
  * `launcher` (adoptLauncherFetches): the workspace launcher's takeover. Only rows with the launcher's mark count, never one this
- * process runs a fetch for, and a workspace that is not ready is left alone, its rows included; the row keeps its mark.
+ * process runs a fetch for, and a workspace that is not ready is left alone, its rows included; the row keeps its mark. In a Node
+ * workspace the row is not taken while an offline install still runs in the workspace pod (installRunning), which the earlier
+ * launcher's exec may have left; a later pass tries again. A check that cannot tell throws, and the row waits too.
  */
 export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number, o: SeedFetchOptions & { gone?: string; launcher?: boolean } = {}): Promise<void> {
   const now = o.now ?? Date.now;
@@ -503,6 +505,13 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
     })));
   }
   if (!take || !w) return;
+  // The dead launcher's offline install may still run in the workspace pod (its exec outlives the process): a fetch pod would
+  // write the store under it and a second install run on the same node_modules. The row is left to a later pass until none runs.
+  if (o.launcher && isNodeToolchain(w.toolchain)) {
+    const running = await installRunning(db, api, w.id);
+    if (typeof running === "string") throw new Error(running);
+    if (running) return;
+  }
   const dir = seedFetchDir(take.args)!;
   // Registered before the row names this process, so a reseed's wait in this process never reads it as a row left behind.
   ownRows.add(take.id);
@@ -523,7 +532,8 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
  * in workspaces `workspaceIds` (those it reads as ready): a launcher restarted mid-fetch, on this machine or another. Only the
  * runner that holds the launcher's lease runs the launcher, so a launcher row another holder still names was left by a launcher
  * that is gone, even where holderGone cannot tell (another machine): the holder of the workspace's newest such row is taken as
- * gone (adoptSeedFetches `gone`), and that row is fetched again on the same row. Rows a job recorded, took over or claimed for a
+ * gone (adoptSeedFetches `gone`), and that row is fetched again on the same row, in a Node workspace once no offline install of
+ * the earlier launcher still runs in the workspace pod. Rows a job recorded, took over or claimed for a
  * reseed's release carry no mark and are left to that job.
  */
 export async function adoptLauncherFetches(db: Db, api: KubeApi, workspaceIds: number[], o: SeedFetchOptions & { fail?: (workspaceId: number, e: unknown) => void } = {}): Promise<void> {
@@ -667,6 +677,17 @@ exit 1`,
 ];
 
 /**
+ * Whether the offline install runs in workspace `workspaceId`'s pod (INSTALL_PROBE), as an exec a job or launcher that exited may
+ * have left; a string, why the check could not tell. Throws when the exec cannot run.
+ */
+async function installRunning(db: Db, api: KubeApi, workspaceId: number): Promise<boolean | string> {
+  const x = await execInWorkspace(db, api, workspaceId, INSTALL_PROBE, { maxOut: 4096, timeoutMs: 30_000 });
+  if (x.exitCode === 0) return true;
+  if (x.exitCode === 1) return false;
+  return `the check for a running install in the workspace pod could not tell (${x.exitCode === null ? "no exit status" : `exit ${x.exitCode}`}${x.error ? `: ${cleanOutput(Buffer.from(x.error)).slice(0, 200)}` : ""})`;
+}
+
+/**
  * Releases seed fetch row `r` of workspace `workspaceId`, whose holder `r.held_by` has exited (or is an earlier process of this
  * one's id), for a reseed: claims the row for this process and drops the launcher's mark, so a takeover by another process (a job's
  * relay, the launcher's pass) stops here and its fetch pod is not deleted under it; deletes the row's fetch pods (named after the workspace's pod, or an earlier one, and the row) and waits until
@@ -691,9 +712,9 @@ async function releaseOrphanSeed(db: Db, api: KubeApi, workspaceId: number, r: {
     if (isNodeToolchain(w.toolchain)) {
       // A parked workspace has no pod to look in: its row keeps the deadline wait.
       if (w.state !== "ready" || !w.pod) return `the workspace is ${w.state}, so there is no pod to check for a running install`;
-      const x = await execInWorkspace(db, api, w.id, INSTALL_PROBE, { maxOut: 4096, timeoutMs: 30_000 });
-      if (x.exitCode === 0) return false;
-      if (x.exitCode !== 1) return `the check for a running install in the workspace pod could not tell (${x.exitCode === null ? "no exit status" : `exit ${x.exitCode}`}${x.error ? `: ${cleanOutput(Buffer.from(x.error)).slice(0, 200)}` : ""})`;
+      const running = await installRunning(db, api, w.id);
+      if (running === true) return false;
+      if (typeof running === "string") return running;
     }
     // This process took the row over meanwhile (adoptSeedFetches): its fetch runs on it.
     if (ownRows.has(row)) return false;
