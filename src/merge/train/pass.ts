@@ -362,8 +362,9 @@ async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Pr
 
 /**
  * A car whose repin failed: it is rebuilt without the members that change the moved pins, which go back to the queue with the
- * reason. From the second failed try for the same target, the first of them also asks the repo's maintainers (a merge refusal only
- * a person clears, repin-failed): a yes tries the repin again.
+ * reason. From the second failed try with the same reason for one of its upstreams (whatever the target commit; repin.ts
+ * advanceRepin), the first of them also asks the repo's maintainers (a merge refusal only a person clears, repin-failed): a yes
+ * tries the repin again.
  */
 export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: Car, p: Extract<RepinProgress, { kind: "failed" }>, rebuild: RebuildOptions): Promise<Train> {
   const text = repinFailedText(p.plan, p.why);
