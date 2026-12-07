@@ -533,6 +533,49 @@ test("under cluster capacity, a small task backfills behind a head that does not
   kube.nodes = [];
 });
 
+test("under cluster capacity, a waited head's room is held from an environment processed before its own, which cannot run it", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  const reserveMinutes = 30;
+  await writeSetting(d, "build_head_reserve_minutes", String(reserveMinutes));
+  // Both share the default namespace and its nodes; only pods-b, whose pass comes second, has the head's second toolchain.
+  await createEnv(d, { id: "pods-a", label: "pods-a", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  await createEnv(d, { id: "pods-b", label: "pods-b", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test", "node-24": "node:test" } } }, "op");
+  const k = new FakeKube(), st = new LauncherState();
+  k.nodes = [node("node-a", "10")];
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  const task = (toolchains: string[], cpuFromRequest = false) => createTask(d, {
+    step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest }],
+  });
+  const stateOf = async (id: number) => (await d.get(d.k.selectFrom("build_tasks").select(["state", "env_id"]).where("id", "=", id)))!;
+  const health = async (env: string) => JSON.parse((await d.get(d.k.selectFrom("build_envs").select("health").where("id", "=", env)))!.health ?? "null") as { text: string } | null;
+
+  const a = await task(["rust-stable"]);
+  await run();
+  assert.equal((await stateOf(a)).state, "running");
+  // The head asks for more than a's run leaves; the small task behind it fits beside a's run, not beside the head. Both have
+  // waited past build_head_reserve_minutes.
+  const head = await task(["rust-stable", "node-24"], true);
+  const small = await task(["rust-stable"]);
+  await d.run(d.k.updateTable("build_tasks").set({ queued_at: new Date(clock - (reserveMinutes + 1) * 60_000).toISOString() }).where("id", "in", [head, small]));
+  await run();
+  assert.equal((await stateOf(head)).state, "queued", "the head does not fit beside a's run");
+  assert.equal((await stateOf(small)).state, "queued", "the environment processed first does not claim into the head's room");
+  assert.match((await health("pods-b"))?.text ?? "", /held for it/);
+
+  await d.run(d.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
+  await run();
+  assert.deepEqual({ ...await stateOf(head) }, { state: "running", env_id: "pods-b" }, "the head starts as soon as its room frees, though the small task's hold came first");
+  assert.equal((await stateOf(small)).state, "queued");
+
+  await d.run(d.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "in", [head, small]));
+  await run();
+  assert.equal(k.pods.size, 0);
+  await d.close();
+});
+
 test("under cluster capacity, a node the build namespace's other pods fill is not picked; the run follows the node its task pod lands on", async () => {
   kube.nodes = [node("node-a", "16"), node("node-b", "8")];
   const workspace: Pod = {

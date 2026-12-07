@@ -8,7 +8,7 @@ import { taskInScope } from "../core/scope.ts";
 import { warmClaim } from "./warm-queue.ts";
 
 /** A task as the fit check and the head's hold see it: `plan` is the one the environment would run. */
-export type FitTask = { id: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] };
+export type FitTask = { id: number; priority: number; repo: string; step: string; warmKey: string | null; requires: Requires; plan: TaskStep[] };
 
 /**
  * Whether an environment has room for a task it would claim (the pod launcher's cluster capacity): "fit" claims it, "misfit"
@@ -32,10 +32,19 @@ export type ChooseOptions = {
    */
   hold?: (t: FitTask) => void | Promise<void>;
   holdAfterMs?: number;
+  /**
+   * Picks and fails nothing: stops at the first task `fit` calls a fit or a misfit (the environment's next task, its head) and holds
+   * that task's room once it has waited `holdAfterMs`, whether it fits now or not, so the head is held before any environment
+   * claims (the pod launcher's head step).
+   */
+  headOnly?: boolean;
 };
 export type Chosen = {
   picks: ClaimPick[]; failed: { id: number; summary: string }[];
-  /** The first task `fit` called a misfit, and whether its room was held; null when every task tried fit. */
+  /**
+   * The first task `fit` called a misfit (with `headOnly`, a fit or a misfit), and whether its room was held; null when every task
+   * tried fit.
+   */
   head: { id: number; held: boolean } | null;
 };
 
@@ -73,11 +82,13 @@ function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
  * Picks the oldest of the highest priority of `inputs.candidates` that the environment may run, at most
  * min(free, its slots minus the tasks it is running). A disabled, paused or unreported environment gets none.
  * With `fit`, a task without room now does not end the choice: later tasks that fit are picked in its place (backfill), and
- * once the first such task (the head) has waited `holdAfterMs`, `hold` keeps its room from them.
+ * once the first such task (the head) has waited `holdAfterMs`, `hold` keeps its room from them. With `headOnly`, it only finds
+ * the head and holds its room (ChooseOptions.headOnly).
  * The caller claims the picks with a compare-and-set.
  */
 export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promise<Chosen> {
   const out: Chosen = { picks: [], failed: [], head: null };
+  if (o.headOnly && !o.fit) return out;
   const env = inputs.env;
   const caps: Capabilities | null = env?.capabilities ?? null;
   if (!env || !env.enabled || !caps || env.pausedReason || !Number.isInteger(o.free) || o.free <= 0) return out;
@@ -116,13 +127,23 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
       [head, base, plan] = [w.head, w.head, w.plan];
     }
     if (o.fit) {
-      const ft: FitTask = { id: t.id, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan };
+      const ft: FitTask = { id: t.id, priority: t.priority, repo: t.repo, step: t.step, warmKey: t.warmKey, requires: t.requires, plan };
       const f = await o.fit(ft);
+      const waited = o.holdAfterMs !== undefined && o.nowMs - Date.parse(t.queuedAt) >= o.holdAfterMs;
+      if (o.headOnly) {
+        if (f !== "fit" && f !== "misfit") continue;
+        out.head = { id: t.id, held: false };
+        if (o.hold && waited) {
+          await o.hold(ft);
+          out.head.held = true;
+        }
+        return out;
+      }
       if (f === "misfit") {
         // Backfill: later tasks that fit are still taken. The head's room is held for it once it has waited long enough.
         if (!out.head) {
           out.head = { id: t.id, held: false };
-          if (o.hold && o.holdAfterMs !== undefined && o.nowMs - Date.parse(t.queuedAt) >= o.holdAfterMs) {
+          if (o.hold && waited) {
             await o.hold(ft);
             out.head.held = true;
           }
