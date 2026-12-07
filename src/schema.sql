@@ -639,7 +639,7 @@ CREATE TABLE IF NOT EXISTS sync_requests (
   number INTEGER NOT NULL,
   event TEXT NOT NULL,
   requested_at TEXT NOT NULL,
-  first_at TEXT,                      -- when the item was first queued for CI; the CI wait cap counts from it (NULL: queued before the column)
+  first_at TEXT,                      -- when the CI wait cap starts counting: the request time, kept by a CI delivery over a CI row; NULL (a row from requestReadsAfter or before the column): requested_at
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- Commands a person wrote to the GitHub App in a comment (`@<app> merge queue`, `@<app> autorepin <pr>`, src/github/commands.ts), for the runner to

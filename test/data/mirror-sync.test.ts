@@ -154,6 +154,9 @@ both("sync requests: later CI deliveries for an item do not restart its wait cap
   assert.notEqual(rows[0]!.requested_at, first, "the row takes the newer delivery's time");
   await removeSyncRequests(db, [{ repo: "a", number: 1, requestedAt: first }]);
   assert.equal(await hasSyncRequests(db, { repo: "a", number: 1 }), true);
+  // The read that just ended the earlier wait: the survivor waits from its own time, so it goes behind a person's row queued since.
+  await queueSyncRequests(db, [{ repo: "a", number: 3, event: "issue_comment", requestedAt: at(10_000) }]);
+  assert.deepEqual((await loadSyncRequests(db, 10, { now })).map((r) => r.number), [2, 3, 1]);
   return rows;
 });
 

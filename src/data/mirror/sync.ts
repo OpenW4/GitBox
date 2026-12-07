@@ -95,7 +95,9 @@ export const CHECK_EVENTS: readonly string[] = ["status", "check_suite"];
  * Queues re-reads. By default a ref that already has a request keeps it; with `replace` the later row of the call wins and
  * replaces the stored event and time (a webhook delivery), except that a CI event never replaces another event, so a request
  * someone waits for stays before the CI rows (loadSyncRequests), though behind those queued since. `first_at` is the request's
- * time on insert; a CI event replacing a CI row keeps the stored one, so later CI deliveries cannot restart the CI wait cap.
+ * time on insert; a CI event replacing a CI row keeps the stored one (a row without one: its `requested_at`), so later CI
+ * deliveries cannot restart the CI wait cap, until a read of the item removes the earlier requests (removeSyncRequests). Any other
+ * replacement takes the incoming time.
  * One row per ref in a statement.
  */
 export async function queueSyncRequests(db: Db, rows: { repo: string; number: number; event: string; requestedAt: string }[], o: { replace?: boolean } = {}): Promise<void> {
@@ -147,15 +149,21 @@ export async function loadSyncRequests(db: Db, limit: number, o: { only?: "perso
     .orderBy("repo").orderBy("number").limit(Math.floor(limit)));
 }
 
-/** Deletes rows still at that request time; a request that arrived after the read stays. */
+/**
+ * Deletes rows still at that request time; a request that arrived after the read stays, and its CI wait starts at its own time
+ * (`first_at`), since the read just made ended the wait of the earlier ones.
+ */
 export async function removeSyncRequests(db: Db, rows: { repo: string; number: number; requestedAt: string }[]): Promise<void> {
   if (!rows.length) return;
   const q = queryDb(db);
   // Each request named with its time, so one queued again since stays: a row write.
   const parts = kx.chunks(rows);
-  await retryRows(db, () => atomically(db, parts.length, async () => {
+  await retryRows(db, () => atomically(db, parts.length * 2, async () => {
     for (const part of parts) {
       await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number", "requested_at"], part.map((r) => [r.repo, r.number, r.requestedAt]), ["text", "bigint", "text"])));
+      // What is left for these items was queued during the read: it must not go ahead of newer requests by a time from before it.
+      await q.run(q.k.updateTable("main.sync_requests").set((eb) => ({ first_at: eb.ref("requested_at") }))
+        .where(kx.tupleIn(db, ["repo", "number"], part.map((r) => [r.repo, r.number]), ["text", "bigint"])));
     }
   }));
 }
