@@ -9,7 +9,7 @@ import { addGateRecord, pinMergedDefault } from "../../data/task/index.ts";
 import { recordRefusal, type RefusalWhy } from "../../data/landing/index.ts";
 import { loadItems, loadRepos, refKey } from "../../data/mirror/index.ts";
 import { InfraError, infraLayerOf } from "../../effects/infra.ts";
-import { exec, fixupDir, Git } from "../../github/git.ts";
+import { exec, failReason, fixupDir, Git, GitKilledError } from "../../github/git.ts";
 import { commitIdentity, githubIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { isFork } from "../../github/pushable.ts";
@@ -155,7 +155,11 @@ export const defaultIdentity = (db: Db, repo: string) => commitIdentity(db, repo
 /** Merges the default branch head into the PR head in memory (`git merge-tree`, no working tree). */
 export async function mergeDefault(side: MergeSide): Promise<Merge> {
   const { git, head, defaultHead } = side;
-  if ((await git.git(["merge-base", "--is-ancestor", defaultHead, head])).code === 0) return { state: "up-to-date" };
+  const anc = await git.git(["merge-base", "--is-ancestor", defaultHead, head]);
+  // A kill also exits 1, which would read as "not an ancestor" and start a second long merge-base.
+  if (anc.signal) throw new GitKilledError(`git merge-base failed: ${failReason(anc)}`);
+  if (anc.code === 0) return { state: "up-to-date" };
+  if (anc.code !== 1) throw new Error(`git merge-base --is-ancestor failed: ${failReason(anc)}`);
   const base = (await git.must(["merge-base", head, defaultHead])).trim();
   const m = await git.mergeTreeOf(head, defaultHead);
   return m.clean ? { state: "clean", tree: m.tree, base } : { state: "conflict", tree: m.tree, base, files: m.conflicted };

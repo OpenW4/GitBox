@@ -36,7 +36,11 @@ export type MergeEvent =
   | { kind: "left-car"; item: ItemKey; car: number; reason: string }
   /** Named as a culprit of car `car`'s failure and taken out: the PR goes to its CI fix with its approval kept. */
   | { kind: "ejected"; item: ItemKey; head: string; car: number; source: EjectSource; reason: string; failing: FailingTest[] }
-  /** The PR does not merge onto `base` and has no resolution there: the core starts a conflict task onto that base. */
+  /**
+   * The PR does not merge onto `base` and has no resolution there: the core starts a conflict task onto that base, unless an
+   * earlier conflict task of the PR found the base cannot be built at this head (MergeFacts.unbuildable): then it asks the
+   * maintainers once, and the PR waits in the queue.
+   */
   | { kind: "needs-resolution"; item: ItemKey; head: string; base: string }
   /**
    * Car `car`, of the PRs `prs` in order, fails `failing` and its log traces to no PR. The PR is the car's last, at `head`: the core
@@ -54,5 +58,5 @@ export type MergeEvent =
 /** A car's step. Each is sent as a re-check event keyed `ci`/`item` on `batch:<id>`. */
 export type CarChange = "formed" | "ci-started" | "landed" | "dissolved";
 
-/** One pass: what happened to each item, and each car that moved. */
-export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[] };
+/** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before it told every place. */
+export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true };

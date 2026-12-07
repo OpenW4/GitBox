@@ -38,7 +38,7 @@ export const workspace: WorkspaceDeps = {
 };
 export const inputs: SessionDeps["inputs"] = {
   item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-  reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+  reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
 };
 
 /**
@@ -103,5 +103,5 @@ export const steps: StepDef[] = [
       }
     },
   },
-  idle("item"), idle("effects"), idle("sweep"), idle("estimates"), idle("read"),
+  idle("item"), idle("merge"), idle("effects"), idle("status"), idle("sweep"), idle("estimates"), idle("read"),
 ];
