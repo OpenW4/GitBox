@@ -332,7 +332,11 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
     if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
     if (t.kind === "update" && t.state === "done") {
-      if (result?.unclean) e.unclean = { taskId: Number(t.id), base: result.unclean.base };
+      if (result?.unclean) {
+        e.unclean = { taskId: Number(t.id), base: result.unclean.base };
+        // The default head the poll had stored when the update started: the mirror may not have read `base` yet.
+        if (trigger.notOurs?.main) e.unclean.from = trigger.notOurs.main;
+      }
       else delete e.unclean;
     }
     if (t.kind === "conflict" && t.state === "done" && t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;

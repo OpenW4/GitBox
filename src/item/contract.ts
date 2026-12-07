@@ -804,9 +804,10 @@ export type Tries = {
    * `update`: the newest update at the head found the default branch at `base` not merging cleanly (TaskResult.unclean), and no
    * conflict task at the head has ended without failing since. While the default branch is still at `base`, next() check 13
    * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
-   * cannot start another.
+   * cannot start another. `from`: the default head the mirror had read when next() started the update (TaskTrigger.notOurs.main);
+   * the update may have fetched a newer one, so check 13 also counts the end while the stored default head is still `from`.
    */
-  unclean?: { taskId: number; base: string };
+  unclean?: { taskId: number; base: string; from?: string };
 };
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
