@@ -253,6 +253,11 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
     const said = whole ? "" : named ? split![2]!.trim() : tail;
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
+      // A command on a later line ("merge photocraft#5") is the router's, not part of the closing comment; prose lines stay in it.
+      const later = said.split("\n").slice(1).map((line) => line.trim()).filter(Boolean);
+      if (later.some((line) => { const l = readList(line, repo); return l.kind === "read" && (l.parts.length > 0 || l.yes || l.weight !== null); })) {
+        return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+      }
       const comment = said.slice(0, COMMAND_TEXT_MAX);
       const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
       return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
