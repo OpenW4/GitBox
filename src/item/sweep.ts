@@ -90,8 +90,9 @@ export const SWEEP_DEPS: SweepDeps = {
 /**
  * Applies the end or reopening the mirror shows for a row it contradicts, in any state, and ends the try of every task left
  * running with no open run for STRANDED_GRACE_MS (`task-stranded`: the retry rule queues its next try or ends the task, a
- * correction; one whose run ended within that time is left to its own end, and its row is no I2 violation meanwhile), then re-runs every working, waiting and asking item after `o.after` (a state or wait either changes is a missed
- * event, `corrected`) until `o.timeUp`, then checks I1–I5 and I10 on every open row that can break one (the working, waiting and
+ * correction; one whose run ended within that time is left to its own end, and its row is no I2 violation meanwhile), then
+ * re-runs every working, waiting and asking item after `o.after` (a state or wait either changes is a missed event,
+ * `corrected`) until `o.timeUp`, then checks I1–I5 and I10 on every open row that can break one (the working, waiting and
  * asking rows this sweep re-ran, since a row it did not reach would show a missed event as a fault; every idle or parked one with
  * a live task or an open question). If the rows after `o.after` are gone, the re-runs start again at the first item. An open
  * mirror item with no row gets one (state idle) and is reported under I1.
