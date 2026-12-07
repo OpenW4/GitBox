@@ -40,7 +40,7 @@ function pr(over: Partial<PrFacts> = {}): PrFacts {
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: "aaa1111", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
-    review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null },
+    review: { headAccepted: true, fullCovered: false, finalCovered: false, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null },
     merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   };
   return { ...base, ...over };
@@ -98,7 +98,7 @@ describe("next() on a pull request", () => {
 
     // A blocking finding planned as part 1 starts a fix of exactly that part.
     const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
-    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null };
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null };
     const fix = decide(pr({ row: approved({ parts }), review: covered }));
     assert.ok(fix.type === "start-task" && fix.task.kind === "fix" && fix.task.pushes);
     assert.deepEqual(fix.task.trigger.parts, [1]);
@@ -339,7 +339,7 @@ describe("next() on a pull request", () => {
     assert.ok(gone.type === "start-task" && gone.task.scope === "delta");
 
     // Goal review comes back with one recommendation and never reaches the merge checks.
-    const recommend = decide(pr({ row: row({ goal: "review", started: MIRA }), review: { ...covered, fullCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: null } }));
+    const recommend = decide(pr({ row: row({ goal: "review", started: MIRA }), review: { ...covered, fullCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null } }));
     assert.ok(recommend.type === "ask" && recommend.ask.kind === "recommendation");
 
     const parked = decide(pr({ row: approved({ parked: { kind: "hold", by: "mira", at: NOW } }) }));
@@ -948,7 +948,7 @@ describe("next() on a pull request", () => {
       await savePrDeps(db, item, { head, ecosystems: r.ecosystems, pins: r.pins, readAt: NOW });
       await computeLinks(db, item, NOW);
     };
-    const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null } };
+    const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null } };
     // The rest of the facts are this file's; the relations come from the stored links.
     const linksOf = async (item: { repo: string; number: number }, at = NOW) => (await loadFacts(db, item, at))!.links;
     const decideAt = async (item: { repo: string; number: number }, head = "aaa1111") => decide(pr({ item, row: approved({ item }), ...checked, github: { ...pr().github, head }, links: await linksOf(item) }));
@@ -1060,7 +1060,7 @@ describe("next() on a pull request", () => {
       await savePrDeps(db, item, { head: H, ecosystems: ["cargo"], pins, readAt: NOW });
       await computeLinks(db, item, NOW);
     };
-    const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null } };
+    const checked = { review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null } };
     const factsOf = async (item: { repo: string; number: number }) => (await loadFacts(db, item, NOW))!;
     const decideAt = async (item: { repo: string; number: number }) => decide(pr({ item, row: (await loadItemRow(db, item))!, ...checked, github: { ...pr().github, head: H }, links: (await factsOf(item)).links }));
 
@@ -1163,7 +1163,7 @@ describe("next() on a pull request", () => {
       await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: by, started: by }, r.version);
       return item;
     };
-    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null };
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null };
     const decideAt = async (item: { repo: string; number: number }, over: Partial<PrFacts> = {}) => {
       const facts = await loadFacts(db, item, NOW);
       assert.ok(facts?.kind === "pr");
@@ -1231,7 +1231,7 @@ describe("next() on a pull request", () => {
       const r = (await loadItemRow(db, item))!;
       await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: by, started: by }, r.version);
     };
-    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null };
+    const covered = { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null };
     const decideAt = async (item: { repo: string; number: number }, now: string) => {
       const facts = await loadFacts(db, item, now);
       assert.ok(facts?.kind === "pr");
@@ -1790,7 +1790,7 @@ describe("next() is total", () => {
       const on = (i: number) => (bits & (1 << i)) !== 0;
       const f = pr({
         row: row({ goal, approved: goal === "merge" ? MIRA : null, fullReview: on(0), parts: on(1) ? [{ n: 1, title: "x", source: "review", blocking: true, state: "planned" }] : [] }),
-        review: { headAccepted: !on(2), fullCovered: on(3), finalCovered: on(3), reviewDone: on(4), lastReviewTaskId: 1, recommendation: null },
+        review: { headAccepted: !on(2), fullCovered: on(3), finalCovered: on(3), reviewDone: on(4), lastReviewTaskId: 1, recommendation: null, recommendationTaskId: null },
         ci: { ...pr().ci, state: ci, transient: on(5), failingRunIds: ["r"], noNewFailures: on(6) ? "unknown" : on(7) },
         merge: { ...pr().merge, mergeable: on(5) ? "conflicting" : "mergeable", ...(on(8) ? { batch: { id: 3, ref: "batch-3" }, place: { in: "car" as const, car: 3, index: 1, of: 1, minutesLeft: null } } : {}) },
         pods: { workspace: !on(6), build: true },

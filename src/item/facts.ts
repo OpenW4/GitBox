@@ -549,6 +549,8 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[]): ReviewFacts["fixCheck
  * the approval had a fix-check that finished reading, pass or fail (fixesChecked; checkedOwnPath; `fixCheck` names the next one to check). `preMerge`: the pre-merge review
  * the merge waits for (preMergeOf; `quiet`: a quiet PR gets none). `reviewDone`: goal review, a full review done since the goal
  * started gave its recommendation; a fix-check gives no recommendation and reads no whole change, so it is left out of the newest review.
+ * `recommendation` comes from the newest full review that replied or gave one, since a delta review gives none; `lastReviewTaskId`
+ * is the newest review of any scope, so a newer delta review still replaces the question it asked.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
  * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
@@ -559,6 +561,10 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const full = reviews.filter((t) => t.scope === "full");
   const covers = (t: Task) => { const h = coveredHead(t); return h !== null && checkedOwnPath(row, edges, tasks, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
+  // A reply without a recommendation supersedes an older review's.
+  const answered = full.find((t) => t.outcome === "replied" || t.result?.recommendation);
+  const recommended = answered?.result?.recommendation ? answered : undefined;
+  const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length);
   const preMerge = preMergeOf(row, head, tasks, edges, quiet);
   const fixCheck = fixCheckOf(row, tasks);
   return {
@@ -573,7 +579,10 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
-    recommendation: reviews[0]?.result?.recommendation ?? null,
+    recommendation: recommended?.result?.recommendation ?? null,
+    recommendationTaskId: recommended?.id ?? null,
+    ...(recommended && tasks.some((t) => t.id > recommended.id && madeParts(t)) && { fixedSince: true as const }),
+    ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
 }
