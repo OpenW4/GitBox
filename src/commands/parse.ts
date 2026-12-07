@@ -215,6 +215,9 @@ function list(s: string, opts: ParseOptions): Parsed {
   return { kind: "commands", items: r.items, parts: withWeight(r.parts, r.weight), ...(r.yes ? { yes: true } : {}) };
 }
 
+/** Whether a line sent as a whole message reads as a command, a yes or a weight, politeness around it included. */
+const readsAlone = (line: string, repo: string | undefined): boolean => list(line, repo === undefined ? {} : { repo }).kind !== "ambiguous";
+
 const withWeight = (parts: CommandPart[], weight: number | null): CommandPart[] => (weight === null ? parts : [...parts, { word: "weight", weight }]);
 
 /** `<commands>: <items>` (the list form) or `<commands>: <instructions>` after an entry word. */
@@ -244,6 +247,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
   // clause about the process.
+  const startsOnNewLine = (said: string): boolean => /\n\s*$/.test(whole.slice(0, whole.lastIndexOf(said)));
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
   if (closes && !r.items.length && !r.yes) {
     // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
@@ -253,6 +257,13 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
     const said = whole ? "" : named ? split![2]!.trim() : tail;
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
+      // A command on a later line ("merge photocraft#5") is the router's, not part of the closing comment; prose lines stay in it.
+      // When the colon ends its line, the first line of the tail is a later line too.
+      const lines = said.split("\n");
+      const later = (said && startsOnNewLine(said) ? lines : lines.slice(1)).map((line) => line.trim()).filter(Boolean);
+      if (later.some((line) => readsAlone(line, repo))) {
+        return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+      }
       const comment = said.slice(0, COMMAND_TEXT_MAX);
       const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
       return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
