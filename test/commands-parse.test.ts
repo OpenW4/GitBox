@@ -107,6 +107,7 @@ test("politeness around a whole command keeps it an exact match; a leading no or
   }
   for (const yes of ["yes please", "lgtm, thanks", "go ahead, thanks", "Yes, thank you!", "sure", "sure thing", "👍", "lgtm 👍"]) assert.equal(parse(yes).kind, "yes", yes);
   assert.deepEqual(words(parse("implement this")), ["implement"]);
+  assert.notEqual(parse("fix this").kind, "commands");
   const great = parse("great, implement");
   assert.deepEqual([great.kind, words(great), great.kind === "commands" && great.yes], ["commands", ["implement"], true]);
   for (const merge of ["merge please", "merge, thanks", "please merge", "please merge it", "ship it", "looks good, land it"]) assert.deepEqual(words(parse(merge)), ["merge"], merge);
