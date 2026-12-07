@@ -166,7 +166,10 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
   }, { locks: [envDomain(a.envId)] });
 }
 
-/** Compare-and-set claim for worker environments (`claimed`); returns the ids that won, in pick order. A warm task's heads replace its head, base and plan. 2 statements. */
+/**
+ * Compare-and-set claim for worker environments (`claimed`); returns the ids that won, in pick order. A warm task's heads replace
+ * its head, base and plan; a pick with a plan and no head (a plan without `parallel`, chooseTasks) replaces the plan alone. Up to 3 statements.
+ */
 export async function claimTasks(db: Db, envId: string, picks: { id: number; head?: string; base?: string; plan?: unknown }[], at: string): Promise<number[]> {
   if (picks.length === 0) return [];
   const q = queryDb(db);
@@ -175,6 +178,8 @@ export async function claimTasks(db: Db, envId: string, picks: { id: number; hea
       .where(kx.inList(db, "id", picks.map((p) => p.id), "bigint")).where("state", "=", "queued").returning("id"))).map((r) => r.id));
     const heads = picks.filter((p) => won.has(p.id) && p.head !== undefined).map((p) => ({ id: p.id, head_sha: p.head!, base_sha: p.base ?? null, plan: JSON.stringify(p.plan) }));
     if (heads.length) await kx.updateFrom(db, "build_tasks", ["id"], heads);
+    const plans = picks.filter((p) => won.has(p.id) && p.head === undefined && p.plan !== undefined).map((p) => ({ id: p.id, plan: JSON.stringify(p.plan) }));
+    if (plans.length) await kx.updateFrom(db, "build_tasks", ["id"], plans);
     return picks.map((p) => p.id).filter((id) => won.has(id));
   }, { locks: [envDomain(envId)] });
 }
