@@ -959,12 +959,13 @@ export function carDetail(head: string, batch: CarFacts, held: { held?: string; 
 
 /**
  * Whether an infra-repeats question ends without an answer: new code was released after it was asked, or the layer the task
- * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
- * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
- * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
- * A recovery gives that try only while the streak's counts are not past the bound: a question asked past it (Cause `retried`)
- * ends only on a release, a person's answer or command, or a new head, so a check flipping between failing and passing does not
- * ask and withdraw it again on every flip.
+ * failed on flipped back to a passing check after it. The step then runs again as a new task with its own backoff series and
+ * overall bound (triesAt), which goes on with the same-error streak (Tries.sameInfra): it asks again once that streak reaches
+ * INFRA_SAME_MAX. A check that merely passes again does not count: checks pass every few minutes while anything waits on the
+ * layer, which would re-run the task as often. Layers without a check never recover this way.
+ * A recovery ends the question only while the streak's counts are not past the bound: a question asked past it (Cause
+ * `retried`) ends only on a release, a person's answer or command, or a new head, so a check flipping between failing and
+ * passing does not ask and withdraw it again on every flip.
  */
 function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
   if (f.released !== undefined && f.released > askedAt) return true;

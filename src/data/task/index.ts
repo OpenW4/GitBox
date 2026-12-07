@@ -309,9 +309,11 @@ const OWN_CHAIN_MAX = 5;
  * created at or after it, still live, or with a run that ended at or after it. A task queued before the reset keeps
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
- * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
- * bound counts those ends since the newest outcome, stop that went on, or stop counted as a failed work try (`infraBound`) and
- * the newest same-error streak of one task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or
+ * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. An end of a task
+ * that ended at the bound sets them back to zero, so the next task of its key starts its own series. The retry rule's
+ * bound counts those ends since the newest outcome, stop that went on, stop counted as a failed work try, or end of a task
+ * that ended at the bound (`infraBound`: the next task starts its own count) and the newest same-error streak of one task
+ * (`sameInfra`, which such a task carries to the next), without the ends that found no room (NO_ROOM); for a queued or
  * running task it counts its ends before `since` too, so a new head or command does not reset the bound of a task that stays
  * live, and a stop that was dropped or is still pending does not reset it either, unless a run had gone on from it before it
  * was dropped (StoppedData.wentOnBefore). Not counted:
@@ -404,10 +406,13 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   // The `tries` of each counted task that runs may still take off `work`: a failed run whose end the reducer never applied raised none.
   const triesLeft = new Map<number, number>();
   const stalledTasks = new Set<number>();
-  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak.
+  // Tasks that ended at the infra bound: the next task of their key goes on with their same-error streak, while its backoff
+  // series and overall bound count afresh. Their own ends clear `infra` and `infraBound` instead of raising them: such a task is
+  // done, so every later end is another task's, and the first of them, which the reducer applies without it in the counts, finds
+  // both at zero.
   const atBound = new Set<number>();
   // A proof-only retry of a review takeover (trigger.takeover.proof) is a new `do` task with a key of its own, but it goes on from
-  // the takeover task that ended at the infra bound: per retry task, that task, whose streaks it carries (seedProofRetry).
+  // the takeover task that ended at the infra bound: per retry task, that task, whose same-error streak it carries (seedProofRetry).
   const proofFrom = new Map<number, number>();
   const takeovers: { id: number; trigger: TaskTrigger }[] = [];
   for (const t of taskRows) {
@@ -464,9 +469,9 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   const tried = (key: TriesKey, at: string, own: boolean) => { if (at >= (lastTry.get(key)?.at ?? "")) lastTry.set(key, { at, own }); };
   // Per task: its stops that a later run went on from, before the run read now (stopsOfRuns).
   const wentOn = new Map<number, number>();
-  // A proof-only retry starts with the same-error streak and infra count of the takeover task that ended at the infra bound, as
-  // a later task of the same key does (atBound): the cleared question gives one more try, not a new set. Once per retry task,
-  // before its first run is counted; its predecessor's runs are all counted by then.
+  // A proof-only retry starts with the same-error streak of the takeover task that ended at the infra bound, as a later task of
+  // the same key does (atBound): its backoff series and overall bound count afresh. Once per retry task, before its first run is
+  // counted; its predecessor's runs are all counted by then.
   const seeded = new Set<number>();
   const seedProofRetry = (taskId: number) => {
     const from = proofFrom.get(taskId);
@@ -475,7 +480,6 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     const e = out[keyOfTask.get(taskId) as TriesKey], p = out[keyOfTask.get(from) as TriesKey];
     if (!e || !p) return;
     if (p.sameInfra) e.sameInfra = { ...p.sameInfra, taskId, carries: true };
-    if (p.infraBound !== undefined) e.infraBound = p.infraBound;
   };
   for (const r of runRows) {
     if (r.ended_at === null) continue;
@@ -509,9 +513,12 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
     const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
     if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize && !cancelled) {
-      if (inWindow) e.infra += 1;
+      if (inWindow) e.infra = atBound.has(taskId) ? 0 : e.infra + 1;
       if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
-        e.infraBound = (e.infraBound ?? 0) + 1;
+        // The next task's bound starts again from its own first end. A task that ended at the bound need not have asked a person
+        // (a car's CI fix asks nobody): a later car's fix at the head gets its own count too.
+        if (atBound.has(taskId)) delete e.infraBound;
+        else e.infraBound = (e.infraBound ?? 0) + 1;
         const k = infraErrorKey(String(r.error ?? "")), s = e.sameInfra;
         const goesOn = s !== undefined && s.key === k && (s.taskId === taskId || s.carries === true);
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
