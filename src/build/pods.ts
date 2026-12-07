@@ -611,9 +611,10 @@ export const SHRINK_MIN_CPU_M = 1000;
 /**
  * The CPU request (millicores) of a pinned step pod of group `index` that its node had no room for, which requested `oldM`: half
  * of it, at least SHRINK_MIN_CPU_M and at least what the `cpuFromRequest` steps of this and every later group request (stepCpu),
- * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`. A parallel run
- * with such steps needs what they keep their size in (runCpu): their sum, its other steps' least and its Postgres sidecar. When
- * `reservedM`, the run's reservation, is already below that (capped to what a node holds), only its largest such step counts.
+ * since the run's reservation drops to it and caps every later stage's steps (with the Postgres sidecar's room for a step that
+ * runs beside it); null when that is not below `oldM`. A parallel run with such steps needs what they keep their size in
+ * (runCpu): their sum, its other steps' least and its Postgres sidecar. When `reservedM`, the run's reservation, is already
+ * below that (capped to what a node holds), only its largest such step counts.
  */
 export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number, reservedM = oldM): number | null {
   const groups = groupsOf(plan);
@@ -622,8 +623,10 @@ export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan
   const runs = parallelRuns(plan);
   const need = (i: number): number => {
     const run = runs.find((r) => r.includes(i));
-    if (!run) return stepCpu(s, cpu, plan[i]!);
-    const pg = groups.find((g) => g.steps.includes(i))!.steps.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
+    const group = groups.find((g) => g.steps.includes(i))!.steps;
+    // Alone, a step runs beside the sidecar from its group's first `postgres` step on (stepPod takes it off the reservation).
+    if (!run) return stepCpu(s, cpu, plan[i]!) + (group.some((j) => j <= i && plan[j]!.postgres) ? postgresCpuM() : 0);
+    const pg = group.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
     const kept = run.map((j) => runKeepM(plan[j]!, stepCpu(s, cpu, plan[j]!)));
     const all = kept.reduce((n, m) => n + m, pg);
     return all <= reservedM ? all : pg + Math.max(...kept.filter((_, k) => plan[run[k]!]!.cpuFromRequest));
