@@ -70,6 +70,11 @@ export type Capacity = {
   take(request: Res, prefer?: readonly string[]): string | null;
   /** Gives back a request taken earlier (on `node`, when it had one) and its share of the quota. */
   release(request: Res, node: string | null): void;
+  /**
+   * Deducts a pod another view placed: from `node` when this view has it, and from the quota when `inQuota` (the pod counts
+   * there). Both may go below none.
+   */
+  book(request: Res, node: string | null, inQuota: boolean): void;
   /** How many more pods of this size fit, node by node and within quota. */
   countFit(request: Res): number;
   /**
@@ -313,6 +318,11 @@ export function computeCapacity(input: CapacityInput): Capacity {
       best.free.cpu -= r.cpu; best.free.mem -= r.mem;
       takeQuota(r, 1);
       return best.name;
+    },
+    book(r, node, inQuota) {
+      const n = nodes.find((x) => x.name === node);
+      if (n) { n.free.cpu -= r.cpu; n.free.mem -= r.mem; }
+      if (inQuota) takeQuota(r, 1);
     },
     countFit(r) {
       if (r.cpu <= 0 && r.mem <= 0) return 0;
