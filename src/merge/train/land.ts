@@ -13,7 +13,7 @@ import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
-import { rebuildFrom, stackOf } from "./outside.ts";
+import { rebuildFrom, rebuildUnder, stackOf } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
@@ -111,10 +111,12 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   const g = await guardLand(ctx.db, repo, members, liveOf(ctx.db, ctx.deps.querier));
   if ("refused" in g) {
     ctx.log(`  ${repo}: not landed: ${g.refused}`);
-    // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it.
+    // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it; under a
+    // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder).
+    // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
-    return await rebuildFrom(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) });
+    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) });
   }
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
