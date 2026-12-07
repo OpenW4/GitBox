@@ -232,3 +232,13 @@ test("an agent's command or skill with the head its user saw starts and approves
   assert.ok(r.ok);
   assert.deepEqual([s.row().approved?.head, s.row().started?.head, s.row().acceptedHead], [seen, seen, seen]);
 });
+
+test("the head an agent's user saw belongs to the item the command is on, not to another item its text names", async () => {
+  const seen = "a".repeat(40);
+  const w = world();
+  const r = await request(null as never, { actor: { login: "mira", githubId: null }, on: ITEM, items: [], text: "merge: photocraft#13", via: "agent", head: seen }, { ...opts(w), refuseWithoutRunner: true });
+  assert.equal(r.kind, "applied");
+  const sent = w.events.filter((e) => e.kind === "command");
+  assert.deepEqual(sent.map((e) => e.item.number), [13]);
+  assert.ok(sent.every((e) => e.kind === "command" && !e.head), "no head goes with the other item's command");
+});

@@ -240,7 +240,7 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
       d = settled.d;
     }
     const items = d.named.length ? [] : thread?.items ?? [];
-    // On one item the thread posted about, the head that post showed is the one the person saw.
+    // On one item the thread posted about, the head the mirror had when that post was written is the one the person is taken to have seen.
     const head = await commandHead(db, thread, d.named.length ? d.named : items);
     const shown = await discordRequest(db, { login, text: d.text, items, messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, replyLater: false, head, ...(deps.read ? { read: deps.read } : {}) });
     await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") });

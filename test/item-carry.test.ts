@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { carryEndedKey, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Question } from "../src/item/contract.ts";
-import { questionLine } from "../src/item/line.ts";
+import { questionLine, yesText } from "../src/item/line.ts";
 import type { RunEnd, Task, TaskSpec } from "../src/task/contract.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectRow } from "../src/effects/contract.ts";
 import type { Db } from "../src/db/index.ts";
@@ -260,6 +260,14 @@ test("a merge approved from Discord, which sends no head, carries the fork PR wh
   assert.equal(out.row.requests[0]?.kind, "ci-fix", "the refused ci-fix runs again on the carrying PR first");
 });
 
+test("a merge from a surface that sends no head puts the head on the sender's own approval, not on an earlier approver's", () => {
+  const before = "c".repeat(40);
+  const row = rowOf(7, { goal: "merge", started: { ...mira, head: before }, approved: { ...mira, head: before } });
+  const send = (login: string): ItemRow => applyIntent(row, { item: key(7), at: T0, key: `discord:${login}`, kind: "command", by: { login, at: T0, via: "discord" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, { facts: factsOf(row, null) }).row;
+  assert.deepEqual([send("lee").approved?.login, send("lee").approved?.head], ["mira", before], "another person's merge leaves the earlier approval at the head they gave it");
+  assert.deepEqual([send("mira").approved?.login, send("mira").approved?.head], ["mira", HEAD], "the approver's own merge records the head");
+});
+
 test("a yes to a refused push on a fork PR accepts the question's head and carries it; a head nobody accepted is not carried", () => {
   const before = "c".repeat(40);
   const lee = { login: "lee", at: T0, via: "discord" as const };
@@ -273,11 +281,12 @@ test("a yes to a refused push on a fork PR accepts the question's head and carri
   assert.match(questionLine(asked), /Recommended: carry it to a pull request of AutoCraft's own/);
 
   const done = { ...ciFix, state: "done", outcome: "failed" } as Task;
-  const yes = (r: ItemRow, f: Facts): ItemRow =>
-    applyIntent(r, { item: key(7), at: T0, key: "discord:yes", kind: "answer", by: lee, questionId: 11, text: "yes", commands: [{ word: "yes" }] }, { facts: { ...f, question: asked, asker: done } as Facts, causeTask: done }).row;
+  const answer = (r: ItemRow, f: Facts, q: Question = asked) =>
+    applyIntent(r, { item: key(7), at: T0, key: "discord:yes", kind: "answer", by: lee, questionId: 11, text: "yes", commands: [{ word: "yes" }] }, { facts: { ...f, question: q, asker: done } as Facts, causeTask: done });
+  const yes = (r: ItemRow, f: Facts): ItemRow => answer(r, f).row;
   const carried = yes(ended.row, factsOf(ended.row, null));
   assert.equal(carried.carry?.head, HEAD, "the yes carries the PR at the question's head");
-  assert.deepEqual([carried.approved?.login, carried.approved?.head], ["mira", HEAD], "the approval now names the head the yes accepted");
+  assert.deepEqual([carried.approved?.login, carried.approved?.head], ["lee", HEAD], "the approval names the person whose yes accepted the head, and that head");
   assert.equal(carried.requests[0]?.kind, "ci-fix", "the refused ci-fix runs again on the carrying PR");
 
   // A head that is not the accepted head (author commits nobody accepted) is not carried by a yes.
@@ -287,9 +296,18 @@ test("a yes to a refused push on a fork PR accepts the question's head and carri
   assert.equal(stays.approved?.head, before, "the approval keeps its head");
   // Nor is a question whose head the PR has moved past.
   const moved = factsOf(ended.row, null);
-  const past = yes(ended.row, { ...moved, github: { ...moved.github, head: "e".repeat(40) } } as Facts);
-  assert.equal(past.carry, null);
-  assert.equal(past.approved?.head, before);
+  const past = answer(ended.row, { ...moved, github: { ...moved.github, head: "e".repeat(40) } } as Facts);
+  assert.equal(past.row.carry, null);
+  assert.equal(past.row.approved?.head, before);
+  assert.match(past.line ?? "", /did not carry the pull request/, "the answer says why the offered carry did not happen");
+  assert.match(answer(unaccepted, factsOf(unaccepted, null)).line ?? "", /did not carry the pull request/);
+
+  // A question asked before the offer (no carry flag, nothing recommended) carries the same, and its yes line no longer says "nothing".
+  const old = { ...asked, cause: { ...ask.cause, carry: undefined } } as Question;
+  assert.equal(answer(ended.row, factsOf(ended.row, null), old).row.carry?.head, HEAD);
+  assert.doesNotMatch(yesText(old), /^nothing$/);
+  assert.match(yesText(asked), /carry it to a pull request/);
+  assert.equal(answer(unaccepted, factsOf(unaccepted, null), old).line, "lee answered: Answered by lee.", "an old question that cannot carry says nothing more");
 });
 
 test("a hold stops a carry, and a carry the writer refuses ends with the refusal answered and no wait left", async () => {

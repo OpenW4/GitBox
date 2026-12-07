@@ -160,6 +160,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (v.question && !v.question.offGithub) {
     const q = [`**${t("Question:")}** ${v.question.text}`];
     if (o.slug && v.question.yesRuns.length) q.push(t("Reply `@{slug} yes` to run: {commands}.", { slug: o.slug, commands: v.question.yesLine }));
+    else if (o.slug && v.question.carries) q.push(t("Reply `@{slug} yes` to {commands}.", { slug: o.slug, commands: v.question.yesLine }));
     else if (o.slug) q.push(t("Reply to `@{slug}` with what to do.", { slug: o.slug }));
     for (const x of v.question.options) q.push(`- ${x.label}`);
     out.push(q.join("\n"));

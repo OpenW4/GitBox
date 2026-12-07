@@ -67,7 +67,7 @@ export async function discordRequest(db: Db, o: {
   /** Where the message or interaction was sent: a reply is posted there. */
   guildId?: string | null; channelId?: string | null;
   replyLater: boolean; author?: string;
-  /** The pull request head the person saw: the one the thread's post about the item showed (context.ts commandHead). */
+  /** The pull request head the person is taken to have seen: the mirror's head when the thread's post about the item was written (context.ts commandHead). */
   head?: string | null;
   read?: ReadDeps; permission?: PermissionFn;
 }): Promise<Shown> {

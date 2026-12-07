@@ -200,8 +200,8 @@ async function lastPosted(db: Db, thread: Follow, context: readonly ItemRef[]): 
 
 
 /**
- * The pull request head the bot's last post in `thread` about `item` showed (FollowPost.head), sent with a command in the thread
- * as the head the person saw; null outside a thread, for an issue, or when the thread posted nothing about it with a head.
+ * The pull request head the mirror had when the bot's last post in `thread` about `item` was written (FollowPost.head), sent with a
+ * command in the thread as the head the person saw (the post rarely shows a commit, so later commits get a delta review); null outside a thread, for an issue, or when the thread posted nothing about it with a head.
  */
 export async function postedHead(db: Db, thread: Follow | null, item: ItemRef): Promise<string | null> {
   if (!thread) return null;

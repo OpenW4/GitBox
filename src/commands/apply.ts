@@ -310,7 +310,8 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
  * form, `autorepin`) meets `live.pushing` by the rule of TaskSpec.pushes. Pure.
  */
 export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: ApplyContext): Applied {
-  // A By arriving with the command names no head of its own: only the surface's head (ApplyContext.seenHead) is recorded.
+  // A By arriving with the command names no head of its own: the surface's head (ApplyContext.seenHead) is recorded, or, from a
+  // surface with none, the facts' head on the sender's own start or approval (atSeen).
   const { head: _sent, ...by } = sender;
   const r: ItemRow = { ...row, parts: row.parts.map((p) => ({ ...p })), requests: [...row.requests] };
   const tasks: TaskSpec[] = [];
@@ -335,7 +336,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // A person's command lifts the automatic default weight to the person default; a weight word in it, or one given before, stays.
   if (r.weightAuto && by.login !== AUTO_RULE && !list.some((c) => c.word === "weight")) Object.assign(r, { weight: WEIGHT_DEFAULT, weightAuto: false });
   // The head a person's start, answer or `do` was written at; check 14 approves fork runs only there.
-  const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? null : null;
+  const seen = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
   if (seen && ((o.question && answersQuestion(commands)) || list.some((c) => c.word === "do"))) r.seenHead = seen;
   if (o.question && answersQuestion(commands)) lines.push(t("Answered by {login}.", who));
   if (!o.question && row.parked && commands.some((c) => c.word === "yes")) list.unshift({ word: "resume" });
@@ -357,9 +358,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
   // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
-  // none, the head the start accepts (the facts' head); a carry needs it at the carried head.
+  // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
+  // sender's own By: another person's earlier start or approval stays as it was, since they never acted on that head.
   const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
-  const atSeen = (b: By): By => (given ? { ...b, head: given } : b);
+  const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   const start = (goal: Goal): void => {
     if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;

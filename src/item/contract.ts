@@ -514,7 +514,7 @@ export type Question = {
   item: ItemKey;
   kind: QuestionKind;
   text: string;
-  /** What a yes runs. */
+  /** What a yes runs; empty for a refused push whose yes carries the PR instead (Cause `cannot` `carry`; src/item/reduce.ts carryOnYes). */
   recommendation: Command[];
   options: QuestionOption[];
   cause: Cause;
@@ -1497,9 +1497,9 @@ export type View = {
   people: { startedBy: string | null; approvedBy: string | null; heldBy: string | null; answeredBy: string | null };
   /**
    * `offGithub`: the router's proposal of a message sent on another surface, whose text quotes that message: it stays off the
-   * public GitHub status comment.
+   * public GitHub status comment. `carries`: a yes carries the PR (Cause `cannot` `carry`), so `yesRuns` is empty and `yesLine` says the carry.
    */
-  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true } | null;
+  question: { id: number; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; askedAt: string; options: QuestionOption[]; offGithub?: true; carries?: true } | null;
   parts: Part[];
   task: { id: number; kind: TaskKind; scope: ReviewScope | "push" | "read-only" | null; runner: string | null; since: string } | null;
   /**

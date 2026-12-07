@@ -22,8 +22,9 @@ export type ReplyRow = { pingHash: string; quotedHash: string | null; sealed: st
 export type FollowRow = { targetHash: string; repo: string; number: number; kind: "thread" | "reply"; channelHash: string; sealed: string; command: string; login: string; at: string };
 /**
  * What the bot last posted about one followed (target, item): hashes of the status line, result and link, the result's key, its
- * message id sealed, and the pull request head it showed (`head`; '' for an issue), which a command in the thread sends as the head
- * the person saw.
+ * message id sealed, and the pull request head in the mirror when the post was written or last changed (`head`; '' for an issue).
+ * The post's text rarely shows a commit, so this is the head the person can be taken to have seen at most: a command in the
+ * thread sends it as the head seen, and commits after it get a delta review.
  */
 export type FollowPost = { targetHash: string; repo: string; number: number; statusHash: string; resultKey: string; resultHash: string; linkHash: string; sealed: string; head: string; at: string };
 
