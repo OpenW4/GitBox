@@ -57,7 +57,7 @@ async function workerServe(args: string[]): Promise<void> {
   for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => ac.abort());
   const log = (l: string) => console.log(`${new Date().toISOString()} ${l}`);
   // The key once capped the compressed download; a config that still sets it for that now refuses larger trees.
-  if (cfg.maxSourceMb !== undefined) log(`maxSourceMb caps each task's unpacked source tree at ${cfg.maxSourceMb} MiB, below the source size limit each task carries`);
+  if (cfg.maxSourceMb !== undefined) log(`maxSourceMb caps each task's unpacked source tree at ${cfg.maxSourceMb} MiB where that is lower than the source size limit the task carries`);
   await serve(
     {
       cfg,
