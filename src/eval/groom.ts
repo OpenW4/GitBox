@@ -23,6 +23,7 @@ import { claimEvalFiling, loadEvalCauses, loadEvalIssues, saveEvalCauses, type E
 import { loadRepos } from "../data/mirror/index.ts";
 import { loadReleases } from "../runner/core-health.ts";
 import { ISSUE_TITLE_MAX, issueTitle } from "../effects/followup-template.ts";
+import { EVIDENCE_KEPT } from "./causes.ts";
 import { DETECTOR_RULES, HOUR, type Detector } from "./detect.ts";
 import { ACTOR, detectorHolds, draftCtx, evalTarget, FILE_MAX_ATTEMPTS, filedIssues, holdOf, isDetectorKey, previousOf, type DraftCtx, type FileDeps } from "./file.ts";
 import { GROOM_FIXED_WAIT_HOURS, GROOM_QUIET_DAYS, type GroomAction, type GroomInput } from "./groom-prompt.ts";
@@ -74,6 +75,20 @@ export function isNewCause(c: EvalCause): boolean {
 }
 
 /**
+ * A filed `detector:<name>` row with the misreadings seen since: its own evidence is set when it is filed and the causes it
+ * gathers keep no issue, so their newer evidence (and that of causes found misread since) is added here, or the issue would
+ * look quiet while the detector still misreads. A cause whose last call failed keeps the finding that blamed the detector.
+ */
+function withMisreadings(row: EvalCause, causes: readonly EvalCause[]): EvalCause {
+  const last = lastEvidenceOf(row) ?? "", ids = new Set<string>();
+  const fresh = causes.filter((c) => !isDetectorKey(c.key) && c.detector === row.detector && c.issueNumber === null && findingOf(c.finding)?.detector_wrong === true)
+    .flatMap((c) => c.evidence.filter((e) => e.at > last))
+    .sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
+    .filter((e) => !ids.has(e.id) && !!ids.add(e.id));
+  return fresh.length ? { ...row, evidence: [...fresh, ...row.evidence].slice(0, EVIDENCE_KEPT), seen: row.seen + fresh.length, lastSeen: fresh[0]!.at } : row;
+}
+
+/**
  * The facts of `repo`'s open eval issues: those labelled `autocraft-eval` that AutoCraft filed (a create's audit row, or one of
  * its own logins as author) with their linked causes from `causes`, whether a person commented, and the merged PRs that close or
  * mention them; the new and grown causes (leaving out those their detector's misreadings issue holds back, src/eval/file.ts); and
@@ -97,7 +112,7 @@ export async function loadGroomFacts(db: Db, repo: string, causes: readonly Eval
   const issues = new Map<number, GroomIssueFacts>();
   for (const it of rows.issues) {
     if (!filedFor.has(it.number) && !own(it.author)) continue;
-    const linked = causes.filter((c) => c.state === "filed" && c.issueNumber === it.number);
+    const linked = causes.filter((c) => c.state === "filed" && c.issueNumber === it.number).map((c) => (isDetectorKey(c.key) ? withMisreadings(c, causes) : c));
     issues.set(it.number, {
       number: it.number, title: it.title, filedFor: filedFor.get(it.number) ?? null, causes: linked, lastEvidence: newest(linked.map(lastEvidenceOf)),
       // A comment whose author is gone (null) was a person's.

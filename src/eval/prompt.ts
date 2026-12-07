@@ -12,12 +12,12 @@ export const EVAL_EVIDENCE_MAX = 8;
 export const EVAL_WHAT_CHARS = 300;
 /** Evidence entries of a group the prompt shows (the newest). */
 export const EVAL_INPUT_EVIDENCE = 30;
-/** Commits since the cause was first seen that the prompt shows (the newest), and the files it lists of each. */
+/** Commits since the cause was first seen that the prompt shows, and the files it lists of each; a cut list says how many it leaves out. */
 export const EVAL_INPUT_COMMITS = 40;
 export const EVAL_INPUT_COMMIT_FILES = 30;
 
-/** One commit of the default branch as the prompt shows it. */
-export type EvalCommit = { sha: string; at: string; subject: string; files: string[] };
+/** One commit of the default branch as the prompt shows it. `files_omitted`: the changed files `files` leaves out (absent: none). */
+export type EvalCommit = { sha: string; at: string; subject: string; files: string[]; files_omitted?: number };
 
 /** One candidate group as the prompt shows it. Item refs of private repos are masked before this point. */
 export type EvalInput = {
@@ -35,8 +35,10 @@ export type EvalInput = {
   earlier: { verdict: string; cause: string } | null;
   /** The default branch commit the checkout is at, or null without one. */
   head: string | null;
-  /** The default branch's first-parent commits since the cause was first seen (or its oldest evidence shown, when older), newest first. */
-  commits: EvalCommit[];
+  /** The default branch's first-parent commits since the cause was first seen (or its oldest evidence shown, when older), newest first; null when they could not be read. */
+  commits: EvalCommit[] | null;
+  /** The commits of that range `commits` leaves out. */
+  commits_omitted: number;
   /** Where the call may read the AutoCraft source inside the sandbox; not part of the quoted JSON. */
   repo_dir?: string;
   repo_docs?: boolean;
@@ -53,13 +55,13 @@ export type EvalFinding = {
   fix: string;
 };
 
-export const EVAL_FIELDS = `key (the cause key), detector, rule (what the detector looks for), summary, first_seen and last_seen (UTC), seen (distinct pieces of evidence so far), evidence (the newest pieces: id such as job:9, call:45, run:12 (an item task's run), build:30 (a build task), audit:777 (an audit row), check:<id> (a health check), item:<repo>#<number>, the time, one line, and the item as repo#number where it names one; private repositories show as private-repo-N) earlier (the verdict and cause of the previous investigation of this cause, or null), head (the default branch commit the checkout is at, or null without a checkout) and commits (the default branch's commits since first_seen, or since the oldest evidence shown when that is older, newest first and at most ${EVAL_INPUT_COMMITS}: sha, time (UTC), subject and the files changed, at most ${EVAL_INPUT_COMMIT_FILES} each)`;
+export const EVAL_FIELDS = `key (the cause key), detector, rule (what the detector looks for), summary, first_seen and last_seen (UTC), seen (distinct pieces of evidence so far), evidence (the newest pieces: id such as job:9, call:45, run:12 (an item task's run), build:30 (a build task), audit:777 (an audit row), check:<id> (a health check), item:<repo>#<number>, the time, one line, and the item as repo#number where it names one; private repositories show as private-repo-N) earlier (the verdict and cause of the previous investigation of this cause, or null), head (the default branch commit the checkout is at, or null without a checkout), commits (the default branch's commits since first_seen, or since the oldest evidence shown when that is older, newest first and at most ${EVAL_INPUT_COMMITS}, of more than that those nearest after the last evidence first: sha, time (UTC), subject, the files changed, at most ${EVAL_INPUT_COMMIT_FILES} each, and files_omitted, how many more it changed, where that list is cut; null when the commits could not be read) and commits_omitted (how many commits of that range commits leaves out)`;
 
 export const EVAL_TEMPLATE = `You investigate a pattern that AutoCraft's hourly self-evaluation found in its own production records. AutoCraft is a TypeScript service (Node, SQLite or Postgres) that runs a staged pipeline over GitHub issues and pull requests: sync and triage, then the item core, which carries each started or approved item through its tasks (review, fix, CI fix, conflict, implement) in workspace pods and the merge queue, with model calls on maintainers' Task Runners. docs/how-it-works.md and docs/pipeline.md describe it; the item's state and waits are in src/item, its tasks and sessions in src/task, the jobs and the task routing in src/runner, the model call queue in src/remote, build and workspace pods in src/build, GitHub writes in src/effects and src/github, the merge queue in src/merge.
 
 A deterministic detector grouped the evidence below under one cause key. Your job:
 1. Find in the code why this happens. {{repo_access}} Follow the path from the records to the code that decides it: the step, the wait or the rule. Open every file you cite and check the line shows what you say.
-2. Check the current head first: the checkout is at head, and commits lists the default branch's commits since the cause was first seen with the files each changed. If a commit after the last evidence changed the lines that cause it, real_defect is false and cause names that commit. Otherwise decide whether it is a real defect (a loop, a stall nobody is asked about, work that repeats without progress, a write that keeps failing, a cost far above what the work needs) or behaviour the design intends (a documented wait for a person, a daily cap, a backoff that ends on its own). real_defect is false for intended behaviour; say in cause which rule makes it intended. When the records show no defect because the detector misreads them (it counts what its rule does not mean, or measures the wrong span), detector_wrong is true and real_defect false; cause, evidence and fix then point at the detector's code (src/eval/detect.ts, src/eval/detect-monitor.ts).
+2. Check the current head first: the checkout is at head, and commits lists the default branch's commits since the cause was first seen (since its oldest evidence shown, when that is older) with the files each changed. commits_omitted and a commit's files_omitted count what a cut list leaves out, so what is not listed may still have changed; commits null means they could not be read, not that nothing landed: then judge by the code at head. If a commit after the last evidence changed the lines that cause it, real_defect is false and cause names that commit. Otherwise decide whether it is a real defect (a loop, a stall nobody is asked about, work that repeats without progress, a write that keeps failing, a cost far above what the work needs) or behaviour the design intends (a documented wait for a person, a daily cap, a backoff that ends on its own). real_defect is false for intended behaviour; say in cause which rule makes it intended. When the records show no defect because the detector misreads them (it counts what its rule does not mean, or measures the wrong span), detector_wrong is true and real_defect false; cause, evidence and fix then point at the detector's code (src/eval/detect.ts, src/eval/detect-monitor.ts).
 3. Propose the smallest change that removes the cause, in the code's own terms (file, function, the condition to change). Prefer ending a loop or asking a person over adding a timer.
 
 title, cause, the evidence entries and fix are posted as a public issue on the AutoCraft repository, where maintainers decide what to do. Rules for them:
@@ -136,4 +138,5 @@ export const SAMPLE_EVAL: EvalInput[] = [{
   earlier: null,
   head: "3bd9cd95690f4c1e8a7d2b6f0e5a9c4d7b1e2f30",
   commits: [{ sha: "3bd9cd95690f4c1e8a7d2b6f0e5a9c4d7b1e2f30", at: "2026-11-26T23:10:00.000Z", subject: "Refresh a Task Runner's login before it refuses a claim", files: ["src/remote/calls.ts", "test/remote-calls.test.ts"] }],
+  commits_omitted: 0,
 }];

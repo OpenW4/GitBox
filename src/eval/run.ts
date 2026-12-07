@@ -18,8 +18,8 @@ import { DETECTOR_RULES, type Detector } from "./detect.ts";
 import { defaultSources, detectNow, type MonitorSources } from "./monitor.ts";
 import { evalRepo } from "./schedule.ts";
 import { loadReleases } from "../runner/core-health.ts";
-import { commentDraft, defaultFileDeps, draftCtx, filedIssues, filingPlan, issueDraft, runEvalFiling, type FileDeps, type FileSummary } from "./file.ts";
-import { actionLine, groomPlan, groomTexts, runEvalGrooming, type GroomAsk, type GroomSummary } from "./groom.ts";
+import { commentDraft, defaultFileDeps, draftCtx, FILE_MAX_ATTEMPTS, filedIssues, filingPlan, issueDraft, runEvalFiling, type FileDeps, type FileSummary } from "./file.ts";
+import { actionLine, groomPlan, groomTexts, lastEvidenceOf, runEvalGrooming, type GroomAsk, type GroomSummary } from "./groom.ts";
 import { loadScrubber, masker, type Masker, type Scrub } from "./public.ts";
 import { EVAL_INPUT_COMMIT_FILES, EVAL_INPUT_COMMITS, EVAL_INPUT_EVIDENCE, type EvalCommit, type EvalFinding, type EvalInput } from "./prompt.ts";
 
@@ -31,7 +31,7 @@ export type EvalDeps = MonitorSources & {
   now: () => number;
   /** A read-only checkout of the repo's default branch head (`dir`) and that head's commit, or null. */
   checkout: (db: Db, repo: string) => Promise<{ dir: string; head: string } | null>;
-  /** The default branch's commits up to `head` since `sinceIso`, newest first (from the clone the checkout is built from); absent: none. */
+  /** The default branch's commits up to `head` since `sinceIso`, newest first (from the clone the checkout is built from); throws when they cannot be read; absent: not read. */
   commits?: (repo: string, head: string, sinceIso: string) => Promise<EvalCommit[]>;
   /** The investigation call; absent: the real model call. */
   ask?: (input: EvalInput) => Promise<{ value: EvalFinding; model: string } | null>;
@@ -47,6 +47,9 @@ function sharedCheckout(d: EvalDeps): EvalDeps {
   return { ...d, checkout: (db, repo) => (got ??= d.checkout(db, repo)) };
 }
 
+/** Commits read for one investigation at most, far above what the prompt shows, so the choice of those is made over the whole range. */
+const COMMITS_READ = 5000;
+
 export async function defaultEvalDeps(): Promise<EvalDeps> {
   return {
     now: Date.now, ...await defaultSources(),
@@ -57,28 +60,48 @@ export async function defaultEvalDeps(): Promise<EvalDeps> {
       const dir = sha ? await checkoutForCommit(repo, branch, sha, console.log) : null;
       return sha && dir ? { dir, head: sha } : null;
     },
-    commits: (repo, head, sinceIso) => commitsSince(repo, head, sinceIso, EVAL_INPUT_COMMITS),
+    commits: (repo, head, sinceIso) => commitsSince(repo, head, sinceIso, COMMITS_READ),
   };
 }
 
 /** Where the commits an investigation reads start: the cause's first sighting, or its oldest evidence shown when that is older. */
 const commitsSinceOf = (c: EvalCause): string => c.evidence.slice(0, EVAL_INPUT_EVIDENCE).reduce((m, e) => (e.at < m ? e.at : m), c.firstSeen);
 
-function inputOf(c: EvalCause, mask: Masker, scrub: Scrub, repoDir: string | undefined, head: string | null, commits: readonly EvalCommit[]): EvalInput {
+/**
+ * The commits of `all` (newest first) the prompt shows, at most EVAL_INPUT_COMMITS: those after the last evidence come first,
+ * the nearest to it (where a fix would be) before the later ones, then the newest before it.
+ */
+function shownCommits(all: readonly EvalCommit[], lastEvidence: string): readonly EvalCommit[] {
+  const from = Math.max(0, all.filter((x) => x.at > lastEvidence).length - EVAL_INPUT_COMMITS);
+  return all.slice(from, from + EVAL_INPUT_COMMITS);
+}
+
+function commitInput(x: EvalCommit, mask: Masker, scrub: Scrub): EvalCommit {
+  const over = x.files.length - EVAL_INPUT_COMMIT_FILES;
+  return { sha: x.sha, at: x.at, subject: scrub(mask.text(x.subject)), files: x.files.slice(0, EVAL_INPUT_COMMIT_FILES), ...(over > 0 && { files_omitted: over }) };
+}
+
+function inputOf(c: EvalCause, mask: Masker, scrub: Scrub, repoDir: string | undefined, head: string | null, commits: readonly EvalCommit[] | null): EvalInput {
+  const shown = commits && shownCommits(commits, lastEvidenceOf(c) ?? "");
   const earlier = c.verdict === "defect" || c.verdict === "not-defect" || c.verdict === "detector-wrong" ? { verdict: c.verdict, cause: String((c.finding as { cause?: unknown } | null)?.cause ?? "") } : null;
   return {
     key: mask.text(c.key), detector: c.detector, rule: DETECTOR_RULES[c.detector as Detector] ?? "", summary: c.summary, first_seen: c.firstSeen, last_seen: c.lastSeen, seen: c.seen,
     evidence: c.evidence.slice(0, EVAL_INPUT_EVIDENCE).map((e) => ({ id: mask.text(e.id), at: e.at, note: scrub(mask.text(e.note)), ...(e.ref && { ref: `${mask.repo(e.ref.repo)}#${e.ref.number}` }) })),
     earlier: earlier && { ...earlier, cause: scrub(earlier.cause) },
-    head, commits: commits.slice(0, EVAL_INPUT_COMMITS).map((x) => ({ sha: x.sha, at: x.at, subject: scrub(mask.text(x.subject)), files: x.files.slice(0, EVAL_INPUT_COMMIT_FILES) })),
+    head, commits: shown && shown.map((x) => commitInput(x, mask, scrub)), commits_omitted: commits && shown ? commits.length - shown.length : 0,
     ...(repoDir && { repo_dir: repoDir }),
   };
 }
 
-/** The commits of `repo` since `sinceIso` up to `head`; none without a head or a reader, or when the read fails. */
-async function commitsOf(d: EvalDeps, repo: string, head: string | null, sinceIso: string): Promise<EvalCommit[]> {
-  if (!head || !d.commits) return [];
-  try { return await d.commits(repo, head, sinceIso); } catch { return []; }
+/** The commits of `repo` since `sinceIso` up to `head`; null (not known, which is not "none") without a head or a reader, or when the read fails, which is logged. */
+async function commitsOf(d: EvalDeps, repo: string, head: string | null, sinceIso: string, log: (l: string) => void): Promise<EvalCommit[] | null> {
+  if (!head || !d.commits) return null;
+  try {
+    return await d.commits(repo, head, sinceIso);
+  } catch (e) {
+    log(`eval: the commits of ${repo} since ${sinceIso} could not be read: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300)}; the investigation runs without them`);
+    return null;
+  }
 }
 
 /** The candidate groups every detector (detectAll, the same the monitor reads) shows at `nowMs`, merged into the stored causes (not saved). */
@@ -106,7 +129,7 @@ async function investigate(db: Db, due: EvalCause[], o: { repo: string; runId: s
   let handled = 0, waiting = 0;
   await pool(due.map((c) => async () => {
     if (await o.stopping?.()) { waiting++; return; }
-    const input = inputOf(c, mask, scrub, dir ? REPO_PATH : undefined, co?.head ?? null, await commitsOf(d, o.repo, co?.head ?? null, commitsSinceOf(c)));
+    const input = inputOf(c, mask, scrub, dir ? REPO_PATH : undefined, co?.head ?? null, await commitsOf(d, o.repo, co?.head ?? null, commitsSinceOf(c), log));
     let got: Investigated["got"];
     try {
       if (d.ask) got = await d.ask(input);
@@ -235,7 +258,7 @@ export async function dryRunEval(db: Db, o: { repo: string | null; investigate: 
     if (step.kind === "decline") log(`- ${c.key}: stop (issue ${c.issueNumber} was closed as not planned or a duplicate)`);
     else if (step.kind === "reopen") log(`- ${c.key}: report again (its issue was closed before the cause came back)`);
     else if (step.kind === "detector") log(`- ${c.key}: gather the causes whose records detector ${c.detector} misreads into one issue: ${step.members.join(", ")}`);
-    else if (step.kind === "muted") log(`- ${c.key}: held back by detector ${c.detector}'s issue${step.issue === null ? " being filed now" : ` ${step.issue}`} (until it is closed and a deploy follows)`);
+    else if (step.kind === "muted") log(`- ${c.key}: held back by detector ${c.detector}'s issue${step.failed ? `, which was not filed in ${FILE_MAX_ATTEMPTS} attempts` : step.issue === null ? " being filed now" : ` ${step.issue}`} (until ${step.failed ? "an operator looks" : "it is closed and a deploy follows"})`);
     else if (step.kind === "comment") {
       log(`- ${c.key}: comment on issue ${c.issueNumber}`);
       if (o.text) log(indent(commentDraft(c, ctx)));

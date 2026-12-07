@@ -758,6 +758,7 @@ From then on the runner queues one `eval` job an hour. What it posts on that rep
 
 - the label `autocraft-eval` (created or updated before the first issue of a job);
 - one issue per cause the investigation found a real defect, with the label: the detector's rule, severity, cause key and counts, the cause and its path:line evidence in the repo's code, the records by kind, id and time (an item named only when its repo is public), and the proposed fix. Audited as `eval-issue`;
+- one issue per detector for the causes whose records it misreads, with the label and the same layout, under the cause key `detector:<name>` and naming the causes it gathers; its other causes are held back meanwhile ([docs/pipeline.md](pipeline.md#self-evaluation)). Audited as `eval-issue`;
 - at most one comment a day on an open eval issue whose cause has new evidence, audited as `eval-comment`;
 - the grooming's writes on the open eval issues AutoCraft filed ([docs/pipeline.md](pipeline.md#self-evaluation)): a comment that links a new cause to an issue, the comments of a consolidation or a close (all `eval-comment`), closes as completed or as a duplicate (`act-close`, with the cause keys, the kept issue or the pull request and deploy, and the reason in the details), and title and body edits (`eval-edit`). The instance setting `eval_groom_closes` (default 5, 0 to 100) caps the closes and closed duplicates of one run.
 

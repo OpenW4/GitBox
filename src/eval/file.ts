@@ -2,7 +2,8 @@
 // with the new evidence at most once a day while it is open, a new issue when a cause comes back after its issue was closed
 // as completed, and nothing more once it was closed as not planned or a duplicate. Causes whose detector misreads its records
 // (verdict detector-wrong) are filed together, once per detector, under the cause key `detector:<name>`; while that issue is
-// open, and after it closed until a deploy follows, the detector's other causes are held back. Writes only through src/github/write.ts.
+// open, after it closed until a deploy follows, and when its create failed FILE_MAX_ATTEMPTS times, the detector's other causes
+// are held back. Writes only through src/github/write.ts.
 // Every title, body and comment is built by issueDraft or commentDraft, which end with the public-text pass of src/eval/public.ts.
 //
 // A cause is `filing` before the create (or the grooming's comment that links it to an open issue, src/eval/groom.ts) and
@@ -77,17 +78,31 @@ async function settleStuck(db: Db, repo: string, causes: EvalCause[], now: Date,
 export type IssueState = { state: string; state_reason: string | null; closed_at: string | null };
 /**
  * Where one detector's misreadings stand. `muted` while its `detector:<name>` issue is being filed (issue null), is open or not in
- * the mirror yet, or closed with no deploy recorded after the close; `liftedAt`: the first deploy after that issue closed, after
- * which the detector's causes file only with evidence newer than it; `file`: the `detector:<name>` row to save and file now, with
- * the keys of the causes it gathers.
+ * the mirror yet, or closed with no deploy recorded after the close, and also when its create failed FILE_MAX_ATTEMPTS times
+ * (`failed`: it is left for an operator); `liftedAt`: the first deploy after that issue closed, after which the detector's causes
+ * file only with evidence newer than it; `file`: the `detector:<name>` row to save and file now, with the keys of the causes it
+ * gathers.
  */
-export type DetectorHold = { detector: string; muted: { issue: number | null } | null; liftedAt: string | null; file: { row: EvalCause; members: string[]; previous: number | null } | null };
+export type DetectorHold = { detector: string; muted: { issue: number | null; failed?: boolean } | null; liftedAt: string | null; file: { row: EvalCause; members: string[]; previous: number | null } | null };
 
 /** A cause whose investigation found that its detector misreads the records, kept for its detector's issue. */
 const misreads = (c: EvalCause): boolean => !isDetectorKey(c.key) && c.verdict === "detector-wrong" && c.state === "investigated" && c.issueNumber === null && findingOf(c.finding)?.detector_wrong === true;
 
-/** The `detector:<name>` row over `members`: their evidence and counts merged, the newest investigation's finding; `was` keeps its attempts and note unless `previous` starts it again after a closed issue. */
-function gathered(d: string, was: EvalCause | null, members: readonly EvalCause[], previous: number | null): EvalCause {
+/** `members` with only their evidence newer than `since` (all of it when null), counted from that; those with none are left out. */
+function newerThan(members: readonly EvalCause[], since: string | null): readonly EvalCause[] {
+  if (since === null) return members;
+  return members.flatMap((c) => {
+    const evidence = c.evidence.filter((e) => e.at > since);
+    return evidence.length ? [{ ...c, evidence, seen: evidence.length, firstSeen: evidence.reduce((m, e) => (e.at < m ? e.at : m), evidence[0]!.at) }] : [];
+  });
+}
+
+/**
+ * The `detector:<name>` row over `members`: their evidence and counts merged, the newest investigation's finding; `was` keeps its
+ * attempts and note unless `previous` starts it again after a closed issue. `since`: the deploy that lifted that issue's hold; the
+ * unfiled row keeps it in `commentedAt` (it has no comment), so a create tried again gathers nothing the closed issue reported.
+ */
+function gathered(d: string, was: EvalCause | null, members: readonly EvalCause[], previous: number | null, since: string | null): EvalCause {
   const newest = members.reduce((a, b) => ((b.investigatedAt ?? "") > (a.investigatedAt ?? "") ? b : a));
   const ids = new Set<string>();
   const evidence = members.flatMap((c) => c.evidence).sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id))
@@ -98,7 +113,7 @@ function gathered(d: string, was: EvalCause | null, members: readonly EvalCause[
     key: detectorKey(d), detector: d, summary: `${members.length} cause${members.length === 1 ? "" : "s"} whose records the detector misreads: ${members.map((c) => c.key).join(", ")}`,
     state: "investigated", firstSeen: members.reduce((m, c) => (c.firstSeen < m ? c.firstSeen : m), members[0]!.firstSeen), lastSeen: members.reduce((m, c) => (c.lastSeen > m ? c.lastSeen : m), members[0]!.lastSeen),
     evidence, seen, investigatedAt: newest.investigatedAt, investigatedSeen: seen, verdict: "detector-wrong", failures: 0, finding: newest.finding, model: newest.model, runId: newest.runId,
-    issueNumber: null, filedAt: null, reportedSeen: 0, commentedAt: null, attempts: kept?.attempts ?? 0, note: previous !== null ? `previous:${previous}` : kept?.note ?? null,
+    issueNumber: null, filedAt: null, reportedSeen: 0, commentedAt: since, attempts: kept?.attempts ?? 0, note: previous !== null ? `previous:${previous}` : kept?.note ?? null,
   };
 }
 
@@ -106,7 +121,7 @@ function gathered(d: string, was: EvalCause | null, members: readonly EvalCause[
  * Each detector with a `detector:<name>` row or causes it misreads, and where it stands (DetectorHold), given the mirror rows of
  * the filed issues and the recorded deploys (ISO times, oldest first). A detector's misreadings are filed once: when no issue
  * gathers them yet, or after that issue closed as completed and a deploy followed, when one of them has evidence newer than
- * that deploy. Pure.
+ * that deploy; the new issue then gathers only those, with only that evidence. Pure.
  */
 export function detectorHolds(causes: readonly EvalCause[], issues: ReadonlyMap<number, IssueState>, deploys: readonly string[]): Map<string, DetectorHold> {
   const rows = new Map(causes.filter((c) => isDetectorKey(c.key)).map((c) => [c.detector, c]));
@@ -124,9 +139,14 @@ export function detectorHolds(causes: readonly EvalCause[], issues: ReadonlyMap<
       else {
         h.liftedAt = lift;
         const declined = it!.state_reason === "NOT_PLANNED" || it!.state_reason === "DUPLICATE";
-        if (!declined && m.some((c) => c.evidence.some((e) => e.at > lift))) h.file = { row: gathered(d, row, m, row.issueNumber), members: m.map((c) => c.key), previous: row.issueNumber };
+        const fresh = newerThan(m, lift);
+        if (!declined && fresh.length) h.file = { row: gathered(d, row, fresh, row.issueNumber, lift), members: fresh.map((c) => c.key), previous: row.issueNumber };
       }
-    } else if (m.length && (row?.attempts ?? 0) < FILE_MAX_ATTEMPTS) h.file = { row: gathered(d, row, m, null), members: m.map((c) => c.key), previous: previousOf(row?.note ?? null) };
+    } else {
+      const since = row?.commentedAt ?? null, left = newerThan(m, since);
+      if (left.length && (row?.attempts ?? 0) >= FILE_MAX_ATTEMPTS) h.muted = { issue: null, failed: true };
+      else if (left.length) h.file = { row: gathered(d, row, left, null, since), members: left.map((c) => c.key), previous: previousOf(row?.note ?? null) };
+    }
     if (h.file) h.muted = { issue: null };
     out.set(d, h);
   }
@@ -144,13 +164,14 @@ export function holdOf(c: EvalCause, holds: ReadonlyMap<string, DetectorHold>): 
 /**
  * One thing the filing does: end a cause whose issue was declined, open a cause again whose issue was closed before it came
  * back, save a detector's `detector:<name>` row before it is filed (`members`: the causes it gathers), hold a cause back while
- * its detector's issue mutes it (`issue`: that issue, null while it is being filed), comment, or file.
+ * its detector's issue mutes it (`issue`: that issue, null while it is being filed or, with `failed`, after its create failed
+ * FILE_MAX_ATTEMPTS times), comment, or file.
  */
 export type FilingStep =
   | { kind: "decline"; cause: EvalCause }
   | { kind: "reopen"; cause: EvalCause }
   | { kind: "detector"; cause: EvalCause; members: string[] }
-  | { kind: "muted"; cause: EvalCause; issue: number | null }
+  | { kind: "muted"; cause: EvalCause; issue: number | null; failed?: boolean }
   | { kind: "comment"; cause: EvalCause }
   | { kind: "file"; cause: EvalCause; finding: EvalFinding; previous: number | null; members?: string[] };
 
@@ -172,7 +193,7 @@ export function filingPlan(causes: readonly EvalCause[], issues: ReadonlyMap<num
     const f = findingOf(c.finding);
     if (!f) return;
     const hold = holdOf(c, holds);
-    if (hold === "muted") muted.push({ kind: "muted", cause: c, issue: holds.get(c.detector)!.muted!.issue });
+    if (hold === "muted") muted.push({ kind: "muted", cause: c, ...holds.get(c.detector)!.muted! });
     else if (hold === null) files.push({ kind: "file", cause: c, finding: f, previous });
   };
   for (const c of causes) {
@@ -265,6 +286,9 @@ export async function runEvalFiling(db: Db, o: { repo: string; by: By }, log: (l
     else if (r.kind === "failed") s.failed.push(c.key);
     else if (r.kind === "unknown") { s.unknown.push(c.key); break; }
     else if (r.kind === "later") { s.later = r.reason; break; }
+  }
+  for (const d of new Set(plan.flatMap((x) => (x.kind === "muted" && x.failed ? [x.cause.detector] : [])))) {
+    log(`  ${detectorKey(d)}: not filed in ${FILE_MAX_ATTEMPTS} attempts; the detector's other causes stay held back until an operator looks`);
   }
   const muted = plan.filter((x) => x.kind === "muted").length;
   log(`eval filing on ${o.repo}: ${s.filed.length} filed, ${s.commented.length} comments, ${s.declined} declined, ${s.failed.length} failed, ${s.unknown.length} unknown${muted ? `, ${muted} held back by their detector's issue` : ""}`);
