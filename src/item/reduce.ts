@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
-import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd } from "../task/contract.ts";
+import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -728,7 +728,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.outcome === "failed") {
+  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: end.cannot }, null, { tries: task.tries + 1 });
@@ -1111,11 +1111,11 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
  * infra end or an own fault while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's
  * session, so the run after the wait still goes on from that stop's workspace. `liveHead`: a PR's head now.
  */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null): void {
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null): void {
   const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn, task.id);
   // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
   const work = end.end === "outcome" || end.end === "stopped";
-  const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size") && stops.pending !== null;
+  const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete") && stops.pending !== null;
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
   const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
   switch (d.type) {
@@ -1151,7 +1151,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
       requeue({ notBefore: null });
       break;
     case "hold":
-      // A source over its size limit: queued again with no backoff and no count; the item's source-size wait holds it (queuedHold).
+      // A source over its size limit, or a commit AutoCraft's clone lacks objects of: queued again with no backoff and no count; the
+      // item's source-size or clone wait holds it (queuedHold).
       requeue({ notBefore: null });
       break;
     case "failed-twice":

@@ -393,7 +393,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "clone-incomplete" ? `clone incomplete: ${end.error}` : end.outcome}`);
 }
 
 /**

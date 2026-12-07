@@ -563,7 +563,15 @@ export type UnreadEnd = { end: "unread"; head: string; error: string };
  * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
  */
 export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd;
+/**
+ * AutoCraft's clone of the repo lacks objects of the commit the run was to be seeded with (`missing`), and a repair of the clone
+ * (src/build/clone-repair.ts, a fresh fetch of the commit) did not bring them (CloneIncompleteError). `head` and `on` as for
+ * SourceSizeEnd. No work try and no layer's failure, and no backoff: the task stays queued and the item waits on `paused`
+ * `clone:<repo>` while that head is still the one the task seeds at (src/item/next.ts queuedHold), so no new workspace fails on
+ * the same commit. `error` says all of it.
+ */
+export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; error: string };
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
@@ -616,7 +624,10 @@ export type RetryDecision =
   | { type: "failed-twice"; tries: number; why: string }
   /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
   | { type: "cannot"; block: CannotBlock }
-  /** A source over its size limit (SourceSizeEnd): the task is queued again with no backoff, and the item's wait holds it. */
+  /**
+   * A source over its size limit (SourceSizeEnd), or a commit AutoCraft's clone lacks objects of (CloneIncompleteEnd): the task is
+   * queued again with no backoff, and the item's wait holds it.
+   */
   | { type: "hold" };
 
 /**

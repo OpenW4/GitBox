@@ -204,6 +204,40 @@ export async function clearLeftoverLock(dir: string, path: string, now = Date.no
 }
 
 /**
+ * Removes the temporary loose-object files (`objects/??/tmp_obj_*`) a git process killed while writing an object left in the
+ * clone, once they are older than `maxAgeMs` (a fetch's time limit: no running fetch is still writing them).
+ */
+export async function sweepLooseLeftovers(dir: string, maxAgeMs: number, now = Date.now()): Promise<number> {
+  const objects = join(dir, "objects");
+  let fans: string[];
+  try {
+    fans = (await readdir(objects)).filter((n) => /^[0-9a-f]{2}$/.test(n));
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const fan of fans) {
+    let names: string[];
+    try {
+      names = (await readdir(join(objects, fan))).filter((n) => n.startsWith("tmp_obj_"));
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      const p = join(objects, fan, n);
+      try {
+        if (now - (await stat(p)).mtimeMs <= maxAgeMs) continue;
+        await unlink(p);
+        removed++;
+      } catch {
+        // gone already
+      }
+    }
+  }
+  return removed;
+}
+
+/**
  * Removes what an interrupted fetch left in the clone: its temporary pack files and the .keep file that holds its pack
  * back from repacking. Run under the clone's fetch lock, so no fetch of ours is writing them.
  */

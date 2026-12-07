@@ -6,7 +6,8 @@
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
-//                          it after (freshVolumeFetch)
+//                          it after (freshVolumeFetch). A clone that lacks objects of the commit is repaired once
+//                          (src/build/clone-repair.ts, withArchive); objects still missing fail the seed at once.
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
@@ -44,7 +45,8 @@
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
-import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { exec, failReason, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { CloneIncompleteError, repairClone, SourceArchiveError, type RepairFetch } from "./clone-repair.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reportWorkspaceSlots, reviewWorkspaceJob } from "../data/build/index.ts";
@@ -1050,46 +1052,114 @@ async function lost(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
  * The size of the tar of `sha` from AutoCraft's clone of `repo` (fetching the commit first when the clone lacks it), from its tree:
  * a 512-byte header per entry and each blob padded to 512 bytes. What the source size limit (`source_max_mib`) measures.
  */
-export async function sourceBytes(repo: string, sha: string): Promise<number> {
-  return (await measured(repo, sha)).bytes;
+export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {}): Promise<number> {
+  return (await measured(repo, sha, o)).bytes;
 }
 
-async function measured(repo: string, sha: string): Promise<{ g: Git; bytes: number }> {
+/** `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). */
+export type RepairOpts = { fetch?: RepairFetch };
+
+/**
+ * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
+ * blob's size reads `BAD`, a missing blob) has the clone repaired once (repairClone) and is measured again; objects still
+ * missing after it throw CloneIncompleteError.
+ */
+async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
   const g = await cloneWith(repo, sha);
-  let bytes = 1024;
-  for (const e of (await g.must(["ls-tree", "-r", "-t", "-l", "-z", sha])).split("\0")) {
-    const m = /^\d+ \w+ [0-9a-f]+ +(\d+|-)\t/.exec(e);
-    if (m) bytes += 512 + (m[1] === "-" ? 0 : Math.ceil(Number(m[1]) / 512) * 512);
+  let r = await treeBytes(g, sha);
+  if (typeof r !== "number") {
+    const repaired = await repairClone(g, repo, sha, o);
+    if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+    r = await treeBytes(g, sha);
+    if (typeof r !== "number") throw new Error(r.error);
   }
-  return { g, bytes };
+  return { g, bytes: r };
 }
+
+/** The tar size of the tree of `sha`, or why the clone cannot read it whole. */
+async function treeBytes(g: Git, sha: string): Promise<number | { error: string }> {
+  const r = await g.git(["ls-tree", "-r", "-t", "-l", "-z", sha]);
+  if (r.code !== 0) return { error: `git ls-tree failed: ${failReason(r)}` };
+  let bytes = 1024;
+  for (const e of r.stdout.split("\0")) {
+    const m = /^\d+ \w+ ([0-9a-f]+) +(\d+|-|BAD)\t/.exec(e);
+    if (m?.[2] === "BAD") return { error: `git ls-tree cannot read the size of ${m[1]}` };
+    if (m) bytes += 512 + (m[2] === "-" ? 0 : Math.ceil(Number(m[2]) / 512) * 512);
+  }
+  return bytes;
+}
+
+/** A source's tar: its size, a new stream of it for each `open`, and the failure of the newest stream when its git archive failed. */
+export type SourceTar = { bytes: number; open: () => AsyncIterable<Buffer>; failed: () => SourceArchiveError | null };
 
 /**
  * The tar of `sha` from AutoCraft's clone of `repo`, fetching the commit first when the clone lacks it. Refuses a source over
  * `limit` (sourceBytes): over the repo's source size limit (src/build/source-limit.ts) with SourceTooLargeError, over a plain
- * byte count (an extra checkout's) with an Error.
+ * byte count (an extra checkout's) with an Error. A stream whose git archive fails throws SourceArchiveError with git's reason,
+ * which is the input's failure, not an exec connection's (src/build/kube-api.ts LocalInputError); `failed` keeps it.
  */
-export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number): Promise<{ bytes: number; open: () => AsyncIterable<Buffer> }> {
-  const { g, bytes } = await measured(repo, sha);
+export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number, o: RepairOpts = {}): Promise<SourceTar> {
+  const { g, bytes } = await measured(repo, sha, o);
   if (typeof limit !== "number" && bytes > limit.bytes) throw new SourceTooLargeError(repo, sha, bytes, limit);
   if (typeof limit === "number" && bytes > limit) throw new Error(`the source of ${repo}@${sha.slice(0, 8)} is ${Math.round(bytes / 1024 ** 2)} MiB, over the ${limit / 1024 ** 2} MiB limit`);
   const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(g.dir) };
+  let failure: SourceArchiveError | null = null;
   return {
     bytes,
+    failed: () => failure,
     open: async function* () {
-      const p = spawn("git", [...HARDENING, "archive", "--format=tar", sha], { env, stdio: ["ignore", "pipe", "ignore"] });
+      failure = null;
+      const p = spawn("git", [...HARDENING, "archive", "--format=tar", sha], { env, stdio: ["ignore", "pipe", "pipe"] });
+      // Only git's last lines are kept: its reason.
+      let err = "";
+      p.stderr.on("data", (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4096)));
       const closed = new Promise<number | null>((ok) => {
         p.on("close", (code) => ok(code));
         p.on("error", () => ok(null));
       });
       try {
         for await (const chunk of p.stdout) yield chunk as Buffer;
-        if (await closed !== 0) throw new Error("git archive failed");
+        const code = await closed;
+        if (code !== 0) {
+          failure = new SourceArchiveError(repo, sha, err.trim().split("\n").filter((l) => l.trim()).pop() ?? (code === null ? "git could not start" : `exit ${code} with no output`));
+          throw failure;
+        }
       } finally {
         if (p.exitCode === null) p.kill();
       }
     },
   };
+}
+
+/**
+ * Runs `send` with the tar of `sha` (sourceArchive, with its refusals). When the stream's git archive failed (`send` threw or
+ * returned), AutoCraft's clone is repaired once (repairClone) and `send` runs again with a new tar: the objects it lacked are
+ * fetched again. Objects still missing after the repair throw CloneIncompleteError; a failure the repair finds nothing missing
+ * for throws the stream's SourceArchiveError (git's reason), as does a second stream that fails.
+ */
+export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}): Promise<T> {
+  const first = await sourceArchive(repo, sha, limit, o);
+  let out: T;
+  try {
+    out = await send(first);
+  } catch (e) {
+    if (!first.failed()) throw e;
+  }
+  const failure = first.failed();
+  if (!failure) return out!;
+  const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
+  if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+  if (!repaired.restored) throw failure;
+  const again = await sourceArchive(repo, sha, limit, o);
+  let second: T;
+  try {
+    second = await send(again);
+  } catch (e) {
+    throw again.failed() ?? e;
+  }
+  const still = again.failed();
+  if (still) throw still;
+  return second;
 }
 
 /** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
@@ -1145,9 +1215,12 @@ const SEED_RETRY_MS = 15_000;
 /**
  * A seed failure that passes: a git command of AutoCraft's clone ended by its time limit (a stalled share; the same command
  * normally takes a second), the exec connection to the pod failing (WorkspaceInfraError, a cluster API error that passes), or
- * a network failure (push-error.ts infraOf). A source over its size limit never does: the same commit is refused again.
+ * a network failure (push-error.ts infraOf). A source over its size limit never does: the same commit is refused again. Nor does
+ * a failed git archive of AutoCraft's clone (SourceArchiveError, after withArchive's repair), or a commit the clone still lacks
+ * objects of after it (CloneIncompleteError): the same clone fails the same way.
  */
-const seedPasses = (e: unknown): boolean => !(e instanceof SourceTooLargeError) && (infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e)));
+const seedPasses = (e: unknown): boolean => !(e instanceof SourceTooLargeError) && !(e instanceof SourceArchiveError) && !(e instanceof CloneIncompleteError)
+  && (infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e)));
 
 /** The error of a `ws` call that failed: a WorkspaceInfraError when the exec connection failed before the command's exit status. */
 const wsFailure = (r: WsCallResult, message: string): Error => (r.transport ? new WorkspaceInfraError(502, message) : new Error(message));
@@ -1161,19 +1234,20 @@ async function seed(c: Ctx, id: number): Promise<void> {
   // The fetch row recorded for this seed but not yet started or dropped.
   let fetchRow: number | null = null;
   try {
-    // A volume made for this start: an earlier seed cut off by a restart may be wiped. A source over the repo's limit fails the
-    // workspace at once (never tried again, seedPasses): the task that asked for it ends on the named wait (src/task/workspace.ts).
-    const src = await sourceArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo));
-    const untar = async () => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline - c.now()) }, c.now);
-    let r = await untar();
-    if (r.header?.kind === "error" && r.header.code === "conflict") {
+    // A volume made for this start: an earlier seed cut off by a restart (or by a failed archive) may be wiped. A source over the
+    // repo's limit, or a commit AutoCraft's clone lacks objects of that a repair did not bring, fails the workspace at once (never
+    // tried again, seedPasses): the task that asked for it ends on the named wait (src/task/workspace.ts).
+    const untar = async (src: SourceTar) => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline - c.now()) }, c.now);
+    const r = await withArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
+      const first = await untar(src);
+      if (src.failed() || !(first.header?.kind === "error" && first.header.code === "conflict")) return first;
       // An earlier seed was cut off (a restart): start again from an empty tree. In layout 2 /work/src links to the checkout,
       // whose `target` is a mount point that stays.
       const find = w.layout === LAYOUT_CI ? ["find", "/work/src/", "-mindepth", "1", "-maxdepth", "1", "!", "-name", "target", "-exec", "rm", "-rf", "--", "{}", "+"] : ["find", "/work/src", "-mindepth", "1", "-delete"];
       const wipe = await execWs(db, c.api, id, ["run", "300", "--", ...find], { tool: "seed", args: { wipe: true }, timeoutMs: 310_000 }, c.now);
       if (wipe.header?.kind !== "status" || wipe.header.exit !== 0) throw new Error(`could not empty /work/src: ${describeHeader(wipe.header)}`);
-      r = await untar();
-    }
+      return await untar(src);
+    }, { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
     const commit = untarCommit(r);
     if (!commit) throw wsFailure(r, `ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
     // Before the checkpoint: the files it changes get newer mtimes when it applies.
@@ -1278,9 +1352,8 @@ const EXT_SH = 'set -e; d=/work/ext/$1; find "$d" -mindepth 1 -delete; tar -x -f
 /** Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
 async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<void> {
   const { db } = c.d;
-  const src = await sourceArchive(name, ref, EXT_ARCHIVE_MAX_BYTES);
   const left = () => Math.max(10_000, deadline - c.now());
-  const put = await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now);
+  const put = await withArchive(name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now), { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
   if (put.header?.kind !== "ok") throw new Error(`${name} could not be copied in: ${put.error ?? describeHeader(put.header)}`);
   const r = await execWs(db, c.api, id, ["run", "300", "--", "sh", "-c", EXT_SH, "ext", name], { tool: "seed", args: { ext: name, unpack: true }, timeoutMs: 310_000 }, c.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) throw new Error(`${name} could not be unpacked (${r.error ?? describeHeader(r.header)})`);
