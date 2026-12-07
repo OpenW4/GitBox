@@ -13,7 +13,7 @@ import type { Db } from "../../db/index.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
 import { REVIEW_LENSES, type ReviewLens } from "../../prompts/tasks.ts";
 import { claudePromptOf } from "../../prompts/index.ts";
-import type { FailedEnd, KindModule, PassCall, PassContext, PassPlan, ReviewPasses, RunEnd, SessionInput, SessionReport } from "../contract.ts";
+import { GIVEN_BACK, type FailedEnd, type KindModule, type PassCall, type PassContext, type PassPlan, type ReviewPasses, type RunEnd, type SessionInput, type SessionReport } from "../contract.ts";
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
 import { InfraError } from "../../effects/infra.ts";
@@ -659,10 +659,15 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
     } else for (const n of specs.keys()) done.push(await kept(n));
     // A pass that returned no report (its call failed, it was stopped, or it gave none) failed: the review goes on with the others
     // unless most of the passes that ended failed, and the files of an area none of whose passes reported stay uncovered. A pass
-    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass.
+    // cut at the time bound does not count either way; with none reporting at all, the review fails naming every pass. When every
+    // pass ended only because its call was given back (none cut at the bound), the review's end keeps the GIVEN_BACK prefix, so
+    // it is bound again at once and not counted as an infra failure (src/task/retry.ts), as each pass's own end would be.
     if (done.length && !done.some((d) => d.got)) {
       const reasons = done.map((d, n) => `pass ${n + 1}${d.call.lens ? ` (${d.call.lens}${d.call.area !== undefined ? `, area ${d.call.area}` : ""})` : ""}: ${d.call.stopped ? `stopped (${d.call.stopped})` : d.call.error ?? "no report"}`);
       const lateOnes = done.filter((d) => d.late).length;
+      if (lateOnes === 0 && done.every((d) => d.failure?.layer === "runner" && d.failure.message.startsWith(GIVEN_BACK))) {
+        throw new InfraError("runner", `${GIVEN_BACK} none of the ${done.length} specialist passes returned a report: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
+      }
       // A pass that ended on its own keeps its failure layer (the infrastructure wait reads it); a cut pass has none.
       const layer = done.find((d) => d.failure)?.failure?.layer ?? "call";
       throw new InfraError(layer, `none of the ${done.length} specialist passes returned a report${lateOnes ? ` (${lateOnes} cut at the time limit)` : ""}: ${reasons.join("; ")}`.slice(0, NO_PASS_WHY_MAX));
