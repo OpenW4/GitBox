@@ -103,13 +103,14 @@ export async function listJobs(db: Db, filter: { step?: string; state?: string; 
 
 const liveJobs = (db: Db) => {
   const q = queryDb(db);
-  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at"])
+  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at", "saved_version"])
     .$narrowType<{ state: JobState }>().where("state", "in", LIVE_JOB_STATES).orderBy("id");
 };
 
 /** Queued, running and parked (`waiting`) jobs. */
 export async function loadLiveJobs(db: Db): Promise<LiveJob[]> {
-  return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number) }));
+  // The conversion of the bigint saved_version is defensive: the pool already parses int8 to a number.
+  return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number), saved_version: r.saved_version === null ? null : Number(r.saved_version) }));
 }
 
 /** The running jobs' rows as the job host's checks read them (RunningState); `ids` limits them to those jobs. */

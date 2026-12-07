@@ -41,8 +41,8 @@ export function toJob(r: JobRow, waiting: string | null = null): Job {
 }
 
 /**
- * Jobs, and for a parked job what wakes it; for a queued job the runner's start pass passes over, why it waits (src/runner/why-queued.ts: the pipeline switch, the same
- * work or step capacity, no Task Runner that takes it, no room on the runners that would). The runners and the queue are read once.
+ * Jobs, and for a parked job what wakes it; for a queued job the runner's start pass passes over, why it waits (src/runner/why-queued.ts: the pipeline switch, saved
+ * state newer than the job host reads, the same work or step capacity, no Task Runner that takes it, no room on the runners that would). The runners and the queue are read once.
  */
 export async function toJobs(db: Db, rows: JobRow[]): Promise<Job[]> {
   const queued = rows.filter((r) => r.state === "queued").map((r) => r.id);
