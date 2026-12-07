@@ -750,6 +750,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         const prior = was !== "ended" ? earlier : from !== null && key !== undefined && book.record.calls[key]?.call === from ? book.record.calls[key] : undefined;
         let to = !o.sibling ? null : prior?.login ? { login: prior.login, as: prior.model ? { ...as, model: prior.model } : as } : from !== null ? (own ? { login: own, as } : null) : await routed(as, false);
         let r: TurnReply;
+        // The pass's latest queued call, and the one just given back whose place the next call takes in the run's record.
+        let queuedId: string | undefined;
+        let givenBack: string | undefined;
         for (let reroutes = 0; ; reroutes++) {
           const where = to;
           // A pass cut at the passes' time bound while it was being routed queues nothing.
@@ -758,6 +761,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           if (key !== undefined && where && adopt !== undefined) placedCalls.set(key, { call: adopt, login: where.login });
           const queued = key === undefined ? undefined : async (id: string): Promise<void> => {
             await book.note(key, id, where?.login, where?.as.model);
+            // A pass call is the run's first model call but not its call to resume (call_id): the start gap counts from it.
+            // A call asked again after the pass's was given back takes the given-back call's place, which never started.
+            if (givenBack !== undefined) await noteRun(db, run.id, { fellBack: { from: givenBack, to: id } });
+            else await noteRun(db, run.id, { firstCallId: id });
+            givenBack = undefined;
+            queuedId = id;
             if (where) placedCalls.set(key, { call: id, login: where.login });
             // Queued after the pass was cut: its turn ends at the call's first poll.
             const why = cut.get(key);
@@ -771,6 +780,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
             break;
           } catch (e) {
             if (!where || from !== null || reroutes >= PASS_REROUTES || !(e instanceof InfraError && e.cause instanceof GivenBackError)) throw e;
+            givenBack = queuedId;
           } finally {
             if (key !== undefined) placedCalls.delete(key);
           }
