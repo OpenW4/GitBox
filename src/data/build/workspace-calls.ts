@@ -63,9 +63,12 @@ export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promi
   });
 }
 
-/** Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in); returns the ids changed. Values are set as given. */
-export async function markCalls(db: Db, rows: { id: number; where?: string[]; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
-  return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set })), NUMERIC);
+/**
+ * Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in) and on `heldBy` (the
+ * holder the row must still name); returns the ids changed. Values are set as given.
+ */
+export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
+  return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set, ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }) })), NUMERIC);
 }
 
 /** True while no workspace tool host holds the workspace's serve lease (src/build/workspace-host.ts): its holder serves every call. */
