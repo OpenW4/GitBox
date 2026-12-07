@@ -4,7 +4,7 @@
 //
 //   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`
 //   investigate and implement         (investigate, implement and merge);
-//                                     `it` after a command word is the item (plan it, then implement it)
+//                                     `it` or `this` after a command word is the item (plan it, then implement this)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
 //   merge urgent / implement weight 3 a weight after a command word or numbered parts (fix 1 urgent, drop 2 low), in the same
@@ -501,11 +501,13 @@ function weightOf(low: string): number | null {
   return n >= WEIGHT_MIN && n <= WEIGHT_MAX ? n : null;
 }
 
-/** The command a bare command word names, `it` after it allowed ("plan it"); null for anything else. */
+/** The command a bare command word names, `it` or `this` after it allowed ("plan it", "implement this"); null for anything else. */
 function bareCommand(low: string): CommandPart | null {
   // "plan it", "review it": the item the message is on, as "merge it" is.
   const c = commandOf(low) ?? commandOf(low.replace(OBJECT, ""));
   if (!c || c.word === "drop" || c.word === "autorepin" || c.word === "ignore") return null;
+  // "fix this" on an issue means implement it, not the fix-up of a review's findings: it stays free text.
+  if (c.word === "fix" && /\s+this$/.test(low)) return null;
   // `fix` with no part is the fix-up: it fixes every finding nobody dropped.
   return { word: c.word === "fix" ? "fix-up" : c.word };
 }
@@ -513,8 +515,8 @@ function bareCommand(low: string): CommandPart | null {
 /** Work that runs before a merge, never after it. */
 const AFTER_MERGE: ReadonlySet<string> = new Set(["review", "investigate", "plan", "implement", "fix-up", "fix"]);
 
-/** The item as a command word's object: "plan it", "implement it". */
-const OBJECT = /\s+it$/;
+/** The item as a command word's object: "plan it", "implement this" (never "fix this"). */
+const OBJECT = /\s+(?:it|this)$/;
 
 /** Part numbers written as digits or `#n`, joined by spaces or written as a range (`1-3`); null for anything else. */
 function partNumbers(arg: string): number[] | null {
