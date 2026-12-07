@@ -168,7 +168,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // push that went through puts the check back in progress.
     const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     if (checked) {
-      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });
+      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's landing queue lands this commit"), details: { car: topCar.branch } });
       if (!posted.ok) {
         const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
         ctx.log(`  ${topCar.branch}: not landed: ${why}`);

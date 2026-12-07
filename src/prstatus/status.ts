@@ -115,7 +115,7 @@ export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, m
 
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
-  if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+  if (q.car) return t("In car {index} of the landing queue.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
   return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
 }

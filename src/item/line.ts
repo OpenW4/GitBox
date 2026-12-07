@@ -470,7 +470,7 @@ function waitDraft(wait: Wait): Draft {
 function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
-    case "repin-failed": return t("The merge train could not repin its dependency");
+    case "repin-failed": return t("The landing queue could not repin its dependency");
     case "protected-file": return t("The fix needs a protected file only a person can change");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");

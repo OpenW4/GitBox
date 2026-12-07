@@ -193,13 +193,13 @@ function what(event: ItemEvent): string {
         case "refused": return `Merge refused: ${m.reason}`;
         case "merge-started": return `Merge started at ${short(m.head)}`;
         case "dry-run": return `Dry run: ${m.would}`;
-        case "joined-car": return `Joined car ${m.place.index} of the merge train`;
+        case "joined-car": return `Joined car ${m.place.index} of the landing queue`;
         case "left-car": return `Left its merge car: ${m.reason}`;
         case "ejected": return `Ejected from its merge car: ${m.reason}`;
-        case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
+        case "needs-resolution": return `Does not merge onto ${short(m.base)} in the landing queue: its conflict is resolved there`;
         case "car-fix-ended": return `Its merge car no longer waits for the triage of its failure: ${m.reason}`;
         case "needs-car-fix": return `Its merge car failed with no pull request named in the log: a model triages the failure on the car and fixes it where the fix is clear, kept with this pull request`;
-        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the merge train` : `In the merge queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue` : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }

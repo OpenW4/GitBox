@@ -119,7 +119,7 @@ export interface Api {
     statsCost(days: number): Promise<CostResponse>;
     /** Model calls per step per hour (24h) or day (7d). */
     statsRates(window: "24h" | "7d"): Promise<RatesResponse>;
-    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, merge trains, queues and service. */
+    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, landing queues, other queues and service. */
     overview(): Promise<OverviewResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;

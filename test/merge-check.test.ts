@@ -55,12 +55,12 @@ test("a queued item's check is in progress at its head, and an item put on hold 
   assert.equal(calls[0]?.body?.head_sha, HEAD);
   assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "nothing new to write while nothing changed");
 
-  // In a car of the merge train: the check names the car and its CI left instead of the item's place in the line.
+  // In a car of the landing queue: the check names the car and its CI left instead of the item's place in the line.
   await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 1").run(JSON.stringify({ head: HEAD, running: 1, total: 2, batch: 5, car: { index: 1, of: 2, minutesLeft: 15 } }));
   assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
   await sendDue();
   assert.equal(calls[1]?.body?.status, "in_progress");
-  assert.match(String((calls[1]?.body as { output?: { title?: string } } | undefined)?.output?.title), /Car 1 in the merge train: about 15 minutes of CI left/);
+  assert.match(String((calls[1]?.body as { output?: { title?: string } } | undefined)?.output?.title), /Car 1 in the landing queue: about 15 minutes of CI left/);
 
   await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
     merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T1);

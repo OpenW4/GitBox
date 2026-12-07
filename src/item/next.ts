@@ -1344,7 +1344,7 @@ function resolutionHolds(f: PrFacts): boolean {
 function ownSideConflict(f: PrFacts, onto: string | null): Next {
   const t = f.tries.conflict;
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
-  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
+  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the landing queue: it is resolved onto it`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
   return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto } : {}) }, why);
 }
@@ -1471,7 +1471,7 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
 
 function humanRuleText(rule: CannotRule, reason: string | undefined): string {
   if (rule === "repin-failed") {
-    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
+    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The landing queue could not repin this PR's dependency pins with the rest of its car";
     return `${what}. That repin failed twice, so the PR left its car. Repin the PR yourself, or a yes tries again.`;
   }
   // `human-review` is any refusal only a person can clear; the review wording only where the reason is a required review.

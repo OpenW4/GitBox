@@ -378,7 +378,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
     },
     train: [{
-      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      repo: "photocraft", link: "/landing-queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
       rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
       waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
     }],

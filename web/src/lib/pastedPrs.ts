@@ -1,4 +1,4 @@
-// The PRs a pasted text names, for the box in the Merge train page's Add overlay (src/modules/maintain/core/AddPr.tsx). No framework
+// The PRs a pasted text names, for the box in the Landing queue page's Add overlay (src/modules/maintain/core/AddPr.tsx). No framework
 // imports: the tests load this file directly.
 import { t } from "../../../src/i18n/index.ts";
 
