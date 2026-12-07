@@ -18,11 +18,11 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", i
 const { connect } = await import("../src/db.ts");
 const { enqueue, getJob, jobDetail, requestCancel } = await import("../src/runner/jobs.ts");
 const { computeChecks } = await import("../src/health-checks.ts");
-const { DEFAULT_MAX_JOBS, Runner } = await import("../src/runner/runner.ts");
+const { DEFAULT_MAX_JOBS, Runner, deadlineError } = await import("../src/runner/runner.ts");
 const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
-const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
+const { RUNNER_CRASH_LIMIT, RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
 const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
 const { beatJobWorker, claimJob, removeJobWorker } = await import("../src/data/jobs/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
@@ -158,7 +158,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, left)).state, "queued");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", left));
     await second.recover();
-    assert.equal((await getJob(db, left)).error, RUNNER_STOPPED);
+    assert.equal((await getJob(db, left)).error, RUNNER_CRASH_LIMIT, "past its crash limit the job fails with an error the planner counts");
     // A command-line run is not resumed: its process belongs to the command, which may still be running it.
     const cli = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "cli", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
     await second.recover();
@@ -183,7 +183,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, id)).state, "queued", "a handover is no crash");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
     await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
+    assert.equal((await getJob(db, id)).error, RUNNER_CRASH_LIMIT, "with no stop begun, a runner that is gone crashed");
   });
 
   test("a runner start leaves a job another live process holds, with its work leases, and the runner takes it back once its lease runs out", async () => {
@@ -233,6 +233,16 @@ describe("runner", () => {
     assert.equal((await db.get(db.k.selectFrom("jobs").select("resumes").where("id", "=", waiting)))!.resumes, 13);
     assert.equal((await endJob(db, running, 143, null, null, true))?.state, "failed");
     assert.equal((await getJob(db, running)).error, RUNNER_STOPPED);
+    // A job told to stop at its deadline does not resume: its end keeps the deadline's error and withdraws its calls, also one an open task run waits on.
+    const late = await mk("leased");
+    const callId = (await db.get(db.k.selectFrom("remote_calls").select("id").where("job_id", "=", late)))!.id;
+    await db.run(db.k.insertInto("task_runs").values({ task_id: 1, try: 1, claimed_at: new Date().toISOString(), call_id: String(callId) }));
+    const deadline = deadlineError(30);
+    await db.run(db.k.updateTable("jobs").set({ resumes: 0, error: deadline }).where("id", "=", late));
+    assert.equal((await endJob(db, late, 143, null, null, true))?.state, "failed");
+    assert.equal((await getJob(db, late)).error, deadline);
+    assert.notEqual((await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", callId)))!.state, "leased");
+    await db.run(db.k.deleteFrom("task_runs").where("call_id", "=", String(callId)));
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {

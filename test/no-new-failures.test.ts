@@ -1,5 +1,6 @@
 // Core v2 no-new-failures rule (design 4.3): failures are keyed by test id or location, never by check name.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -73,6 +74,49 @@ test("an AutoCraft CI run that stopped at an earlier failed step than the defaul
   // Stopped at the same step as main, with main's failures: not new.
   await savePrHeadFailures(db, { repo: "app", headSha: "p2", state: "read", keys: { "AutoCraft CI": failed("test") }, reason: null, readAt: at });
   assert.equal(await noNewFailures(db, "app", { head: "p2", base: main }, byCheck, null, now, noRead), true);
+});
+
+test("every failed step of a parallel run is compared, as one stop, also with a read stored before stops named the run", async () => {
+  const { compareRead, recordMainFailures } = await import("../src/mainci/no-new.ts");
+  const { readFailure } = await import("../src/task/ci-logs.ts");
+  const { appendTaskLogs, claimTasks, createTasks, finishTask, insertCiRun, updateCiRun } = await import("../src/data/build/index.ts");
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  await db.run(db.k.insertInto("build_envs").values({ id: "w1", label: "w1", kind: "remote", slots: 4, key_hash: "none", created_at: at }));
+  const plan = ["test-a", "test-b"].map((name) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60, parallel: "tests" }));
+  /** An ended AutoCraft CI run at `head`: each step of the run fails the test named for it, or passes (null). */
+  const build = async (number: number, head: string, tests: (string | null)[], ran = tests.length): Promise<void> => {
+    const [id] = await createTasks(db, [{ step: "verify", repo: "app", number, headSha: head, plan }]);
+    await claimTasks(db, "w1", [{ id: id! }], at);
+    for (const [i, t] of tests.entries()) if (t) await appendTaskLogs(db, "w1", id!, plan[i]!.name, [panics(t)]);
+    const results = tests.slice(0, ran).map((t, i) => ({ step: plan[i]!.name, exitCode: t ? 101 : 0, durationMs: 1, timedOut: false }));
+    await finishTask(db, "w1", id!, { results, summary: null, sandbox: null, failed: true });
+    const run = await insertCiRun(db, { repo: "app", number, head, taskId: id!, at });
+    await updateCiRun(db, run!, { state: "ended", endedAt: at });
+  };
+  const gh = async (): Promise<string> => JSON.stringify({ check_runs: [{ id: 1, name: "AutoCraft CI", status: "completed", conclusion: "failure", started_at: at }] });
+  const read = async (_db: unknown, repo: string, head: string) => await readFailure(gh, repo, head, [], compareRead(db, repo, head));
+  const byCheck = [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }];
+  const compare = async (head: string) => await noNewFailures(db, "app", { head, base: main }, byCheck, null, Date.parse(at) + 1000, read);
+  await build(0, main, ["a::t1", "a::t2"]);
+  await recordMainFailures(db, gh, "app", main, new Date(at));
+  // The first failed step fails main's test, a later one a test main does not.
+  await build(1, "1".repeat(40), ["a::t1", "a::t3"]);
+  assert.equal(await compare("1".repeat(40)), false);
+  // Only a later step fails, with a test main fails there too.
+  await build(2, "2".repeat(40), [null, "a::t2"]);
+  assert.equal(await compare("2".repeat(40)), true);
+  // A worker that stopped at the first failed step never ran the later one: main's run, which stopped in a later step, does not excuse it.
+  await build(5, "5".repeat(40), ["a::t1", null], 1);
+  assert.equal(await compare("5".repeat(40)), false);
+  // A read stored before stops named the run holds its first failed step's own name: here the PR's, then main's.
+  const old: CheckFailures = { steps: [{ step: "test-a", keys: ["test a::t1"], targets: [], crash: false }], tests: ["a::t1"], summary: null, bad: null, runId: null, stoppedAt: "test-a" };
+  await savePrHeadFailures(db, { repo: "app", headSha: "3".repeat(40), state: "read", keys: { "AutoCraft CI": old }, reason: null, readAt: at });
+  assert.equal(await compare("3".repeat(40)), true);
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "AutoCraft CI": old }, reason: null, readAt: at });
+  await build(4, "4".repeat(40), ["a::t1", null]);
+  assert.equal(await compare("4".repeat(40)), true);
 });
 
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {
@@ -249,8 +293,108 @@ test("a node:test log that does not name every failure cannot be compared; a fai
   assert.ok(summaryTests(spaced)?.includes("test/a.test.ts"), "a list line whose comment has a long run of spaces before U+2028");
   assert.equal(missedTests(spaced), null, "such a line does not leave the log uncomparable");
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ a\u0007b (2ms)"), "a control character");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\nline one (2ms)"), "a name over two lines");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ first (1ms)\nsecond line (2ms)"), "a first line that ends in a duration, then another");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\n  indented (2ms)"), "a name whose second line is indented");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\n\nblank (2ms)"), "a name whose second line follows a blank line");
+  assert.equal(bad("test at test/a.test.ts:4:3\n✖ child one\n  'test did not finish before its parent and was cancelled'\n\ntest at test/a.test.ts:4:3\n✖ child two\n  'test did not finish before its parent and was cancelled'"), null, "a test cancelled before it started has no duration");
   assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
+});
+
+test("node:test tests of one name in one file are keyed by their suite paths: a PR failing another one's than main is new", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  // The reporter writes its JSON where this names; these logs are not the run's.
+  delete process.env.TEST_REPORT_JSON;
+  const file = "test/d.test.ts";
+  /** A failed run's log as scripts/test.ts prints it: `suite > works` fails, with its parent and a failing TODO, then the spec section. */
+  const log = async (suite: string, line: number): Promise<string> => {
+    const counts = { tests: 2, passed: 0, failed: 1, skipped: 0, todo: 1, cancelled: 0 };
+    async function* events() {
+      yield { type: "test:start", data: { name: suite, file, nesting: 0 } };
+      yield { type: "test:start", data: { name: "works", file, nesting: 1 } };
+      yield { type: "test:fail", data: { name: "works", file, nesting: 1, details: { type: "test", error: { failureType: "testCodeFailure", message: "boom" } } } };
+      yield { type: "test:fail", data: { name: suite, file, nesting: 0, details: { type: "suite", error: { failureType: "subtestsFailed", message: "1 subtest failed" } } } };
+      yield { type: "test:start", data: { name: "later", file, nesting: 0 } };
+      yield { type: "test:fail", data: { name: "later", file, nesting: 0, todo: true, details: { type: "test", error: { failureType: "testCodeFailure", message: "not yet" } } } };
+      yield { type: "test:summary", data: { counts, duration_ms: 1000 } };
+    }
+    let text = "";
+    for await (const s of report(0)(events())) text += s;
+    return `${text}\n✖ failing tests:\n\ntest at ${file}:${line}:23\n✖ works (1.5ms)\n  Error: boom\n\ntest at ${file}:9:1\n⚠ later (1ms) # TODO\n`;
+  };
+  const mainLog = await log("A", 2), prLog = await log("B", 3);
+  const mainKeys = summaryTests(mainLog)!, prKeys = summaryTests(prLog)!;
+  assert.ok(mainKeys.length > 0 && prKeys.length > 0);
+  assert.ok(prKeys.every((k) => !mainKeys.includes(k)), `${mainKeys} and ${prKeys} share a key`);
+  for (const [suite, keys] of [["A", mainKeys], ["B", prKeys]] as const) {
+    assert.ok(keys.some((k) => k.includes(suite) && k.includes("works")), `a key names the suite path: ${keys}`);
+    assert.ok(!keys.some((k) => k.endsWith(`: ${suite}`) || k.includes("later")), `no key for the parent or the TODO test: ${keys}`);
+  }
+  assert.equal(missedTests(mainLog), null);
+  assert.equal(missedTests(prLog), null);
+
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  const reading = (head: string, tail: string) => ({ kind: "failure" as const, failure: { head, checks: [{ name: "unit", conclusion: "failure", runId: 3, steps: [{ job: "j", step: "test", tail }] }] } });
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: headFailures(reading(main, mainLog).failure), reason: null, readAt: at });
+  const byCheck = [{ id: "check:unit", check: "unit" }];
+  const now = Date.parse(at) + 1000;
+  assert.equal(await noNewFailures(db, "app", { head: "s1", base: main }, byCheck, null, now, async () => reading("s1", await log("A", 4))), true);
+  assert.equal(await noNewFailures(db, "app", { head: "s2", base: main }, byCheck, null, now, async () => reading("s2", prLog)), false);
+});
+
+test("a node:test log from the spec output alone that fails one name at two places in a file, or whose list is short or bad, cannot be compared", async () => {
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const spec = (...at: string[]) => `✖ failing tests:\n\n${at.map((a) => `test at ${a}\n✖ works (1ms)\n  Error: boom\n`).join("\n")}`;
+  assert.ok(missedTests(spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), "two tests named `works` in one file share a key");
+  assert.equal(missedTests(spec("test/d.test.ts:2:23") + "\n" + spec("test/d.test.ts:2:23")), null, "one test in two sections");
+  assert.equal(missedTests(spec("test/d.test.ts:2:23", "test/e.test.ts:3:23")), null, "one name in two files");
+  const list = (n: number, ...entries: string[]) => `failing tests (${n}):\n${entries.map((e) => `  ${e}\n`).join("")}\n`;
+  assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works")), null);
+  assert.ok(missedTests(list(3, "test/d.test.ts: A > works", "test/d.test.ts: B > works")), "a list with fewer entries than it counts");
+  assert.ok(missedTests(list(1, "test/d.test.ts: A > wo\u0007rks")), "a control character");
+  assert.ok(missedTests(list(1, "test/a@b.test.ts: A > works")), "a path that is no plain repo path");
+  // With the list there, the spec section's leaf names are not read.
+  assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works") + spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), null);
+  assert.ok(missedTests(list(2, "test/d.test.ts: works", "test/d.test.ts: works")), "two tests of one suite path in a file share a key");
+  assert.equal(missedTests(list(1, "test/d.test.ts: works") + list(1, "test/d.test.ts: works")), null, "one test in two lists");
+  const leaf = "x".repeat(199);
+  assert.equal(missedTests(list(1, `test/d.test.ts: runner > ${leaf}`)), null, "a path longer than a name, with each name short enough");
+  assert.ok(missedTests(list(1, `test/d.test.ts: runner > ${leaf}xx`)), "a name in the path too long");
+  // The same header inside an indented error message of the spec output is no list.
+  const inError = `✖ failing tests:\n\ntest at test/d.test.ts:2:23\n✖ works (1ms)\n  Error: boom\n\n  failing tests (1):\n    test/x.test.ts: A > y\n  \n  end\n`;
+  assert.deepEqual(summaryTests(inError), ["test/d.test.ts: works"]);
+});
+
+test("scripts/test-report.ts leaves a file whose only failure is a failing TODO out of `failures by file`", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { summaryTests } = await import("../src/core/failure-locations.ts");
+  const error = { failureType: "testCodeFailure", message: "boom", cause: { message: "boom", code: "ERR_ASSERTION" } };
+  const fail = (file: string, name: string, todo?: unknown) => ({ type: "test:fail", data: { name, file: join(process.cwd(), file), nesting: 0, todo, details: { type: "test", duration_ms: 1, error } } });
+  async function* events() {
+    yield fail("test/zz-a.test.ts", "real failure");
+    yield fail("test/zz-b.test.ts", "not done yet", true);
+    yield fail("test/zz-c.test.ts", "not done either", "later");
+    yield { type: "test:summary", data: { duration_ms: 5, counts: { tests: 3, passed: 0, failed: 1, skipped: 0, todo: 2, cancelled: 0 } } };
+  }
+  const json = process.env.TEST_REPORT_JSON;
+  delete process.env.TEST_REPORT_JSON;
+  let out = "";
+  try {
+    for await (const s of report(0)(events())) out += s;
+  } finally {
+    if (json !== undefined) process.env.TEST_REPORT_JSON = json;
+  }
+  const list = out.slice(out.indexOf("failures by file"));
+  assert.ok(list.includes("test/zz-a.test.ts"), "the real failure's file is listed");
+  assert.ok(!list.includes("test/zz-b.test.ts") && !list.includes("test/zz-c.test.ts"), "a file with only a failing TODO is not");
+  const keys = summaryTests(out) ?? [];
+  assert.deepEqual(keys, ["test/zz-a.test.ts: real failure"]);
+  assert.ok(!keys.some((k) => k.startsWith("test/zz-b.test.ts") || k.startsWith("test/zz-c.test.ts")), "no bare-path key for a TODO-only file");
 });
 
 test("node:test failures are neither learned as flakes nor taken for known ones", async () => {
@@ -293,7 +437,7 @@ test("next(): red CI with checks still running waits; flaky tests rerun once bef
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: "h1", state: "red", total: 4, running: 0, failing: [{ id: "check:unit", check: "unit" }], failingChecks: ["unit"], failingRunIds: ["r1"], transient: false, rerunsAtHead: 0, noNewFailures: false, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false, ...ci },
-    review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null },
+    review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: null, recommendation: null, recommendationTaskId: null },
     merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   });
   const running = next(facts({ running: 2, noNewFailures: "unknown" }));
