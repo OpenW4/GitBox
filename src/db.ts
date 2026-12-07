@@ -722,6 +722,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "dispatch_rank", "INTEGER"],
   // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
   ["job_workers", "over_since", "TEXT"],
+  // The reference folders whose shingle rebuild keeps failing in that job worker's process, as JSON (src/reference-lint.ts referenceRebuildFailures); NULL: none.
+  ["job_workers", "reference_failing", "TEXT"],
   // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.

@@ -15,6 +15,7 @@ import { CLAUDE_PROMPTS } from "./prompts/index.ts";
 import { REFERENCE_HAIKU, REFERENCE_JEV } from "./agents/steps.ts";
 import { QUOTE_WORDS, REFERENCE_JEV_ACCEPT, REFERENCE_JEV_REJECT, type LintProblem } from "./replylint.ts";
 import type { Db } from "./db/index.ts";
+import type { ReferenceRebuildFailure } from "./data/jobs/index.ts";
 import { shinglesPath } from "./data/external/index.ts";
 import { has, readShingleFile, SHINGLE_WORDS, shingleSet, stampOfStat, windowHash, words } from "./reference-shingles.ts";
 import type { ShingleBuild, ShingleBuilt } from "./reference-shingles-worker.ts";
@@ -74,8 +75,16 @@ export function quotedTexts(texts: readonly string[], source: Float64Array): Set
  * rebuild that is held back does not make every lint call read it again.
  */
 const loaded = new Map<string, { fileKey: string; file: { stamp: string; hashes: Float64Array } | null }>();
-/** Shingle file rebuilds per reference folder: the running one, or the folder stamp and time of the last that failed. */
-const rebuilds = new Map<string, { running: Promise<void> } | { failedStamp: string; failedAt: number }>();
+/**
+ * A folder's failed rebuilds for one folder stamp: the stamp, the time of the last failure and of the first one for that stamp,
+ * how many failed in a row, and the last error. A rebuild that succeeds drops it; a new stamp (an import) counts from 1 again.
+ */
+type RebuildFailed = { failedStamp: string; failedAt: number; firstFailedAt: number; failures: number; error: string };
+/**
+ * Shingle file rebuilds per reference folder: the running one (with the failure before it, if any), or the last that failed.
+ * Failures that go on show in the `reference-hashes` health check, through the job worker's beat (referenceRebuildFailures).
+ */
+const rebuilds = new Map<string, { running: Promise<void>; failed?: RebuildFailed } | RebuildFailed>();
 /** A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. */
 const REBUILD_TIMEOUT_MS = 15 * 60_000;
 /** A failed rebuild is not tried again for the same folder within this time. */
@@ -89,6 +98,7 @@ function rebuild(dir: string, file: string, stamp: string, why: string): string 
   const r = rebuilds.get(dir);
   if (r && "running" in r) return "being built";
   if (r && r.failedStamp === stamp && Date.now() - r.failedAt < REBUILD_RETRY_MS) return `${why}, and their rebuild failed; tried again from ${new Date(r.failedAt + REBUILD_RETRY_MS).toISOString()}`;
+  const prev = r;
   // As no job's: the rebuild serves every job of the process, and its log lines go to the process log.
   const running = outsideJob(() => {
     const t0 = Date.now();
@@ -100,12 +110,14 @@ function rebuild(dir: string, file: string, stamp: string, why: string): string 
         loaded.delete(dir);
       },
       (e: unknown) => {
-        console.log(`reference shingles of ${dir}: rebuild failed: ${(e as Error).message}`);
-        rebuilds.set(dir, { failedStamp: stamp, failedAt: Date.now() });
+        const error = (e as Error)?.message ?? String(e);
+        console.log(`reference shingles of ${dir}: rebuild failed: ${error}`);
+        const now = Date.now(), same = prev?.failedStamp === stamp;
+        rebuilds.set(dir, { failedStamp: stamp, failedAt: now, firstFailedAt: same ? prev.firstFailedAt : now, failures: same ? prev.failures + 1 : 1, error });
       },
     );
   });
-  rebuilds.set(dir, { running });
+  rebuilds.set(dir, prev ? { running, failed: prev } : { running });
   return `${why}; being built`;
 }
 
@@ -146,6 +158,20 @@ export async function referenceHashes(dir: string): Promise<{ hashes: Float64Arr
   if (!hit.file) return { skipped: rebuild(dir, file, stamp, "corrupt or of another format") };
   if (hit.file.stamp !== stamp) return { skipped: rebuild(dir, file, stamp, "stale") };
   return { hashes: hit.file.hashes };
+}
+
+/**
+ * The reference folders of this process whose shingle file rebuild has failed and not succeeded since (one running again
+ * included): the repo, the first failure for the folder's current stamp, how many failed in a row and the last error. The job
+ * worker publishes it with its beat, for the `reference-hashes` health check (src/health-checks.ts).
+ */
+export function referenceRebuildFailures(): ReferenceRebuildFailure[] {
+  const out: ReferenceRebuildFailure[] = [];
+  for (const [dir, r] of rebuilds) {
+    const f = "running" in r ? r.failed : r;
+    if (f) out.push({ repo: basename(dir), since: new Date(f.firstFailedAt).toISOString(), failures: f.failures, error: f.error });
+  }
+  return out.sort((a, b) => a.repo.localeCompare(b.repo));
 }
 
 /** Settles when the folder's running shingle file rebuild (if any) has ended; for tests. */
@@ -243,7 +269,7 @@ export function statementProblems(texts: PublicText[], statements: readonly { te
  * pages, and (when `semantic` is given) a reference to outside documentation. Only for a repo with a reference folder `dir`.
  * A text marked `code` gets the first two checks only: code names libraries and tools, which the model checks would take for
  * outside documentation; its folder check is REFERENCE_LEAK_CODE, as it names repository paths. While the pages' stored shingle hashes are missing or stale (see referenceHashes), the quote check is skipped and said so
- * in the log; the other checks run.
+ * in the log; the other checks run. A rebuild that keeps failing shows in the `reference-hashes` health check, not here.
  */
 export async function referenceProblems(texts: PublicText[], dir: string | undefined, semantic?: SemanticDeps, opts: { stage?: "first" | "fix"; otherProblems?: number } = {}): Promise<LintProblem[]> {
   const out: LintProblem[] = [];
