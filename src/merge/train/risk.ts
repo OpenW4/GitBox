@@ -3,8 +3,8 @@
 // - `failed-in-car`: its head already failed in a car (its newest ejection the train did not find wrong); a PR at a new head stays
 //   risky until one car holding it at a head other than the ejected one runs green;
 // - `ci-red`: its own CI is red at the queued head with a failure the default branch's current head does not have, or one that
-//   cannot be compared (either failing set unread, or a failure known only by its check's name); a PR whose red CI carries only the
-//   default branch's own failures rides with the others;
+//   cannot be compared (either failing set unread, a stored read that names no failure or lacks a check that is red now, or a
+//   failure known only by its check's name); a PR whose red CI carries only the default branch's own failures rides with the others;
 // - `ci-stale`: the default branch changed files the PR touches after its CI's base (the PR's merge-base with the default branch);
 //   a git read, done by the pass (`staleRisk`), not by the views;
 // - `fork`: a fork branch AutoCraft cannot update (maintainer edits off, or a landing refusal recorded at the head);
@@ -21,6 +21,8 @@ import type { Db } from "../../db/index.ts";
 import { isFork } from "../../github/pushable.ts";
 import { checksOfAll } from "../../github/pr-checks.ts";
 import { headFailingAtAll, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
+import { optionalMatcher } from "../../core/optional-checks.ts";
+import { optionalChecks } from "../../optional-checks.ts";
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
 import { ridesAlone } from "./order.ts";
@@ -63,7 +65,7 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
     const c = checks.get(refOf(repo, e.item.number));
     return !!c && c.head_oid === e.head && c.overall === "failure";
   };
-  const newRed = await newRedFailures(db, repo, open.filter(redAtHead).map((e) => e.head));
+  const newRed = await newRedFailures(db, repo, open.filter(redAtHead).map((e) => ({ head: e.head, failing: checks.get(refOf(repo, e.item.number))!.failing })));
   return entries.map((e) => {
     if (e.redMain !== null) return e;
     const ref = refOf(repo, e.item.number);
@@ -89,19 +91,25 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
 
 /**
  * For PR heads whose CI is red, whether each one fails something new against the default branch's current head (data/mirror
- * loadLatestMainHeads): true when the head's stored failing set or the default branch's is unread, when the head's read names no
- * failure (its red is not explained by what was read), when a failure is known only by its check's name, or when a test or location
- * fails that the default branch does not fail (no-new.ts newAgainst). A default branch with no known head, or a green one, fails
- * nothing, so every red head counts. Stored rows only, no GitHub read; no heads, no statement.
+ * loadLatestMainHeads): true when the head's stored failing set or the default branch's is unread, when the head's read does not
+ * hold every check that is red now (one that failed after the read; the repo's optional checks apart) or names no failure (its red
+ * is not explained by what was read), when a failure is known only by its check's name, or when a test or location fails that the
+ * default branch does not fail (no-new.ts newAgainst). A default branch with no known head, or a green one, fails nothing, so
+ * every red head counts. Stored rows only, no GitHub read; no heads, no statement. `failing`: the names of the checks stored red at
+ * the head.
  */
-async function newRedFailures(db: Db, repo: string, heads: readonly string[]): Promise<(head: string) => boolean> {
-  if (!heads.length) return () => true;
-  const [mains, prs] = await Promise.all([loadLatestMainHeads(db, [repo]), headFailingAtAll(db, repo, heads)]);
+async function newRedFailures(db: Db, repo: string, reds: readonly { head: string; failing: readonly string[] }[]): Promise<(head: string) => boolean> {
+  if (!reds.length) return () => true;
+  const [mains, prs, optional] = await Promise.all([loadLatestMainHeads(db, [repo]), headFailingAtAll(db, repo, reds.map((r) => r.head)), optionalChecks(db, repo)]);
   const main = mains.get(repo);
   const mainFailing = main ? await mainFailingAt(db, repo, main.head_sha) : [];
+  const isOptional = optionalMatcher(optional);
+  const redNow = new Map(reds.map((r) => [r.head, r.failing.filter((n) => !isOptional(n))]));
   return (head) => {
-    const pr = prs.get(head) ?? "unread";
-    return pr === "unread" || !pr.length || mainFailing === "unread" || newAgainst(pr, mainFailing).length > 0;
+    const read = prs.get(head) ?? "unread";
+    if (read === "unread" || !read.failing.length || mainFailing === "unread") return true;
+    if ((redNow.get(head) ?? []).some((n) => !read.checks.includes(n))) return true;
+    return newAgainst(read.failing, mainFailing).length > 0;
   };
 }
 

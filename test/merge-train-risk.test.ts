@@ -98,12 +98,15 @@ both("with the default branch red, a PR failing only the branch's tests rides wi
   const main = sha("m"), older = sha("n");
   // The older head is green and was polled before; the latest poll saw the red one.
   await q.run(q.k.insertInto("main.main_ci").values({ repo: "app", head_sha: older, branch: "main", state: "success", failing: "[]", checks: "[]", first_seen_at: at(0), state_changed_at: at(0), updated_at: at(1) }));
-  await q.run(q.k.insertInto("main.main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: '[{"name":"gate / test"}]', checks: "[]", first_seen_at: at(2), state_changed_at: at(3), updated_at: at(4) }));
+  // The red head turned red just now, so its unread set is within its bound (see the late case below).
+  const redSince = new Date().toISOString();
+  await q.run(q.k.insertInto("main.main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: '[{"name":"gate / test"}]', checks: "[]", first_seen_at: at(2), state_changed_at: redSince, updated_at: at(4) }));
   const failures = (tests: string[], bad: string | null = null): CheckFailures => ({ steps: [{ step: "test", keys: tests.map((t) => `test ${t}`), targets: [], crash: false }], tests, summary: null, bad, runId: null });
   await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "gate / test": failures(["a::t1"]) }, reason: null, readAt: at(4) });
-  const pr = async (number: number, head: string, keys?: Record<string, CheckFailures>) => {
+  // `red`: the checks red at the head now (stored on its checks row); by default the checks its stored read names.
+  const pr = async (number: number, head: string, keys?: Record<string, CheckFailures>, red: string[] = Object.keys(keys ?? {})) => {
     await q.run(q.k.insertInto("main.items").values({ repo: "app", number, kind: "pr", state: "OPEN", title: `PR ${number}`, author: "dev", head_oid: head, head_repo: `${TEST_OWNER}/app`, maintainer_can_modify: 1, created_at: at(0), updated_at: at(0) }));
-    await q.run(q.k.insertInto("main.pr_checks").values({ repo: "app", number, head_oid: head, state: "OPEN", is_draft: 0, overall: "failure", checks: "[]", mergeable: "MERGEABLE", maintainer_can_modify: 1, fetched_at: at(0) }));
+    await q.run(q.k.insertInto("main.pr_checks").values({ repo: "app", number, head_oid: head, state: "OPEN", is_draft: 0, overall: "failure", checks: JSON.stringify(red.map((name) => ({ name, state: "failure" }))), mergeable: "MERGEABLE", maintainer_can_modify: 1, fetched_at: at(0) }));
     if (keys) await savePrHeadFailures(db, { repo: "app", headSha: head, state: "read", keys, reason: null, readAt: at(5) });
     return waiting(number, head);
   };
@@ -113,15 +116,25 @@ both("with the default branch red, a PR failing only the branch's tests rides wi
   const byName = await pr(24, sha("s"), { "gate / test": failures([], "its log is over the comparison's limit") });
 
   const kinds = async (queue: Waiting[]) => new Map((await queueRisk(db, "app", queue)).map((x) => [x.item.number, (x.alone ?? []).map((a) => a.kind)]));
-  const out = await kinds([branchOnly, extra, unread, byName]);
+  // The read was taken when only "gate / test" had failed; "gate / lint" turned red after it.
+  const later = await pr(25, sha("t"), { "gate / test": failures(["a::t1"]) }, ["gate / test", "gate / lint"]);
+  // A stored read that names no failure explains none of the red.
+  const empty = await pr(26, sha("u"), {}, ["gate / test"]);
+  const out = await kinds([branchOnly, extra, unread, byName, later, empty]);
   assert.deepEqual(out.get(21), [], "a PR failing only what the default branch fails is not flagged");
   assert.deepEqual(out.get(22), ["ci-red"], "a failure the default branch does not have keeps the flag");
   assert.deepEqual(out.get(23), ["ci-red"], "a PR whose failures are unread keeps the flag");
   assert.deepEqual(out.get(24), ["ci-red"], "a failure known only by its check's name keeps the flag");
+  assert.deepEqual(out.get(25), ["ci-red"], "a check that turned red after the stored read keeps the flag");
+  assert.deepEqual(out.get(26), ["ci-red"], "a stored read that names no failure keeps the flag");
 
   // While the default branch's failures are unread, nothing can be compared: every red PR keeps the flag.
   await saveMainFailures(db, { repo: "app", headSha: main, state: "unread", keys: {}, reason: "no log yet", readAt: at(4) });
-  assert.deepEqual((await kinds([branchOnly])).get(21), ["ci-red"], "an unread default-branch set (or one unread past its bound, which fails nothing) keeps the flag");
+  assert.deepEqual((await kinds([branchOnly])).get(21), ["ci-red"], "an unread default-branch set keeps the flag");
+
+  // Unread past its bound, the default branch's head fails nothing: every failure of the PR is new, so the flag stays too.
+  await q.run(q.k.updateTable("main.main_ci").set({ state_changed_at: at(-48 * 60) }).where("repo", "=", "app").where("head_sha", "=", main));
+  assert.deepEqual((await kinds([branchOnly])).get(21), ["ci-red"], "a default-branch set unread past its bound fails nothing");
 });
 
 test("the stale CI check flags a PR whose file the default branch changed after its base, and leaves alone one whose files it did not touch", async () => {

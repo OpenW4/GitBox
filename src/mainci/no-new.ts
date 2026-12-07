@@ -503,19 +503,23 @@ export async function headFailingAt(db: Db, repo: string, sha: string): Promise<
   return keys ? failingOf(keys) : "unread";
 }
 
-/** headFailingAt for many heads of one repo, by head: the reads this process holds, then the stored ones in one statement. */
-export async function headFailingAtAll(db: Db, repo: string, shas: readonly string[]): Promise<Map<string, FailingTest[] | "unread">> {
-  const out = new Map<string, FailingTest[] | "unread">();
+/**
+ * headFailingAt for many heads of one repo, by head: the reads this process holds, then the stored ones in one statement. Each read
+ * also names `checks`, every check it holds (one whose rerun passed has no failing entry): a check red now that is not among them
+ * failed after the read was taken.
+ */
+export async function headFailingAtAll(db: Db, repo: string, shas: readonly string[]): Promise<Map<string, { failing: FailingTest[]; checks: string[] } | "unread">> {
+  const out = new Map<string, { failing: FailingTest[]; checks: string[] } | "unread">();
   const rest: string[] = [];
   for (const sha of new Set(shas)) {
     const memo = headReads.get(headReadKey(repo, sha));
-    if (memo) out.set(sha, failingOf(memo));
+    if (memo) out.set(sha, { failing: failingOf(memo), checks: Object.keys(memo) });
     else rest.push(sha);
   }
   const stored = await loadPrHeadFailuresMany(db, repo, rest);
   for (const sha of rest) {
     const s = stored.get(sha);
-    out.set(sha, s?.state === "read" ? failingOf(s.keys) : "unread");
+    out.set(sha, s?.state === "read" ? { failing: failingOf(s.keys), checks: Object.keys(s.keys) } : "unread");
   }
   return out;
 }
