@@ -360,8 +360,9 @@ const nextUtcMidnight = (ms: number): number => Date.parse(dayStart(ms)) + 86_40
 type LimitRow = { step: string; perDay: number | null };
 
 /**
- * Limits of steps the item core owns (the registry has no step for them): the merge limit its facts read (src/item/facts.ts)
- * and the first status comments of a day (src/prstatus/write.ts).
+ * Limits the item core owns, not a step's own (no job of a step counts toward them): the merge limit its facts read
+ * (src/item/facts.ts), which shares its name with the core's `merge` step, and the first status comments of a day
+ * (src/prstatus/write.ts). Their label comes before any step's title.
  */
 export const CORE_LIMITS: readonly { step: string; label: string; perDay: number }[] = [
   { step: "merge", label: "Merge", perDay: MERGE_PER_DAY },
@@ -537,7 +538,8 @@ export async function resetLimitCount(db: Db, step: unknown, by: string): Promis
 
 /** What a step is doing now: running, queued, or why it is not (the planner's last reading); null when unknown. */
 async function stepStatus(db: Db, step: string, why: string | undefined): Promise<string | null> {
-  const jobs = (await readsOf(db)).inputs.live.filter((j) => j.step === step);
+  // A core limit counts no job of the step that shares its name (CORE_LIMITS): the merge job's state is not the Merge limit's.
+  const jobs = CORE_LIMITS.some((c) => c.step === step) ? [] : (await readsOf(db)).inputs.live.filter((j) => j.step === step);
   const j = jobs.find((x) => x.state === "running") ?? jobs[0];
   return j ? j.state : why ?? null;
 }
@@ -547,7 +549,7 @@ export async function stageLimits(db: Db): Promise<StageLimit[]> {
   const [reads, why] = await db.together(() => Promise.all([loadReads(db, ms), stageStatus(db)]));
   return await withPassReads(db, { reads }, async () => await Promise.all(LIMIT_STEPS.map(async (step) => {
     const [l, usedToday, pausedReason, status] = await Promise.all([limitRow(db, step), usageToday(db, step), pauseReason(db, step), stepStatus(db, step, why[step])]);
-    return { step, title: steps.get(step)?.title ?? CORE_LIMITS.find((c) => c.step === step)?.label ?? step, perDay: l.perDay, usedToday, pausedReason, status };
+    return { step, title: CORE_LIMITS.find((c) => c.step === step)?.label ?? steps.get(step)?.title ?? step, perDay: l.perDay, usedToday, pausedReason, status };
   })));
 }
 

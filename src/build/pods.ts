@@ -453,7 +453,10 @@ export const DISK_CONTAINER = "disk";
 export const MIRROR_WAIT_CONTAINER = "mirror-wait";
 /** The Postgres server of a pod with a `postgres` step: a native sidecar (an init container that keeps running) before that step. */
 export const POSTGRES_CONTAINER = "postgres";
-/** After the sidecar: waits until the server accepts connections over TCP, so the step starts against a ready server. */
+/**
+ * After the sidecar: waits until the server accepts connections over TCP, then creates one database per `postgres` step of the
+ * pod, so the steps start against a ready server and their own databases.
+ */
 export const POSTGRES_WAIT_CONTAINER = "postgres-wait";
 export const WARM_RESTORE_CONTAINER = "warm-restore";
 export const WARM_PUBLISH_CONTAINER = "warm-publish";
@@ -482,8 +485,16 @@ export function mirrorParts(s: KubeSettings, appImage: string, tmpVolume: string
     spec: s.crateMirror ? { hostAliases: [{ ip: s.crateMirror, hostnames: MIRROR_HOSTS }] } : {},
   };
 }
-/** What a `postgres` step gets: libpq's variables and DATABASE_URL for the sidecar's superuser, which may create databases. */
-export const POSTGRES_ENV = { DATABASE_URL: "postgres://postgres@127.0.0.1:5432/postgres", PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres", PGDATABASE: "postgres" };
+/** The database `postgres-wait` creates for the `postgres` step at plan index `i`. */
+export const postgresDatabase = (i: number): string => `step_${i}`;
+/**
+ * What the `postgres` step at plan index `i` gets: libpq's variables and DATABASE_URL naming its own database, as the sidecar's
+ * superuser, which may create and drop others.
+ */
+export function postgresEnv(i: number): Record<string, string> {
+  const db = postgresDatabase(i);
+  return { DATABASE_URL: `postgres://postgres@127.0.0.1:5432/${db}`, PGHOST: "127.0.0.1", PGPORT: "5432", PGUSER: "postgres", PGDATABASE: db };
+}
 /** The sidecar's room, held beside every step after it in its pod (taskRequest, taskLimits, runCpu and shareRun add it). */
 const POSTGRES_RESOURCES: Resources = {
   requests: { cpu: "500m", memory: "1Gi", "ephemeral-storage": "1Gi" },
@@ -497,15 +508,20 @@ const POSTGRES_ARGS = [
 ].flatMap((a) => ["-c", a]);
 const POSTGRES_WAIT_SEC = 120;
 // The image's init runs a server on its Unix socket only, then restarts it on TCP: an answer over TCP means the init is done.
+// Then it creates the databases its arguments name, one per `postgres` step of the pod; a createdb that does not answer within
+// POSTGRES_CREATE_SEC fails like one that errors, so a hang is reported with its termination message, not by the pod's deadline.
+const POSTGRES_CREATE_SEC = 60;
 const POSTGRES_WAIT = `i=0; until pg_isready -q -h 127.0.0.1 -p 5432 -U postgres -t 2; do i=$((i+1)); if [ "$i" -ge ${POSTGRES_WAIT_SEC} ]; then ` +
-  `echo "the Postgres service did not accept connections within ${POSTGRES_WAIT_SEC} s" | tee /dev/termination-log >&2; exit 4; fi; sleep 1; done`;
+  `echo "the Postgres service did not accept connections within ${POSTGRES_WAIT_SEC} s" | tee /dev/termination-log >&2; exit 4; fi; sleep 1; done; ` +
+  `for d in "$@"; do timeout ${POSTGRES_CREATE_SEC} createdb -h 127.0.0.1 -p 5432 -U postgres "$d" || { echo "could not create the database $d for a postgres step" | tee /dev/termination-log >&2; exit 5; }; done`;
 
 /**
- * The Postgres sidecar of a pod with a `postgres` step and the wait after it. The server runs the image's entrypoint as the pod's
- * uid with a read-only root: its data, socket and temp dirs are emptyDirs. It listens on 127.0.0.1 only and trusts every local
- * connection, so nothing outside the pod reaches it and the step's superuser needs no password.
+ * The Postgres sidecar of a pod with a `postgres` step and the wait after it, which also creates `databases` (one per `postgres`
+ * step of the pod, postgresDatabase). The server runs the image's entrypoint as the pod's uid with a read-only root: its data,
+ * socket and temp dirs are emptyDirs. It listens on 127.0.0.1 only and trusts every local connection, so nothing outside the pod
+ * reaches it and the steps' superuser needs no password.
  */
-function postgresParts(image: string, s: KubeSettings) {
+function postgresParts(image: string, s: KubeSettings, databases: readonly string[]) {
   return {
     volumes: [{ name: "pg-data", emptyDir: { sizeLimit: POSTGRES_RESOURCES.limits["ephemeral-storage"] } }, { name: "pg-run", emptyDir: { sizeLimit: "1Mi" } }, { name: "pg-tmp", emptyDir: { sizeLimit: "64Mi" } }],
     server: container(POSTGRES_CONTAINER, image, POSTGRES_RESOURCES, {
@@ -514,7 +530,7 @@ function postgresParts(image: string, s: KubeSettings) {
       env: envList({ POSTGRES_HOST_AUTH_METHOD: "trust", PGDATA: "/var/lib/postgresql/data", POSTGRES_INITDB_ARGS: "--no-sync" }),
       volumeMounts: [{ name: "pg-data", mountPath: "/var/lib/postgresql" }, { name: "pg-run", mountPath: "/var/run/postgresql" }, { name: "pg-tmp", mountPath: "/tmp" }],
     }),
-    wait: container(POSTGRES_WAIT_CONTAINER, image, waitResources(s), { command: ["/bin/sh", "-c", POSTGRES_WAIT] }),
+    wait: container(POSTGRES_WAIT_CONTAINER, image, waitResources(s), { command: ["/bin/sh", "-c", POSTGRES_WAIT, "postgres-wait", ...databases] }),
   };
 }
 
@@ -999,8 +1015,10 @@ export const MAX_RECHECK = 200;
  * AutoCraft image and runs no repository code; only it mounts the node's warm dir.
  *
  * A group with a `postgres` step runs the `postgres` sidecar and `postgres-wait` right before the first such step, or before
- * the parallel run when that step is in it (postgresParts); those steps get POSTGRES_ENV. Without `postgresImage` the launcher
- * refuses the group before this.
+ * the parallel run when that step is in it (postgresParts). The wait creates one database per such step, and each gets its own
+ * in its env (postgresEnv). They share the pod's one server and its roles, and the steps of a parallel run share one 127.0.0.1,
+ * so fixed ports, fixed database names and server-wide objects can collide. Without `postgresImage` the launcher refuses the
+ * group before this.
  *
  * A group that ends with a parallel run (parallelRun, not in a warm producer's pod) has the run's steps as the pod's regular
  * containers, after its other steps as init containers: Kubernetes starts them together, ends the pod when all of them have
@@ -1045,7 +1063,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   // A warm producer's steps stay in order: its publish has to follow the build.
   const par = writing ? null : parallelRun(plan, group);
   const pgFirst = group.steps.findIndex((i) => plan[i]!.postgres);
-  const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
+  const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s, group.steps.filter((i) => plan[i]!.postgres).map(postgresDatabase)) : null;
   // The steps of a parallel run share the run's reservation, beside the sidecar.
   const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? postgresCpuM() : 0) : [];
   const steps = group.steps.map((i) => {
@@ -1075,7 +1093,7 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       }
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
-    if (step.postgres) Object.assign(env, POSTGRES_ENV);
+    if (step.postgres) Object.assign(env, postgresEnv(i));
     const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
     return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],

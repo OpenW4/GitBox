@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
+import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -12,7 +12,8 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder } from "./facts.ts";
+import { readWaitState, waitHolds } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
@@ -60,6 +61,14 @@ export type ReduceDeps = {
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
   itemKindOf: (db: Db, item: ItemKey) => Promise<ItemKind | null>;
   loadFacts: typeof loadFacts;
+  /**
+   * The facts of a single-item load after the step's own writes: the item's live tasks, open question, task window, effects and
+   * tries are read again, and assembled over the shared reads of the earlier load (the routing view, the pool, the quiet set,
+   * the mirror rows); null: load them in full.
+   */
+  refreshFacts: typeof refreshFacts;
+  /** For a re-check woken by its wait's own key: the state of what the key names (src/item/wait-check.ts); runs before the prefetches. */
+  readWaitState: typeof readWaitState;
   /** Whether a head is the row's accepted head or reached from it by AutoCraft's own pushes (I8). */
   headAccepted: typeof headAccepted;
   /** For someone else's push: the heads of our own pushes it dropped, when the branch went back under the accepted head. */
@@ -118,7 +127,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadRun: taskData.loadRun, newestRunOf: taskData.newestRunOf, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, refreshFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseEjection, readPins, prefetchSensitive, prefetchReads,
@@ -145,7 +154,10 @@ export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: 
 
 async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
   const redMainPr = event.kind === "main-ci" ? await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at)) : null;
-  const items = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
+  const keyed = event.kind !== "time-due" && event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
+  const items: ItemKey[] = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : keyed.map((x) => x.item);
+  // The key that woke each item found through the event's keys: its step may end on what that key names alone (stepNow).
+  const woken = new Map(keyed.map((x) => [itemId(x.item), x.on]));
   // A question's cause can read the default branch: the failed-twice question of an ejection's CI fix on the car's base gives way
   // once the branch moves past that base (the ejection's `onMain`), and failures can be the default branch's. Questions carry no
   // re-check key, so each default-branch head re-runs the repo's.
@@ -156,12 +168,14 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // own faults loses its cause, so the step is tried again under the new code, and a cannot question is read by the new
   // code's rules (a rule it no longer asks withdraws it).
   if (event.kind === "health-changed" && event.layer === "harness" && event.healthy) {
-    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))));
+    items.push(...(await d.itemsWaitingOn(db, INFRA_LAYERS.map((ref) => ({ kind: "infra" as const, ref })))).map((x) => x.item));
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
     items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   }
   // A layer whose check passes again ends the infra-repeats questions on it, except one marked `retried`: the task gets one more try.
   if (event.kind === "health-changed" && event.recovered) items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
+  // An item also re-checked for another reason (a question's cause, new code, the red-main PR) takes the full step.
+  for (const other of items.slice(keyed.length)) woken.delete(itemId(other));
   const seen = new Set<string>();
   const out: Reduced[] = [];
   for (const item of items) {
@@ -170,7 +184,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     seen.add(id);
     // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
     const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
-    out.push(await step(db, item, event.at, null, event.kind, d, pins));
+    out.push(await step(db, item, event.at, null, event.kind, d, pins, true, undefined, woken.get(id)));
   }
   return out;
 }
@@ -1494,7 +1508,7 @@ function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background"): Promise<Reduced> {
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background", woken?: RecheckKey): Promise<Reduced> {
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.
@@ -1504,6 +1518,17 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (seen) {
       noteStep(lineKind, "applied", false);
       return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, "the event was applied before"), changed: false, line: null };
+    }
+  }
+  // A re-check woken by its wait's own key reads the row and what that key names first, in one wave: while the wait holds
+  // (src/item/wait-check.ts waitHolds) the step ends there, before the prefetches and the facts. Any doubt, or a failed read,
+  // goes on to the full step.
+  if (woken && !event && !db.inTransaction()) {
+    const quick = await db.read(() => db.together(() => Promise.all([d.lockItemRow(db, item), d.readWaitState(db, item, woken, at)]))).catch(() => null);
+    const seen = quick?.[0];
+    if (seen && waitHolds(seen, woken, quick[1], at)) {
+      noteStep(lineKind, "dry", false);
+      return { item, before: seen.state, after: seen.state, next: nextOfRow(seen, `the wait on ${woken.kind} ${woken.ref} holds`), changed: false, line: null };
     }
   }
   // Git and GitHub are read before the transaction: the sensitive-content check of a rule-approved head (GitHub); a step inside a
@@ -1635,7 +1660,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       version++;
       wrote = true;
     }
-    const facts1 = wrote ? await d.loadFacts(db, item, at, factsDeps) : facts0;
+    // The writes are read back once: the item's own rows only (refreshFacts), unless they changed what the shared reads depend
+    // on; a set-aside ejection changes the merge reads, so then the facts load in full.
+    const refreshed = wrote && !it.release ? await d.refreshFacts(db, facts0, { ...stored, version }) : null;
+    const facts1 = !wrote ? facts0 : refreshed ?? (await d.loadFacts(db, item, at, factsDeps));
     // next() reads the event's row: the stored row's state and wait may be provisional.
     let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
     // Work asked for after an update whose merge the head will not hold: next() leaves it out, and the step drops it below. On an

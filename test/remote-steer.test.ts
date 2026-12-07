@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { writeSetting } from "../src/data/control/index.ts";
+import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { HttpError } from "../src/dash/server/util.ts";
+import type { Role } from "../src/dash/types.ts";
 import { bundleOf, claimCall, enqueueCall, expireLeases, leaseHeartbeat, parseClaim, STEER_HELPER, steerable, submitCall, withdrawCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, STEER_PENDING_MAX, type Claim, type TaskBundle } from "../src/remote/protocol.ts";
 import { steerByUser, steerCall, steerState } from "../src/remote/steer.ts";
@@ -41,6 +43,17 @@ let claims = 0;
 /** A claim body as the runner sends it, read by the claim route's parser. */
 const body = (extra: Record<string, unknown> = {}) => ({ requestId: `steer-claim-${String(++claims).padStart(4, "0")}`, protocol: PROTOCOL_VERSION, helperVersion: STEER_HELPER, harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true, ...extra });
 const lease = async (extra: Record<string, unknown> = {}) => (await claimCall(db, caller, parseClaim(body(extra)), async () => true)).lease!;
+/**
+ * An MCP session of a credential that sends commands, for `login` with `role`, who may write to the repos `canWrite` allows.
+ * Only the user read for a write has that access, as when the read user's cached permission is stale or missing.
+ */
+const mcp = (login: string, role: Role, canWrite: (repo: string) => boolean = () => true): McpEnv => ({
+  db, baseUrl: null, credential: "connector", canAnswer: true, expensive: () => 0,
+  user: async (forWrite) => ({ login, role, canWrite: async (repo: string) => forWrite && canWrite(repo), canRead: async () => true }) as never,
+});
+const tool = async (e: McpEnv, name: string, args: unknown) => ((await handleMcp(e, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })) as { result: { isError?: boolean; content: { text: string }[] } }).result;
+/** The JSON a tool reply frames after its header line. */
+const framed = (text: string): unknown => JSON.parse(text.slice(text.indexOf("\n["), text.lastIndexOf("]") + 1));
 const end = async (secret: string) => assert.deepEqual(await submitCall(db, secret, { ok: true, text: "ok", model: "claude-opus-4", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 10 }), { accepted: true });
 
 test("a claim says it steers from protocol 6 on; an older one's field is not read, a newer protocol is refused", () => {
@@ -154,5 +167,43 @@ test("steering by a person takes the permission of cancelling the call's work, c
   assert.deepEqual((await leaseHeartbeat(db, l.secret, { phase: "running" }))?.steer, [{ seq: 1, text: "use the new head", by: "bob" }]);
   const audit = await db.get(db.k.selectFrom("audit").select(["login", "action", "target"]).where("action", "=", "call-steer"));
   assert.deepEqual({ ...audit }, { login: "bob", action: "call-steer", target: "photocraft#7" });
+  await withdrawCall(db, id, "test over");
+});
+
+test("a queued message that an expired lease left behind reads not delivered through model_call_steers", async () => {
+  const id = await queue();
+  await lease();
+  const bob = mcp("bob", "maintainer", (repo) => repo === "photocraft");
+  const sent = await tool(bob, "steer_model_call", { id, text: "look at the new head" });
+  assert.equal(sent.isError, undefined);
+  assert.match(sent.content[0]!.text, /Queued as message 1/);
+  assert.match(sent.content[0]!.text, /model_call_steers/, "the reply says where to check delivery later");
+  const before = await tool(bob, "model_call_steers", { id });
+  assert.deepEqual((framed(before.content[0]!.text) as { state: string }[]).map((m) => m.state), ["pending"], "the lease still runs");
+  // The runner went quiet: its lease is lost and expires, with the message unacknowledged.
+  await db.run(db.k.updateTable("remote_calls").set((eb) => ({ heartbeat_at: eb("heartbeat_at", "-", 3600_000), leased_at: eb("leased_at", "-", 3600_000) })).where("id", "=", id));
+  await expireLeases(db);
+  const after = await tool(bob, "model_call_steers", { id });
+  assert.equal(after.isError, undefined);
+  assert.match(after.content[0]!.text, /1 not delivered/);
+  const rows = framed(after.content[0]!.text) as Record<string, unknown>[];
+  assert.deepEqual(rows.map((m) => [m.seq, m.by, m.state, m.deliveredAt]), [[1, "bob", "not-delivered", null]]);
+  assert.ok(!JSON.stringify(rows).includes("new head"), "the message text is not shown");
+  await withdrawCall(db, id, "test over");
+});
+
+test("model_call_steers takes steering's permission", async () => {
+  const id = await queue();
+  await lease();
+  const noWrite = await tool(mcp("dave", "maintainer", () => false), "model_call_steers", { id });
+  assert.equal(noWrite.isError, true);
+  assert.match(noWrite.content[0]!.text, /write access to photocraft/);
+  assert.equal((await tool(mcp("carol", "viewer"), "model_call_steers", { id })).isError, true, "a viewer is refused");
+  const quiet = await tool(mcp("bob", "maintainer"), "model_call_steers", { id });
+  assert.equal(quiet.isError, undefined);
+  assert.match(quiet.content[0]!.text, /No steer messages/);
+  const missing = await tool(mcp("olga", "operator"), "model_call_steers", { id: 999_999 });
+  assert.equal(missing.isError, true);
+  assert.match(missing.content[0]!.text, /no such model call/);
   await withdrawCall(db, id, "test over");
 });

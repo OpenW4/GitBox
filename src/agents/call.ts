@@ -55,8 +55,8 @@ const PROMPT_STEP: Record<string, { step: string; stage: number }> = {
   "command.read": { step: "command-read", stage: 3 }, "interactive.command-read": { step: "command-read", stage: 3 }, "command.read.jev": { step: "command-read", stage: 3 },
   "lint.reference.jev": TASK_STEP, "lint.reference.haiku": TASK_STEP,
   "item.session": TASK_STEP, "task.push-check": TASK_STEP, "interactive.ask": TASK_STEP, "takeover.classify": TASK_STEP, "takeover.proof": TASK_STEP,
-  // Queued by a merge pass with no job (it outlives the pass): the item core's effects step.
-  "merge.culprit": { step: "effects", stage: 6 },
+  // Queued by a merge pass with no job (it outlives the pass): the item core's merge step.
+  "merge.culprit": { step: "merge", stage: 6 },
   // Asked by the outbox before a follow-up is filed (src/effects/followup-dupes.ts): the item core's effects step.
   "followup.dupe.jev": { step: "effects", stage: 6 }, "followup.dupe.haiku": { step: "effects", stage: 6 },
   ...Object.fromEntries(TASK_PROMPT_IDS.map((id) => [id, TASK_STEP])),
@@ -91,7 +91,7 @@ export class ItemWithdrawnError extends NoTakerError {}
 export const isHalt = (e: unknown): boolean => e instanceof CancelledError || e instanceof StoppedError || e instanceof NoTakerError;
 
 /** Queue class of a call outside a job, from the step its prompt belongs to (inside a job the step's priority is used). */
-const classOfStep = (step: string): 0 | 1 | 2 => (step.startsWith("security-") ? 2 : step === "task" || step === "effects" ? 1 : 0);
+const classOfStep = (step: string): 0 | 1 | 2 => (step.startsWith("security-") ? 2 : step === "task" || step === "effects" || step === "merge" ? 1 : 0);
 
 /** The queue class of the call being made: the job step's priority, or for calls outside a job the class of the prompt's step. */
 export const currentClass = (promptId?: string): 0 | 1 | 2 =>
