@@ -70,7 +70,7 @@ export function heldUntil(s: RunnerSnapshot, login: string, nowMs: number): numb
   return ends.length ? Math.min(...ends) : null;
 }
 
-/** The most an item session's turn waits in the call queue for its Task Runner: its caller's queue limit and its give-back check's `holdMs`. */
+/** The turn queue limit: an item session turn's give-back check's `holdMs` and, except for a sibling pass, which sets none, its caller's queue limit. */
 export const TURN_QUEUE_WAIT_MS = 30 * 60_000;
 
 /**

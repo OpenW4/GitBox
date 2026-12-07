@@ -237,6 +237,23 @@ test("an item session's turn whose runner holds for its reserve until past the t
   await db.close();
 });
 
+test("the time an item session's turn already waited counts against its queue limit, so a hold end it would otherwise wait for does not keep it", async () => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-waited-")), "t.db"));
+  await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
+  await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
+  const t0 = Date.now(), MIN = 60_000, until = t0 + 25 * MIN;
+  const token = (await createToken(db, "dave", "helper", { kind: "runner" })).row.id;
+  await storeStatus(db, token, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t0);
+  // 5 minutes in the current queued spell and 5 in an earlier one: either alone would leave the end within the limit.
+  const id = await enqueueCall(db, { promptId: "task.implement", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true,
+    bundle: { promptId: "task.implement", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: true, itemSession: true, hints: {} } }, t0 - 5 * MIN);
+  await db.run(db.k.updateTable("remote_calls").set({ queued_ms: 5 * MIN, seen_at: t0 }).where("id", "=", id));
+
+  await sweepTakers(db, t0);
+  assert.notEqual((await db.get(db.k.selectFrom("remote_calls").select("no_taker_since").where("id", "=", id)))!.no_taker_since, null);
+  await db.close();
+});
+
 test("approved work goes to a shared runner first, to the approver's Manual only runner when no shared runner has room, and to any runner that allows it once the approver's is silent", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-approved-")), "t.db"));
   for (const login of ["dave", "erin"]) {

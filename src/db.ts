@@ -726,6 +726,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
+  // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
+  ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [
