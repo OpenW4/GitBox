@@ -1,6 +1,6 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
-import { delayedAfter, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
+import { delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -355,7 +355,7 @@ function waitDraft(wait: Wait): Draft {
           if (d.hidden || !d.pin) return shown(said(t("Waiting for the pinned commit {commit} to reach an integration branch of a private repository; ends when it does (checked each time its default branch moves, and every {minutes} minutes).", { commit, minutes }), t("Waiting for {commit} to reach an integration branch of a private repository", { commit })));
           const repo = d.pin.repo;
           const where = d.branches?.length ? t("the default branch of {repo} or {branches}", { repo, branches: d.branches.join(", ") }) : t("the default branch of {repo}", { repo });
-          if (d.unchecked) return shown(said(t("Waiting for the pinned commit {commit} to reach {where}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, or with ignore {repo}@{commit}.", { commit, repo, where }), t("Waiting for {commit} to reach {where} (could not be checked)", { commit, where })));
+          if (d.unchecked) return shown(said(t("Waiting for the pinned commit {commit} to reach {where}: GitHub could not say whether it is there, so it is held as not there; ends when a later check finds it there, with ignore {repo}@{commit}, or with a question to the maintainers once the default branch of {repo} has moved {n} times without an answer.", { commit, repo, where, n: OFF_DEFAULT_MOVES }), t("Waiting for {commit} to reach {where} (could not be checked)", { commit, where })));
           return shown(said(t("Waiting for the pinned commit {commit} to reach {where}; ends when it does (checked each time the default branch moves, and every {minutes} minutes), when a pull request holding it merges, or with ignore {repo}@{commit}.", { commit, repo, where, minutes }), t("Waiting for {commit} to reach {where}", { commit, where })));
         }
         case "dep-check": {
@@ -483,6 +483,7 @@ function cannotWhy(rule: string | null): string {
     case "diff-unread": return t("The diff at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
+    case "lint-timeout": return t("Its lint keeps hitting its time limit");
     default: return t("Only a person can do the next step");
   }
 }

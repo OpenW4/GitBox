@@ -1141,7 +1141,7 @@ async function givenParts(db: Db, task: Task, run: TaskRun, input: SessionInput,
 /** Asked of a session whose report would post text the lint refused: every problem, then the whole report again. */
 export function lintMessage(problems: TextProblem[]): string {
   const lines = problems.map((p) => `- ${p.field}: ${p.message}`);
-  return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts rewritten in your own words and nothing else changed.`;
+  return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts changed as each line asks and nothing else changed.`;
 }
 
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {

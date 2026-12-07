@@ -926,6 +926,17 @@ function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: str
   return check?.healthy === true && check.since !== undefined && check.since > askedAt;
 }
 
+/**
+ * Whether a lint-timeout question ends without holding any more: an answer reset the tries after it was asked, or new code was
+ * released after it, which may carry a new cap (the cap is AutoCraft's). A default-branch move alone does not end it, though
+ * for a merge (its pod base is the default-branch parent) and for an issue (its base is the default head) it changes the lint's
+ * base and tree: the question holds, and a time-out there after the question ended gets its own backoff before it asks again.
+ * Where the lint's base stays, the lint gets one more try, and a time-out on it at the same base and head asks again at once.
+ */
+function lintTimeoutCleared(askedAt: string, f: Facts): boolean {
+  return (f.row.triesSince !== null && f.row.triesSince > askedAt) || (f.released !== undefined && f.released > askedAt);
+}
+
 /** Whether an open question's cause still holds at these facts (check 3); a question whose cause is gone is withdrawn. */
 export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
@@ -987,7 +998,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
-        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f));
+        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
+        || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -1020,6 +1032,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
+        // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).
+        case "lint-timeout": return f.github.head === c.head && !lintTimeoutCleared(question.askedAt, f);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
       }
@@ -1126,7 +1140,8 @@ function holdNext(f: Facts): Next | null {
  * default branch, or a branch its pull requests merge into; LinkFacts.offDefault) before the PR goes to the merge queue: a pin
  * whose commit a pull request holding it left behind by merging with a squash or rebase is repinned to that merge commit by
  * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
- * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
+ * the maintainers (only a person can say which commit to pin), as does one GitHub gave no answer for through the retry series
+ * while the default branch moved OFF_DEFAULT_MOVES times; any other waits for the commit to reach an integration branch,
  * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
  * sync asks again on the infra retry series (no answer through it is held as off). Only pins the PR's own diff can have set go
  * through these rules: a head whose complete file list touches no manifest only inherits its pins from its base (pinsInherited),
@@ -1197,9 +1212,12 @@ function linkNext(f: PrFacts): Next | null {
     const where = pinPlaces(f, stuck);
     return pinAsk(f, stuck, `This PR pins ${name} at ${short(stuck.commit)}, which is not on ${where}, and the repin after ${otherName(f, repinned(stuck)!)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`, `${short(stuck.commit)} of ${name} is still not on ${where} after the repin`);
   }
-  const stale = held.find((p) => p.check === "off" && p.moves >= OFF_DEFAULT_MOVES);
+  const stale = held.find((p) => (p.check === "off" || p.check === "failed") && p.moves >= OFF_DEFAULT_MOVES);
   if (stale) {
     const name = pinRepoName(f, stale.upstream);
+    if (stale.check === "failed") {
+      return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which GitHub could not compare with ${name}'s default branch while that branch moved ${stale.moves} times. Repin it to a commit on the default branch, or say how to go on.`, `GitHub could not compare ${short(stale.commit)} of ${name} with its default branch through ${stale.moves} moves`);
+    }
     const where = pinPlaces(f, stale);
     return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which is not on ${where}, and the default branch has moved ${stale.moves} times without it. Repin it to a commit on the default branch, or say how to go on.`, `${short(stale.commit)} of ${name} is still not on ${where} after ${stale.moves} moves of the default branch`);
   }

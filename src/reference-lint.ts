@@ -25,6 +25,14 @@ export { SHINGLE_WORDS, shingleSet, words };
 
 /** Text that names the reference folder or one of its pages. */
 export const REFERENCE_LEAK = /\/reference\b|\/repo-docs\b|\bAGENTS\.txt\b|\bp\d{4}\.txt\b/i;
+/**
+ * The same for a command, an output or a test, which name repository paths (src/reference.ts, test/reference-search.test.ts):
+ * only the sandbox's own locations, the reference folder's and the maintainer documents' mount points and the task's input
+ * folder as whole absolute paths, not part of a longer path, and the documents' and the pages' file names.
+ */
+export const REFERENCE_LEAK_CODE = /(?<![\w.~/-])\/(?:reference|repo-docs|work\/inputs)(?![\w-]|\.\w)|\bAGENTS\.txt\b|\bp\d{4}\.txt\b/i;
+/** What the fix turn asks of a refused command, output or test: these are not reworded, as a reworded output is no output. */
+const CODE_FIX = "it is a command, an output or a test, so do not reword it: cut the lines that do so, or leave it out";
 
 /** A text of at least this many shingles counts as a quote when this share of them is in the source. */
 const QUOTE_MIN_SHINGLES = 4;
@@ -217,7 +225,8 @@ export async function refersToDocumentation(text: string, deps: SemanticDeps): P
   return (await guard(() => deps.haiku(text))) === true;
 }
 
-export type PublicText = { field: string; text: string };
+/** A text that is posted, with its place in the reply; `code` marks a command, an output or a test, posted fenced. */
+export type PublicText = { field: string; text: string; code?: boolean };
 
 /**
  * Public texts that repeat the owner statements the prompt showed: those are operators' words for the model's judgement
@@ -226,13 +235,14 @@ export type PublicText = { field: string; text: string };
 export function statementProblems(texts: PublicText[], statements: readonly { text: string }[] | undefined): LintProblem[] {
   if (!statements?.length) return [];
   const quoted = quotedTexts(texts.map((t) => t.text), shingleSet(statements.map((x) => x.text)));
-  return texts.filter((_t, k) => quoted.has(k)).map((t) => ({ field: t.field, message: "repeats an owner statement; the public text is about the code only, in your own words", text: t.text }));
+  return texts.filter((_t, k) => quoted.has(k)).map((t) => ({ field: t.field, message: `repeats an owner statement; ${t.code ? CODE_FIX : "the public text is about the code only, in your own words"}`, text: t.text }));
 }
 
 /**
  * Problems of public-facing texts: a mention of the reference folder or a page file, a verbatim quote of the reference
  * pages, and (when `semantic` is given) a reference to outside documentation. Only for a repo with a reference folder `dir`.
- * While the pages' stored shingle hashes are missing or stale (see referenceHashes), the quote check is skipped and said so
+ * A text marked `code` gets the first two checks only: code names libraries and tools, which the model checks would take for
+ * outside documentation; its folder check is REFERENCE_LEAK_CODE, as it names repository paths. While the pages' stored shingle hashes are missing or stale (see referenceHashes), the quote check is skipped and said so
  * in the log; the other checks run.
  */
 export async function referenceProblems(texts: PublicText[], dir: string | undefined, semantic?: SemanticDeps, opts: { stage?: "first" | "fix"; otherProblems?: number } = {}): Promise<LintProblem[]> {
@@ -246,9 +256,10 @@ export async function referenceProblems(texts: PublicText[], dir: string | undef
     else console.log(`reference quote check of ${dir} skipped (stored shingle hashes: ${r.skipped}); the other reference checks are not affected`);
   }
   texts.forEach((t, k) => {
-    if (REFERENCE_LEAK.test(t.text)) out.push({ field: t.field, message: "mentions the reference folder or one of its pages; state the behaviour in your own words", text: t.text });
-    else if (quoted.has(k)) out.push({ field: t.field, message: "quotes the reference documentation; state the behaviour in your own words", text: t.text });
-    else clean.push(t);
+    const redo = t.code ? CODE_FIX : "state the behaviour in your own words";
+    if ((t.code ? REFERENCE_LEAK_CODE : REFERENCE_LEAK).test(t.text)) out.push({ field: t.field, message: `mentions the reference folder or one of its pages; ${redo}`, text: t.text });
+    else if (quoted.has(k)) out.push({ field: t.field, message: `quotes the reference documentation; ${redo}`, text: t.text });
+    else if (!t.code) clean.push(t);
   });
   // The model checks are the slow part: when other problems already force a fix turn, they wait for the fix reply.
   if (!dir || !semantic || (opts.stage === "first" && out.length + (opts.otherProblems ?? 0) > 0)) return out;
