@@ -224,6 +224,26 @@ both("main CI: state change time moves only with the state, and only the newest 
   assert.equal(latest.has("a"), false);
 });
 
+both("main CI: a head read again updates its own row's readings, keeps updated_at and never adds a row", async (db) => {
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values([{ name: "a" }]));
+  await saveMainHeads(db, [head("a", "s1", "red", T0)], T0);
+  await saveMainHeads(db, [head("a", "s1", "running", T0)], T1);
+  await saveMainHeads(db, [head("a", "s2", "running", T1)], T1);
+  const before = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  const saved = await saveMainHeads(db, [{ ...head("a", "s1", "running", T0), checks: "[1]" }, head("a", "gone", "green", T0)], T2, { reread: true });
+  assert.deepEqual([...saved.keys()], ["a@s1"], "a head without a stored row is not stored");
+  let s1 = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  assert.deepEqual([s1.checks, s1.state_changed_at, s1.settled_state, s1.updated_at], ["[1]", before.state_changed_at, "red", before.updated_at], "same state: only the readings change");
+  await saveMainHeads(db, [head("a", "s1", "superseded", T0)], T2, { reread: true });
+  s1 = (await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!;
+  assert.deepEqual([s1.state, s1.state_changed_at, s1.settled_state, s1.updated_at], ["superseded", T2, "red", before.updated_at], "a new state moves its change time and keeps the last result");
+  await saveMainHeads(db, [head("a", "s1", "green", T0)], T2, { reread: true });
+  assert.equal((await loadMainCiAt(db, [{ repo: "a", sha: "s1" }])).get("a@s1")!.settled_state, "green");
+  assert.equal((await loadMainCi(db)).get("a")!.length, 2);
+  assert.equal((await loadLatestMainHeads(db, ["a"])).get("a")!.head_sha, "s2", "the tip stays the head the latest poll read");
+});
+
 // ---- statement counts -----------------------------------------------------------------------------------------------
 
 async function flat(name: string, run: (db: Db, size: number) => Promise<unknown>, prepare: (db: Db, size: number) => Promise<void> = async () => {}): Promise<void> {

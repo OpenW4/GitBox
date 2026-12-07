@@ -9,13 +9,14 @@ import { autocraftTexts } from "./fix-status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import type { HiddenRepos } from "../hidden-sql.ts";
-import { loadDecidingHeads, loadRepos, loadSyncState, saveMainHeads, saveSyncState, type MainHeadSummary } from "../data/mirror/index.ts";
+import { loadDecidingHeads, loadRecheckMainHeads, loadRepos, loadSyncState, saveMainHeads, saveSyncState, type MainHeadSummary } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { warmPass } from "../build/warm-queue.ts";
 import { refreshMirrorSources } from "../build/mirror-sources.ts";
 import type { RedMain } from "./no-new.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
+import { perAlias, type Field } from "../github/aliased.ts";
 
 /**
  * Repos whose default branch counts as red (derive()), also while its newest head's checks run after a red result: the settled red
@@ -67,16 +68,19 @@ export { optionalChecks };
 /** The owner variables of mainCiQuery. */
 export const mainCiVars = (repos: string[]): Record<string, string> => Object.fromEntries(repos.map((r, i) => [`o${i}`, ownerOf(r)]));
 
-export function mainCiQuery(repos: string[]): string {
-  const parts = repos.map((r, i) => `
-    r${i}: repository(owner: $o${i}, name: ${JSON.stringify(r)}) {
-      defaultBranchRef { name target { ... on Commit {
-        oid committedDate messageHeadline
+/** What is read of a head commit: its time, headline and checks. */
+const COMMIT = `oid committedDate messageHeadline
         statusCheckRollup { state contexts(first: 100) { nodes {
           __typename
           ... on CheckRun { name conclusion status detailsUrl checkSuite { workflowRun { databaseId } } }
           ... on StatusContext { context state targetUrl }
-        } } }
+        } } }`;
+
+export function mainCiQuery(repos: string[]): string {
+  const parts = repos.map((r, i) => `
+    r${i}: repository(owner: $o${i}, name: ${JSON.stringify(r)}) {
+      defaultBranchRef { name target { ... on Commit {
+        ${COMMIT}
       } } }
     }`).join("");
   return `query(${repos.map((_, i) => `$o${i}: String!`).join(", ")}) {
@@ -84,9 +88,16 @@ export function mainCiQuery(repos: string[]): string {
 }`;
 }
 
+/** One commit of a repo by its sha (`object`), read as mainCiQuery reads a head: an older head read again (recheckHeads). */
+export const headField = (owner: string, name: string, sha: string): Field => ({
+  vars: { o: owner, n: name, s: sha }, decl: "$o: String!, $n: String!, $s: GitObjectID!",
+  body: `repository(owner: $o, name: $n) { object(oid: $s) { ... on Commit { ${COMMIT} } } }`,
+});
+
 type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; detailsUrl?: string | null; context?: string; state?: string; targetUrl?: string | null; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
+type CommitNode = { oid?: string; committedDate?: string; messageHeadline?: string; statusCheckRollup?: { contexts?: { nodes?: (Ctx | null)[] } } | null };
 type RepoNode = {
-  defaultBranchRef?: { name: string; target?: { oid?: string; committedDate?: string; messageHeadline?: string; statusCheckRollup?: { contexts?: { nodes?: (Ctx | null)[] } } | null } | null } | null;
+  defaultBranchRef?: { name: string; target?: CommitNode | null } | null;
 } | null;
 
 export type Head = { repo: string; branch: string; sha: string; committedAt: string | null; headline: string | null; checks: MainCheck[] };
@@ -98,17 +109,55 @@ export function parseHeads(repos: string[], data: Record<string, RepoNode | unde
     const ref = data[`r${i}`]?.defaultBranchRef;
     const t = ref?.target;
     if (!ref || !t?.oid) return;
-    // AutoCraft's own merge check says where a PR is in the merge queue, never what CI found; "AutoCraft CI" (src/autoci) is CI like any other.
-    const checks = (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c)).map((c) => ({
-      name: c.name ?? c.context ?? "?", state: contextState(c) as CheckState, url: c.detailsUrl ?? c.targetUrl ?? null,
-    }));
-    out.push({ repo, branch: ref.name, sha: t.oid, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks });
+    out.push({ repo, branch: ref.name, sha: t.oid, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks: checksOf(t) });
   });
   return out;
 }
 
-/** Stores heads: a new row, or the row of a head seen before with its current checks; state_changed_at moves only when the state does. Returns the state of each head, keyed `repo@sha`. */
-export async function saveHeads(db: Db, heads: Head[], at: string): Promise<Map<string, MainCiState>> {
+/** A commit's checks. */
+function checksOf(t: CommitNode): MainCheck[] {
+  // AutoCraft's own merge check says where a PR is in the merge queue, never what CI found; "AutoCraft CI" (src/autoci) is CI like any other.
+  return (t.statusCheckRollup?.contexts?.nodes ?? []).filter((c): c is Ctx => !!c && !ownMergeCheck(c)).map((c) => ({
+    name: c.name ?? c.context ?? "?", state: contextState(c) as CheckState, url: c.detailsUrl ?? c.targetUrl ?? null,
+  }));
+}
+
+/** Older heads read again for at most this long after they were first seen. */
+const RECHECK_WITHIN_MS = 24 * 3600_000;
+/** Older heads read again per repo and poll, the newest first. */
+const RECHECK_PER_REPO = 3;
+
+/**
+ * Reads again the stored heads of the repos of `tips` (the heads just read) that are not the tip and whose checks still ran when
+ * last read, and stores what they ended as: the run of a head the branch moved past ends superseded only after the poll reads the
+ * newer tip. A commit GitHub no longer has, or that cannot be read, keeps its row. Returns the heads stored.
+ */
+async function recheckHeads(db: Db, client: Querier, tips: Head[], nowMs: number = Date.now()): Promise<number> {
+  const due = await loadRecheckMainHeads(db, tips.map((h) => ({ repo: h.repo, sha: h.sha })), new Date(nowMs - RECHECK_WITHIN_MS).toISOString(), RECHECK_PER_REPO);
+  let saved = 0;
+  for (let i = 0; i < due.length; i += REPOS_PER_QUERY) {
+    const part = due.slice(i, i + REPOS_PER_QUERY);
+    const at = new Date().toISOString();
+    const answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), h.repo, h.head_sha)));
+    const read: Head[] = [];
+    part.forEach((h, j) => {
+      const a = answers[j]!;
+      const t = "node" in a ? a.node?.object as CommitNode | null | undefined : null;
+      if (t?.oid !== h.head_sha) return;
+      read.push({ repo: h.repo, branch: h.branch, sha: h.head_sha, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks: checksOf(t) });
+    });
+    saved += (await saveHeads(db, read, at, { reread: true })).size;
+  }
+  return saved;
+}
+
+/**
+ * Stores heads: a new row, or the row of a head seen before with its current checks; state_changed_at moves only when the state does.
+ * `reread`: heads that are no longer the tip, read again: only their stored rows' readings change (saveMainHeads). Returns the state of
+ * each head stored, keyed `repo@sha`.
+ */
+export async function saveHeads(db: Db, heads: Head[], at: string, o: { reread?: boolean } = {}): Promise<Map<string, MainCiState>> {
+  if (!heads.length) return new Map();
   // Loaded here: the runner's tick loads AutoCraft CI only when its pass runs.
   const [optional, ours] = await Promise.all([optionalChecksOf(db), import("../autoci/index.ts").then((m) => m.ciRepos(db))]);
   const saved = await saveMainHeads(db, heads.map((h) => ({
@@ -116,11 +165,11 @@ export async function saveHeads(db: Db, heads: Head[], at: string): Promise<Map<
     repo: h.repo, sha: h.sha, branch: h.branch, state: classify(h.checks, optional(h.repo), ours.has(h.repo) ? [CI_CHECK_NAME] : []),
     failing: JSON.stringify(h.checks.filter((c) => c.state === "failure").map((c) => ({ name: c.name, url: c.url }))),
     checks: JSON.stringify(h.checks), committed_at: h.committedAt, headline: h.headline,
-  })), at);
+  })), at, o);
   return saved as Map<string, MainCiState>;
 }
 
-/** Reads the default-branch heads of the synced repos (or of `only`) and stores them. */
+/** Reads the default-branch heads of the synced repos (or of `only`) and stores them, and reads again older heads whose checks still ran (recheckHeads). */
 export async function pollMainCi(db: Db, client: Querier, only?: string, log: (line: string) => void = () => {}): Promise<{ repos: number; heads: number }> {
   const [known, tracked] = await db.together(() => Promise.all([loadRepos(db), trackedNames(db)]));
   // A repo without a known owner is left out (the sync records it as failing); one such repo never stops the others' reads.
@@ -139,6 +188,12 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
       await refreshMirrorSources(db, client, parsed, log);
     } catch (e) {
       log(`crate mirror: git sources: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+    // Older heads whose checks still ran: read again on their own, never as the tip (no mirror sources, no warm build).
+    try {
+      await recheckHeads(db, client, parsed);
+    } catch (e) {
+      log(`main-ci: re-read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     }
   }
   if (!only) await saveSyncState(db, { main_ci_polled_at: new Date().toISOString() });
