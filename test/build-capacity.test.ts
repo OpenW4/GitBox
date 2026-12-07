@@ -118,6 +118,26 @@ test("a control-plane node takes a pod only when no worker has room, even when i
   assert.equal(c.take(req(10, 1)), "cp");
 });
 
+test("the head's room is never held on a node that could not take it even when empty", () => {
+  const quota = req(100, 100);
+  const c = cap({ nodes: [node("a", 4, 64), node("b", 16, 64, { unschedulable: true })], quota });
+  const before = c.countFit(req(1, 1));
+  assert.equal(c.fit(req(6, 1)), null);
+  assert.equal(c.hold(req(6, 1)), null, "the only node large enough is cordoned");
+  assert.equal(c.countFit(req(1, 1)), before, "small tasks still fit");
+  assert.equal(c.fit(req(4, 1)), "a");
+  assert.deepEqual(c.quota, quota, "nor is the quota held");
+});
+
+test("the head's room is held on the closest node that could take it, not a closer one too small for it", () => {
+  const c = cap({ nodes: [node("a", 4, 64), node("b", 8, 64)], reservations: new Map([["b", req(7, 0)]]) });
+  const before = c.countFit(req(1, 1));
+  assert.equal(c.fit(req(6, 1)), null);
+  assert.equal(c.hold(req(6, 1)), "b");
+  assert.equal(c.fit(req(4, 1)), "a", "the small node keeps its room");
+  assert.ok(c.countFit(req(1, 1)) >= 4 && c.countFit(req(1, 1)) < before, "only the large node's room is held");
+});
+
 test("a workspace pool holds what it has plus what fits, under its ceiling, and stops growing while stalled", () => {
   const ws = { ...req(2, 8), limMem: 16 * GI };
   const roomy = cap({ nodes: [node("a", 16, 64)] });

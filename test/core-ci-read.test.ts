@@ -69,7 +69,7 @@ test("a goal PR with no stored checks is read from GitHub by the merge job and l
     item: { repo: "app", number: 1 }, kind: "do", scope: "read-only", pushes: false, instruction: "what does check.sh test?", trigger: {},
     requestedBy: { login: "maint", at: now, via: "github" }, headAtStart: HEAD,
   }, now);
-  assert.ok((await taskWork(db, now)).some((t) => t.id === ask.id), "an ask on an item waiting for CI is scheduled");
+  assert.ok((await taskWork(db, now)).some((t) => t.task.id === ask.id), "an ask on an item waiting for CI is scheduled");
 
   // The merge pass of the repo, which a request-merge wakes, throws.
   await enqueue(db, [{ item: { repo: "app", number: 1 }, as: null, key: "rm:1", kind: "request-merge", head: HEAD }], now);
@@ -82,7 +82,7 @@ test("a goal PR with no stored checks is read from GitHub by the merge job and l
   const row = await loadItemRow(db, { repo: "app", number: 1 });
   assert.ok(row, "the item has a row");
   assert.ok(!(row.wait?.kind === "ci" && row.wait.ref === `head:${HEAD}`), `the item no longer waits for CI at its head: ${row.state} ${JSON.stringify(row.wait)}`);
-  assert.ok((await taskWork(db, now)).some((t) => t.id === ask.id), "the ask is still scheduled");
+  assert.ok((await taskWork(db, now)).some((t) => t.task.id === ask.id), "the ask is still scheduled");
   assert.ok(logs.some((l) => l.includes("the batch did not form")), "the failed merge pass is logged");
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "health lists the failed merge pass");
 

@@ -154,13 +154,14 @@ export const SETTINGS = {
   agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
-   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
-   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   * runs a cargo check, clippy, test or `fmt --check` on another node, from a snapshot of the working tree over that node's warm
+   * cache (src/build/workspace-move.ts, which also says what comes back of the files it writes into the tree). "off" keeps every such command waiting for the workspace's node. Read at each look.
    */
   workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /**
    * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
    * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * When no schedulable node could take the head even when empty, no room is held and smaller tasks still take any free room.
    * 0 holds the room at once. Read at every launcher pass.
    */
   buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),

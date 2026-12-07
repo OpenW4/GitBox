@@ -43,7 +43,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -97,6 +97,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     carry: parse<Carry | null>(r.carry ?? null, null),
     carriedFrom: parse<CarriedFrom | null>(r.carried_from ?? null, null),
     headLeft: parse<HeadLeft | null>(r.head_left ?? null, null),
+    reviewAskedAt: r.review_asked_at ?? null,
     version: Number(r.version),
     updatedAt: r.updated_at,
   };
@@ -126,7 +127,7 @@ function stateCols(row: ItemRow) {
     wait_kind: w?.kind ?? null, wait_ref: w?.ref ?? null, wait_since: w?.since ?? null, wait_until: w?.until ?? null,
     wait_detail: w ? json(w.detail) : null,
     parked_kind: row.parked?.kind ?? null, parked_by: row.parked?.by ?? null, parked_at: row.parked?.at ?? null,
-    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), updated_at: row.updatedAt,
+    pr_number: row.prNumber, red_main: jsonOrNull(row.redMain), ignored: json(row.ignored), after_items: json(row.after ?? []), carry: jsonOrNull(row.carry), carried_from: jsonOrNull(row.carriedFrom ?? null), head_left: jsonOrNull(row.headLeft ?? null), review_asked_at: row.reviewAskedAt ?? null, updated_at: row.updatedAt,
   };
 }
 
@@ -491,8 +492,9 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at their detail's
  * `until` (the end of a task's backoff, when it has one) and at each INFRA_RECHECK_MS mark after their `wait_since`, `github`
  * waits on an autorepin's upstream at their start and each UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound
- * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at its takeover (`takeoverAt`,
- * CORE_TIMERS "Review takeover"), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
+ * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at their `takeoverAt`
+ * (the takeover's time, CORE_TIMERS "Review takeover"; with the detail's `proof`, the end of the infra backoff after which a
+ * stopped proof runs again), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
  * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {

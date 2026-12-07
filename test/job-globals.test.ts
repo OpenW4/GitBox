@@ -49,6 +49,7 @@ const ALLOWED: Record<string, string> = {
   "build/workspace-move.ts:moves": KEYED,
   "build/workspace-move.ts:started": KEYED,
   "build/workspace-move.ts:failedAt": KEYED,
+  "build/workspace-move.ts:notes": KEYED,
   "build/workspace-move.ts:warmStatuses": CACHE,
   "build/workspace-fetch.ts:seedFetches": KEYED,
   "build/workspace-fetch.ts:ownRows": KEYED,

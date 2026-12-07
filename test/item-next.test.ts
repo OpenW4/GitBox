@@ -1256,9 +1256,31 @@ describe("next() on a pull request", () => {
     // Then the takeover itself: AutoCraft's own `do`, routed as a fix-up.
     const take = (await decideAt(app5, AFTER)).n;
     assert.ok(take.type === "start-task" && take.task.kind === "do" && take.task.trigger.preset === "takeover" && take.task.trigger.routeAs === "fix" && take.task.pushes && take.task.requestedBy === null, JSON.stringify(take));
+    // A takeover whose proof a busy runner stopped after its push has not run: the proof alone runs again at that commit after
+    // the infra backoff, with no new reading or session.
+    const stopped = await insertTask(db, { ...take.task, headAtStart: HEAD }, AFTER);
+    const infraResult = { summary: "pushed", takeover: { reviews: [{ id: "PRR_5", login: "dana", at: REVIEWED }], classification: "changes" as const, points: [{ text: "Guard the row.", proven: false, evidence: [] }], commit: HEAD, infra: { layer: "runner" as const, error: "no room: busy" } } };
+    await moveTask(db, stopped.id, ["queued"], { state: "done", at: AFTER, outcome: "pushed", result: infraResult });
+    const waiting = held((await decideAt(app5, AFTER)).n);
+    assert.ok(waiting?.proof && waiting.takeoverAt && waiting.takeoverAt > AFTER, JSON.stringify(waiting));
+    const reprove = (await decideAt(app5, waiting.takeoverAt)).n;
+    assert.ok(reprove.type === "start-task" && reprove.task.kind === "do" && reprove.task.trigger.preset === "takeover" && reprove.task.headAtStart === HEAD, JSON.stringify(reprove));
+    assert.deepEqual(reprove.task.trigger.takeover?.proof, { taskId: stopped.id, commit: HEAD, points: ["Guard the row."] });
+    // AutoCraft's merge or another's push may move the head first, and the repo's hours may be 0 by then: the proof still runs,
+    // at the live head.
+    const MOVED = "b".repeat(40);
+    const cr = (await decideAt(app5, waiting.takeoverAt)).cr!;
+    const later = decide(pr({ item: app5, now: waiting.takeoverAt, row: approved({ item: app5 }), github: { ...pr().github, head: MOVED }, ci: { ...pr().ci, head: MOVED }, review: covered, merge: { ...pr().merge, changesRequested: { ...cr, takeoverAt: null } } }));
+    assert.ok(later.type === "start-task" && later.task.headAtStart === MOVED && later.task.trigger.takeover?.proof?.commit === MOVED, JSON.stringify(later));
+    // A retry that ended at the infra bound leaves the proof to run once its question ends.
+    const gaveUp = await insertTask(db, { ...reprove.task, headAtStart: HEAD }, waiting.takeoverAt);
+    await moveTask(db, gaveUp.id, ["queued"], { state: "done", at: waiting.takeoverAt, outcome: "failed", result: { summary: "gave up", cannot: { rule: "infra-repeats", detail: "gave up", layer: "runner" } } });
+    const retried = (await decideAt(app5, "2026-11-21T12:00:00.000Z")).n;
+    assert.ok(retried.type === "start-task" && retried.task.trigger.takeover?.proof?.taskId === stopped.id, JSON.stringify(retried));
     // Once it ran for these reviews and this clock, the hold stays as it was until the review no longer stands.
-    await ran(take.task);
-    const after = held((await decideAt(app5, AFTER)).n);
+    const proofOnly = await insertTask(db, { ...reprove.task, headAtStart: HEAD }, waiting.takeoverAt);
+    await moveTask(db, proofOnly.id, ["queued"], { state: "done", at: waiting.takeoverAt, outcome: "nothing-to-do", result: { summary: "proved", takeover: { ...infraResult.takeover, infra: undefined } } });
+    const after = held((await decideAt(app5, waiting.takeoverAt)).n);
     assert.ok(after && !after.takeoverAt, "it runs once");
 
     // The author replied on a review thread after the review: the clock starts again from the reply, and nothing starts yet.
