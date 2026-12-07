@@ -2,11 +2,11 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AUTO_RULE, INFRA_RECHECK_MS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { AUTO_RULE, INFRA_RECHECK_MS, itemId, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { causeHolds, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
-import { pausesOf, podsOf, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
+import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
@@ -1544,6 +1544,15 @@ describe("next() on a pull request", () => {
     const fix = { item: pr().item, kind: "fix" as const, scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: "aaa1111" };
     const holds = decide(pr({ row: approved({ requests: [fix] }), pods: held }));
     assert.ok(holds.type === "start-task" && holds.task.pushes && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
+    // Routing's pre-filter reads the same pod rule: a full pool takes a pushing task only of a holder and no read-only task.
+    const item = pr().item, other = { ...item, number: item.number + 1 };
+    const fullPool = poolTakes([env], { active: 2, holders: new Set([itemId(item)]) });
+    assert.equal(fullPool({ item, pushes: true }), true, "a holder's pushing task reuses its workspace");
+    assert.equal(fullPool({ item: other, pushes: true }), false, "another item's pushing task waits for a slot");
+    assert.equal(fullPool({ item, pushes: false }), false, "a read-only task never takes the held workspace");
+    const oneFree = poolTakes([env], { active: 1, holders: new Set() });
+    assert.equal(oneFree({ item, pushes: true }), true, "a pushing task takes the last free slot");
+    assert.equal(oneFree({ item, pushes: false }), false, "a read-only task leaves the last slot to pushing tasks");
 
     // Under cluster capacity the pool is what the launcher last found fits, below the setting.
     assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: 1 }], { active: 1 }).workspace, false, "a pool sized to the cluster's room is full sooner");
