@@ -1282,7 +1282,9 @@ async function resumingParked(db: Db, parked: readonly WorkspaceRow[], requested
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
  * ones, and the parked ones the launcher is about to resume: resumingParked), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a counted (not idle) ready one (by `<repo>#<n>`). Availability is a read: a
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and the items whose live pushing session holds a
+ * counted (not idle) ready one (by `<repo>#<n>`), whose next pushing task takes no further slot (podsOf reads them only when no
+ * slot is free) and none of a routing pass's slot budget (src/runner/core-steps.ts routedTasks). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
@@ -1311,10 +1313,10 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
   const active = rows.length;
-  if (active >= slots) return { active, holders: holders(), readyAt };
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
-  const used = active + promisedSlots(rows, unplaced, sessions, runTasks);
-  return { active: used, holders: used >= slots ? holders() : new Set(), readyAt };
+  const held = { holders: holders(), readyAt };
+  if (active >= slots) return { active, ...held };
+  if (active + unplaced.length < slots) return { active: active + unplaced.length, ...held };
+  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), ...held };
 }
 
 /**
