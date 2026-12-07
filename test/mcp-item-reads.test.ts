@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
+import { readAfter } from "../src/github/read-after.ts";
 import { trackRepo } from "../src/repos.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -169,6 +170,29 @@ test("read_item queues no second read when the one it queued ends without a copy
   assert.equal(r.isError, true);
   assert.match(r.text, /finished without a copy/);
   assert.deepEqual(await requests(), []);
+});
+
+test("read_item stops waiting for its refresh when the client goes away, and says the read is still queued", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  // No runner drains the request; the client hangs up a moment into the wait.
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 300);
+  const started = Date.now();
+  const r = await call("read_item", { item: "photocraft#1", refresh: true, wait_seconds: 10 }, { ...as("mia", "maintainer"), wait: { signal: ac.signal, tick: () => {} } });
+  assert.ok(Date.now() - started < 3_000, `waited ${Date.now() - started} ms`);
+  assert.equal(r.isError, false, r.text);
+  assert.equal(data(r.text).fresh, false);
+  assert.equal(data(r.text).refreshQueued, true);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+});
+
+test("readAfter calls tick while it waits longer than the tick interval", async () => {
+  await db.run(db.k.deleteFrom("main.sync_requests"));
+  let ticks = 0;
+  const read = await readAfter(db, { repo: "photocraft", number: 1 }, new Date(), 1_200, { tick: () => ticks++, tickMs: 300 });
+  assert.ok(ticks >= 1, `ticked ${ticks} times`);
+  assert.equal(read.queued, true);
+  await db.run(db.k.deleteFrom("main.sync_requests"));
 });
 
 test("get_item gives a maintainer the running task's tries with their transcript links, the running one's in the header; a viewer neither", async () => {
