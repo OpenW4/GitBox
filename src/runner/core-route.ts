@@ -22,7 +22,7 @@ import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { queuedRouteCands, runLanesOf } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { configOf, heldSettings, loadTrackedRepos, readConfig } from "../data/control/index.ts";
-import { ensurePrompts, holdPrompts, promptsRead } from "../data/prompts/index.ts";
+import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
@@ -67,7 +67,7 @@ export async function loadRouteView(db: Db, nowMs: number, o: RouteViewOpts = {}
 export type RouteViewOpts = { placed?: { taskId: number; calls: ReadonlyMap<string, number> } };
 
 /** What a route view read at `nowMs` reads beside its fixed queries (RouteNeeds), with the settings a settings snapshot holds. */
-export type RouteReadNeeds = RouteNeeds & { models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined };
+export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined };
 
 /** The needs of a route view read at `nowMs`: what the settings snapshot and the caches of the prompts and the score do not hold. */
 export async function routeNeeds(db: Db, nowMs: number): Promise<RouteReadNeeds> {
@@ -87,7 +87,7 @@ export async function routeNeeds(db: Db, nowMs: number): Promise<RouteReadNeeds>
 export async function routeViewFrom(db: Db, nowMs: number, needs: RouteReadNeeds, rows: Readonly<Record<string, Record<string, unknown>[] | null>>, o: RouteViewOpts = {}): Promise<RouteView> {
   const all = (name: string): Record<string, unknown>[] => rows[name] ?? [];
   const stored = new Map(all("settings").map((r) => [r.key as string, r.value as string | null] as const));
-  if (needs.prompts) holdPrompts(db, Number(all("promptsSeq")[0]?.seq ?? 0), rows.prompts ?? null);
+  if (needs.prompts) holdPrompts(db, needs.prompts, Number(all("promptsSeq")[0]?.seq ?? 0), rows.prompts ?? null);
   const [, score] = await Promise.all([
     needs.prompts ? undefined : ensurePrompts(db),
     loadScoreContext(db, nowMs, {
