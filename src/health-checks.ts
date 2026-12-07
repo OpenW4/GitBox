@@ -59,6 +59,9 @@ export const THRESHOLDS = {
   jobWorkerOverMs: 60_000,
   /** A dispatched job no fresh job worker can read the saved state of, waiting this long. */
   jobWorkerVersionWaitMs: 10 * 60_000,
+  /** A repo's reference shingle rebuild that has kept failing this long, or this many times in a row, turns its quote check off for real. */
+  referenceRebuildFailingMs: 30 * 60_000,
+  referenceRebuildFailures: 3,
 } as const;
 
 export type CheckState = "ok" | "warn" | "fail";
@@ -75,7 +78,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes";
   /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
@@ -739,8 +742,37 @@ async function jobWorkersCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return [ok("job-workers", "/pipeline", fresh.length ? { text: `${fresh.length} job worker${fresh.length === 1 ? "" : "s"}, room for ${room} jobs`, count: fresh.length } : {})];
 }
 
+/**
+ * Repos whose reference quote check is off because the rebuild of their stored shingle hashes keeps failing in a running job worker
+ * (src/reference-lint.ts referenceRebuildFailures, published with the worker's beat): one warning per repo once it has failed for
+ * THRESHOLDS.referenceRebuildFailingMs or THRESHOLDS.referenceRebuildFailures times in a row. Ok again once a rebuild succeeds.
+ */
+async function referenceHashesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  // One worker's entry as a whole (its stamp is not published, so entries of two workers do not add up): of those over a
+  // threshold, the one with the most failures, then the earliest first failure.
+  const byRepo = new Map<string, { since: string; failures: number; error: string }>();
+  for (const w of f.jobWorkers.workers) {
+    if (!freshWorker(w, nowMs)) continue;
+    for (const x of w.reference_failing ?? []) {
+      if (x.failures < THRESHOLDS.referenceRebuildFailures && !(nowMs - Date.parse(x.since) >= THRESHOLDS.referenceRebuildFailingMs)) continue;
+      const e = byRepo.get(x.repo);
+      if (!e || x.failures > e.failures || (x.failures === e.failures && x.since < e.since)) byRepo.set(x.repo, { since: x.since, failures: x.failures, error: x.error });
+    }
+  }
+  const out: Check[] = [];
+  for (const [repo, e] of [...byRepo].sort(([a], [b]) => a.localeCompare(b))) {
+    const ms = nowMs - Date.parse(e.since);
+    out.push({
+      id: `reference-hashes:${repo}`, state: "warn", group: "reference-hashes", repo, since: e.since, to: "/pipeline",
+      text: `The reference quote check is off for ${repo}: the rebuild of its stored shingle hashes has failed ${e.failures} time${e.failures === 1 ? "" : "s"} in ${minutes(Math.max(0, ms))} (${clip(e.error, 200)}); replies that quote its reference pages go out unchecked until a rebuild succeeds`,
+      brief: "A repo's reference quote check is off",
+    });
+  }
+  return out.length ? out : [ok("reference-hashes", "/pipeline", { group: "reference-hashes" })];
+}
+
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({
