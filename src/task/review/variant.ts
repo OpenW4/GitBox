@@ -438,11 +438,12 @@ const NO_PASS_WHY_MAX = 1500;
 /** The candidates the integrator gets beyond LISTED_MAX for each area past the first, up to LISTED_SPLIT_MAX. */
 export const LISTED_AREA_MORE = 15, LISTED_SPLIT_MAX = 90;
 /**
- * The harness turns the integrator's call may take: TURN_CALL's for its own review, and INTEGRATOR_TURNS_PER more for each
- * candidate it checks (open the cited code, read what it depends on).
+ * The harness turns the integrator's call may take: TURN_CALL's when it reviews the change itself, INTEGRATOR_CHECK_TURNS when it
+ * only checks the candidates (read the diff, write the report), and INTEGRATOR_TURNS_PER more for each candidate it checks (open
+ * the cited code, read what it depends on). Without the own pass and with no candidate left, the call only writes a summary.
  */
-export const INTEGRATOR_TURNS_PER = 2;
-export const integratorTurns = (candidates: number): number => TURN_CALL.maxTurns + INTEGRATOR_TURNS_PER * candidates;
+export const INTEGRATOR_CHECK_TURNS = 40, INTEGRATOR_TURNS_PER = 2;
+export const integratorTurns = (candidates: number, ownPass: boolean): number => (ownPass ? TURN_CALL.maxTurns : INTEGRATOR_CHECK_TURNS) + INTEGRATOR_TURNS_PER * candidates;
 const listedMax = (plan: ReviewPlan | undefined): number => Math.min(LISTED_SPLIT_MAX, LISTED_MAX + LISTED_AREA_MORE * Math.max(0, (plan?.areas.length ?? 1) - 1));
 
 /** The passes the time bound cut, for the integrator: their lenses, with their areas in a split change. Empty when none was cut. */
@@ -705,7 +706,7 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
   const cover: AreaCover[] = areas.map((a) => ({ files: a.files, unread: unread.filter((u) => u.area === a.n).map((u) => u.files) }));
   const ownPass = conf.integrator.ownPass;
   const section = specs.length ? candidatesSection(listed, total - listed.length, specs.length - calls.filter((x) => x.late).length, ownPass, run.plan?.areas ?? [], calls.filter((x) => x.late), cleared, clearedCut, floored ?? 0) : "## Your review\n\nNo specialist passes ran: review the change yourself.";
-  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length) };
+  const as: TurnAs = { promptId: "task.review.integrate", model: conf.integrator.model, effort: conf.effort, maxTurns: integratorTurns(listed.length, ownPass) };
   let verdicts = { rejected: 0, unsure: 0 };
   let unjudged: Merged[] = [];
   const passes = (): ReviewPasses => ({
