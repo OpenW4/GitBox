@@ -87,6 +87,14 @@ test("search_items with since pages through the recent items only, newest GitHub
   assert.doesNotMatch(created.q, /sort:activity/);
   assert.deepEqual(refs(created.items), ["photocraft#1", "photocraft#2", "vaultcraft#6"]);
   assert.equal((await call("search_items", { since: "2026-02-30" })).isError, true);
+  // What the grammar rejects is still listed as not applied.
+  const bad = await search({ since: "2026-11-02", query: "sort:bogus updated:2026-02-30" });
+  assert.deepEqual(bad.notApplied, ["sort:bogus", "updated:2026-02-30"]);
+  assert.deepEqual(bad.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1", "photocraft#2"]);
+  // A query with no room left for since's two terms is refused, not searched without them.
+  const words = (n: number) => Array<string>(n).fill("a").join(" ");
+  assert.equal((await call("search_items", { since: "2026-11-02", query: words(39) })).isError, true);
+  assert.match((await search({ since: "2026-11-02", query: words(38) })).q, /updated:>=2026-11-02 sort:activity$/);
 });
 
 test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {

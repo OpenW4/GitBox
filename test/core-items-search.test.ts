@@ -113,6 +113,9 @@ test("updated: matches GitHub's last update by UTC day and sort:activity orders 
   assert.deepEqual(await numbers("updated:>2026-11-02"), [1]);
   assert.deepEqual(await numbers("updated:<=2026-11-02"), [2, 3]);
   assert.deepEqual(await numbers("-updated:>=2026-11-02"), [2]);
+  // The last day a year of four digits holds: the day after it still bounds as text.
+  assert.deepEqual(await numbers("updated:<=9999-12-31"), [1, 2, 3]);
+  assert.deepEqual(await numbers("updated:>9999-12-31"), []);
   assert.deepEqual((await page("sort:activity")).numbers, [1, 3, 2], "newest GitHub update first");
   assert.deepEqual((await page("sort:activity-asc")).numbers, [2, 3, 1]);
   assert.deepEqual((await page("sort:updated")).numbers, [2, 3, 1], "the state change order");

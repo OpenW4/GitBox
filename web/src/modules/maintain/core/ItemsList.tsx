@@ -32,7 +32,7 @@ import { labelText } from "./StateLine";
 
 const STATUSES: ViewLabel[] = ["Needs answer", "Working", "Waiting", "Waiting for author", "Not started", "On hold", "Backlog", "Merged", "Closed"];
 const SORT_OPTIONS: [string, string][] = [
-  ["updated", "Recently changed"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
+  ["updated", "Recently changed"], ["activity", "Recently updated on GitHub"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
 ];
 const githubState = (r: ItemsRow) => (r.label === "Merged" ? "merged" : r.label === "Closed" ? "closed" : "open") as "open" | "merged" | "closed";
 

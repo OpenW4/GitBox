@@ -72,7 +72,8 @@ export const CI_STATES = ["green", "red", "pending"] as const;
 const MAX_VALUES = 20;
 /** Items one `items:` term lists: as many as one command takes. */
 export const MAX_ITEMS = 100;
-const MAX_TOKENS = 40;
+/** The words and qualifiers of a query the parser reads; the rest are dropped. */
+export const MAX_TOKENS = 40;
 const OWNER_PART = "[A-Za-z0-9][A-Za-z0-9-]{0,38}";
 const ITEM_VALUE = new RegExp(`^(?:(${OWNER_PART})/)?([A-Za-z0-9._-]{1,100})[/#](\\d{1,9})$`);
 
@@ -90,7 +91,9 @@ export function isDay(s: string): boolean {
   return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s;
 }
 
-const nextDay = (day: string) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
+// Bounds are compared as text, and the year after 9999 is written `+010000`, before every digit: the day after the last one is
+// written as a text that sorts after all of it.
+const nextDay = (day: string) => (day === "9999-12-31" ? "9999-12-32" : new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10));
 
 /**
  * An `updated:` value as a half-open range of ISO times: at or after `gte`, before `lt`. A bare day is that UTC day; `>` and `<=`

@@ -20,7 +20,7 @@ import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
 import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
-import { AUTOCRAFT_STATES, isDay, parseItemQuery, PRESETS, STEPS, withTerm, type StepValue } from "../../core/item-query.ts";
+import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
@@ -313,7 +313,7 @@ export const TOOLS = [
         step: { type: "string", enum: STEP_VALUES, description: "Only items whose live work is at this step, e.g. review, fix-up, merge; recommend is an item back with its recommendation." },
         label: { type: "string", maxLength: 100, description: "Only items with this GitHub label; a comma list matches any of them." },
         author: { type: "string", description: "Only items opened by this GitHub login (exact, case aside)." },
-        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort." },
+        since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort. For a viewer, quiet pull requests are left out after the page is cut, so a page can hold fewer rows than limit while `next` leads on." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
       },
@@ -1649,8 +1649,12 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (label !== undefined) q = withTerm(q, "label", [label.trim()]);
   if (author !== undefined) q = withTerm(q, "author", [author]);
   if (since !== undefined) {
-    q = withTerm(q, "updated", [`>=${since}`]);
-    if (!parseItemQuery(q).sort.given) q = withTerm(q, "sort", ["activity"]);
+    // Not withTerm: an `updated:` or `sort:` the grammar rejects stays in q, so notApplied lists it.
+    const kept = tokens(q).filter((tok) => !parseItemQuery(tok).terms.some((x) => x.key === "updated" && !x.not));
+    kept.push(`updated:>=${since}`);
+    if (!parseItemQuery(q).sort.given) kept.push("sort:activity");
+    if (kept.length > MAX_TOKENS) throw new BadArgs(`"since" does not fit: a search reads ${MAX_TOKENS} words and qualifiers, and since adds up to 2; shorten "query"`);
+    q = kept.join(" ");
   }
   spend(env);
   const user = await env.user(false);
