@@ -7,7 +7,9 @@
 // A command asks for a slot before its pod is made (takeAgentBuildSlot), and asks again at each look while it waits. The line
 // takes users in turn: a waiting command's round is the slots its user already holds plus its place among that user's waiting
 // commands, oldest first; the line goes by round, then by when the command first asked. Grants go down the line while slots are
-// free and the user is under their own cap. The wait never fails: it is named in the call's progress and result
+// free and the user is under their own cap. A workspace runs one build pod at a time, so a grant skips a command whose workspace
+// already holds a slot (granted before or earlier in the same pass): it keeps its place and its first ask, and the slot goes to
+// the next in line. The wait never fails: it is named in the call's progress and result
 // (slotWaitText), with the user's cap and where it comes from once they are at it. The rows are in the database
 // (agent_build_slots), so every process sees one line, a command asking again keeps its place, and a waiting row whose waiter
 // stopped asking (WAITER_GONE_MS) loses it.
@@ -38,7 +40,7 @@ const iso = (ms: number): string => new Date(ms).toISOString();
 const key = (login: string): string => login.toLowerCase();
 
 /** The parts of a row the line reads. */
-export type SlotRow = Pick<AgentSlotRow, "id" | "login" | "state" | "created_at">;
+export type SlotRow = Pick<AgentSlotRow, "id" | "workspace_id" | "login" | "state" | "created_at">;
 
 /** Where a user's cap comes from: an operator's limit for the user, the per-user setting, or the total below either. */
 export type CapSource = "override" | "setting" | "total";
@@ -54,7 +56,8 @@ export function capOf(login: string, total: number, perLogin: number, overrides:
  * The line over `rows` with `total` slots and at most `perLogin` per user, or a user's own limit in `overrides` (by lower-cased
  * login), never above `total`: `order`, every waiting row next first; `grant`, those of them that get a slot now; `line`, the
  * rest in order; `held`, the slots per user once granted, most first; `inUse`, their sum; `perLogin`, the cap of a user
- * without an override.
+ * without an override. A waiting row whose workspace already holds a slot, granted before or earlier in this pass, is not
+ * granted (a workspace runs one build pod at a time): it stays in `line` with its place, and the slot goes on down the line.
  */
 export function slotLine(rows: readonly SlotRow[], total: number, perLogin: number, overrides: ReadonlyMap<string, number> = new Map()): { order: number[]; grant: number[]; line: number[]; held: [string, number][]; inUse: number; total: number; perLogin: number } {
   const cap = Math.max(0, Math.min(perLogin, total));
@@ -67,11 +70,15 @@ export function slotLine(rows: readonly SlotRow[], total: number, perLogin: numb
   const held = new Map<string, number>();
   const names = new Map<string, string>();
   const waiting = new Map<string, SlotRow[]>();
+  // The workspaces holding a slot: a second command of one of them would only wait for the other's pod with its slot unused.
+  const busy = new Set<number>();
   for (const r of rows) {
     const k = key(r.login);
     if (!names.has(k)) names.set(k, r.login);
-    if (r.state === "granted") held.set(k, (held.get(k) ?? 0) + 1);
-    else waiting.set(k, [...(waiting.get(k) ?? []), r]);
+    if (r.state === "granted") {
+      held.set(k, (held.get(k) ?? 0) + 1);
+      busy.add(r.workspace_id);
+    } else waiting.set(k, [...(waiting.get(k) ?? []), r]);
   }
   const byAge = (a: SlotRow, b: SlotRow): number => a.created_at.localeCompare(b.created_at) || a.id - b.id;
   const order = [...waiting].flatMap(([k, rs]) => rs.sort(byAge).map((r, i) => ({ r, round: (held.get(k) ?? 0) + i })))
@@ -80,9 +87,10 @@ export function slotLine(rows: readonly SlotRow[], total: number, perLogin: numb
   const grant: number[] = [], line: number[] = [];
   for (const r of order) {
     const k = key(r.login);
-    if (inUse < total && (held.get(k) ?? 0) < capFor(k)) {
+    if (inUse < total && (held.get(k) ?? 0) < capFor(k) && !busy.has(r.workspace_id)) {
       grant.push(r.id);
       held.set(k, (held.get(k) ?? 0) + 1);
+      busy.add(r.workspace_id);
       inUse++;
     } else line.push(r.id);
   }
@@ -145,7 +153,8 @@ export function slotWaitText(t: Extract<SlotTake, { granted: false }>, login: st
 /**
  * Records that command `n` of the workspace still waits (behind its own workspace's other build pod, before it may ask for a
  * slot): a row it has keeps its place or its slot, which the launcher's pass would give back after GRANT_GRACE_MS and the next
- * ask would drop after WAITER_GONE_MS. Nothing when it has no row. One write.
+ * ask would drop after WAITER_GONE_MS. A waiting row kept so is not granted while its workspace holds a slot (slotLine), so it
+ * never holds an unused slot for the whole of the other build. Nothing when it has no row. One write.
  */
 export async function keepAgentBuildSlot(db: Db, workspaceId: number, n: number, now: number = Date.now()): Promise<void> {
   await db.write(async () => await touchAgentSlot(db, workspaceId, n, iso(now)), { locks: [AGENT_BUILD_SLOTS] });
