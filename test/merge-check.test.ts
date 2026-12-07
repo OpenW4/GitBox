@@ -11,7 +11,7 @@ import { next } from "../src/item/next.ts";
 import { postMergeSuccess, queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
 import { claimEffects, dueEffects } from "../src/data/effects/index.ts";
-import { loadMergeCheck } from "../src/data/merge/index.ts";
+import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/index.ts";
 import { guardRepo } from "../src/github/guard.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
 
@@ -231,4 +231,24 @@ test("a queue pass queues the new state behind a write an outbox run has claimed
   assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "done" }]);
   const [fresh] = (await w.rows("SELECT tries, next_at FROM effects WHERE state = 'pending'")) as { tries: number; next_at: string }[];
   assert.deepEqual(fresh, { tries: 2, next_at: later });
+});
+
+test("a success posted for a landing is not overwritten with in progress while a merge pass holds the repo's queue", async () => {
+  const w = await setup();
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(81); };
+  const write = async () => {
+    const [r] = await dueEffects(w.db, T1, 50);
+    return await writeMergeCheck(w.db, r!.effect as never, r!, { exec, mint: async () => "installation-token" });
+  };
+  await saveMergeCheck(w.db, { repo: "app", number: 1, head: HEAD, checkId: "80", status: "success", text: "AutoCraft's merge train lands this commit", final: false, updatedAt: T0 });
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  await w.db.prepare("INSERT INTO jobs (step, params, requested_by, requested_at, state, started_at) VALUES ('merge', '{}', 'core', ?, 'running', ?)").run(T0, T0);
+  const job = Number((await w.db.prepare("SELECT id FROM jobs WHERE step = 'merge'").get())!.id);
+  await w.db.prepare("INSERT INTO work_leases (key, job_id, step, taken_at) VALUES ('merge-queue:app', ?, 'merge', ?)").run(job, T0);
+  assert.equal((await write()).posted, false, "the landing's success stays while the pass holds the queue");
+  assert.equal(calls.length, 0);
+  await w.db.prepare("DELETE FROM work_leases").run();
+  assert.equal((await write()).posted, true, "once the pass is done the check goes back in progress");
+  assert.equal(calls[0]?.body?.status, "in_progress");
 });

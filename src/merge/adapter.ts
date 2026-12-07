@@ -10,7 +10,7 @@ import { latestInstructions, mergePausedRows, mergeQueueRows } from "../data/ite
 import { getBatch } from "../data/merge/index.ts";
 import { loadGates } from "../data/mirror/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
-import { release, take } from "../runner/leases.ts";
+import { queueLease, release, take } from "../runner/leases.ts";
 import { compareQueueRank } from "./rank.ts";
 import { instructionsOf, instructs, type Instructions } from "./changes-requested.ts";
 import { mergeDryRun } from "./dry-run.ts";
@@ -70,8 +70,6 @@ const refOf = (repo: string, n: number) => `${repo}#${n}`;
 
 /** Repos with a pass running in this process: a second pass of the same job would hold the lease too. */
 const passing = new Set<string>();
-/** The lease of a repo's queue: one pass at a time moves its default branch (owner, 11-26). */
-const queueLease = (repo: string) => `merge-queue:${repo}`;
 /** A queue row as one entry of it: its head and when next() queued it, so a row queued again at the same head reads as new. */
 const markOf = (r: ItemRow): string => `${r.item.number}@${r.mergeQueued!.head}@${r.mergeQueued!.at}`;
 /** Rounds of one pass before it leaves the rest to the next request; only a loop bug reaches it (each round needs new rows). */

@@ -77,12 +77,15 @@ export const ORDERED_KINDS: readonly Effect["kind"][] = ["status-comment", "comm
 /**
  * Pending effects due at `now`, oldest first, that may be sent now: none while an older effect of its item is claimed by a
  * run (so an item's effects go out in order, one at a time), and an ordered kind (ORDERED_KINDS) not while an older one of
- * its kind on the item is waiting to be tried again. 1 statement.
+ * its kind on the item is waiting to be tried again. `kinds` keeps only the rows of the kinds `only` names, or leaves out those
+ * of the kinds `not` names; the order check still looks at every kind. 1 statement.
  */
-export async function dueEffects(db: Db, now: string, limit: number): Promise<EffectRow[]> {
+export async function dueEffects(db: Db, now: string, limit: number, kinds: { only?: readonly Effect["kind"][]; not?: readonly Effect["kind"][] } = {}): Promise<EffectRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.effects as e").select(["e.id", "e.payload", "e.state", "e.tries", "e.next_at", "e.created_at", "e.done_at", "e.error", "e.result"])
     .where("e.state", "=", "pending").where("e.next_at", "<=", now)
+    .$if(kinds.only !== undefined, (b) => b.where(kx.inList(db, "e.kind", [...kinds.only!], "text")))
+    .$if(!!kinds.not?.length, (b) => b.where(kx.inList(db, "e.kind", [...kinds.not!], "text", true)))
     .where((eb) => eb.not(eb.exists(eb.selectFrom("main.effects as o").select("o.id")
       .whereRef("o.repo", "=", "e.repo").whereRef("o.number", "=", "e.number").whereRef("o.id", "<", "e.id").where("o.state", "=", "pending")
       .where((ob) => ob.or([ob("o.leased_until", ">", now), ob.and([ob("e.kind", "in", [...ORDERED_KINDS]), ob("o.kind", "=", ob.ref("e.kind")), ob("o.next_at", ">", now)])])))))

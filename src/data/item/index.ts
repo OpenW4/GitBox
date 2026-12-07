@@ -445,6 +445,13 @@ export async function statusCandidates(db: Db, o: { changedSince?: string; items
   return (await q.all(sel.orderBy("s.repo").orderBy("s.number"))).map((r) => ({ item: { repo: r.repo, number: Number(r.number) }, line: r.line ?? null }));
 }
 
+/** Whether any item row changed after `since` (null: any row at all). 1 statement. */
+export async function anyItemChangedSince(db: Db, since: string | null): Promise<boolean> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.item_state as s").select("s.number").$if(since !== null, (b) => b.where("s.updated_at", ">", since!)).limit(1));
+  return rows.length > 0;
+}
+
 /** The layers that items wait on in an infra wait. */
 export async function infraWaitLayers(db: Db): Promise<string[]> {
   const q = queryDb(db);

@@ -581,9 +581,26 @@ export const STEPS: StepDef[] = [
     },
   },
   {
+    name: "merge",
+    title: "Run merge passes and CI reads",
+    description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { mergeStep } = await import("./core-steps.ts");
+      const r = await mergeStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
+      // Never ctx.handled: the daily merge limit shares this step's name and counts the items its jobs handled.
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} CI reads and merge events`;
+    },
+  },
+  {
     name: "effects",
-    title: "Send item writes and run merge passes",
-    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. A job stops starting writes and merge passes at half its deadline and leaves the rest to the next one.",
+    title: "Send item writes",
+    description: "Sends the item core's writes that are due (comments, status comments, merge checks, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. A job stops starting writes at half its deadline and leaves the rest to the next one.",
     stage: CORE_STAGE,
     requires: "operator",
     priority: 1,
@@ -593,7 +610,23 @@ export const STEPS: StepDef[] = [
       const { effectsStep } = await import("./core-steps.ts");
       const r = await effectsStep(ctx.db, new Date().toISOString(), undefined, { job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
-      return r.note ?? `${r.did} writes and merge events`;
+      return r.note ?? `${r.did} writes`;
+    },
+  },
+  {
+    name: "status",
+    title: "Queue status comments and merge checks",
+    description: "After merge passes or writes, queues the status comment of each item whose row changed since the last pass and whose line differs from the posted one, and the merge check of each item in a repo where a row changed. The effects step writes them. Calls no model and writes nothing to GitHub itself.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [],
+    run: async (ctx) => {
+      const { statusStep } = await import("./core-steps.ts");
+      const r = await statusStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log });
+      ctx.acted(r.did);
+      return r.note ?? `${r.did} status comments and merge checks queued`;
     },
   },
   {
