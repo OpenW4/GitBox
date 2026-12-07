@@ -635,7 +635,7 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
 async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession): Promise<(Seed & { ref: string }) | null> {
   if (run.callId !== null || run.requestedWorkspaceId == null) return null;
   const s = kind.seed(task);
-  if (s.at !== "default-head") return null;
+  if (s.at !== "default-head" || s.ref != null) return null;
   const base = await requestedBase(db, session, run.requestedWorkspaceId);
   if (!base) return null;
   return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
