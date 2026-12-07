@@ -5,6 +5,7 @@ import { loadWorkspacePass } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
 import { liveSessions, liveTasksMany } from "../data/task/index.ts";
 import type { ItemKey } from "../item/contract.ts";
+import { SESSION_LIMITS } from "./workspace-tools.ts";
 import { itemSessionOf, type WorkspaceRow } from "./workspaces.ts";
 
 /** Grace past a background command's own limit before the launcher stops counting it as running (the helper's kill -k 5). */
@@ -28,13 +29,15 @@ export function boundCall(pass: WorkspacePass, w: Pick<WorkspaceRow, "id">): "qu
 
 /**
  * Whether a background shell command the session started in the current pod may still run, by the session's bookkeeping
- * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit.
+ * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit. A command
+ * whose build pod is made later (`later`, waiting in line) counts until it is seen ending, for at most the session's shell time:
+ * its wait has no bound of its own.
  */
 export function backgroundRunning(pass: WorkspacePass, w: Pick<WorkspaceRow, "id">, now: number): boolean {
   const rows = pass.calls.get(w.id)?.background ?? [];
   const ended = new Set(rows.filter((r) => r.tool !== "shell" && r.ended === 1).map((r) => r.ref));
   return rows.some((r) => r.tool === "shell" && r.bg === 1 && !ended.has(r.id) && r.startedAt !== null
-    && Date.parse(r.startedAt) + (r.limit ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
+    && Date.parse(r.startedAt) + (r.later === 1 ? SESSION_LIMITS.shellMs : (r.limit ?? 0) * 1000) + BACKGROUND_GRACE_MS > now);
 }
 
 /** When the ready workspace last did something: its last call, or when it got ready. */
