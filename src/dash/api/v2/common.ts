@@ -15,7 +15,9 @@ export const stateFields = (v: View): StateFields => ({
   label: v.label, line: v.line, delayed: v.delayed, state: v.state, goal: v.goal, fullReview: v.fullReview, weight: v.weight, people: v.people, queue: v.queue, task: v.task,
 });
 
-export const questionShape = (q: NonNullable<View["question"]>): QuestionShape => ({ id: q.id, askedAt: q.askedAt, kind: q.kind, text: q.text, yesRuns: q.yesRuns, yesLine: q.yesLine, options: q.options });
+export const questionShape = (q: NonNullable<View["question"]>): QuestionShape => ({
+  id: q.id, askedAt: q.askedAt, kind: q.kind, text: q.text, yesRuns: q.yesRuns, yesLine: q.yesLine, options: q.options, ...(q.planFeedback ? { planFeedback: true as const } : {}),
+});
 
 const NO_CARD: ItemCardFacts = { title: "", author: null, url: null, githubState: "", draft: false, createdAt: null, updatedAt: null, head: null };
 export const factsOf = (card: ItemCardFacts | undefined): ItemFacts => { const { head: _head, ...facts } = card ?? NO_CARD; return facts; };
