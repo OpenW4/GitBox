@@ -24,7 +24,7 @@ import { sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
-import { earlierCallOf, HarnessFault, runCallIds, withdrawRunCalls } from "../task/session.ts";
+import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
@@ -251,7 +251,8 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
 /**
  * Claims queued tasks for Task Runners and runs them, each to its end, at once beside each other. A harness task's run,
  * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
- * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
+ * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off; a cancelled task's run
+ * ends as cancelled, which counts for nothing.
  *
  * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
  * when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
@@ -382,22 +383,27 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     if (e instanceof ParkedError || e instanceof NewerStateError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
-    // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
+    // (src/runner/core-health.ts releaseFaults), with no backoff and no try. A stop because the task no longer runs
+    // (TaskStoppedError: it was cancelled) is a cancelled end, no try and no layer's failure; any other stop of the job (the
+    // pipeline switched off) is a runner-layer infra end, and the task is tried again.
     const message = e instanceof Error ? e.message : String(e);
     end = e instanceof HarnessFault
       ? { end: "fault", error: `AutoCraft's own fault: ${message}` }
-      : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
+      : e instanceof TaskStoppedError
+        ? { end: "cancelled", error: `the job was stopped: ${message}` }
+        : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
   }
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "cancelled" ? `cancelled: ${end.error}` : end.outcome}`);
 }
 
 /**
- * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call and
+ * A run whose executor is gone ends as infra on the runner layer, or as cancelled (CancelledEnd) when its task was cancelled,
+ * which is no try and no layer's failure; false when it had ended meanwhile. Its last model call and
  * the pass calls its passes record names are withdrawn when still open, so they hold no Task Runner slot and no workspace the
  * next try needs, and their unread replies are cleared. The gate build tasks it left stay while the task runs: its next try
  * gates the same change on them (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts
@@ -410,7 +416,7 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
   await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(failed("withdrawing the calls"));
   if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(failed("clearing the replies"));
   if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
-  return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
+  return await finish(db, task, run.id, task.state === "cancelled" ? { end: "cancelled", error: why } : { end: "infra", layer: "runner", error: why }, at);
 }
 
 /**

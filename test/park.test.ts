@@ -500,7 +500,7 @@ test("a task's stop wakes its parked job, which loses the run; a cancel ends a p
   const asked: TurnRequest[] = [];
   await resumedRun(s, asked);
   assert.deepEqual(asked, [], "nothing goes on from a stopped task's run");
-  assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "infra");
+  assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "cancelled", "the cancelled task's run is no infra failure");
   assert.equal((await s.calls())[0]!.state, "failed", "the run's call is withdrawn");
 
   // A parked job is cancelled like a queued one: no process to stop, its calls withdrawn.

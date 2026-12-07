@@ -273,8 +273,8 @@ const OWN_CHAIN_MAX = 5;
  * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
  * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
  * is still pending does not reset it either. Not counted:
- * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
- * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
+ * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), runs whose task was
+ * cancelled while they ran (CancelledEnd, cancelledRun), and the newest run of a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
  * that went on already) was a failed work try.
  * A failed work try that was AutoCraft's own fault (`FailedEnd.own`, kept as task_runs.fault `own`) counts under the code it
  * failed on: once new code released the own faults (`releasedAt`, src/runner/core-health.ts releaseFaults) after it
@@ -364,7 +364,10 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const unread = r.end_kind === "infra" && r.layer === UNREAD_LAYER;
     // A source over its size limit is no try and no infra failure; only the newest end's reading holds the item (lastSource).
     const sourceSize = r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER;
-    const own = !stopped && !unread && !sourceSize && ownFault(r);
+    // A run whose task stopped running while it ran (CancelledEnd, and old runner-layer ends of such a stop) is no try, no infra
+    // failure and no end of the task's that decides a hold: it counts toward nothing, as a call given back does not.
+    const cancelled = cancelledRun(r.end_kind as string | null, r.layer as string | null, r.error as string | null);
+    const own = !stopped && !unread && !sourceSize && !cancelled && ownFault(r);
     const before = wentOn.get(taskId) ?? 0;
     if (stopped && wentOnOfLayer(r.layer as string) === true) wentOn.set(taskId, before + 1);
     // A stop that could not go on ended the try as a failed one, which raised the task's `tries` as a failed end does.
@@ -377,7 +380,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const inWindow = (since === null || ended >= since) && !applying;
     // The infra bound's window: a live task's ends count whatever moved `since`, so a task that stays queued cannot rerun for days.
     const boundWindow = (live.has(taskId) || since === null || ended >= since) && !applying;
-    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize) {
+    if (r.end_kind === "infra" && !stopped && !own && !givenBack && !unread && !sourceSize && !cancelled) {
       if (inWindow) e.infra += 1;
       if (boundWindow && !String(r.error ?? "").startsWith(NO_ROOM)) {
         e.infraBound = (e.infraBound ?? 0) + 1;
@@ -403,8 +406,8 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       if (own && releasedAt !== null && ended < releasedAt) releasable.set(key, (releasable.get(key) ?? 0) + 1);
       else if (own) e.own = (e.own ?? 0) + 1;
     } else if (r.end_kind === "outcome" && stalledTasks.has(taskId) && newest.get(taskId) === Number(r.id)) tried(key, ended, false);
-    // A call given back or a lost report is no end of the task's: the newest end before it still decides the infra hold.
-    if (!givenBack && (e.lastEndedAt === undefined || ended >= e.lastEndedAt)) {
+    // A call given back, a lost report or a cancelled run is no end of the task's: the newest end before it still decides the infra hold.
+    if (!givenBack && !cancelled && (e.lastEndedAt === undefined || ended >= e.lastEndedAt)) {
       e.lastEndedAt = ended;
       delete e.lastLayer;
       delete e.lastFault;
@@ -505,6 +508,19 @@ type UnreadData = { head: string };
  */
 export const SOURCE_SIZE_LAYER = "source-size";
 type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
+/**
+ * A run whose task stopped running while it ran (CancelledEnd) is stored as end_kind `infra` with this layer, which no InfraLayer
+ * takes, as an unread diff is: no try and no infra failure.
+ */
+export const CANCELLED_LAYER = "cancelled";
+/** How the error of an old run starts that a cancelled task's stop ended as a runner-layer infra end, before CANCELLED_LAYER. */
+const OLD_CANCELLED = /^the job was stopped: task \d+ is (cancelled|gone)\b/;
+/**
+ * Whether a stored run end is a cancelled end (CancelledEnd): layer CANCELLED_LAYER, or a runner-layer end of an older release
+ * whose error says its task was cancelled or gone while it ran (src/task/session.ts TaskStoppedError).
+ */
+export const cancelledRun = (endKind: string | null, layer: string | null, error: string | null): boolean =>
+  endKind === "infra" && (layer === CANCELLED_LAYER || (layer === "runner" && OLD_CANCELLED.test(error ?? "")));
 
 /** What `end_data` holds for an infra end that names the live head its diff read found (InfraEnd.movedTo). */
 type InfraData = { movedTo?: string };
@@ -530,6 +546,7 @@ function endOf(r: RunDbRow): RunEnd | null {
   }
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === CANCELLED_LAYER) return { end: "cancelled", error: r.error ?? "" };
   const own = ownFault(r);
   if (r.end_kind === "infra") {
     if (own) return { end: "fault", error: r.error ?? "" };
@@ -571,7 +588,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   // a rollback to the release before the fault column reading both as AutoCraft's own; drop it after the next deploy after
   // 2026-12-07 (with ownFault's layer test).
   const own = end.end === "fault" || (end.end === "outcome" && end.outcome === "failed" && end.own === true && !end.cannot);
-  if (end.end === "infra" || end.end === "fault") {
+  if (end.end === "infra" || end.end === "fault" || end.end === "cancelled") {
     error = end.error;
     if (end.end === "infra" && end.movedTo !== undefined) endData = json({ movedTo: end.movedTo } satisfies InfraData);
   } else if (end.end === "unread") {
@@ -590,8 +607,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   return db.write(async () => {
     const ended = (await q.run(q.k.updateTable("task_runs").set({
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
     // A run the task goes on from (a stop, an infra end) keeps its passes record for the next try; any other end drops it.
     ...(end.end !== "stopped" && end.end !== "infra" && { pass_record: null }),
