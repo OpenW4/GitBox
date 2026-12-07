@@ -6,9 +6,10 @@ export type EvalVerdict = "defect" | "not-defect" | "detector-wrong" | "failed";
 /**
  * One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`,
  * `car:1021`, `agent-run:88`, `question:7`, `task:41`), its time and one line; `ref` the item it is about, `repo` the repo of one about no
- * item; `issue`: an `item:` record's item is an issue, not a pull request.
+ * item; `issue`: an `item:` record's item is an issue, not a pull request. `detail`: the raw error text the line is about, which the
+ * monitor shows to staff only; `note` never carries it (the hourly eval reads the two joined, see withDetail).
  */
-export type EvalEvidence = { id: string; at: string; note: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
+export type EvalEvidence = { id: string; at: string; note: string; detail?: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
 
 export type EvalCause = {
   key: string;
