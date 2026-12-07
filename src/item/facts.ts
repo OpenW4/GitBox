@@ -1104,7 +1104,9 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
 /**
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
  * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
- * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and, only when no slot is free, the items whose live pushing session holds a ready one (by `<repo>#<n>`). Availability is a read: a
+ * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and the items whose live pushing session holds a
+ * ready one (by `<repo>#<n>`), whose next pushing task takes no further slot (podsOf reads them only when no slot is free; a
+ * routing pass counts them free of its slot budget: src/runner/core-steps.ts routedTasks). Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
@@ -1132,9 +1134,8 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const rows = all.filter((w) => !idle.has(w.id));
   const active = rows.length;
   if (active >= slots) return { active, holders: holders(), readyAt };
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: new Set(), readyAt };
-  const used = active + promisedSlots(rows, unplaced, sessions, runTasks);
-  return { active: used, holders: used >= slots ? holders() : new Set(), readyAt };
+  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: holders(), readyAt };
+  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), holders: holders(), readyAt };
 }
 
 /**

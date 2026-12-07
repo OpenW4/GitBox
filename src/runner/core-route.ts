@@ -801,21 +801,53 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | 
 }
 
 /**
+ * The free workspace slots of the session environment a routing pass may hand out (src/item/facts.ts podsOf): `free` the slots
+ * not in use, `readOnly` those a read-only task may take (one fewer, so one stays free for pushing tasks; with one slot, that
+ * slot), counting the slots the tasks ahead of it in the pass took, and `holds` whether a pushing task's item already holds a
+ * ready workspace, which its run reuses: such a task takes no slot. Either number may be 0 or below.
+ */
+export type SlotBudget = { free: number; readOnly: number; holds: (c: RouteCand) => boolean };
+
+/**
+ * The ids of `bound` (in claim order) past the slot budget: a pushing task whose item holds a workspace takes no slot; every
+ * other task takes one while one is free, and a read-only one only while the slots taken stay within `readOnly`. Pure.
+ */
+function pastBudget(bound: readonly RouteCand[], b: SlotBudget): number[] {
+  const over: number[] = [];
+  let used = 0;
+  for (const c of bound) {
+    if (c.task.pushes && b.holds(c)) continue;
+    if (used + 1 <= b.free && (c.task.pushes || used + 1 <= b.readOnly)) used++;
+    else over.push(c.task.id);
+  }
+  return over;
+}
+
+/**
  * One routing pass that binds only tasks a runner can claim now: routeTasks over the queued tasks in the order given, where a task
  * whose hold is not the runner wait (a pause, an infra wait, a pod or an upstream: src/item/next.ts queuedHold) takes no room, so
  * the tasks behind it get the room it would have held (the claim would refuse it). `runnable` answers for a batch of tasks which of
  * them wait for a runner; it is asked in claim order (claimOrder) about the tasks the pass would bind
  * whose answer is not known, and as many next in line, so a batch stays a small multiple of the runners' free room, until every
- * bound task is known to wait for a runner. Counts the claims in `v`; `keep` gets the pass's AheadView, for the facts.
+ * bound task is known to wait for a runner. With `slots`, the pass also binds no more tasks than the session environment has free
+ * workspace slots for (SlotBudget): once every bound task is known, the bound tasks past the budget in claim order are left out of
+ * this pass alone, as a task that does not wait for a runner is, and the pass routes again, so the tasks behind them get the runner
+ * room. Counts the claims in `v`; `keep` gets the pass's AheadView, for the facts.
  */
-export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>, keep?: (ahead: AheadView) => void): Promise<Map<number, Route>> {
+export async function routeRunnable<C extends RouteCand>(v: RouteView, tasks: readonly C[], runnable: (batch: readonly C[]) => Promise<ReadonlySet<number>>, keep?: (ahead: AheadView) => void, slots?: SlotBudget): Promise<Map<number, Route>> {
   const order = claimOrder(tasks, v.score, v.now);
+  // false: not runnable, or past the slot budget; both for this call only.
   const known = new Map<number, boolean>();
   for (;;) {
     const pass: RouteView = { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) };
     const routes = routeTasks(pass, order.filter(({ task }) => known.get(task.id) !== false));
     const unknown = order.filter(({ task }) => routes.has(task.id) && !known.has(task.id));
     if (!unknown.length) {
+      const over = slots ? pastBudget(order.filter(({ task }) => routes.has(task.id)), slots) : [];
+      if (over.length) {
+        for (const id of over) known.set(id, false);
+        continue;
+      }
       keep?.(aheadFrom(v, order.filter(({ task }) => known.get(task.id) !== false), routes));
       for (const [k, n] of pass.pending) v.pending.set(k, n);
       for (const [k, n] of pass.interactivePending) v.interactivePending.set(k, n);

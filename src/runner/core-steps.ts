@@ -18,7 +18,9 @@ import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
-import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, sessionEnvironments, workspacePool, workspaceSlotFree } from "../item/facts.ts";
+import { sessionEnvs } from "../build/slot-promises.ts";
+import { workspaceSlotsOf } from "../build/envs.ts";
 import { queuedHold } from "../item/next.ts";
 import { sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
@@ -38,7 +40,7 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable, type SlotBudget } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -208,13 +210,17 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
  * whatever its item waits on, a pushing one of an item that works or waits for a runner, none in its backoff; and of those only
  * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
  * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses is left out before any facts are
- * read; the other holds are read for the tasks the pass would bind, and kept RUNNABLE_KEEP_MS. The schedule and every task job
- * read the same order over all queued tasks, so a job claims only what this order gives its task.
+ * read; the other holds are read for the tasks the pass would bind, and kept RUNNABLE_KEEP_MS. Each item's facts read the
+ * workspace slots as if no other task took one, so the pass also binds no more tasks than the session environment has free
+ * slots for (slotBudget), read once per call: a task past them waits for this pass only, never kept, and the tasks behind it get
+ * its runner room. claim checks the slot again. The schedule and every task job read the same order over all queued tasks, so
+ * a job claims only what this order gives its task.
  */
 async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
   const cands = await queuedCands(db, now);
   if (!cands.length) return new Map();
   const nowMs = Date.parse(now);
+  const [view, slots] = await db.together(() => Promise.all([loadRouteView(db, nowMs), slotBudget(db, nowMs)]));
   for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
   const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
     const fresh = batch.filter(({ task }) => !runnableKept.has(task.id));
@@ -228,8 +234,21 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
     }
     return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
   };
-  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable, (ahead) => keepAhead(db, nowMs, ahead));
+  const routes = await routeRunnable(view, cands, runnable, (ahead) => keepAhead(db, nowMs, ahead), slots);
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
+}
+
+/**
+ * The free workspace slots a routing pass may hand out, as podsOf counts them (src/item/facts.ts workspacePool): undefined
+ * without exactly one session environment, where every task waits for a pod or an infra wait anyway.
+ */
+async function slotBudget(db: Db, nowMs: number): Promise<SlotBudget | undefined> {
+  const envs = await sessionEnvironments(db, nowMs);
+  const session = sessionEnvs(envs);
+  if (session.length !== 1) return undefined;
+  const pool = await workspacePool(db, envs, nowMs);
+  const slots = workspaceSlotsOf(session[0]!);
+  return { free: slots - pool.active, readOnly: (slots > 1 ? slots - 1 : slots) - pool.active, holds: (c) => pool.holders.has(itemId(c.task.item)) };
 }
 
 /**
