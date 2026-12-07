@@ -210,6 +210,72 @@ test("a try cut off in a workspace seeded at a merge goes on only when the kind 
   await t.close();
 });
 
+test("a later turn's fresh prompt, for a session its runner cannot resume, holds the task's prompt and the follow-up: a gate refusal or a lint ask", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async placeInputs() {},
+    async readChange(_d, _ws, base) { return { commit: `c${base.slice(1)}`, diff: [{ path: "src/lib.rs", status: "modified", patch: "diff --git a/src/lib.rs b/src/lib.rs\n" }] }; },
+    async releaseWorkspace() {},
+  };
+  let turns: TurnRequest[] = [], call = 10, report: SessionReport = { outcome: "pushed", summary: "Fix the crash" };
+  const DETAIL = "the refused change breaks the frobnicator";
+  let refuse = 1;
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      const id = String(++call);
+      await o.queued?.(id);
+      return { callId: id, report, cost: 0.1 };
+    },
+    workspace,
+    gate: async () => refuse-- > 0
+      ? { pass: false, step: "lint", problems: [{ step: "lint", code: "lint-script", path: "src/lib.rs", line: 3, detail: DETAIL }] }
+      : { pass: true, head: PUSHED, steps: [] },
+    recordGate: async () => {},
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const tryTask = async (number: number, k: KindModule): Promise<Task> => {
+    turns = [];
+    const task = await insertTask(db, { item: { repo: "demo", number }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+    await runTask(db, { ...(await loadTask(db, task.id))!, state: "running" }, run, k, deps);
+    return task;
+  };
+
+  // A gate refusal: the follow-up resumes the session, and a new session would get the task's prompt, the tree note and the problems.
+  const refused = await tryTask(21, kind);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.fresh, undefined, "a session's first turn is the task's prompt already");
+  assert.equal(turns[0]!.resume, null, "a new session's first turn resumes nothing");
+  assert.equal(turns[1]!.resume, "11", "the follow-up resumes the first turn's call");
+  assert.ok(turns[1]!.prompt.includes(DETAIL), "the resumed session gets the refusal");
+  const fresh = turns[1]!.fresh ?? "";
+  assert.ok(fresh.includes(`task ${refused.id}`), "a new session gets the task's prompt");
+  assert.ok(fresh.includes(DETAIL), "and the refusal");
+  assert.ok(fresh.includes("git status"), "and is told to look at the tree the earlier session left");
+
+  // A lint ask: a new session writes the report itself, with the problems kept out of its texts.
+  const MESSAGE = "name no frobnicator in the summary";
+  report = { outcome: "nothing-to-do", summary: "The frobnicator already does it" };
+  const linted = await tryTask(22, { ...kind, lint: async (_db, _t, _r, o) => o.stage === "first" ? [{ field: "summary", message: MESSAGE, text: "frobnicator" }] : [] });
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1]!.resume, "13");
+  assert.ok(turns[1]!.prompt.includes(MESSAGE));
+  const lintFresh = turns[1]!.fresh ?? "";
+  assert.ok(lintFresh.includes(`task ${linted.id}`) && lintFresh.includes(MESSAGE), "a new session gets the task's prompt and the problems");
+  assert.ok(!/\bagain\b/.test(lintFresh), "and is not asked to reply with a report it never wrote again");
+  await t.close();
+});
+
 test("a review cut off while its passes run takes back their calls, asks none again, and its integrator's verdicts still apply", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
