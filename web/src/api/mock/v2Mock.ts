@@ -12,6 +12,13 @@ const question: QuestionShape = {
   id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
 };
+/** The question of a planned issue's plan: words that are no command change the plan at once. */
+const planQuestion: QuestionShape = {
+  id: 9, askedAt: "2026-11-29T03:00:00Z", kind: "recommendation", text: "Plan revision 2 is ready (size S). Implement it as planned? Or reply with changes to the plan.",
+  yesRuns: [{ word: "implement", thenMerge: false }], yesLine: "Implement plan revision 2.",
+  options: [{ label: "Implement", commands: [{ word: "implement", thenMerge: false }] }, { label: "Implement and merge", commands: [{ word: "implement", thenMerge: true }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+  planFeedback: true,
+};
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
 const rowFacts = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [] as string[], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
 const facts = (title: string, author: string) => ({ ...rowFacts, title, author, url: null, githubState: "open", draft: false, createdAt: "2026-11-28T10:00:00Z", updatedAt: "2026-11-29T01:00:00Z" });
@@ -22,6 +29,8 @@ const task = (id: number, kind: "review" | "implement" | "ci-fix" | "fix", runne
 const rows: ItemsRow[] = [
   row("photocraft", 12031, "pr", "Fix trailing byte in the PNG chunk reader", "mira", { state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
     { asksYou: true, priority: "P1", size: "S", ci: "green", comments: 6, reactions: 2, discord: 3, linked: 12029, labels: ["bug", "png"], updatedAt: "2026-11-29T10:31:00Z" }),
+  row("designcraft", 1497, "issue", "CSV export has no header row", "ana", { state: "asking" as never, label: "Needs answer", goal: "review", line: "Needs an answer: implement plan revision 2.", question: planQuestion, people: { ...base.people, startedBy: "mira" } },
+    { asksYou: true, priority: "P2", comments: 2, labels: ["export"], updatedAt: "2026-11-29T10:25:00Z" }),
   row("photocraft", 12040, "pr", "Add a crop tool shortcut", "lee", { state: "working" as never, label: "Working", line: "mira's Task Runner is reviewing 3f2a1c0", task: task(3, "review", "mira") },
     { priority: "P3", size: "S", ci: "pending", comments: 1, labels: ["enhancement"], team: true, updatedAt: "2026-11-29T10:20:00Z" }),
   row("designcraft", 1484, "issue", "Palette export loses alpha", "sam", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },

@@ -153,7 +153,7 @@ export function startCluster(o) {
     },
   };
 
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => void (async () => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     let reply;
@@ -168,7 +168,7 @@ export function startCluster(o) {
       reply = { error: { status: e.status ?? 500, message: e.message } };
     }
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply));
-  });
+  })());
   server.keepAliveTimeout = 30_000;
   return new Promise((ok) => server.listen(o.port ?? 0, "127.0.0.1", () => ok({
     url: `http://127.0.0.1:${server.address().port}`,

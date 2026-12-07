@@ -1,12 +1,13 @@
 // The scheduler's leader pass bands build priorities: a red main's gate builds above the merge path's above the rest, all above
 // pr-build, warm and nightly (which it leaves alone); AutoCraft CI on main and on merge-path PRs with the train's builds, above
-// band-1 gate builds, and no CI run behind unapproved gate builds; only changed values written, and a statement count that does not
-// grow with the builds.
+// band-1 gate builds, and no CI run behind unapproved gate builds; in a band people's work before automatic work and urgent before
+// lighter, a fully ready build first only in its own people/tier group; only changed values written, and a statement count that does
+// not grow with the builds.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb, type Db } from "./helpers/raw-db.ts";
 import { PASS_ROUND_TRIPS, schedPass } from "../src/sched/pass.ts";
-import { BUILD_BAND_SPAN, TRAIN_PRIORITY } from "../src/sched/score.ts";
+import { BAND_SPAN, baseOf, BUILD_BAND_SPAN, priorityOf, topPriorityOf, TRAIN_PRIORITY, TIER_SPAN } from "../src/sched/score.ts";
 
 const NOW = Date.parse("2026-12-04T12:00:00Z");
 const T = new Date(NOW - 10 * 60_000).toISOString();
@@ -56,7 +57,7 @@ test("one pass bands a red main's builds over the merge path over the rest, puts
   assert.deepEqual([...again.scores.keys()].sort(), [...first.scores.keys()].sort());
 });
 
-test("a gate build its item waits on alone goes before the other gate builds of its band, still below the train's builds", async () => {
+test("a gate build its item waits on alone goes before the other gate builds of its people/tier group, still below the train's builds", async () => {
   const db = await connectDb(":memory:");
   const approved = { goal: "merge", approved_by: "mira", approved_at: T, approved_via: "github" };
   const ready = await seedItem(db, 1, approved);
@@ -72,6 +73,59 @@ test("a gate build its item waits on alone goes before the other gate builds of 
   assert.ok(of(ready.job) > of(twoTasks.job), "another live task of the item: the item waits on more than this build");
   assert.ok(Math.min(of(twoBuilds.job), of(twoTasks.job)) >= BUILD_BAND_SPAN, "all in the same band");
   assert.ok(of(ready.job) < TRAIN_PRIORITY);
+});
+
+/** The highest priority of a job's gate builds. */
+async function gateOf(db: Db): Promise<(job: number) => number> {
+  const builds = await db.all(db.k.selectFrom("build_tasks").select(["job_id", "priority"]).where("job_id", "is not", null));
+  return (job) => Math.max(...builds.filter((b) => Number(b.job_id) === job).map((b) => Number(b.priority)));
+}
+
+test("a person's gate build that is not fully ready goes before a fully ready automatic one of the same band", async () => {
+  const db = await connectDb(":memory:");
+  const personal = await seedItem(db, 1, { goal: "review" });
+  await db.run(db.k.insertInto("build_tasks").values({ job_id: personal.job, step: "gate-lint", repo: "app", number: 1, head_sha: "h", requires: "{}", priority: 0, plan: "[]", state: "queued", queued_at: T }));
+  const auto = await seedItem(db, 2, { goal: "review", started_by: null, started_at: null, started_via: null });
+
+  await schedPass(db, NOW);
+  const of = await gateOf(db);
+  assert.ok(of(personal.job) > of(auto.job), `people's work first: ${of(personal.job)} against ${of(auto.job)}`);
+  for (const p of [of(personal.job), of(auto.job)]) assert.ok(p >= 0 && p < BUILD_BAND_SPAN, `${p} stays in band 0`);
+});
+
+test("among fully ready gate builds of a band an urgent or heavier one goes before a lighter, older one", async () => {
+  const db = await connectDb(":memory:");
+  const urgent = await seedItem(db, 1, { goal: "review", weight: 10 });
+  const high = await seedItem(db, 2, { goal: "review", weight: 8 });
+  const older = await seedItem(db, 3, { goal: "review", weight: 5 });
+  await db.run(db.k.updateTable("tasks").set({ created_at: new Date(NOW - 5 * 3600_000).toISOString() }).where("number", "=", 3));
+
+  await schedPass(db, NOW);
+  const of = await gateOf(db);
+  assert.ok(of(urgent.job) > of(high.job) && of(high.job) > of(older.job), JSON.stringify([of(urgent.job), of(high.job), of(older.job)]));
+});
+
+test("inside a people/tier group a higher score never ranks lower and one steps higher ranks higher, a fully ready build is above the rest, and the bands keep their bounds", () => {
+  for (const strict of [true, false]) {
+    for (const person of [true, false]) {
+      for (const weight of [5, 8, 10]) {
+        const base = baseOf(0, weight, person, strict);
+        const rests = [0.5, 1, 3, 10, 30, 100, 300, 1000];
+        const tops = rests.map((r) => topPriorityOf(base + r, strict)), lows = rests.map((r) => priorityOf(base + r, strict));
+        for (let i = 1; i < rests.length; i++) assert.ok(tops[i]! >= tops[i - 1]! && lows[i]! >= lows[i - 1]!, `non-decreasing: ${tops} / ${lows}`);
+        assert.ok(tops.at(-1)! > tops[0]!, `the rest still counts among fully ready builds: ${tops}`);
+        assert.ok(Math.min(...tops) > Math.max(...lows), "a fully ready build goes before its group's other builds");
+        const low = (r: number) => priorityOf(base + r, strict), top = (r: number) => topPriorityOf(base + r, strict);
+        assert.ok(low(100) > low(10), `scores steps apart do not tie among builds not fully ready: ${lows}`);
+        assert.ok(top(30) > top(3) && top(300) > top(30), `scores steps apart do not tie among fully ready builds: ${tops}`);
+      }
+    }
+  }
+  for (const strict of [true, false]) {
+    assert.ok(topPriorityOf(baseOf(1, 10, true, strict) + TIER_SPAN - 1, strict) < TRAIN_PRIORITY, "band 1 stays below the train's builds");
+    assert.ok(priorityOf(0, strict) >= 0, "band 0's floor stays above pr-build, warm and nightly");
+    assert.ok(topPriorityOf(2 * BAND_SPAN + BAND_SPAN - 1, strict) < 3 * BUILD_BAND_SPAN, "band 2 keeps under its span");
+  }
 });
 
 test("a pass over a thousand queued builds takes no more statements than over a few, within its round trips", async () => {

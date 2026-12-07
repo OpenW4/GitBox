@@ -428,7 +428,7 @@ const deps: import("../src/task/session.ts").SessionDeps = {
     ownerStatements: async () => facts?.ownerStatements ?? [],
     parts: async () => (a["item-state"] ? facts?.parts ?? [] : []),
     question: async () => (a["item-state"] ? facts?.question ?? null : null),
-    reference: () => false,
+    reference: async () => false,
     quiet: async () => false,
     ...(prDiff && { prDiff }),
   },

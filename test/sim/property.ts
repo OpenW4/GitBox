@@ -246,7 +246,7 @@ export async function runHistory(seed: number, o: { train?: boolean; trainPass?:
         else tasking.splice(tasking.indexOf(process), 1);
       }
     };
-    const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), effects: wrap("effects"), sweep: wrap("sweep") as CoreSteps["sweep"] };
+    const steps: CoreSteps = { item: wrap("item"), task: wrap("task"), merge: wrap("merge"), effects: wrap("effects"), status: wrap("status"), sweep: wrap("sweep") as CoreSteps["sweep"] };
 
     // Each act records its move and is checked after it; steps[0] opens the items.
     const items: ItemKey[] = [];
