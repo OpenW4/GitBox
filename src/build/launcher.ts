@@ -9,7 +9,8 @@
 //
 // Capacity (setting `capacity`): `fixed` claims up to the slots. `cluster` reads the nodes, the namespace's quota and
 // its pods once per pass when a task waits, and claims, in the queue's order, the tasks that fit node room left by the namespace's
-// other pods, our own reservations (build runs, and workspace pods on their nodes) and the quota; the slots are the ceiling. The
+// other pods, our own reservations (build runs, and workspace pods on their nodes) and the quota, less the share build runs hold
+// beyond their current pods (a warm producer's fetch pod is smaller than its last pod); the slots are the ceiling. The
 // workspace pass that follows sizes its pool from the same view (sharedCapacity), so builds and workspaces book the same
 // room. This build pass claims first and the workspace pool gets only the room it leaves; workspace pods never preempt
 // build pods, so workspaces can wait behind a steady build queue. Under either capacity, with node and quota reads, a parallel
@@ -35,7 +36,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
-import { capRequest, computeCapacity, feedbackCapacity, overQuota, placeOrder, podRequest, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
+import { capRequest, computeCapacity, feedbackCapacity, heldByRuns, overQuota, placeOrder, podRequest, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
@@ -677,13 +678,15 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   const producer = step === WARM_STEP && c.s.warmWriter;
   if (producer) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
+  // A producer's restore, publish and gc, and a consumer's warm-copy, are limited at the environment's cpuLimit.
+  const warm = step === WARM_STEP ? !!c.s.warmWriter : !c.s.warmWriter && sizing.warmTarget !== "none";
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const cpu = stepCpuOf(c.s, sizing, plan);
   const reserve = (steps: readonly TaskStep[]): Res => {
     // A parallel run's containers run at the same time: their requests and limits add up.
     const run = widestRun(c.s, cpu, steps);
-    const lim = taskLimits(c.s, memory, extra, postgres, run);
+    const lim = taskLimits(c.s, memory, extra, postgres, run, warm);
     return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
   };
   let res = reserve(plan);
@@ -816,6 +819,13 @@ async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
       const node = w.node ?? warmOf(w)?.use?.node ?? pod?.node;
       if (node) book(node, Math.max(r.cpu, pod?.cpu ?? 0), r.mem);
     }
+    // Node room subtracts every run's whole reservation; the quota counts only the pods that live. A run between pods, or on a
+    // smaller one than it reserved (a warm producer's fetch pod before its last pod), holds the rest of its reservation in this
+    // namespace's quota too, so no claim takes the share its next pod needs. Ephemeral storage is not stored on runs.
+    if (quota) {
+      const held = heldByRuns(pass.runs.filter((r) => nsOf(r) === ns), pods);
+      for (const k of ["cpu", "mem", "limCpu", "limMem"] as const) if (quota[k] !== undefined) quota[k] = quota[k]! - held[k];
+    }
     // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
     // build pods are counted by their runs' reservations, and workspace pods of other namespaces by the bookings above, at
     // their current CPU requests too. Other pods of other namespaces are not readable: the scheduler places a task pod
@@ -923,8 +933,9 @@ async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoi
     node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, avoid));
     if (node) view.runs.set(node, (view.runs.get(node) ?? 0) + 1);
   }
-  Object.assign(run, { node, reserved_cpu_m: res.cpu, reserved_mem_bytes: res.mem });
-  await patchRun(c.d.db, run.task_id, { node, reserved_cpu_m: res.cpu, reserved_mem_bytes: res.mem });
+  const reserved = { node, reserved_cpu_m: res.cpu, reserved_mem_bytes: res.mem, reserved_lim_cpu_m: res.limCpu ?? null, reserved_lim_mem_bytes: res.limMem ?? null };
+  Object.assign(run, reserved);
+  await patchRun(c.d.db, run.task_id, reserved);
 }
 
 /**
@@ -1381,10 +1392,14 @@ async function restart(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string):
 async function placeAgain(c: EnvCtx, run: Run, t: TaskRow): Promise<void> {
   const avoid = run.node;
   const view = c.cluster ? await capacityView(c) : null;
-  // The view counts this run's reservation and its pod's quota share; both go with the deleted pod.
+  // The view counts this run's whole reservation on its node and in the quota (its pod's share, and the rest as held by the
+  // run, readView), whether its pod list was read before or after the pod was deleted; both go with the deleted pod. A run of
+  // before its limits were stored held none beyond its pod: the computed limits stand in for the pod's.
   if (view && !("error" in view)) {
     const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
-    view.cap.release({ ...res, cpu: run.reserved_cpu_m ?? res.cpu, mem: run.reserved_mem_bytes ?? res.mem }, avoid);
+    view.cap.release({
+      ...res, cpu: run.reserved_cpu_m ?? res.cpu, mem: run.reserved_mem_bytes ?? res.mem, limCpu: run.reserved_lim_cpu_m ?? res.limCpu, limMem: run.reserved_lim_mem_bytes ?? res.limMem,
+    }, avoid);
     if (avoid && view.runs.has(avoid)) view.runs.set(avoid, Math.max(0, view.runs.get(avoid)! - 1));
   }
   await place(c, run, t, view, avoid);

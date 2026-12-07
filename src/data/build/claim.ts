@@ -50,7 +50,7 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
 
 /**
  * Every environment of the kind (disabled ones too) with its claimed and running tasks, the pod runs of their tasks and those tasks,
- * and the node reservations of all runs, in one wave of 3 statements. The listed tasks' running steps come from the plan and results
+ * and every run's current pod and reservation (placed or not, for the quota) and the node reservations of all runs, in one wave of 3 statements. The listed tasks' running steps come from the plan and results
  * alone (no log read: the launcher and the workspace pass read the pod runs and the settings). `kubernetes`
  * environments are the pod launcher's; `workspace` reads the same environments with no runs, tasks or reservations (the workspace pass
  * loads its own rows).
@@ -81,7 +81,11 @@ export async function loadEnvPass(db: Db, kind: "kubernetes" | "workspace"): Pro
     }
   }
   const reservations = (runs as PodRun[]).filter((r) => r.node !== null).map((r) => ({ node: r.node!, cpuM: Number(r.reserved_cpu_m ?? 0), memBytes: Number(r.reserved_mem_bytes ?? 0) }));
-  return { envs: (envs as EnvDbRow[]).map((e) => toEnv(e, open.get(e.id) ?? [], nowMs)), tasks: byEnv, reservations };
+  const held = (runs as PodRun[]).map((r) => ({
+    envId: r.env_id, pod: r.pod, cpuM: Number(r.reserved_cpu_m ?? 0), memBytes: Number(r.reserved_mem_bytes ?? 0),
+    limCpuM: r.reserved_lim_cpu_m === null ? null : Number(r.reserved_lim_cpu_m), limMemBytes: r.reserved_lim_mem_bytes === null ? null : Number(r.reserved_lim_mem_bytes),
+  }));
+  return { envs: (envs as EnvDbRow[]).map((e) => toEnv(e, open.get(e.id) ?? [], nowMs)), tasks: byEnv, reservations, runs: held };
 }
 
 /** Inserts a pod run (for callers that do not claim through `claimRun`) and returns it. 1 statement. */
