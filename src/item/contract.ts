@@ -462,7 +462,8 @@ export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default
 export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
-   * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6); its `head` is null, so only a start or
+   * another set of waiting items ends it, not a push. `plan`: the plan task whose plan an issue's
    * question shows (`review and plan`); a newer plan or a review after it ends it. `proposal`: the chat router's reading of an
    * unclear message from `from` (a ProposalEvent), sent on surface `via` (absent on proposals stored before it was kept: not GitHub);
    * a newer message from them, the head moving, a hold or the item ending ends it.

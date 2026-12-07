@@ -1259,7 +1259,9 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
   const reviewMerge: Command[] = [{ word: "merge", fullReview: true }];
   return {
     kind: "recommendation", text, recommendation: reviewMerge,
-    cause: { kind: "recommendation", head: f.github.head, taskId: null, neededBy: needed.map(itemId) },
+    // No head: the text and options do not depend on it, so a push must not withdraw the question and ask it again. A start or
+    // merge approval still binds the head the person's surface showed (src/commands/apply.ts).
+    cause: { kind: "recommendation", head: null, taskId: null, neededBy: needed.map(itemId) },
     inbox: f.links?.neededByPeople ?? [],
     options: [
       { label: "Review and merge", commands: reviewMerge }, { label: "Merge", commands: [{ word: "merge", fullReview: false }] },
