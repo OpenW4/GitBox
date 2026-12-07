@@ -1,7 +1,8 @@
 // A review's parallel specialist passes run against a time bound (src/task/review/variant.ts PASSES_WAIT_MS, PASS_STRAGGLER_MS):
 // a sibling pass whose turn never returns is cut, named by what it was waiting on (PassContext.stalled), and its call withdrawn
 // (PassContext.withdraw), and the review goes on with the passes that finished; with none reporting it fails naming each pass.
-// A pass cut at the bound does not count toward the rule that most passes failing fails the review.
+// A pass cut at the bound does not count toward the rule that most passes failing fails the review. A review_variant value that
+// names no variant falls back to the auto plan rather than failing the review.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { insertTask } from "../src/data/task/index.ts";
@@ -111,4 +112,20 @@ test("passes cut at the bound do not count toward the rule that most failed pass
   assert.ok(calls[1]!.error && !calls[1]!.late, "the failed pass stays a failure, not a late pass");
   assert.equal(calls.filter((x) => x.late).length, 2);
   await close();
+});
+
+test("an unreadable review_variant is logged and the full review runs the auto plan instead of failing", async (t) => {
+  for (const bad of ["arm-x", "{bad"]) {
+    const { db, task, close } = await setup(1);
+    await writeSetting(db, "review_variant", bad);
+    const logged = t.mock.method(console, "error", () => {});
+    const { c, seen } = context(task, ["report"]);
+    const plan = await reviewPasses(db, c, base, BOUNDS);
+    logged.mock.restore();
+    assert.ok(plan && "prompt" in plan, `${bad}: the review gets a plan, not an end`);
+    assert.equal((seen.saved as { run: { name: string } }).run.name, "auto", `${bad}: the record names the plan that ran`);
+    const lines = logged.mock.calls.map((x) => String(x.arguments[0]));
+    assert.ok(lines.some((l) => l.includes("review_variant") && l.includes("auto")), `${bad}: the fallback is logged: ${lines.join(" | ")}`);
+    await close();
+  }
 });

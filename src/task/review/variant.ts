@@ -529,8 +529,8 @@ const savedReview = (v: unknown): SavedReview | null => (obj(v) && obj((v as Sav
 
 /**
  * A full review's passes under the variant review_variant names, with `base` the review kind whose end reads the integrator's
- * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a value that names no
- * variant or asks for tools not built.
+ * report, or as the run's record (`c.saved`) has them. Null for another scope or the baseline; an end for a variant that asks
+ * for tools not built. A value that names no variant (a typo, bad JSON) is logged and the review runs `auto` instead.
  */
 export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bounds: PassBounds = PASS_BOUNDS): Promise<PassPlan | null> {
   if (c.task.scope !== "full") return null;
@@ -544,8 +544,13 @@ export async function reviewPasses(db: Db, c: PassContext, base: KindModule, bou
   }
   else {
     const cfg = await readConfig(db, [SETTINGS.reviewVariant.name]);
-    const v = variantOf(cfg.reviewVariant);
-    if ("error" in v) return { end: failed(v.error) };
+    let v = variantOf(cfg.reviewVariant);
+    if ("error" in v) {
+      // A typo in the setting would otherwise fail every full review; the record then names auto, which is what runs.
+      console.error(`review_variant setting: ${v.error}; running the auto plan instead`);
+      v = variantOf("auto");
+      if ("error" in v) return { end: failed(v.error) };
+    }
     const spec = runSpecOf(v, c.input);
     if (!spec) return null;
     run = spec;
