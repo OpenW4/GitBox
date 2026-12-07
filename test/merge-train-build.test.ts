@@ -197,6 +197,15 @@ both("a lockfile rebuild that fails the same way for new targets stops queueing 
     item: { repo: "app", number: 6 }, kind: "cannot", text: "repin", recommendation: [{ word: "merge", fullReview: false }], options: [],
     cause: { kind: "cannot", head: "h", rule: "repin-failed", detail: repinFailedText(asked.plan, asked.why) }, taskId: null, askedAt: AT, inbox: [],
   });
+  // While it is open, a car is built without the PRs that move libs, which wait for the answer, and is not held for a repin.
+  const other = await commit([main], { "src/other.rs": "\n" });
+  const m1 = await commit([main], { "Cargo.toml": manifest(ups[4]!), "Cargo.lock": lock(ups[4]!) });
+  const m2 = await commit([main], { "Cargo.toml": manifest(ups[5]!), "Cargo.lock": lock(ups[5]!) });
+  const open = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 40, head: m1 }, { number: 41, head: m2 }, { number: 42, head: other }]] });
+  assert.deepEqual(open.cars.map((c) => [c.merged.map((m) => m.number), !!c.held]), [[[42], false]], "the rest of the car goes on");
+  assert.deepEqual(open.later.map((l) => l.number), [40, 41]);
+  assert.ok(open.later.every((l) => /asked about libs already/.test(l.why)), "the PRs left out name the open question");
+  assert.equal(tasks, 2, "and no lockfile rebuild is queued");
   await answerQuestion(db, q.id, { login: "maint", at: new Date(Date.parse(AT) + 60_000).toISOString(), via: "github" }, "yes", [{ word: "merge", fullReview: false }]);
   env.now = new Date(Date.parse(AT) + 120_000);
   const afterYes = await failed(4);

@@ -11,7 +11,7 @@
 // repin-failed question have covered them. A lockfile rebuild whose step exited with an error counts with the others of the same
 // error, whatever the target commit: from the second, a car queues no lockfile rebuild but fails at once. Any failure counts with
 // the others to the same target commit. The second of either asks the repo's maintainers on one of those PRs (a `cannot` question,
-// repin-failed), unless one is open about those upstreams already.
+// repin-failed), unless one is open about those upstreams already; while it is, cars are built without the members that move them.
 // An upstream whose reader has no repin, or whose pins are not commits on its default branch, merges as plain git.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -296,6 +296,13 @@ export function repinHook(env: RepinEnv): CarRepinHook {
       // so no build task is queued and the car's start asks (advanceRepin, pass.ts repinFailed).
       const same = sameError(countedAgainst(await endedRepins(env), stored));
       if (same.length >= 2) {
+        // While the repo's maintainers are asked about those upstreams, the members that move them wait in the queue for the answer
+        // and the car goes on without them: held for a repin that is not tried, it would hold every car above it until then.
+        const failing = stored.targets.filter((t) => same.some((r) => r.plan.targets.some((x) => x.slug === t.slug)));
+        if (await repinAsked(env.db, env.repo, { ...stored, targets: failing })) {
+          const names = [...new Set(failing.map((t) => t.upstream))].join(", ");
+          return { kind: "out", numbers: stored.movers, why: `it moves the pin of ${names}, whose repin failed ${same.length} times the same way since it last worked; the repo's maintainers are asked about ${names} already: it waits for their answer` };
+        }
         const last = same[0]!.reason!;
         await addCarRepin(env.db, { repo: env.repo, from: car.tip, plan: stored, taskId: null, state: "failed", reason: last.replace(/^its lockfile rebuild/, NOT_TRIED), at });
         const upstreams = [...new Set(same.flatMap((r) => r.plan.targets.map((t) => t.upstream)))].join(", ");

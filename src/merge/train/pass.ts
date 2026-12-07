@@ -393,24 +393,16 @@ async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Pr
 /**
  * A car whose repin failed: it is rebuilt without the members that change the moved pins, which go back to the queue with the
  * reason. From the second failed try that counts against it (repin.ts advanceRepin), the first of them also asks the repo's
- * maintainers (a merge refusal only a person clears, repin-failed). While a question about those upstreams is open already, a
- * repeat asks nothing and drops nothing: the car waits for the answer, and a yes tries the repin again.
+ * maintainers (a merge refusal only a person clears, repin-failed), unless a question about those upstreams is open already: then
+ * the PRs are dropped with no question, and while it stays open the cars are built without them (repin.ts repinHook), so the rest
+ * of the car and the cars above it go on. A yes tries the repin again.
  */
 export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: Car, p: Extract<RepinProgress, { kind: "failed" }>, rebuild: RebuildOptions): Promise<Train> {
   const text = repinFailedText(p.plan, p.why);
-  const repeated = p.failures >= 2;
-  // A repeat that an open question already covers is not dropped and asked again: its PRs would only go back to the queue, be packed
-  // into a car again and fail at once again (repin.ts repinHook), a rebuild of their cars each round. The car waits for the answer: a
-  // yes counts the failures from zero, so the next pass drops them once and a repin is tried again; a question that closes unanswered
-  // asks here.
-  if (repeated && await repinAsked(ctx.db, ctx.repo, p.plan)) {
-    await note(ctx, car, `${text}. The repo's maintainers are asked about ${p.plan.targets.map((t) => t.upstream).join(", ")} already: the car waits for the answer`.slice(0, 600));
-    return train;
-  }
   const drop = new Set(p.plan.movers.filter((n) => car.members.some((m) => m.number === n)));
   ctx.log(`  ${car.branch}: ${text}`);
   const after = await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop });
-  const asked = repeated ? car.members.find((m) => drop.has(m.number)) : undefined;
+  const asked = p.failures >= 2 && !await repinAsked(ctx.db, ctx.repo, p.plan) ? car.members.find((m) => drop.has(m.number)) : undefined;
   if (asked) await ctx.emit({ kind: "refused", item: key(ctx.repo, asked.number), head: asked.head, reason: text, canClear: false, repin: true });
   return after;
 }
