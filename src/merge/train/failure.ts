@@ -351,9 +351,12 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (car.culpritCall !== null) {
     // The read ended before the car's rerun: its answer was used; the rerun failing again leaves no culprit.
     if (car.ciReruns > 0 || !calls) return facts;
-    const read = await calls.read(ctx.db, car.culpritCall, cars.flatMap((c) => c.members.map((m) => m.number)));
+    // The read goes by the PRs the call was asked about: a moved car (moveRed) carries a call asked over the failed cars that were
+    // above it, which are packed below it now, so its own cars are not all the call names.
+    const asked = (await calls.asked?.(ctx.db, car.culpritCall)) ?? cars.flatMap((c) => c.members.map((m) => m.number));
+    const read = await calls.read(ctx.db, car.culpritCall, asked);
     if (read.state === "waiting") return { ...facts, culprits: "asking" };
-    return { ...facts, culprits: culpritsOf(read, cars, ctx.log) };
+    return { ...facts, culprits: culpritsOf(read, asked, cars, ctx.log) };
   }
   if (!calls || belowRunning || ctx.dryRun) return facts;
   for (const c of aboveCars) await logOf(c);

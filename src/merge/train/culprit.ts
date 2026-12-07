@@ -27,10 +27,14 @@ export const CULPRIT_PROMPT = "merge.culprit";
 /** Where a queued read stands: `waiting` while queued or running; `done` with its answer (null when the reply did not parse); `failed`. */
 export type CulpritRead = { state: "waiting" } | { state: "done"; answer: CulpritAnswer | null } | { state: "failed"; error: string };
 
-/** Queues a read and looks at it; tests replace both. */
+/**
+ * Queues a read and looks at it; tests replace them. `asked` gives the PRs the call was asked about (the red car's and those of the
+ * failed cars above it when it was asked), or null when that is not known (the call's row is gone).
+ */
 export type CulpritCalls = {
   ask: (db: Db, ask: CulpritAsk) => Promise<number>;
   read: (db: Db, callId: number, members: readonly number[]) => Promise<CulpritRead>;
+  asked?: (db: Db, callId: number) => Promise<number[] | null>;
 };
 
 /** The call is queued for the item core's effects step, not for the job that queues it: the job ends with its pass and the call outlives it. */
@@ -62,6 +66,11 @@ export const modelCulpritCalls: CulpritCalls = {
     await finishCallRun(db, o);
     if (o.state === "failed") return { state: "failed", error: o.error };
     return { state: "done", answer: parseCulpritReply(o.text, members) ?? null };
+  },
+  // queueCulprit records the asked PRs as the call's items.
+  asked: async (db, id) => {
+    const items = (await runners.loadCalls(db, [id])).get(id)?.items;
+    return items?.length ? items.map((i) => i.number) : null;
   },
 };
 
@@ -107,26 +116,27 @@ export async function culpritAsk(db: Db, git: BatchGit, car: Car, above: readonl
 }
 
 /**
- * What an ended read says about red car `cars[0]` (the cars of the read, bottom first): the sure culprits across the cars, when at
- * least one is in the red car itself; else `flake` when it judges a flake surely; else `none`. A sure suspect only in a car above
- * explains nothing of the red car, so it waits for that car's own turn.
+ * What an ended read over `asked` (the PRs the call was asked about) says about red car `cars[0]` (the current cars of the read,
+ * bottom first): the sure culprits found in those cars, when at least one is in the red car itself; else `flake` when it judges a
+ * flake surely; else `none`. A sure suspect only in a car above explains nothing of the red car, so it waits for that car's own turn;
+ * so does one now in none of the cars (a car the read was asked over that was packed below the red car when it moved to the top).
  */
-export function culpritsOf(read: Exclude<CulpritRead, { state: "waiting" }>, cars: readonly Car[], log: (line: string) => void = () => {}): Culprit[] | "flake" | "none" {
+export function culpritsOf(read: Exclude<CulpritRead, { state: "waiting" }>, asked: readonly number[], cars: readonly Car[], log: (line: string) => void = () => {}): Culprit[] | "flake" | "none" {
   const branch = cars[0]!.branch;
   if (read.state === "failed") { log(`  ${branch}: the model read of the failure ended without an answer (${read.error.slice(0, 160)})`); return "none"; }
   if (!read.answer) { log(`  ${branch}: the model read of the failure gave no readable answer`); return "none"; }
-  const numbers = cars.flatMap((c) => c.members.map((m) => m.number));
-  const sure = sureSuspects(read.answer, numbers);
+  const sure = sureSuspects(read.answer, asked);
   const named = read.answer.suspects.map((s) => `#${s.number} (${Math.round(s.confidence * 100)}%: ${s.why})`).join("; ");
   const flake = read.answer.flake ? `flake ${Math.round(read.answer.flake.confidence * 100)}%: ${read.answer.flake.why}` : "no flake verdict";
   log(`  ${branch}: the model read of the failure names ${named || "no PR"}; ${flake}`);
   const red = new Set(cars[0]!.members.map((m) => m.number));
   if (sure.some((s) => red.has(s.number))) {
     return sure.flatMap((s): Culprit[] => {
-      const c = cars.find((x) => x.members.some((m) => m.number === s.number))!;
+      const c = cars.find((x) => x.members.some((m) => m.number === s.number));
+      if (!c) { log(`  ${branch}: #${s.number} is named surely, but it is in another car now; it is left to that car's own turn`); return []; }
       const m = c.members.find((x) => x.number === s.number)!;
       return [{ number: s.number, head: m.head, car: c.id, source: "model", reason: `a model read of the failure and the diffs names it, ${Math.round(s.confidence * 100)}% sure` }];
     });
   }
-  return sureFlake(read.answer, numbers) ? "flake" : "none";
+  return sureFlake(read.answer, asked) ? "flake" : "none";
 }
