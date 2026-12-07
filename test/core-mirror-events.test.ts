@@ -17,7 +17,8 @@ import { sweepStep } from "../src/runner/core-steps.ts";
 import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
-import { Client } from "../src/mirror.ts";
+import { Client, Transient } from "../src/mirror.ts";
+import { claimForWork } from "../src/github/claim.ts";
 import { pacedResultOf } from "../src/effects/paced.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
 import { onPermissionsChanged } from "../src/item/permissions.ts";
@@ -279,6 +280,14 @@ test("a write whose client is below its reserve stays pending as rate-limited wi
   } finally {
     await t.close();
   }
+});
+
+test("an assignment GitHub's rate limit holds back is an error the outbox keeps pending, where other stages still log it and go on", async () => {
+  const q = { query: async () => { throw new Transient("rate limit reserve: 10 points left, reserve 1000"); }, spent: 0, remaining: null };
+  const w = { db: null as never, login: "core" };
+  const me = { login: "bot", id: "U1" } as never;
+  assert.equal(await claimForWork(w, {} as never, q, "app", 1, "pr", me), false, "a stage's claim never stops it");
+  await assert.rejects(claimForWork(w, {} as never, q, "app", 1, "pr", me, {}, () => {}, true), /rate limit reserve/);
 });
 
 test("the pipeline's account is assigned when AutoCraft takes up work and unassigned when the item stops for a person", () => {

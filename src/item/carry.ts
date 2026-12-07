@@ -299,7 +299,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
   const run = o.exec ?? realExec;
   const root = o.root ?? fixupDir();
   let client: Querier | undefined;
-  const querier = o.querier ?? (() => (client ??= new Client(1000)));
+  const querier = o.querier ?? (() => (client ??= new Client(1000, undefined, { waits: false })));
   const liveFor = o.live ?? ((db: Db) => liveOf(db, querier()));
   const w = (db: Db): Writer => ({ db, login: "carry" });
   /** AutoCraft's remote for the repo's branches (the base repository on the app identity) and its owner. */

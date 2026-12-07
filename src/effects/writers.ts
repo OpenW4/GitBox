@@ -280,7 +280,7 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
   const q = d.querier();
   const w = { db, login: ACTOR };
   const { repo, number } = e.item;
-  if (e.assign) return { assigned: await claimForWork(w, g.item, q, repo, number, it.kind, me, { effect: row.id }, (line) => console.log(line)) };
+  if (e.assign) return { assigned: await claimForWork(w, g.item, q, repo, number, it.kind, me, { effect: row.id }, (line) => console.log(line), true) };
   const info = await (it.kind === "pr" ? pullRequestInfo(q, ownerOf(repo), repo, number) : issueInfo(q, ownerOf(repo), repo, number));
   return { unassigned: await releaseItem(w, g.item, q, repo, number, info, me, { effect: row.id }) };
 }

@@ -3,6 +3,7 @@
 // switch, and merges read GitHub live so the head has not moved.
 import type { Querier } from "../mirror.ts";
 import { refreshChecks } from "./pr-checks.ts";
+import { isRateLimited } from "./unsent.ts";
 import { loadRepoGuards, loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
 import type { Identity } from "./identity.ts";
 import { botRepo } from "../discord/filing-repos.ts";
@@ -132,6 +133,8 @@ async function liveAt(ref: Ref, head: string, live: Live, what = "head"): Promis
   try {
     read = await live(ref.repo, ref.number);
   } catch (e) {
+    // A read GitHub's rate limit held back says nothing about the PR: it is not a refusal, the caller's pass or write waits for the limit.
+    if (isRateLimited(e)) throw e;
     return { refused: `${name}: live read failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)}` };
   }
   if (!read) return { refused: `${name}: GitHub returned no such PR` };

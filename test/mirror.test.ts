@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Client, Transient, pageMark, untilCutoff } from "../src/mirror.ts";
 import { rateLimited } from "../src/github/unsent.ts";
+import { SECONDARY_LIMIT } from "../src/data/control/audit.ts";
 import { validating } from "./gql.ts";
 
 const page = (...times: string[]) => times.map((updatedAt) => ({ updatedAt }));
@@ -455,4 +456,24 @@ test("a client that does not wait fails below its reserve without sleeping, with
   assert.ok(e instanceof Transient, `a Transient, not ${String(e)}`);
   assert.ok(rateLimited(e.message), `the outbox reads it as a rate limit: ${e.message}`);
   assert.equal(ran, 0, "no request went out");
+});
+
+test("a client that does not wait goes on once its reset has passed, instead of staying refused", async () => {
+  const c = new Client(1000, {}, { waits: false });
+  c.remaining = 500;
+  c.resetAt = new Date(Date.now() - 60_000);
+  let ran = 0;
+  (c as unknown as { run: unknown }).run = () => { ran++; return { data: { rateLimit: { cost: 1, remaining: 4000, resetAt: "2026-11-04T15:00:00Z" } }, errors: [], text: "", failed: false, stderr: "" }; };
+  await c.query("query { viewer { login } }", {});
+  await c.query("query { viewer { login } }", {});
+  assert.equal(ran, 2, "both reads went out");
+  assert.equal(c.remaining, 4000);
+});
+
+test("a secondary limit on a client that does not wait reads as the limit the write pacer pauses a key for", async () => {
+  const c = new Client(1000, {}, { waits: false });
+  (c as unknown as { run: unknown }).run = () => ({ data: undefined, errors: [], text: "you have exceeded a secondary rate limit", failed: true, stderr: "" });
+  const e = await c.query("mutation { x }", {}).then(() => null, (x: unknown) => x);
+  assert.ok(e instanceof Transient);
+  assert.ok(SECONDARY_LIMIT.test(e.message) && rateLimited(e.message), e.message);
 });

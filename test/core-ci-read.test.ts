@@ -262,7 +262,7 @@ test("a merge pass GitHub's rate limit stops is that repo's merge fault, and the
     { item: { repo: "lib", number: 1 }, as: null, key: "rm:lib#1", kind: "request-merge", head: HEAD },
   ], now);
   const ran: string[] = [];
-  // The train's client does not wait: below its reserve the pass throws instead of sleeping inside the job.
+  // A pass the train's reserve error escapes from (the reads of src/merge/train/land.ts and guard.ts let it through): effectsStep records it for that repo only.
   const merge = { run: async (_db: Db, repo: string) => {
     ran.push(repo);
     if (repo === "app") throw new Transient("rate limit reserve: 10 points left, reserve 1000");

@@ -230,9 +230,11 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promis
  * The members GitHub shows at another head after the push (a push to the PR between guardLand and the fast-forward): their commits
  * up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or still at the landed head (it
  * marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive if GitHub keeps it open.
+ * The reads go through the client for reads after a push (`afterLanding`), which the pass's reserve does not hold back: only
+ * GitHub's own limit fails them.
  */
 async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Map<number, string>> {
-  const live = liveOf(ctx.db, ctx.deps.querier);
+  const live = liveOf(ctx.db, ctx.deps.afterLanding ?? ctx.deps.querier);
   const out = new Map<number, string>();
   for (const m of members) {
     let r: Awaited<ReturnType<typeof live>>;
