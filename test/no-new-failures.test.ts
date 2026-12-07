@@ -253,6 +253,7 @@ test("a node:test log that does not name every failure cannot be compared; a fai
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ first (1ms)\nsecond line (2ms)"), "a first line that ends in a duration, then another");
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\n  indented (2ms)"), "a name whose second line is indented");
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\n\nblank (2ms)"), "a name whose second line follows a blank line");
+  assert.equal(bad("test at test/a.test.ts:4:3\n✖ child one\n  'test did not finish before its parent and was cancelled'\n\ntest at test/a.test.ts:4:3\n✖ child two\n  'test did not finish before its parent and was cancelled'"), null, "a test cancelled before it started has no duration");
   assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
 });
