@@ -1820,6 +1820,25 @@ describe("a task whose source was over the repo's size limit", () => {
   });
 });
 
+describe("a task whose seed AutoCraft's clone could not complete", () => {
+  const missing = ["b".repeat(40), "c".repeat(40)];
+  const clone = (head: string, on: "pr" | "default") => ({ head: "aaa1111", since: null, work: 0, infra: 0, lastClone: { head, on, missing, lacks: missing.length } });
+
+  test("holds on the clone wait at the refused head, naming the missing objects, with no time", () => {
+    const h = queuedHold(task("review"), pr({ tries: { review: clone("aaa1111", "pr") } }));
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `clone:${REPO}`, JSON.stringify(h));
+    assert.ok(h.detail.by === "clone-incomplete" && h.detail.head === "aaa1111" && h.detail.missing.length === missing.length, JSON.stringify(h.detail));
+    assert.equal(h.until, undefined, "no time ends it");
+  });
+
+  test("goes on once the task seeds at another commit", () => {
+    const moved = queuedHold(task("review"), pr({ tries: { review: clone("bbb2222", "pr") } }));
+    assert.ok(moved === "harness" || moved.ref !== `clone:${REPO}`, JSON.stringify(moved));
+    const issueMoved = queuedHold(task("implement"), issue({ tries: { implement: clone("fff0000", "default") }, github: { ...issue().github, defaultHead: "eee1111" } }));
+    assert.ok(issueMoved === "harness" || issueMoved.ref !== `clone:${REPO}`, JSON.stringify(issueMoved));
+  });
+});
+
 describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () => {
   const covered = { ...pr().review, finalCovered: true };
   const due = { ...covered, preMerge: { due: true, covered: false } };

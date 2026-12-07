@@ -30,6 +30,7 @@ import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../
 import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
 import { BuildError } from "../build/envs.ts";
 import { SourceTooLargeError } from "../build/source-limit.ts";
+import { CloneIncompleteError, NAMED_MISSING } from "../build/clone-repair.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
@@ -48,7 +49,7 @@ import { exec, fixupDir, Git } from "../github/git.ts";
 import { ownPushLanded, readConfig, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type OutcomeEnd, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -612,8 +613,18 @@ const gateBase = (task: Task, seed: Seed & { ref: string }): string => (seed.at 
  * branch's for a seed at its head (the refused commit itself), else the task's head (a merge seed's commit is the harness's own).
  */
 function sourceSizeEnd(task: Task, kind: KindModule, e: SourceTooLargeError): SourceSizeEnd {
+  return { end: "source-size", ...seedHead(task, kind, e.sha), bytes: e.bytes, limitBytes: e.limitBytes, setting: e.setting, error: e.message };
+}
+
+/** The end of a run whose seed is a commit AutoCraft's clone lacks objects of after a repair, keyed on the head as sourceSizeEnd's. */
+function cloneIncompleteEnd(task: Task, kind: KindModule, e: CloneIncompleteError): CloneIncompleteEnd {
+  return { end: "clone-incomplete", ...seedHead(task, kind, e.sha), missing: e.missing.slice(0, NAMED_MISSING), lacks: e.missing.length, error: e.message };
+}
+
+/** The item's head a refused seed at `sha` came from: the default branch's for a seed at its head, else the task's head. */
+function seedHead(task: Task, kind: KindModule, sha: string): { head: string; on: "pr" | "default" } {
   const atDefault = kind.seed(task).at === "default-head";
-  return { end: "source-size", head: atDefault ? e.sha : task.headAtStart ?? e.sha, on: atDefault ? "default" : "pr", bytes: e.bytes, limitBytes: e.limitBytes, setting: e.setting, error: e.message };
+  return { head: atDefault ? sha : task.headAtStart ?? sha, on: atDefault ? "default" : "pr" };
 }
 
 /** The seed with its commit: the kind's, or the task's head, or the default branch head. */
@@ -901,6 +912,11 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
       return (ended = sourceSizeEnd(task, kind, e));
     }
+    // A commit AutoCraft's clone lacks objects of, which its repair did not bring: no try and no infra failure, the item waits for a new head.
+    if (e instanceof CloneIncompleteError) {
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = cloneIncompleteEnd(task, kind, e));
+    }
     // A parked run does not end: its job goes on from here when woken. Nor does one whose saved state is newer than this build:
     // a newer worker goes on with it.
     if (e instanceof ParkedError || e instanceof NewerStateError) {
@@ -919,7 +935,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     throw new HarnessFault(`task ${task.id} (${task.kind}): ${(e as Error).message}`, { cause: e });
   } finally {
     // A read-only session stays while the task's next run goes on from it: after a stop the retry rule lets go on, or an
-    // infra or source-size end while a stop is pending (the reducer keeps the task's session for that run).
+    // infra, source-size or clone-incomplete end while a stop is pending (the reducer keeps the task's session for that run).
     if (session && form === "read-only" && !parked && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
@@ -1005,7 +1021,7 @@ export function runCallIds(callId: string | null, record: PassRecord | null): nu
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
 async function goesOn(db: Db, taskId: number, runId: number, end: RunEnd | null): Promise<boolean> {
-  if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size") return false;
+  if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete") return false;
   const stops = await taskStops(db, taskId, runId);
   return end.end === "stopped" ? stops.wentOn < STOPS_CONTINUED_MAX : stops.pending !== null;
 }

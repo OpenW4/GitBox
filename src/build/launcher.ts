@@ -25,6 +25,7 @@
 // environment, build or workspace, has waited on the provisioner for over VOLUME_STALL_MS, nothing new is claimed and the
 // environment's health fails with the stall, so pod and workspace waits name it until volumes provision again.
 import { podsFailing, podsReady } from "./core-events.ts";
+import type { RepairFetch } from "./clone-repair.ts";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
@@ -110,6 +111,8 @@ export type LauncherDeps = {
   capacity?: CapacityApi | null;
   /** Reads of the CI gate files for workspaces (src/worker/gate.ts); the global fetch when left out. */
   fetchImpl?: typeof fetch;
+  /** How a repair of AutoCraft's clone fetches a commit (src/build/clone-repair.ts); from GitHub when left out. */
+  repairFetch?: RepairFetch;
 };
 
 /**

@@ -4,17 +4,18 @@
 // command keeps a workspace from parking; a parked one comes back for its bound call, on its volume or rebuilt from the
 // base and the checkpoint; on a new volume, at its first start or rebuilt, it fetches its crates through the crate mirror before a
 // call that needs them runs. The cargo config seeding writes names only the workspace's own crates. Under cluster capacity
-// the pool is what fits, and holds while one of its pods cannot be placed.
+// the pool is what fits, and holds while one of its pods cannot be placed. A clone that lacks objects of the base commit is
+// repaired before the seed, and one the repair cannot complete fails the seed once.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { computeCapacity } from "../src/build/capacity.ts";
 import { createEnv, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
 import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
-import { launcherPass, LauncherState } from "../src/build/launcher.ts";
+import { launcherPass, LauncherState, type LauncherDeps } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { CHECKPOINT_EVERY_MS, IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
@@ -65,6 +66,33 @@ git(big, "add", "-A");
 git(big, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "big");
 const BIG_SHA = git(big, "rev-parse", "HEAD");
 git(dir, "clone", "-q", "--bare", big, join(dir, "fixups", "big-app"));
+// A third repo, whose clone lacks a blob and a tree of its commit, as a fetch cut off partway leaves it.
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('broken-app', 1)");
+await putRepos(db, { name: "broken-app", visibility: "public" });
+const broken = join(dir, "broken");
+mkdirSync(join(broken, "d", "e"), { recursive: true });
+git(broken, "init", "-q");
+writeFileSync(join(broken, "README.md"), "hello\n");
+writeFileSync(join(broken, "lost.txt"), "the lost file\n");
+writeFileSync(join(broken, "d", "e", "deep.txt"), "deep\n");
+git(broken, "add", "-A");
+git(broken, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "broken");
+const BROKEN_SHA = git(broken, "rev-parse", "HEAD");
+/** AutoCraft's clone of broken-app made again as loose objects, without the blob of lost.txt and the tree of d. */
+function breakClone(): void {
+  const clone = join(dir, "fixups", "broken-app");
+  rmSync(clone, { recursive: true, force: true });
+  git(dir, "clone", "-q", "--bare", "--no-local", broken, clone);
+  const packs = join(clone, "objects", "pack");
+  const pack = readdirSync(packs).find((n) => n.endsWith(".pack"))!;
+  renameSync(join(packs, pack), join(dir, "broken.pack"));
+  for (const n of readdirSync(packs)) rmSync(join(packs, n));
+  execFileSync("git", ["unpack-objects", "-q"], { input: readFileSync(join(dir, "broken.pack")), env: { ...process.env, GIT_DIR: clone } });
+  for (const path of ["lost.txt", "d"]) {
+    const id = git(broken, "rev-parse", `${BROKEN_SHA}:${path}`);
+    rmSync(join(clone, "objects", id.slice(0, 2), id.slice(2)));
+  }
+}
 
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);
@@ -78,6 +106,8 @@ class FakeKube implements KubeApi {
   /** The pod of each exec, in the same order. */
   execPods: string[] = [];
   untarBytes = 0;
+  /** The tar of the last untar. */
+  tar: Buffer | null = null;
   /** Whether the volume still holds the tree (the resume check's answer). */
   kept = true;
   put: Buffer | null = null;
@@ -111,6 +141,7 @@ class FakeKube implements KubeApi {
       for await (const c of Buffer.isBuffer(input) ? [input] : input) chunks.push(c);
       const tar = Buffer.concat(chunks);
       this.untarBytes = tar.length;
+      this.tar = tar;
       // A tar of the base commit: the ustar magic of its first header, and the file in it.
       assert.equal(tar.subarray(257, 262).toString(), "ustar");
       assert.ok(tar.includes(Buffer.from("hello\n")));
@@ -142,7 +173,7 @@ class FakeKube implements KubeApi {
 let clock = Date.now();
 const kube = new FakeKube();
 const state = new WorkspaceState();
-const deps = { db, api: kube, defaultImage: null, log: () => {}, now: () => clock };
+const deps: LauncherDeps = { db, api: kube, defaultImage: null, log: () => {}, now: () => clock };
 const pass = async () => {
   await workspacePass(deps, state);
   await state.idle();
@@ -279,6 +310,48 @@ test("a source over the repo's size limit fails its seed once, naming the size, 
   } finally {
     await setSourceMaxMib(db, null, null, "test");
     await setSourceMaxMib(db, "big-app", null, "test");
+  }
+});
+
+test("a clone that lacks objects of the base commit is repaired before the seed; one the repair cannot complete fails the seed once", async () => {
+  const untars = () => kube.execs.filter((a) => a[1] === "untar").length;
+  const seeded = async () => {
+    const id = await createWorkspace(db, { repo: "broken-app", baseSha: BROKEN_SHA, envId: "pods", owner: "cli" }, clock);
+    await pass();
+    kube.run(`ws-${id}`);
+    await pass();
+    return id;
+  };
+  try {
+    // The repair's fetch from the fixture repository (file transport, which AutoCraft's own git config refuses).
+    deps.repairFetch = async (to, _repo, sha) => {
+      execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--depth=1", "--no-tags", `file://${broken}`, `+${sha}:refs/repair/head`], { env: { ...process.env, GIT_DIR: to, GIT_CONFIG_GLOBAL: "/dev/null" } });
+    };
+    breakClone();
+    const ok = await seeded();
+    let w = (await getWorkspace(db, ok))!;
+    assert.equal(w.state, "ready", `${w.state} ${w.error}`);
+    assert.ok(kube.tar?.includes(Buffer.from("the lost file\n")) && kube.tar.includes(Buffer.from("deep\n")), "the seed's tar holds the lost objects");
+    await endWorkspace(db, ok, clock);
+    await pass();
+
+    // A fetch that brings nothing: the seed fails at once, naming the clone, and nothing goes to the pod.
+    deps.repairFetch = async () => {};
+    breakClone();
+    const before = untars();
+    const id = await seeded();
+    w = (await getWorkspace(db, id))!;
+    assert.equal(w.state, "failed", `${w.state} ${w.error}`);
+    assert.match(w.error ?? "", /^Seeding failed: AutoCraft's clone of broken-app lacks 2 objects of \w+/);
+    assert.doesNotMatch(w.error ?? "", /tries/, "no second seed");
+    assert.equal(untars(), before, "nothing went to the pod");
+    clock += 20_000;
+    await pass();
+    assert.equal(untars(), before, "a later pass seeds nothing again");
+    await endWorkspace(db, id, clock);
+    await pass();
+  } finally {
+    delete deps.repairFetch;
   }
 });
 
