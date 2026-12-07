@@ -372,7 +372,7 @@ function taskStartGap(out: Map<string, Group>, f: Facts, now: number): void {
     if (call.leasedAt !== null) parts.push(`queued → taken by the Task Runner ${dur(call.leasedAt - call.since)}`);
     else parts.push(`still queued after ${dur(now - call.since)}`);
     if (call.leasedAt !== null && call.startedAt !== null) parts.push(`taken → running ${dur(call.startedAt - call.leasedAt)}`);
-    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"}; ${dur(gap)} after ${ready === claimed ? "the claim" : "the workspace was ready"}, not counting the queue wait for a Task Runner: ${parts.join("; ")}`, ref: runRef(r) });
+    collect(out, `task-start-gap:${r.kind}`, "task-start-gap", { id: `run:${r.id}`, at: new Date(ready).toISOString(), note: `${r.kind} task ${r.taskId}: first model call (call ${call.id}) ${call.leasedAt === null ? "not started" : "started"}; counted start gap ${dur(gap)} after ${ready === claimed ? "the claim" : "the workspace was ready"} (queue wait for a Task Runner not counted): ${parts.join("; ")}`, ref: runRef(r) });
   }
 }
 
