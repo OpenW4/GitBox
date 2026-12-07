@@ -86,22 +86,24 @@ export async function loadLastSyncEnd(db: Db): Promise<string | null> {
 
 /**
  * The events of re-reads nobody waits for: CI results (a commit status, a completed check suite). Every other request (an issue or
- * pull request opened or changed, a comment, a review, a read a person asked for) is read before them, until a CI request is
- * CI_WAIT_CAP_MS old (loadSyncRequests).
+ * pull request opened or changed, a comment, a review, a read a person asked for) is read before them, until CI_WAIT_CAP_MS after
+ * the item was first queued for CI (`first_at`, loadSyncRequests).
  */
 export const CHECK_EVENTS: readonly string[] = ["status", "check_suite"];
 
 /**
  * Queues re-reads. By default a ref that already has a request keeps it; with `replace` the later row of the call wins and
  * replaces the stored event and time (a webhook delivery), except that a CI event never replaces another event, so a request
- * someone waits for stays before the CI rows (loadSyncRequests), though behind those queued since. One row per ref in a statement.
+ * someone waits for stays before the CI rows (loadSyncRequests), though behind those queued since. `first_at` is the request's
+ * time on insert; a CI event replacing a CI row keeps the stored one, so later CI deliveries cannot restart the CI wait cap.
+ * One row per ref in a statement.
  */
 export async function queueSyncRequests(db: Db, rows: { repo: string; number: number; event: string; requestedAt: string }[], o: { replace?: boolean } = {}): Promise<void> {
   if (!rows.length) return;
-  const one = new Map<string, { repo: string; number: number; event: string; requested_at: string }>();
+  const one = new Map<string, { repo: string; number: number; event: string; requested_at: string; first_at: string }>();
   for (const r of rows) {
     const k = refKey(r.repo, r.number);
-    if (o.replace || !one.has(k)) one.set(k, { repo: r.repo, number: r.number, event: r.event, requested_at: r.requestedAt });
+    if (o.replace || !one.has(k)) one.set(k, { repo: r.repo, number: r.number, event: r.event, requested_at: r.requestedAt, first_at: r.requestedAt });
   }
   const q = queryDb(db);
   await retryRows(db, () => atomically(db, 2, async () => {
@@ -112,6 +114,9 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
             requested_at: eb.ref("excluded.requested_at"),
             event: eb.case().when(eb.and([eb("main.sync_requests.event", "not in", [...CHECK_EVENTS]), eb("excluded.event", "in", [...CHECK_EVENTS])]))
               .then(eb.ref("main.sync_requests.event")).else(eb.ref("excluded.event")).end(),
+            // CI over CI keeps the first CI time (a row from before the column: its request time); anything else starts it again.
+            first_at: eb.case().when(eb.and([eb("main.sync_requests.event", "in", [...CHECK_EVENTS]), eb("excluded.event", "in", [...CHECK_EVENTS])]))
+              .then(eb.fn.coalesce("main.sync_requests.first_at", "main.sync_requests.requested_at")).else(eb.ref("excluded.first_at")).end(),
           }))
           : oc.columns(["repo", "number"]).doNothing()));
     }
@@ -119,23 +124,27 @@ export async function queueSyncRequests(db: Db, rows: { repo: string; number: nu
 }
 
 /**
- * How long a CI request (CHECK_EVENTS) waits behind requests someone waits for; past it, it is read in time order with them, so a
- * steady stream of person rows cannot hold CI re-reads back until they are dropped.
+ * How long a CI request (CHECK_EVENTS) waits behind requests someone waits for, counted from when the item was first queued for CI
+ * (`first_at`); past it, it is read in time order with them, so a steady stream of person rows cannot hold CI re-reads back until
+ * they are dropped, however often new CI deliveries for the item arrive.
  */
 export const CI_WAIT_CAP_MS = 5 * 60_000;
 
 /**
- * Requests someone waits for and CI events (CHECK_EVENTS) queued at least CI_WAIT_CAP_MS before `now` (default the current time),
- * oldest first, then the newer CI events, oldest first; with `only: "person"` the requests someone waits for only, never a CI event.
+ * Requests someone waits for and CI events (CHECK_EVENTS) first queued at least CI_WAIT_CAP_MS before `now` (default the current
+ * time), oldest first (a CI event by its first CI time, `first_at`), then the newer CI events, oldest first; with `only: "person"`
+ * the requests someone waits for only, never a CI event.
  */
 export async function loadSyncRequests(db: Db, limit: number, o: { only?: "person"; now?: Date } = {}): Promise<SyncRequestRow[]> {
   const q = queryDb(db);
   // Stored times have no milliseconds (queueDelivery, requestReadsAfter), so the cutoff is compared as text in the same form.
   const cutoff = iso((o.now ?? new Date()).getTime() - CI_WAIT_CAP_MS);
-  return await q.all(q.k.selectFrom("main.sync_requests").select(["repo", "number", "event", "requested_at"])
+  // A row from before `first_at` counts from its request time.
+  return await q.all(q.k.selectFrom("main.sync_requests").select(["repo", "number", "event", "requested_at", "first_at"])
     .$if(o.only === "person", (b) => b.where("event", "not in", [...CHECK_EVENTS]))
-    .orderBy((eb) => eb.case().when(eb.and([eb("event", "in", [...CHECK_EVENTS]), eb("requested_at", ">", cutoff)])).then(1).else(0).end())
-    .orderBy("requested_at").orderBy("repo").orderBy("number").limit(Math.floor(limit)));
+    .orderBy((eb) => eb.case().when(eb.and([eb("event", "in", [...CHECK_EVENTS]), eb(eb.fn.coalesce("first_at", "requested_at"), ">", cutoff)])).then(1).else(0).end())
+    .orderBy((eb) => eb.case().when("event", "in", [...CHECK_EVENTS]).then(eb.fn.coalesce("first_at", "requested_at")).else(eb.ref("requested_at")).end())
+    .orderBy("repo").orderBy("number").limit(Math.floor(limit)));
 }
 
 /** Deletes rows still at that request time; a request that arrived after the read stays. */

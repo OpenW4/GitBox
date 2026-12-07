@@ -3163,6 +3163,7 @@ export interface SyncRequests {
   number: number;
   event: string;
   requested_at: string;
+  first_at: string | null;
 }
 
 export interface SyncRuns {
@@ -4282,7 +4283,7 @@ export const COLUMNS = {
   stages: ["repo", "number", "stage", "at", "actor", "note", "docket"],
   star_samples: ["repo", "t", "stars"],
   sync_repo_errors: ["repo", "kind", "message", "moved_to", "since", "at"],
-  sync_requests: ["repo", "number", "event", "requested_at"],
+  sync_requests: ["repo", "number", "event", "requested_at", "first_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
   task_run_stages: ["run_id", "stage", "data", "result", "started_at", "ended_at", "version"],

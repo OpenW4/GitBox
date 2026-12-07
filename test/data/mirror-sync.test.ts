@@ -140,6 +140,23 @@ both("sync requests: a CI row past the wait cap is loaded with the person rows b
   assert.deepEqual((await loadSyncRequests(db, 10, { now, only: "person" })).map((r) => r.number), [2, 3]);
 });
 
+both("sync requests: later CI deliveries for an item do not restart its wait cap, and removal at the old time keeps the newer one", async (db) => {
+  const now = new Date("2026-01-05T12:00:00Z");
+  const at = (ms: number) => new Date(now.getTime() - ms).toISOString().replace(/\.\d+Z$/, "Z");
+  const first = at(2 * CI_WAIT_CAP_MS);
+  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: first }]);
+  await queueSyncRequests(db, [
+    { repo: "a", number: 1, event: "status", requestedAt: at(30_000) },
+    { repo: "a", number: 2, event: "issue_comment", requestedAt: at(60_000) },
+  ], { replace: true });
+  const rows = await loadSyncRequests(db, 10, { now });
+  assert.deepEqual(rows.map((r) => r.number), [1, 2]);
+  assert.notEqual(rows[0]!.requested_at, first, "the row takes the newer delivery's time");
+  await removeSyncRequests(db, [{ repo: "a", number: 1, requestedAt: first }]);
+  assert.equal(await hasSyncRequests(db, { repo: "a", number: 1 }), true);
+  return rows;
+});
+
 both("sync requests: a read a person asked for turns a queued CI row into a person's row and keeps its time", async (db) => {
   await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: T0 }, { repo: "a", number: 2, event: "issues", requestedAt: T0 }, { repo: "a", number: 3, event: "status", requestedAt: T1 }]);
   const r = await requestReadsAfter(db, [{ ref: "a#1", after: T2 }, { ref: "a#2", after: T2 }], T2);
