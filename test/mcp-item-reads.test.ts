@@ -73,6 +73,31 @@ test("search_items lists the tracked items the Items page lists, the author as a
   assert.equal(second.items.some((x) => first.items.some((y) => y.item === x.item)), false);
 });
 
+test("search_items with since pages through the recent items only, newest GitHub update first", async () => {
+  // Every state row changed at T, so the state-change order would mix the older photocraft#3 and #5 in.
+  const first = await search({ since: "2026-11-02", limit: 2 });
+  assert.deepEqual(first.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1"]);
+  assert.ok(first.next);
+  assert.match(first.q, /updated:>=2026-11-02/);
+  const second = await search({ since: "2026-11-02", limit: 2, cursor: first.next });
+  assert.deepEqual(second.items.map((x) => x.item), ["photocraft#2"]);
+  assert.equal(second.next, null, "no pages are left once the recent items run out");
+  // A sort the query gives stays.
+  const created = await search({ since: "2026-11-02", query: "sort:created" });
+  assert.match(created.q, /sort:created/);
+  assert.doesNotMatch(created.q, /sort:activity/);
+  assert.deepEqual(refs(created.items), ["photocraft#1", "photocraft#2", "vaultcraft#6"]);
+  assert.equal((await call("search_items", { since: "2026-02-30" })).isError, true);
+  // What the grammar rejects is still listed as not applied.
+  const bad = await search({ since: "2026-11-02", query: "sort:bogus updated:2026-02-30" });
+  assert.deepEqual(bad.notApplied, ["sort:bogus", "updated:2026-02-30"]);
+  assert.deepEqual(bad.items.map((x) => x.item), ["vaultcraft#6", "photocraft#1", "photocraft#2"]);
+  // A query with no room left for since's two terms is refused, not searched without them.
+  const words = (n: number) => Array<string>(n).fill("a").join(" ");
+  assert.equal((await call("search_items", { since: "2026-11-02", query: words(39) })).isError, true);
+  assert.match((await search({ since: "2026-11-02", query: words(38) })).q, /updated:>=2026-11-02 sort:activity$/);
+});
+
 test("search_items filters by the Items page's views, AutoCraft states and steps, and says where each item is", async () => {
   // The running view is the page's `is:open autocraft:running`: the item under review.
   const running = await search({ view: "running" });

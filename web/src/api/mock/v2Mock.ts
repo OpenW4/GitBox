@@ -2,7 +2,7 @@
 import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
-import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
+import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
 import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -160,9 +160,19 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
     v2: {
       enabled: () => wait({ on: true }, 10),
       items: (q) => {
-        // The mock applies the label and the search's words; qualifiers are the server's (src/data/views/core-query.ts).
-        const words = q.q ? parseItemQuery(q.q).text.toLowerCase() : "";
-        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)));
+        // The mock applies the label, the search's words, `updated:` and `sort:activity`; the other qualifiers are the server's (src/data/views/core-query.ts).
+        const query = q.q ? parseItemQuery(q.q) : null;
+        const words = query ? query.text.toLowerCase() : "";
+        const inRange = (at: string | null, v: string) => {
+          const { gte, lt } = updatedRange(v);
+          return at !== null && (!gte || at >= gte) && (!lt || at < lt);
+        };
+        const updated = (r: ItemsRow) => (query?.terms ?? []).every((t) => t.key !== "updated" || t.values.some((v) => inRange(r.updatedAt, v)) !== t.not);
+        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)) && updated(r));
+        if (query?.sort.by === "activity") {
+          const dir = query.sort.asc ? 1 : -1;
+          shown.sort((a, b) => dir * (a.updatedAt ?? "").localeCompare(b.updatedAt ?? "") || a.item.repo.localeCompare(b.item.repo) || b.item.number - a.item.number);
+        }
         const presets = Object.fromEntries(PRESETS.map((p) => [p.id, p.id === "needs" ? rows.filter((r) => r.question).length : rows.length]));
         return wait<ItemsResponse>({ rows: shown, counts, presets, unknown: [], repos: [...new Set(rows.map((r) => r.item.repo))], next: null });
       },
