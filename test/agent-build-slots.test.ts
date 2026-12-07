@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
-import { agentBuildQueue, GRANT_GRACE_MS, keepAgentBuildSlot, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
+import { agentBuildQueue, agentBuildQueueText, GRANT_GRACE_MS, keepAgentBuildSlot, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { KPod } from "../src/build/kube-api.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -92,6 +92,15 @@ test("a user holding more slots comes after one holding fewer, and within a user
   const l = slotLine(rows, 2, 8);
   assert.deepEqual(l.grant, []);
   assert.deepEqual(l.order, [6, 5, 3, 4], "bob's older ask first, then his newer, then alice's oldest");
+});
+
+test("a waiting row skipped for its workspace takes none of its user's rounds", () => {
+  // alice holds workspace 10 and waits with a second command there and an older-than-bob's build of workspace 11; one slot is free.
+  const rows = [row(1, "alice", "granted", 0, 10), row(2, "alice", "waiting", 1, 10), row(3, "alice", "waiting", 2, 11), row(4, "bob", "granted", 0, 20), row(5, "bob", "waiting", 3, 21)];
+  const l = slotLine(rows, 3, 8);
+  assert.deepEqual(l.grant, [3], "alice's workspace-11 build takes the free slot, not bob's newer one");
+  assert.deepEqual(l.blocked, [2]);
+  assert.ok(l.line.includes(2) && l.line.includes(5));
 });
 
 test("two users waiting with nothing held take turns", () => {
@@ -232,7 +241,11 @@ test("two commands of one workspace waiting get one slot between them, and a thi
   await releaseAgentBuildSlot(db, 30, 1);
   await releaseAgentBuildSlot(db, 31, 1);
   const t = await takeAgentBuildSlot(db, second, t0 + 5000);
-  assert.ok(!t.granted && t.place === 1, "the workspace's second command waits, first in line");
+  assert.ok(!t.granted && t.ownWorkspace, "the workspace's second command waits for its workspace's other build");
+  assert.match(slotWaitText(t, "alice"), /^waiting for an agent build slot: waits for its workspace's other build; /);
+  const q = await agentBuildQueue(db, { login: "alice", operator: true }, t0 + 5000);
+  assert.deepEqual(q.line.map((e) => [e.workspace, e.call, e.waitsForWorkspace]), [[10, 2, true]]);
+  assert.match(agentBuildQueueText(q), /workspace 10 command 2, .*waits for its workspace's other build/);
   const stored = await db.all(db.k.selectFrom("agent_build_slots").select(["workspace_id", "n", "state", "created_at"]).where("workspace_id", "in", [10, 20]));
   const state = (ws: number, n: number) => stored.find((r) => Number(r.workspace_id) === ws && Number(r.n) === n);
   assert.equal(state(10, 1)?.state, "granted", "the workspace's older command has a slot");
