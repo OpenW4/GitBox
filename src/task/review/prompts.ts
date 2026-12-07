@@ -24,7 +24,7 @@ export const BODY_CHARS = 8000;
 
 const TITLE: Record<ReviewScope, string> = {
   full: "Review of a pull request", delta: "Review of new commits", final: "Check before the merge", "post-merge": "Review after the merge", issue: "Review of an issue",
-  investigate: "Investigation of a bug",
+  investigate: "Investigation of a bug", "pre-merge": "Review before the merge", "fix-check": "Check of AutoCraft's fix-up",
 };
 
 /** Untrusted text placed as data: `<` escaped, so it cannot close its block or pose as instructions. */
@@ -57,6 +57,25 @@ export function standingLines(s: ItemStanding | null | undefined): string[] {
 function headsLine(scope: ReviewScope, from: string, to: string): string | null {
   if (scope === "delta") return `Accepted at ${from}; the new commits go up to ${to}.`;
   if (scope === "post-merge") return `Merged commit: ${to}.`;
+  if (scope === "pre-merge") return `Head: ${to}. Not merged yet.`;
+  return null;
+}
+
+/**
+ * What the shared post-merge prompt leaves to the task (task.review.post-merge): where the tree stands and what becomes of the
+ * findings, before the merge (`pre-merge`) or after it. `reviewed`: the head a pre-merge review covered, when the post-merge review
+ * reads only what the merge landed beyond it.
+ */
+function stageLines(scope: ReviewScope, reviewed: string | null): string | null {
+  if (scope === "pre-merge") {
+    return "This pull request is approved for merge and not merged yet: /work/src is its head, and the merge waits for this review while CI runs. Blocking findings are fixed before the merge. Non-blocking findings in files the pull request changes are fixed in one fix-up before the merge; the rest become follow-up issues filed at the merge.";
+  }
+  if (scope === "post-merge") {
+    const what = reviewed
+      ? `A review before the merge read the pull request at ${short(reviewed)}; the change to check is only what the merge landed beyond it (a conflict resolution), and any CI fix of the merge car named below.`
+      : "The change to check is what the merge landed.";
+    return `This pull request is merged: /work/src is the tree at the merged commit. ${what} Each finding becomes a follow-up issue; a blocking finding with a class is fixed at once through an ordinary pull request.`;
+  }
   return null;
 }
 
@@ -115,20 +134,26 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
   const standing = standingLines(input.standing);
   const next = firstNewPart(input.parts);
   const parts = input.parts.filter((p) => p.state !== "dropped");
+  // A fix-up's check reads only the fix-up's own diff and its parts (the context's text and DELTA_PATH).
+  const narrow = scope === "fix-check";
+  const merged = task.trigger.reviewed ? `change the merge landed beyond ${short(task.trigger.reviewed)}` : "merged change";
   const files = [
-    ...(input.diff !== null ? [`- ${PR_DIFF_PATH}: the ${scope === "post-merge" ? "merged change" : `pull request's diff at ${to}`}`] : []),
+    ...(input.diff !== null && !narrow ? [`- ${PR_DIFF_PATH}: the ${scope === "post-merge" ? merged : `pull request's diff at ${to}`}`] : []),
     ...input.ciLogs.map((l) => `- ${l.path}: the log of the failing check ${l.check}`),
   ];
   const heads = headsLine(scope, from, to);
+  const stage = stageLines(scope, task.trigger.reviewed ?? null);
   // The diff the review judges: a delta review's delta when it has one, else the PR's diff (or what the merge landed).
   const judged = input.context?.files.find((f) => f.path === DELTA_PATH) ?? (input.diff !== null ? { path: PR_DIFF_PATH, text: input.diff } : null);
   const large = judged ? largeChangeNote(judged.path, judged.text) : null;
   const out = [
     `# ${TITLE[scope]}: ${task.item.repo}#${task.item.number}`,
     ...(heads ? [heads] : []),
+    ...(stage ? [stage] : []),
     ...extra,
     ...(standing.length ? [`## What a person settled\n\n${standing.join("\n")}`] : []),
     ...(context ? [`## The change to judge\n\n${context}`] : []),
+    ...(narrow ? [`## The parts the fix-up was meant to make\n\n${input.parts.filter((p) => (task.trigger.parts ?? []).includes(p.n)).map(partLine).join("\n") || "(none listed)"}`] : []),
     ...((scope === "full" || scope === "final") && input.context?.investigation ? [`${BUG_SECTION}\n\n${data(input.context.investigation)}`] : []),
     ...(input.context?.upstreams?.length ? [`## Upstream repositories\n\n${task.item.repo} depends on these tracked repositories: ${input.context.upstreams.join(", ")}. A placement finding names one of them.`] : []),
     ...(files.length ? [`## Input files\n\n${files.join("\n")}`] : []),
@@ -139,7 +164,7 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
     `<item>\nTitle: ${data(item.title)}\n\n${data(cut(item.body, BODY_CHARS)) || "(no body)"}\n</item>`,
     ...(comments ? [`<comments>\n${data(comments)}\n</comments>`] : []),
     ...(input.ownerStatements.length ? [`## What the repository's maintainers said before about related work\n\nContext for your judgement; do not quote it. Name a statement in "conflicts" only when this change really goes against it.\n\n<statements>\n${data(input.ownerStatements.map((x, i) => `${i + 1}. ${x}`).join("\n"))}\n</statements>`] : []),
-    ...(parts.length ? [`## Parts already listed\n\nNew findings are numbered from ${next}.\n\n${parts.map(partLine).join("\n")}`] : []),
+    ...(parts.length && !narrow ? [`## Parts already listed\n\nNew findings are numbered from ${next}.\n\n${parts.map(partLine).join("\n")}`] : []),
     ...(input.question ? [`## The open question\n\n${data(input.question.text)}`] : []),
     ...(input.earlier ? [`## Earlier work on this item\n\n${data(input.earlier)}`] : []),
   ];

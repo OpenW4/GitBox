@@ -684,11 +684,12 @@ const endsTry = (task: Task, runId: number, newest: { id: number } | null | unde
   task.state === "running" && (newest === undefined || newest?.id === runId);
 
 /**
- * Whether someone else's push keeps live task `t`: a running review that is not post-merge, whose start head the new head holds
+ * Whether someone else's push keeps live task `t`: a running review that is not post-merge or a fix-check, whose start head the new head holds
  * (`kept`, read by the reducer before its transaction: `reviewStartsUnder`).
  */
 function keptReview(f: Facts | null, t: Task, kept: ReadonlySet<string> | undefined): boolean {
-  if (!kept?.size || t.pushes || t.kind !== "review" || t.scope === "post-merge" || t.headAtStart === null) return false;
+  // A fix-check reads one fix-up's own diff: someone else's push leaves nothing for it to judge, so it is cancelled.
+  if (!kept?.size || t.pushes || t.kind !== "review" || t.scope === "post-merge" || t.scope === "fix-check" || t.headAtStart === null) return false;
   return kept.has(t.headAtStart) && !!f?.live.readOnly.some((l) => l.task.id === t.id && l.claimed);
 }
 
@@ -776,8 +777,10 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
     }
     case "replied": {
       done("replied", result);
-      // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row.
-      if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result, result.recommendation);
+      // A post-merge review's findings are filed as issues (postMergeEffects), not added as parts of the merged row. A fix-check's
+      // findings judge the fix-up it read (fixCheckEnds).
+      if (task.kind === "review" && task.scope === "fix-check") fixCheckEnds(it, task, result);
+      else if (!(task.kind === "review" && task.scope === "post-merge")) addFindings(row, task, result, result.recommendation);
       reviewEnds(row, task, result, false);
       steeredOn(row, task, result);
       if (task.kind === "review" && task.scope === "delta") {
@@ -847,7 +850,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
  * the commits (and its verdict) follows. A review that started elsewhere leaves the accepted head too.
  */
 function steeredOn(row: ItemRow, task: Task, result: TaskResult): void {
-  if (!result.steeredTo || row.kind !== "pr" || task.kind !== "review" || task.scope === "delta" || task.scope === "post-merge") return;
+  if (!result.steeredTo || row.kind !== "pr" || task.kind !== "review" || task.scope === "delta" || task.scope === "post-merge" || task.scope === "fix-check") return;
   if (result.question || result.findings?.length) return;
   if (task.headAtStart !== null && task.headAtStart === row.acceptedHead) row.acceptedHead = result.steeredTo;
 }
@@ -1184,8 +1187,9 @@ function fixedBy(task: Task, result: TaskResult): Set<number> {
  * A review's findings become parts, each numbered as the review's commands name it: the number its prompt gave (`Finding.n`),
  * or after the item's parts for a finding without one, or when a part added since the prompt holds that number (the commands
  * then name it by the number the prompt gave). On an item approved for merge the blocking ones are planned, and so is what a
- * full review's recommendation (`rec`) names for fixing (`fix <n…>`, or `fix-up` for every finding and listed part): those that
- * do not block are `recommended`. The rest are listed.
+ * full review's recommendation (`rec`) names for fixing (`fix <n…>`, or `fix-up` for every finding and listed part), and a
+ * pre-merge review's non-blocking findings in files the PR changes (`Finding.inPr`, not placement findings), which check 12 makes
+ * in one fix-up before the merge: those that do not block are `recommended`. The rest are listed, and filed at the merge.
  */
 function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskResult["recommendation"]): void {
   const approved = row.goal === "merge" && row.approved !== null;
@@ -1214,9 +1218,40 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     taken.add(n);
     const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
-    added.push((approved && f.blocking) || ((fixUp || (approved && recommends(said))) && !f.placement) ? plan(part) : part);
+    const inPr = approved && task.kind === "review" && task.scope === "pre-merge" && f.inPr === true;
+    added.push((approved && f.blocking) || ((fixUp || (approved && (recommends(said) || inPr))) && !f.placement) ? plan(part) : part);
   });
   if (added.length) row.parts = [...row.parts, ...added];
+}
+
+/**
+ * The end of a fix-check (the review of AutoCraft's own fix-up, TaskTrigger.fixTask) that replied. With no finding nothing changes:
+ * the fix-up's push now keeps the cover it reached (src/item/facts.ts checkedOwnPath). A finding that names a part the fix targeted
+ * (`Finding.part`) plans that part again: the first time with `checkFailed` 1, so check 12 sends one more fix-up. A part whose check
+ * failed before has failed twice, and its fix stops as one that failed twice does (fixStops): a part planned only as recommended is
+ * listed again as a follow-up and the merge goes on; any other asks failed-twice about the fix, a question that holds while such a
+ * part stays planned (next.ts causeHolds). A finding that names no part is a defect of the fix-up's own diff: a new blocking part,
+ * planned (addFindings).
+ */
+function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
+  const row = it.row;
+  const findings = result.findings ?? [];
+  const loose = findings.filter((f) => f.part === undefined);
+  if (loose.length) addFindings(row, task, { ...result, findings: loose });
+  const named = new Set(findings.flatMap((f) => (f.part !== undefined ? [f.part] : [])));
+  if (!named.size) return;
+  const twice: number[] = [];
+  row.parts = row.parts.map((p) => {
+    if (!named.has(p.n) || p.state === "dropped") return p;
+    const failed = (p.checkFailed ?? 0) + 1;
+    if (failed >= 2) twice.push(p.n);
+    return { ...p, state: "planned", checkFailed: failed };
+  });
+  if (!twice.length) return;
+  const fix = { kind: "fix" as const, scope: null, instruction: null, trigger: { parts: twice }, headAtStart: task.headAtStart };
+  if (!fixStops(row, fix, { kind: "failed-twice", own: false })) return;
+  const why = `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`;
+  it.failedTwice = { ask: failedTwiceAsk(fix, task.trigger.fixTask ?? task.id, why), own: false };
 }
 
 /**
@@ -1692,8 +1727,14 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
-      if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
-        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
+      // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
+      // landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none runs when it landed nothing more.
+      const reviewed = facts.kind === "pr" && facts.review.preMerge?.covered ? facts.github.head : null;
+      const combined = facts.kind === "pr" && !!facts.landing.resolution?.commit;
+      const due = sha ? await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0, reviewed, combined }) : null;
+      if (sha && due) {
+        const trigger = { ...(carFixes.length ? { carFixes } : {}), ...(due.reviewed ? { reviewed: due.reviewed } : {}) };
+        await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: sha }, at);
         started = true;
       }
     }

@@ -121,7 +121,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     answer: async () => null,
     enqueue: async (_db, effects) => { s.effects.push(...effects); return effects.map(() => 0); },
     followUpEffects: async () => [],
-    postMergeReviewDue: async () => false,
+    postMergeReviewDue: async () => null,
     onMainCi: async () => null,
     emit: async () => {},
     prefetchSensitive: async () => {},
@@ -793,6 +793,49 @@ test("an approved item's full review plans the findings its recommendation fixes
   assert.deepEqual(states(mixed.row), ["1:planned", "2:listed", "4:listed"]);
   assert.equal(mixed.failedTwice?.ask.kind, "failed-twice", "a blocker that failed twice still asks");
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
+});
+
+test("a pre-merge review plans its blocking and in-file findings, and a failed fix-up check sends one more fix before it asks", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const task = (scope: Task["scope"], trigger: Task["trigger"] = {}): Task => ({
+    id: 9, item: key(1), kind: "review", scope, pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "h2",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const states = (row: ItemRow) => row.parts.map((p) => `${p.n}:${p.state}${p.recommended ? ":recommended" : ""}`);
+  const approved = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h2" });
+
+  // Blocking: planned; small and in a file the PR changes: planned as recommended (one fix-up before the merge); elsewhere: listed.
+  const pre: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [
+    { n: 1, title: "Drops the last row", detail: "", blocking: true, class: "regression", file: "src/table.rs", line: 3 },
+    { n: 2, title: "Unclear name", detail: "", blocking: false, file: "src/table.rs", line: 9, inPr: true },
+    { n: 3, title: "Old helper elsewhere", detail: "", blocking: false, file: "src/other.rs", line: 1 },
+  ] } };
+  const reviewed = applyIntent(approved, ended, { facts: null, task: task("pre-merge"), end: pre }).row;
+  assert.deepEqual(states(reviewed), ["1:planned", "2:planned:recommended", "3:listed"]);
+
+  // The fix-up made them; its check found part 1 not made: planned again, once, for one more fix.
+  const made = { ...reviewed, parts: reviewed.parts.map((p) => (p.n !== 3 ? { ...p, state: "fixed" as const } : p)) };
+  const check = task("fix-check", { fixTask: 12, parts: [1, 2] });
+  const failing = (part: number): RunEnd => ({ end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ n: 4, title: "Still drops the row", detail: "", blocking: true, file: "src/table.rs", line: 3, part }] } });
+  const once = applyIntent(made, ended, { facts: null, task: check, end: failing(1) });
+  assert.deepEqual(states(once.row), ["1:planned", "2:fixed:recommended", "3:listed"]);
+  assert.ok(!once.failedTwice && !once.asks.length, "a first failure sends one more fix and asks nobody");
+  // A clean check changes nothing.
+  assert.deepEqual(states(applyIntent(made, ended, { facts: null, task: check, end: { end: "outcome", outcome: "replied", result: { summary: "fine" } } }).row), states(made));
+  // A defect of the fix-up's own diff that names no part becomes a new blocking part, planned.
+  const loose: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ n: 4, title: "Breaks the build", detail: "", blocking: true, file: "src/table.rs", line: 5 }] } };
+  assert.deepEqual(states(applyIntent(made, ended, { facts: null, task: check, end: loose }).row), ["1:fixed", "2:fixed:recommended", "3:listed", "4:planned"]);
+
+  // The second failure of the same part: a blocking part asks failed-twice about the fix; a recommended one is listed again.
+  const again = { ...once.row, parts: once.row.parts.map((p) => (p.n === 1 ? { ...p, state: "fixed" as const } : p)) };
+  const twice = applyIntent(again, ended, { facts: null, task: check, end: failing(1) });
+  assert.equal(twice.failedTwice?.ask.kind, "failed-twice");
+  assert.equal(twice.failedTwice?.ask.cause.kind === "failed-twice" && twice.failedTwice.ask.cause.task, "fix");
+  const smallTwice = { ...made, parts: made.parts.map((p) => (p.n === 2 ? { ...p, checkFailed: 1 } : p)) };
+  const listed = applyIntent(smallTwice, ended, { facts: null, task: check, end: failing(2) });
+  assert.deepEqual(states(listed.row), ["1:fixed", "2:listed", "3:listed"]);
+  assert.ok(!listed.failedTwice, "a recommended part that fails twice goes to the follow-ups, and the merge goes on");
 });
 
 test("a fix-up and a review and implement sent before the review carry on from its end without asking, and never approve the merge", () => {

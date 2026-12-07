@@ -1,4 +1,4 @@
-// Task kind `review` (design 3.3): six scopes on a read-only session; `investigate` is the issue review of a bug, whose
+// Task kind `review` (design 3.3): eight scopes on a read-only session; `investigate` is the issue review of a bug, whose
 // recommendation the harness builds from its verdict (src/task/investigate.ts). Findings come back as parts (the reducer numbers them:
 // on an item approved for merge the blocking ones and those the full review's recommendation names for fixing are planned, the
 // rest listed and filed as follow-ups at the merge); a delta
@@ -14,6 +14,7 @@ import { RECOMMENDED } from "./report.ts";
 import { t } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
+import { splitDiff } from "../review/diff.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
 import { lintReview, stripReview } from "../review/lint.ts";
@@ -86,7 +87,9 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     const cls = read === "unknown" ? undefined : read;
     const blocking = read === "unknown" || (read === undefined ? o.blocking === true : read !== null);
     const why = cls ? text(o.why, WHY_CHARS) : "";
-    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }) });
+    // A fix-check names the part a finding says the fix did not make (reviewEnd keeps it only for a part the fix targeted).
+    const part = typeof o.part === "number" && Number.isInteger(o.part) && o.part > 0 ? o.part : undefined;
+    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }) });
   }
   return out;
 }
@@ -225,14 +228,34 @@ function questionOf(v: unknown, repo: string, kind: "decision" | "author-work"):
   return { kind, text: q, recommendation, options: read.map(({ label, commands }) => ({ label, commands })) };
 }
 
-/** Whether a review's text is posted on the item: a full or issue review always; others when they found something or did not accept. */
+/**
+ * Whether a review's text is posted on the item: a full or issue review always; others when they found something or did not
+ * accept. A post-merge review files its findings as issues, and the check of AutoCraft's own fix-up says nothing on the item.
+ */
 function posts(scope: ReviewScope, r: TaskResult): boolean {
   switch (scope) {
     case "full": case "issue": case "investigate": return true;
-    case "final": return !!r.findings?.length;
+    case "final": case "pre-merge": return !!r.findings?.length;
     case "delta": return r.accepted === false || !!r.findings?.length;
-    case "post-merge": return false;
+    case "post-merge": case "fix-check": return false;
   }
+}
+
+/**
+ * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
+ * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps only blocking findings, and a finding's `part` only
+ * when the fix targeted that part.
+ */
+function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
+  if (scope === "pre-merge") {
+    const changed = new Set(diff ? splitDiff(diff).map((f) => f.path) : []);
+    return findings.map((f) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
+  }
+  if (scope === "fix-check") {
+    const targeted = new Set(task.trigger.parts ?? []);
+    return findings.filter((f) => f.blocking).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
+  }
+  return findings.map(({ part: _p, ...f }) => f);
 }
 
 function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
@@ -318,7 +341,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";
-  const findings = ofIssue ? [] : findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []);
+  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []), input?.diff);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
@@ -344,7 +367,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     if (rec) result.recommendation = rec;
   }
   if (report.outcome === "needs-decision") {
-    if (ofIssue || scope === "post-merge") return failed(`a ${scope} review asked for a decision`, result);
+    if (ofIssue || scope === "post-merge" || scope === "pre-merge" || scope === "fix-check") return failed(`a ${scope} review asked for a decision`, result);
     const q = questionOf(raw.question, repo, scope === "delta" && accepted === false ? "author-work" : "decision");
     if (!q) return failed("the review asked for a decision without a readable question", result);
     result.question = q;

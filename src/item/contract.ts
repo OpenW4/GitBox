@@ -132,6 +132,11 @@ export type Part = {
   /** The follow-up issue filed for it, and its repo when that is not the item's. */
   filedAs?: number;
   /**
+   * How many checks of AutoCraft's fix-ups (fix-check reviews) found this part not actually made: 1 plans it again; at 2 the fix
+   * failed twice (src/item/reduce.ts fixCheckEnds), and a failed-twice question asked about it holds while the part is planned.
+   */
+  checkFailed?: number;
+  /**
    * Planned only because the full review of an item approved for merge recommended fixing it (it does not block): a fix of it
    * that will not be tried again at the head lists it again, as a follow-up, and the merge goes on.
    */
@@ -971,6 +976,15 @@ export type ReviewFacts = {
   headLeft?: string;
   /** Our push someone removed: the mirror read the PR after our push of the accepted head was done and its head is still under it (an author force-pushing an older branch). That push; next() check 8 reviews the head as the author's move. */
   ownPushUndone?: string | null;
+  /**
+   * The pre-merge review (scope `pre-merge`): `due`, the merge of this approved, not quiet PR waits for one (the automatic rule
+   * approved it, or AutoCraft pushed a change other than an update or a conflict merge after the approval); `covered`, a done one
+   * read a head the current head is reached from through AutoCraft's updates, conflict merges and checked fix-ups alone, so the
+   * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts).
+   */
+  preMerge?: { due: boolean; covered: boolean };
+  /** AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks it. */
+  fixCheck?: { fixTask: number; parts: number[] };
 };
 
 /**
@@ -1054,11 +1068,26 @@ export const mergeApproved = (row: Pick<ItemRow, "kind" | "goal"> & { approved: 
  * before every other task (core-route.ts claimOrder, the runner's task-job order). That is every pushing task on such a PR (a
  * fix-up of its planned parts, a CI fix, a merge-train ejection's fix, a conflict resolution on the branch or for a merge car, a
  * default-branch update, the automatic repin, a person's change before the merge) and every review of it before the merge (the
- * full review of `review and merge`, the delta review of a moved head, the pre-merge check): next() merges none of these PRs until
- * they end. A queued question on such a PR (a read-only `do`) does not hold its merge, and a post-merge review runs after it.
+ * full review of `review and merge`, the delta review of a moved head, the final check, the pre-merge review that runs beside CI,
+ * the check of AutoCraft's own fix-up): next() merges none of these PRs until they end, and they take the approved lane's priority.
+ * A queued question on such a PR (a read-only `do`) does not hold its merge, and a post-merge review runs after it.
  */
 export const onMergePath = (task: Pick<Task, "kind" | "scope" | "pushes">, row: Pick<ItemRow, "kind" | "goal"> & { approved: object | null }): boolean =>
   mergeApproved(row) && (task.pushes || (task.kind === "review" && task.scope !== "post-merge"));
+
+/**
+ * Whether an approved item's code changed under AutoCraft after the approval, so its merge gets the post-merge review's check
+ * (before the merge: ReviewFacts.preMerge; after it, when no pre-merge review covered the merged head: src/effects/followups.ts
+ * postMergeReviewDue): the automatic merge rule approved it, or a pushing task other than an `update` or a `conflict` ended with a
+ * push at or after the approval. An update (a merge of the default branch) and a conflict merge change nothing of the PR's own diff:
+ * the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence).
+ */
+export function changedSinceApproval(row: Pick<ItemRow, "approved">, tasks: readonly Pick<Task, "pushes" | "kind" | "state" | "pushedHead" | "endedAt" | "createdAt">[]): boolean {
+  if (!row.approved) return false;
+  if (row.approved.login === AUTO_RULE) return true;
+  const since = Date.parse(row.approved.at);
+  return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
+}
 
 /** The person who approved the item, else the person who started it; null when only the automatic merge rule did, or nobody. */
 

@@ -1,4 +1,5 @@
-// After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger, and the automatic fix of
+// After the merge (design 4.5): follow-up issues for listed parts, the post-merge review trigger (what the merge landed beyond the
+// head the pre-merge review covered, or all of it where none did), and the automatic fix of
 // a classed blocking post-merge finding on the original approver's runner. Follow-ups never hold a merge, nor pause the
 // repo's merges: they are effects of a merged item, and nothing in next() reads them. T2.12.
 import { loadMainFixApprovals, loadRepoGuards, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
@@ -6,7 +7,7 @@ import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/ite
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
-import { AUTO_RULE, itemId, type ItemKey, type ItemRow, type Part } from "../item/contract.ts";
+import { AUTO_RULE, changedSinceApproval, itemId, type ItemKey, type ItemRow, type Part } from "../item/contract.ts";
 import { pipelineLogin } from "../github/pipeline-account.ts";
 import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
@@ -140,7 +141,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string): Promis
     });
   }
   // The files the newest review before the merge did not read, which a person's approval merged as they were.
-  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
+  const review = tasks.filter((t) => t.kind === "review" && t.state === "done" && t.outcome !== "failed" && t.scope !== "post-merge" && t.scope !== "fix-check" && t.scope !== "issue" && t.scope !== "investigate").sort((a, b) => b.id - a.id)[0];
   if (review?.result?.uncovered?.length) {
     const u = uncoveredFollowUp(item, review.headAtStart, review.result.uncovered);
     add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null);
@@ -192,18 +193,20 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
 }
 
 /**
- * A post-merge review is due only when AutoCraft changed code after the approval (a pushing task ended with a push at or
- * after it, or a merge train car landed the PR with AutoCraft's CI fix of the car: `carFixed`), or the automatic merge rule merged. Not due when one was already started, or the item was never approved.
+ * Whether a post-merge review is due for `row` merged at `mergedSha`, and what it reads. Never for an item that was never approved,
+ * a quiet one, or one whose post-merge review was already started. When a pre-merge review covered the head that merged
+ * (`reviewed`), it is due only when the merge landed more than that head: AutoCraft's CI fix of the merge car (`carFixed`) or a
+ * conflict resolution made on AutoCraft's side (`combined`); it then carries `reviewed` and reads only that difference. Without
+ * one (a merge by hand, or a head no pre-merge review covered) the rule from before the pre-merge review holds: AutoCraft changed
+ * code after the approval (changedSinceApproval), the automatic rule approved it, or a car fix landed with it. Null: not due.
  */
-export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean } = {}): Promise<boolean> {
+export async function postMergeReviewDue(db: Db, row: ItemRow, mergedSha: string, o: { carFixed?: boolean; reviewed?: string | null; combined?: boolean } = {}): Promise<{ reviewed?: string } | null> {
   void mergedSha;
-  if (!row.approved || await quiet(db, row.item)) return false;
+  if (!row.approved || await quiet(db, row.item)) return null;
   const tasks = await tasksOf(db, row.item);
-  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return false;
-  if (row.approved.login === AUTO_RULE || o.carFixed) return true;
-  const since = Date.parse(row.approved.at);
-  // An `update` (a merge of the default branch) and a `conflict` merge change nothing of the PR's own diff: the gate refuses a conflict push whose own change differs (task/contract.ts scope sentence).
-  return tasks.some((t) => t.pushes && t.kind !== "update" && t.kind !== "conflict" && t.state === "done" && t.pushedHead !== null && Date.parse(t.endedAt ?? t.createdAt) >= since);
+  if (tasks.some((t) => t.kind === "review" && t.scope === "post-merge" && t.state !== "cancelled")) return null;
+  if (o.reviewed) return o.carFixed || o.combined ? { reviewed: o.reviewed } : null;
+  return o.carFixed || changedSinceApproval(row, tasks) ? {} : null;
 }
 
 /** What happened to a post-merge finding's automatic fix: started, or why not. Stored in the filing effect's result, which the cap counts. */
