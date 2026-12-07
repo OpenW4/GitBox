@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
-import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
+import { authenticate, createEnv, kubeReport, updateEnv } from "../src/build/envs.ts";
 import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
@@ -316,9 +316,11 @@ test("under cluster capacity, a parallel run larger than a node runs capped to i
 
 test("under cluster capacity, a step whose request is above a node's room or the quota's hard requests.cpu runs with its request capped to them", async () => {
   // A test step sized from the CPU request, with no history, asks for more than the environment's cpuRequest.
+  // With a Postgres sidecar, the sidecar runs beside the step within the same reservation.
   const cpuRequest = quantity(DEFAULT_SETTINGS.cpuRequest);
-  const runCapped = async (room: number) => {
-    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  const runCapped = async (room: number, postgres: boolean) => {
+    const requires = { os: "linux" as const, toolchains: ["rust-stable"], ...(postgres ? { services: ["postgres"] } : {}) };
+    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true, ...(postgres ? { postgres: true } : {}) }] });
     await capacityPass();
     assert.equal((await queued(id)).state, "running", "it fits at the environment's cpuRequest, so it is not too large");
     kube.end(kube.only(id));
@@ -331,20 +333,25 @@ test("under cluster capacity, a step whose request is above a node's room or the
     assert.ok(want <= room, "the step container's request fits the room");
     assert.ok(want > cpuRequest, "and keeps what the room holds above the cpuRequest");
     const running = [...spec.containers, ...(spec.initContainers ?? []).filter((c) => c.restartPolicy === "Always")];
+    assert.equal(running.length, postgres ? 2 : 1, postgres ? "the sidecar runs beside the step" : "the step runs alone");
     assert.ok(running.reduce((n, c) => n + quantity(c.resources.requests.cpu), 0) <= room, "the pod's running containers fit it too");
     await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
     for (let i = 0; i < 3 && kube.pods.size; i++) await capacityPass();
     assert.equal(kube.pods.size, 0);
   };
-  const nodeRoom = 6;
-  kube.nodes = [node("node-a", String(nodeRoom))];
-  await runCapped(nodeRoom);
+  await updateEnv(db, "pods", { settings: { postgresImage: "postgres:18@sha256:" + "0".repeat(64) } }, "op");
+  for (const postgres of [false, true]) {
+    const nodeRoom = 6;
+    kube.nodes = [node("node-a", String(nodeRoom))];
+    await runCapped(nodeRoom, postgres);
 
-  const quotaCpu = 5;
-  kube.nodes = [node("node-a", "64")];
-  kube.quotas = [{ metadata: { name: "q" }, status: { hard: { "requests.cpu": String(quotaCpu) }, used: { "requests.cpu": "0" } } }];
-  await runCapped(quotaCpu);
-  kube.quotas = [];
+    const quotaCpu = 5;
+    kube.nodes = [node("node-a", "64")];
+    kube.quotas = [{ metadata: { name: "q" }, status: { hard: { "requests.cpu": String(quotaCpu) }, used: { "requests.cpu": "0" } } }];
+    await runCapped(quotaCpu, postgres);
+    kube.quotas = [];
+  }
+  await updateEnv(db, "pods", { settings: { postgresImage: null } }, "op");
   kube.nodes = [];
 });
 

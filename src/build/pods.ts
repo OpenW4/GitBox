@@ -1038,8 +1038,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const par = writing ? null : parallelRun(plan, group);
   const pgFirst = group.steps.findIndex((i) => plan[i]!.postgres);
   const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s) : null;
+  const pgM = pg ? postgresCpuM() : 0;
   // The steps of a parallel run share the run's reservation, beside the sidecar.
-  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? postgresCpuM() : 0) : [];
+  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pgM) : [];
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
@@ -1068,7 +1069,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, POSTGRES_ENV);
-    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
+    // A step from the group's first `postgres` step on runs beside the sidecar, which the reservation counts within it.
+    const beside = pg && group.steps.indexOf(i) >= pgFirst ? pgM : 0;
+    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap === undefined ? Infinity : Math.max(RUN_MIN_CPU_M, c.cpuCap - beside), stepCpu(c.s, c.cpu, step));
     return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",
