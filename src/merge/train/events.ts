@@ -58,5 +58,5 @@ export type MergeEvent =
 /** A car's step. Each is sent as a re-check event keyed `ci`/`item` on `batch:<id>`. */
 export type CarChange = "formed" | "ci-started" | "landed" | "dissolved";
 
-/** One pass: what happened to each item, and each car that moved. */
-export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[] };
+/** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before it told every place. */
+export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true };

@@ -1,26 +1,35 @@
 // The effects job (src/runner/core-steps.ts effectsStep, src/effects/outbox.ts runOutbox): a status comment or a merge check costs
-// a fixed handful of statements whatever the number sent in one run, and a job whose time is up leaves the writes and merge passes
-// it did not reach to the next job, which sends each of them once.
+// a fixed handful of statements whatever the number in one run, a merge pass's events cost fewer statements each than the same
+// events applied outside a pass, and a job whose time is up leaves the writes, merge passes and places it did not reach to the
+// next jobs, which send each of them once.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { createEnv } from "../src/build/envs.ts";
+import { withSettingsSnapshot } from "../src/data/control/index.ts";
 import type { Exec } from "../src/github/exec.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { openBatch, updateBatches } from "../src/data/merge/index.ts";
+import { emit } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
+import { withSharedReads } from "../src/item/pass-reads.ts";
+import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../src/merge/adapter.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
+import { forgetTold } from "../src/merge/train/pass.ts";
+import type { CarCi, TrainDeps } from "../src/merge/train/types.ts";
+import type { Querier } from "../src/mirror.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
 import { applyPlaces, type PlaceEvent } from "../src/item/place.ts";
 import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
-import { T0, T1, world, type World } from "./world-db.ts";
+import { T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
 /** T1 as the service writes times: the outbox moves its `now` on as it runs and compares times as text, milliseconds included. */
 const AT = new Date(T1).toISOString();
 
 let current: World[] = [];
-afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); installEffectWriters({}); });
+afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); installEffectWriters({}); forgetTold(); });
 
 /** Tracked repo "app" with its merge check on and PRs 1..n approved for merge and queued, the item core on. */
 async function setup(n: number): Promise<World> {
@@ -244,6 +253,101 @@ test("when the places cannot be applied together, each goes through the reducer"
   } } as never;
   await effectsStep(w.db, AT, { querier: null, merge, send: async () => ({ ok: true, result: null }) });
   for (const n of [2, 3]) assert.equal((await detailOf(w, n)).close?.kind, "pace", `PR ${n}`);
+});
+
+/**
+ * Repo "app" with PRs 1..n queued as setup() has them, approved by a maintainer, whose final review covers each head, in a repo
+ * with a workspace environment: next() keeps each in the queue after the train tells it its place, so a later pass sees it again.
+ */
+async function queuedSetup(n: number): Promise<World> {
+  const w = await setup(n);
+  await w.db.prepare("UPDATE item_state SET approved_by = 'maint' WHERE repo = 'app'").run();
+  for (let i = 1; i <= n; i++) {
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(i, `${i}`.padEnd(40, "a"), T0, T0);
+  }
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
+  return w;
+}
+
+/**
+ * The train's outside world for the real merge pass (runQueue and the train, src/merge/adapter.ts): the default branch head reads,
+ * nothing else does, so no car is built, the close rule waits (the clock is at the PRs' approval) and every queued PR is told its
+ * place, as a `car-place` event.
+ */
+function trainDeps(): TrainDeps {
+  const ci: CarCi = {
+    start: async () => ({ ok: false, error: "not in this test" }),
+    read: async () => { throw new Error("not in this test"); },
+    failing: async () => [],
+    rerunFailed: async () => "used" as const,
+    cancel: async () => true,
+    close: async () => {},
+    tipGreen: async () => ({ green: false, why: "not in this test", pending: true }),
+  };
+  return {
+    exec: async () => ({ code: 1, stdout: "", stderr: "not in this test" }), querier: {} as Querier, now: () => new Date(T0), root: tmpdir("effects-job-git"),
+    mainHead: async () => "m".repeat(40), ci,
+  };
+}
+
+/** The real merge pass as effectsStep's merge dep; `told` counts the `car-place` events it applies, by PR number. */
+function trainMerge(): MergeAdapter & { told: Map<number, number> } {
+  const train = trainDeps();
+  const told = new Map<number, number>();
+  const counted = (apply: ApplyMergeEvent): ApplyMergeEvent => async (e) => {
+    if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
+    await apply(e);
+  };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }) };
+}
+
+const total = (m: ReadonlyMap<number, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
+
+const noWrites = async () => ({ ok: true as const, result: null });
+
+/**
+ * The statements each event of a merge pass adds, from runs at two sizes: the real pass over `size` queued PRs, each told its
+ * place, as a job runs it (in a settings snapshot that sees the job's own writes), its events applied as effectsStep applies them,
+ * inside a pass's shared reads (`inPass`) or each on its own.
+ */
+async function perEvent(inPass: boolean): Promise<number> {
+  const statements = async (size: number): Promise<number> => {
+    forgetTold();
+    const w = await queuedSetup(size);
+    const merge = trainMerge();
+    const apply: ApplyMergeEvent = async (e) => { await emit(w.db, { item: e.item, at: AT, kind: "merge-event", event: e }); };
+    const pass = () => merge.run(w.db, "app", { id: 0, resumes: 0 }, apply);
+    const { stats } = await w.db.meter(() => withSettingsSnapshot(w.db, () => (inPass ? withSharedReads(w.db, pass) : pass()), undefined, { watchWrites: true }));
+    assert.equal(total(merge.told), size, "every queued PR is told its place");
+    return stats.statements;
+  };
+  const small = await statements(3), large = await statements(8);
+  return (large - small) / (8 - 3);
+}
+
+test("a merge pass's events share the repo-wide reads: each costs fewer statements than the same event outside a pass", async () => {
+  const inside = await perEvent(true), outside = await perEvent(false);
+  assert.ok(inside < outside, `statements per event: ${inside} inside a pass, ${outside} outside one`);
+});
+
+test("a merge pass started before its time is up stops between places, and later jobs tell each PR its place once", async () => {
+  const n = 6, k = 2;
+  const w = await queuedSetup(n);
+  const merge = trainMerge();
+  await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => total(merge.told) >= k });
+  const first = total(merge.told);
+  assert.ok(first >= k && first < n, `the pass stops once its time is up: ${first} of ${n} places told, time up after ${k}`);
+  assert.equal(await effectsWork(w.db, AT, { queues: true, ci: false }), true, "the repo's queue keeps the next job due");
+
+  // Jobs whose time is up before their passes start still tell a place each, until every PR has heard its place.
+  for (let job = 0; job < n && total(merge.told) < n; job++) {
+    const before = total(merge.told);
+    await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => true });
+    assert.ok(total(merge.told) > before, "a pass that starts after the job's time is up tells a place");
+  }
+  await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => false });
+  assert.deepEqual([...merge.told].sort(([a], [b]) => a - b), Array.from({ length: n }, (_, i) => [i + 1, 1]), "each PR's place is told once");
 });
 
 test("a car that forms re-checks its members, not every PR waiting in the repo's queue", async () => {
