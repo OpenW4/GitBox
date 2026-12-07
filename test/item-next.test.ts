@@ -1613,6 +1613,7 @@ describe("review, implement and merge on an issue", () => {
       const asked = decide(issue({ row: unapprovedRow, reviewDone: true, review: { taskId: 40, recommendation: { text: "Implement it and merge it.", commands } } }));
       assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation");
       assert.deepEqual(asked.ask.recommendation, [{ word: "implement", thenMerge: false }], JSON.stringify(commands));
+      assert.match(asked.ask.text, /merge is not approved/, "the text does not leave the review's merge standing");
       assert.ok(!asked.ask.recommendation.some((c) => c.word === "merge"));
       assert.ok(!asked.ask.options?.some((o) => o.commands.some((c) => c.word === "implement" && c.thenMerge)));
     }

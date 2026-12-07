@@ -1409,8 +1409,8 @@ function recommendationAsk(f: PrFacts): Ask {
  * An issue review's recommendation comes back. When the merge is approved already (`review, implement and merge`), a yes and an
  * implement it recommends keep the merge, as planAsk's do. The merge flag of an implement, plan or merge it recommends follows
  * the issue's approval, never the review's words: a bare merge becomes an implement, and on an issue nobody approved for merging
- * a yes implements only, so it never sets a merge approval. The question is built here each time, so reviews stored before
- * this rule follow it too.
+ * a yes implements only, so it never sets a merge approval. A question built here from a review stored before this rule follows
+ * it too, but a question already open is not rebuilt: it keeps its stored commands and their merge flag.
  */
 function issueRecommendationAsk(f: IssueFacts): Ask {
   const review = f.review;
@@ -1427,9 +1427,12 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
     if (c.word === "merge") return { word: "implement", thenMerge: approved };
     return c;
   });
+  // The review's text may still say to merge: it is told apart from what a yes does.
+  const unapprovedMerge = !approved && review?.recommendation?.commands.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge));
+  const note = unapprovedMerge ? " The merge is not approved: a yes does not merge it." : "";
   return {
     kind: "recommendation",
-    text: review?.recommendation?.text ?? (approved ? "The issue review is done. Implement it and merge it?" : "The issue review is done. Implement it?"),
+    text: review?.recommendation ? `${review.recommendation.text}${note}` : approved ? "The issue review is done. Implement it and merge it?" : "The issue review is done. Implement it?",
     recommendation: recommended ?? [approved ? merge : implement],
     options: [...(approved ? both.reverse() : [both[0]!]), { label: "Ask the reporter", commands: [{ word: "ask-author" }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: recommendationCause(null, review?.taskId ?? null),
