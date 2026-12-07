@@ -324,3 +324,53 @@ test("a commit found on an earlier sweep keeps its title when a new reference as
   await run(w, f);
   assert.deepEqual(f.asked[1]!.references.map((r) => r.title).sort(), ["PR 22", "Return None on empty"]);
 });
+
+test("on the sweep, a follow-up whose Location file changed on the default branch after it was filed is a candidate; a later change asks again", async () => {
+  const w = await setup();
+  const located = "Follow-up to #3.\n\nrow() returns the first row of an empty table.\n\nLocation: `src/table.rs:12`";
+  await issue(w, 5);
+  await issue(w, 6);
+  await issue(w, 7, { author: "someone" });
+  for (const n of [5, 6, 7]) await w.db.prepare("UPDATE items SET body = ? WHERE repo = 'app' AND number = ?").run(n === 6 ? located.replace("table.rs", "grid.rs") : located, n);
+  let newest = SHA_ON;
+  const read: string[] = [];
+  const gh: GhRead = async (args) => {
+    const path = args[1] ?? "";
+    if (!path.includes("/commits?")) return { code: 1, out: "", err: "no reads" };
+    read.push(path);
+    assert.ok(path.includes(`since=${encodeURIComponent(T0)}`), "only commits since the issue was filed");
+    return { code: 0, out: path.includes(encodeURIComponent("src/table.rs")) ? `${newest}\t2026-01-10T00:00:00Z\tReturn None on empty\n` : "", err: "" };
+  };
+  let verdict: GroomReply = { verdict: "not-done", evidence: [], missing: [] };
+  const f = fake(w, () => verdict, { gh });
+
+  await run(w, f, true);
+  assert.equal(read.length, 2, "the two own follow-ups' files are read; a person's issue is not");
+  assert.deepEqual(f.asked.map((i) => [i.ref, i.references.map((r) => [r.ref, r.kind])]), [["app#5", [[SHA_ON, "change of the Location file"]]]], "a file with no change since is no candidate");
+  assert.deepEqual(w.gh.writesOf("close"), []);
+
+  await run(w, f, true);
+  assert.equal(f.asked.length, 1, "the same change is not checked twice");
+
+  newest = SHA_OFF;
+  verdict = DONE;
+  await run(w, f, true);
+  assert.deepEqual(f.asked[1]!.references.map((r) => r.ref).sort(), [SHA_ON, SHA_OFF].sort(), "a later change is a new reference, checked with the earlier one");
+  assert.deepEqual(w.gh.writesOf("close").map((x) => x.number), [5], "the defect is gone: closed as completed");
+  assert.ok(!f.comments.at(-1)!.body.includes(SHA_OFF.slice(0, 12)), "the newest change of the file is not credited with the work");
+});
+
+test("a change of the Location file by a pull request that is already a reference adds no second reference", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await w.db.prepare("UPDATE items SET body = ? WHERE repo = 'app' AND number = 5").run("Follow-up to #3.\n\nLocation: `src/table.rs:12`");
+  await pr(w, 20, { state: "MERGED", body: "Part of #5" });
+  const gh: GhRead = async (args) => {
+    const path = args[1] ?? "";
+    if (path.includes("/commits?")) return { code: 0, out: `${SHA_ON}\t2026-01-10T00:00:00Z\tReturn None on empty\n`, err: "" };
+    return path.endsWith(`/commits/${SHA_ON}/pulls`) ? { code: 0, out: "20\n", err: "" } : { code: 1, out: "", err: "no reads" };
+  };
+  const f = fake(w, () => ({ verdict: "not-done", evidence: [], missing: [] }), { gh });
+  await run(w, f, true);
+  assert.deepEqual(f.asked[0]!.references.map((r) => r.ref), ["#20"]);
+});
