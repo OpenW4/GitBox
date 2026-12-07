@@ -269,10 +269,10 @@ const OWN_CHAIN_MAX = 5;
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
- * bound counts those ends since the newest outcome or stop that went on (`infraBound`) and the newest same-error streak of one
- * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
- * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
- * is still pending does not reset it either. Not counted:
+ * bound counts those ends since the newest outcome, stop that went on, or stop counted as a failed work try (`infraBound`) and
+ * the newest same-error streak of one task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or
+ * running task it counts its ends before `since` too, so a new head or command does not reset the bound of a task that stays
+ * live, and a first stop that was dropped or is still pending does not reset it either. Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
  * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
  * that went on already) was a failed work try.
@@ -386,9 +386,9 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
       }
     } else if (r.end_kind === "infra" && unread && !givenBack && inWindow) e.unread = (e.unread ?? 0) + 1;
-    // Only an outcome or a stop the next run went on from ends the bound: a dropped stop started over at the seed, and a pending
-    // one may still be dropped.
-    else if ((r.end_kind === "outcome" || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
+    // Only an outcome, a stop the next run went on from, or a stop past STOPS_CONTINUED_MAX (a failed work try, as a failed
+    // outcome is) ends the bound: a dropped first stop started over at the seed, and a pending one may still be dropped.
+    else if ((r.end_kind === "outcome" || countedStop || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
       delete e.sameInfra;
       delete e.infraBound;
     }
