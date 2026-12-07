@@ -430,6 +430,37 @@ test("a pod on a lost node loses its task", async () => {
   assert.equal(kube.pods.size, 0);
 });
 
+test("a pod on a lost node loses its task while another environment's pass runs beside it", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  for (const id of ["pods-a", "pods-b"]) await createEnv(d, { id, label: id, kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube(), st = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+  await run();
+  const attempts = async () => (await d.get(d.k.selectFrom("build_tasks").select("attempts").where("id", "=", id)))!.attempts;
+  const first = k.only(id);
+  first.status = { phase: "Unknown" };
+  await run();
+  assert.equal((await getTask(d, id))!.state, "running");
+  clock += 6 * 60_000;
+  await run();
+  assert.ok(!k.pods.has(first.metadata.name), "the other environment's pass does not restart the pod's timer");
+  assert.equal(await attempts(), 2, "requeued and claimed again");
+  const second = k.only(id);
+  second.status = { phase: "Unknown" };
+  await run();
+  clock += 6 * 60_000;
+  await run();
+  const t = (await getTask(d, id))!;
+  assert.equal(t.state, "failed");
+  assert.match(t.summary ?? "", /stopped reporting/);
+  assert.equal(k.pods.size, 0);
+  await d.close();
+});
+
 const capacityPass = () => launcherPass({ db, api: kube, capacity: kube, defaultImage: null, log: () => {}, now: () => clock }, state);
 const node = (name: string, cpu: string) => ({ metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "64Gi" } } });
 const UNSCHEDULABLE = { phase: "Pending" as const, conditions: [{ type: "PodScheduled", status: "False", reason: "Unschedulable", message: "0/1 nodes are available: 1 Insufficient cpu." }] };

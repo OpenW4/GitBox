@@ -1,6 +1,6 @@
 // The monitor: the current problems across the repos the reader sees, ranked by impact, with each repo's train line and, for staff,
 // the capacity line (src/eval/monitor.ts; no model call). No HTTP route serves it: the MCP `monitor` tool (and through it
-// `autocraft monitor`) calls `get` directly.
+// `autocraft monitor`) calls `get` directly. A reader without internals gets nothing of a quiet pull request's records.
 import { loadOverviewFacts } from "../../../data/views/overview.ts";
 import { findProblems } from "../../../eval/monitor.ts";
 import type { Req } from "../../types.ts";
@@ -34,7 +34,7 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
   const [found, capacity] = await Promise.all([
-    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff }, console.log),
+    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff, quiet: r.quiet }, console.log),
     r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
   ]);
   return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, capacity };
