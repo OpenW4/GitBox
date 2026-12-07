@@ -747,19 +747,20 @@ async function jobWorkersCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
  * THRESHOLDS.referenceRebuildFailingMs or THRESHOLDS.referenceRebuildFailures times in a row. Ok again once a rebuild succeeds.
  */
 async function referenceHashesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  // One worker's entry as a whole (its stamp is not published, so entries of two workers do not add up): of those over a
+  // threshold, the one with the most failures, then the earliest first failure.
   const byRepo = new Map<string, { since: string; failures: number; error: string }>();
   for (const w of f.jobWorkers.workers) {
     if (!freshWorker(w, nowMs)) continue;
     for (const x of w.reference_failing ?? []) {
+      if (x.failures < THRESHOLDS.referenceRebuildFailures && !(nowMs - Date.parse(x.since) >= THRESHOLDS.referenceRebuildFailingMs)) continue;
       const e = byRepo.get(x.repo);
-      if (!e) byRepo.set(x.repo, { since: x.since, failures: x.failures, error: x.error });
-      else byRepo.set(x.repo, { since: x.since < e.since ? x.since : e.since, ...(x.failures > e.failures ? { failures: x.failures, error: x.error } : { failures: e.failures, error: e.error }) });
+      if (!e || x.failures > e.failures || (x.failures === e.failures && x.since < e.since)) byRepo.set(x.repo, { since: x.since, failures: x.failures, error: x.error });
     }
   }
   const out: Check[] = [];
   for (const [repo, e] of [...byRepo].sort(([a], [b]) => a.localeCompare(b))) {
     const ms = nowMs - Date.parse(e.since);
-    if (e.failures < THRESHOLDS.referenceRebuildFailures && !(ms >= THRESHOLDS.referenceRebuildFailingMs)) continue;
     out.push({
       id: `reference-hashes:${repo}`, state: "warn", group: "reference-hashes", repo, since: e.since, to: "/pipeline",
       text: `The reference quote check is off for ${repo}: the rebuild of its stored shingle hashes has failed ${e.failures} time${e.failures === 1 ? "" : "s"} in ${minutes(Math.max(0, ms))} (${clip(e.error, 200)}); replies that quote its reference pages go out unchecked until a rebuild succeeds`,

@@ -89,6 +89,11 @@ const rebuilds = new Map<string, { running: Promise<void>; failed?: RebuildFaile
 const REBUILD_TIMEOUT_MS = 15 * 60_000;
 /** A failed rebuild is not tried again for the same folder within this time. */
 const REBUILD_RETRY_MS = 10 * 60_000;
+/**
+ * A failed rebuild that no attempt has refreshed in this time is no longer published (referenceRebuildFailures): its folder is
+ * no longer linted in this process, so another process's rebuild may well have fixed it.
+ */
+const FAILURE_STALE_MS = 60 * 60_000;
 const shingleThread = new ThreadCall<ShingleBuild, ShingleBuilt>(new URL("./reference-shingles-worker.ts", import.meta.url), "reference shingles", undefined, { timeoutMs: REBUILD_TIMEOUT_MS });
 
 const code = (e: unknown): string | undefined => (e as NodeJS.ErrnoException).code;
@@ -110,14 +115,15 @@ function rebuild(dir: string, file: string, stamp: string, why: string): string 
         loaded.delete(dir);
       },
       (e: unknown) => {
-        const error = (e as Error)?.message ?? String(e);
+        const error = (e as Error)?.message || String(e);
         console.log(`reference shingles of ${dir}: rebuild failed: ${error}`);
         const now = Date.now(), same = prev?.failedStamp === stamp;
         rebuilds.set(dir, { failedStamp: stamp, failedAt: now, firstFailedAt: same ? prev.firstFailedAt : now, failures: same ? prev.failures + 1 : 1, error });
       },
     );
   });
-  rebuilds.set(dir, prev ? { running, failed: prev } : { running });
+  // The failure before it counts on only for the same stamp: a new stamp's rebuild shows no earlier stamp's count or time.
+  rebuilds.set(dir, prev?.failedStamp === stamp ? { running, failed: prev } : { running });
   return `${why}; being built`;
 }
 
@@ -133,6 +139,8 @@ export async function referenceHashes(dir: string): Promise<{ hashes: Float64Arr
   try {
     stamp = stampOfStat(await stat(dir));
   } catch (e) {
+    // A folder that is gone (or unreadable) has no rebuild to fail: its failure, if any, is dropped.
+    dropFailure(dir);
     return { skipped: `the folder is unreadable (${(e as Error).message})` };
   }
   const r = rebuilds.get(dir);
@@ -157,19 +165,29 @@ export async function referenceHashes(dir: string): Promise<{ hashes: Float64Arr
   }
   if (!hit.file) return { skipped: rebuild(dir, file, stamp, "corrupt or of another format") };
   if (hit.file.stamp !== stamp) return { skipped: rebuild(dir, file, stamp, "stale") };
+  // A good file written by an import or another process clears this process's failure too.
+  dropFailure(dir);
   return { hashes: hit.file.hashes };
+}
+
+/** Drops the folder's failed rebuild, unless one is running. */
+function dropFailure(dir: string): void {
+  const r = rebuilds.get(dir);
+  if (r && !("running" in r)) rebuilds.delete(dir);
 }
 
 /**
  * The reference folders of this process whose shingle file rebuild has failed and not succeeded since (one running again
- * included): the repo, the first failure for the folder's current stamp, how many failed in a row and the last error. The job
- * worker publishes it with its beat, for the `reference-hashes` health check (src/health-checks.ts).
+ * included, one whose last failure is older than FAILURE_STALE_MS not): the repo, the first failure for the folder's current
+ * stamp, how many failed in a row and the last error. The job worker publishes it with its beat, for the `reference-hashes`
+ * health check (src/health-checks.ts).
  */
 export function referenceRebuildFailures(): ReferenceRebuildFailure[] {
   const out: ReferenceRebuildFailure[] = [];
+  const now = Date.now();
   for (const [dir, r] of rebuilds) {
-    const f = "running" in r ? r.failed : r;
-    if (f) out.push({ repo: basename(dir), since: new Date(f.firstFailedAt).toISOString(), failures: f.failures, error: f.error });
+    const running = "running" in r, f = running ? r.failed : r;
+    if (f && (running || now - f.failedAt < FAILURE_STALE_MS)) out.push({ repo: basename(dir), since: new Date(f.firstFailedAt).toISOString(), failures: f.failures, error: f.error });
   }
   return out.sort((a, b) => a.repo.localeCompare(b.repo));
 }
