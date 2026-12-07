@@ -9,7 +9,7 @@ import { prepareEnvironment, type PreparedEnv, type SandboxInfo } from "./enviro
 import { removeContainer, runContainer, type RunOutcome } from "./container.ts";
 import { applyPatch } from "./patch.ts";
 import { discardDir, removeTree, STUCK_PREFIX } from "./rmtree.ts";
-import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, sourceDownloadCap, sourceFailure } from "./tarball.ts";
+import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, sourceDownloadCap, sourceFailure, SourceTooLarge } from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
@@ -106,11 +106,13 @@ export function collectArtifacts(out: string, globs: string[], taken: Set<string
 
 /**
  * The largest tree a task's source may unpack to: the repo's source size limit the task carries (the setting's default from a
- * coordinator that sends none), capped by the worker's own `maxSourceMb` when it sets one.
+ * coordinator that sends none), capped by the worker's own `maxSourceMb` when it sets one. `workerCap` says whether that cap
+ * is the binding one: set and below the task's limit, so a source refused for its size was refused by the worker's setting.
  */
-export function sourceMaxBytes(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "sourceMaxBytes">): number {
+export function sourceMaxBytes(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "sourceMaxBytes">): { maxBytes: number; workerCap: boolean } {
   const limit = task.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
-  return cfg.maxSourceMb === undefined ? limit : Math.min(limit, cfg.maxSourceMb * 1024 ** 2);
+  const own = cfg.maxSourceMb === undefined ? undefined : cfg.maxSourceMb * 1024 ** 2;
+  return own !== undefined && own < limit ? { maxBytes: own, workerCap: true } : { maxBytes: limit, workerCap: false };
 }
 
 export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: TaskSink, signal: AbortSignal, o: { fetchImpl?: typeof fetch; note?: (s: string) => void; crates?: CrateVerifier } = {}): Promise<ExecResult> {
@@ -134,13 +136,15 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
     if (!image) return { results, summary: `no image for toolchains ${wanted.join(", ")}`, cancelled: false };
 
     await emit("source", `fetching source for ${task.repo}@${task.headSha.slice(0, 12)}\n`);
+    const { maxBytes, workerCap } = sourceMaxBytes(cfg, task);
     try {
-      const maxBytes = sourceMaxBytes(cfg, task);
       const files = await downloadAndExtract(task.sourceUrl, paths.src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, o.fetchImpl);
       await emit("source", `unpacked ${files} files\n`);
     } catch (e) {
-      await emit("source", `${sourceFailure(e)}\n`);
-      return { results, summary: sourceFailure(e).slice(0, 300), cancelled: false };
+      // Refused under the worker's own cap: say so, since `maxSourceMb` once capped only the compressed download.
+      const failure = `${sourceFailure(e)}${workerCap && e instanceof SourceTooLarge ? `, over the worker's maxSourceMb of ${cfg.maxSourceMb} MiB` : ""}`;
+      await emit("source", `${failure}\n`);
+      return { results, summary: failure.slice(0, 300), cancelled: false };
     }
     if (task.patch !== undefined) {
       const err = await applyPatch(task.patch, paths.src, dir);

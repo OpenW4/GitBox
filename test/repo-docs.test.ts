@@ -55,3 +55,18 @@ test("the repo docs come from the default branch, and the prompt names them only
   assert.ok(claudeArgs("eval.investigate", "opus", true, undefined, null, false, false, true).join(" ").includes("--add-dir /repo-docs"));
   assert.ok(!claudeArgs("eval.investigate", "opus", true).join(" ").includes("repo-docs"));
 });
+
+test("calls for one commit that run at once each get a directory with every document", async () => {
+  const docs = { "AGENTS.md": "rules", "ROADMAP.md": "roadmap" };
+  let calls = 0;
+  const deps = {
+    headOf: async () => "d".repeat(40),
+    // Reads that end a little apart, so one call writes while the next one starts.
+    read: async () => (await new Promise((ok) => setTimeout(ok, calls++ % 4)), docs),
+  };
+  for (let round = 0; round < 15; round++) {
+    const root = join(dir, "at-once", String(round));
+    const got = await Promise.all([1, 2, 3, 4].map(() => repoDocsFor("together", "main", deps, root)));
+    for (const d of got) assert.deepEqual(d && readdirSync(d).sort(), ["AGENTS.txt", "ROADMAP.md"]);
+  }
+});

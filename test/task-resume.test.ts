@@ -23,7 +23,7 @@ import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
+import { endJob, recoverJobs, RUNNER_CRASH_LIMIT } from "../src/runner/lifecycle.ts";
 import { RUN_TAKEOVERS_MAX, taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
 import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
@@ -343,7 +343,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     taskState: async () => "running",
     inputs: {
       item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-      reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
     },
   };
   const base: KindModule = {
@@ -460,7 +460,7 @@ async function leasedRunCall(job: { resumes: number; crashResumes: number; cance
   };
   const inputs: SessionDeps["inputs"] = {
     item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-    reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
   };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
@@ -518,7 +518,7 @@ test("a call leased on a Task Runner outlives a runner killed past its job's cra
 
   // A new leader recovers the job (no stop mark: a kill): past its crash limit it fails, and the call its task's open run waits on stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   // The Task Runner answers while no job runs the task.
   const report = { outcome: "replied", summary: "Looks right." };
@@ -553,7 +553,7 @@ test("a review in its passes whose job ended unresumed keeps its leased pass cal
 
   // Recovered past its crash limit, the job fails; the pass call the open run's passes record names stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   const report = { outcome: "replied", summary: "Looks right." };
   assert.deepEqual(await submitCall(db, lease.secret, { ok: true, text: JSON.stringify(report), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });

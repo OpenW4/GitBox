@@ -110,7 +110,7 @@ test("GET /healthz/checks answers 503 with a stale worker and shows no repo name
   await db.run(db.k.insertInto("build_envs").values({ id: "sandbox", label: "Sandbox", kind: "local-sandbox", enabled: 1, slots: 2, key_hash: "h", last_seen_at: at(6 * 60_000), created_at: at(86_400_000) }));
   await db.run(db.k.insertInto("sync_repo_errors").values({ repo: "a", kind: "not-found", message: "x", since: at(1000), at: at(1000) }));
   // The header stands in for a staff session: anonymous callers get names and states only.
-  const server = createServer(async (req, res) => { if (!await serveChecks(req, res, db, now, 0, async (r) => r.headers["x-staff"] === "1")) res.writeHead(404).end(); });
+  const server = createServer((req, res) => void (async () => { if (!await serveChecks(req, res, db, now, 0, async (r) => r.headers["x-staff"] === "1")) res.writeHead(404).end(); })());
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/healthz/checks`;
   try {
