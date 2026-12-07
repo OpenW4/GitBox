@@ -206,7 +206,7 @@ async function main(): Promise<number> {
   // ---- fake cluster and ledger -------------------------------------------------------------------------------------------
   const cluster = await startCluster({ startMs: POD_START_MS, toolMs: () => cfg.toolMs[0] + Math.random() * (cfg.toolMs[1] - cfg.toolMs[0]) });
   const ledger = { started: 0, answered: 0, tools: 0, toolErrors: 0, toolErrorKinds: new Map<string, number>() };
-  const ledgerServer = createServer(async (req, res) => {
+  const ledgerServer = createServer((req, res) => void (async () => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     try {
@@ -217,7 +217,7 @@ async function main(): Promise<number> {
       else if (m.ev.startsWith("toolerr ")) { const k = m.ev.slice(8, 90).replace(/\d+/g, "N"); ledger.toolErrorKinds.set(k, (ledger.toolErrorKinds.get(k) ?? 0) + 1); }
     } catch { /* ignore */ }
     res.writeHead(200).end("ok");
-  });
+  })());
   const ledgerPort = await freePort();
   await new Promise<void>((r) => ledgerServer.listen(ledgerPort, "127.0.0.1", r));
 
@@ -678,7 +678,8 @@ async function main(): Promise<number> {
     }
   };
   // One read at a time: a read slower than WATCH_MS must not let an older one apply its reading after a newer one.
-  let watchRun: Promise<void> | null = null;
+  // Widened by hand: it is assigned in watchTick, which TypeScript does not see, so it would narrow it to null.
+  let watchRun = null as Promise<void> | null;
   /** The message of the last lease read when it failed (cleared by the next that works); a check fails on it at the end. */
   let watchError: string | null = null;
   const watchTick = (): Promise<void> => (watchRun ??= watchLost().then(() => { watchError = null; }, (e: Error) => { watchError = e.message; note(`lease watch: ${e.message}`); }).finally(() => { watchRun = null; }));
