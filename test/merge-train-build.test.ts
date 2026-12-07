@@ -86,9 +86,8 @@ both("a resolution made onto a car's clean tip is reused when the car is built o
   assert.deepEqual(built.unresolved, [], "no new resolution is asked for");
 });
 
-both("a car whose PRs pin one upstream at different commits is repinned once, to the oldest default-branch commit holding them all", async ({ db }) => {
-  const { git, commit, isAncestor, file } = await repo();
-  // The upstream's default branch: u1 then u2 then u3, one line.
+/** An upstream's cache holding its default branch: u1 then u2 then u3, one line. */
+async function upstream() {
   const up = new Git(exec, mkdtempSync(join(SCRATCH, "train-upstream-")), "libs");
   await up.init();
   let u = "";
@@ -99,7 +98,12 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
     u = (await up.must(["commit-tree", t, ...(u ? ["-p", u] : []), "-m", `u${i}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
     ups.push(u);
   }
-  const [u1, u2, u3] = ups as [string, string, string];
+  return { up, ups: ups as [string, string, string] };
+}
+
+both("a car whose PRs pin one upstream at different commits is repinned once, to the oldest default-branch commit holding them all", async ({ db }) => {
+  const { git, commit, isAncestor, file } = await repo();
+  const { up, ups: [u1, u2, u3] } = await upstream();
   const manifest = (rev: string, extra = "") => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n${extra}`;
   const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\ndependencies = [\n "libs",\n]\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
   const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1), "src/main.rs": "fn main() {}\n" });
@@ -151,6 +155,31 @@ both("an upstream whose history cannot be read leaves its pins a plain git merge
   assert.equal(queued.length, 0, "no lockfile rebuild for an upstream that cannot be read");
   assert.ok(built.cars.length > 0, "the car is built");
   assert.ok(!built.cars.some((c) => c.held), "the car does not wait for a repin");
+});
+
+both("a pin on an upstream commit the upstream cache lacks gets no repin target: the car is built and the pin merges as plain git", async ({ db }) => {
+  const { git, commit, file } = await repo();
+  const { up, ups: [u1, , u3] } = await upstream();
+  // A fork's commit, an unmerged branch, one force-pushed away or a mistyped id: the cache, which fetched the default branch, lacks it.
+  const absent = "a".repeat(40);
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1), "src/main.rs": "fn main() {}\n" });
+  const a = await commit([main], { "Cargo.toml": manifest(absent), "Cargo.lock": lock(absent) });
+  const b = await commit([main], { "src/b.rs": "\n" });
+  const queued: unknown[] = [];
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async (i) => { queued.push(i); return 41; }, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  const car = built.cars[0]!;
+  assert.deepEqual(car.merged.map((m) => m.number), [1, 2], "both PRs are in the car");
+  assert.ok(!car.held, "the car does not wait for a repin");
+  assert.equal(queued.length, 0, "no repin target is planned");
+  assert.equal(await file(car.tip, "Cargo.toml"), await file(a, "Cargo.toml"), "#1's pin merges as plain git");
+  assert.equal(await file(car.tip, "Cargo.lock"), await file(a, "Cargo.lock"));
 });
 
 both("a merge commit names who queued the PR as its author, with AutoCraft committing it as co-author", async ({ db }) => {

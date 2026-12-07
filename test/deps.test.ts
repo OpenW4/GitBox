@@ -513,6 +513,10 @@ lib-core = { git = "https://github.com/acme/lib", rev = "${OLD}" }
   assert.equal(await highestNeeded(g, c3, [c3, c1]), c3);
   assert.equal(await highestNeeded(g, c3, [c2, s1]), m, "on two sides of a merge: the merge that joins them");
   assert.equal(await highestNeeded(g, c3, [c2, loose]), null, "a commit off the default branch is not the train's to move");
+  // A commit made after the clone (as one on a fork or a branch the cache never fetched): git cannot place it, and nothing is thrown.
+  const absent = commit("absent");
+  assert.equal(await highestNeeded(g, c3, [c2, absent]), null, "a commit the clone lacks is not on its default branch");
+  assert.equal(await highestNeeded(g, c3, [absent, c2]), null, "nor when it comes first");
 
   // A running review's start head is kept only when the new head holds it; one git cannot place is left out, never thrown.
   const { gitStartsUnder } = await import("../src/item/facts.ts");
