@@ -25,7 +25,7 @@ export const EVAL_LIMITS = {
   callsPerMergeFactor: 3,
   ciSlowMinMs: 15 * MIN,
   ciSlowFactor: 1.5,
-  /** Builds of the same repo and step in the 7 days that the median needs. */
+  /** Builds of the same repo, step and plan in the 7 days that the median needs. */
   ciSlowMinBuilds: 3,
   podStartMs: 3 * MIN,
   taskStartGapMs: 2 * MIN,
@@ -300,13 +300,16 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
   }
 }
 
-/** Build tasks over 15 minutes and 1.5 times their repo and step's 7-day median, with where the time went. */
+/**
+ * Build tasks over 15 minutes and 1.5 times the 7-day median of the builds of their repo and step with the same plan (the same set
+ * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went.
+ */
 function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS, day = now - 24 * HOUR;
   const ran = f.builds.filter((b) => (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
   const total = (b: (typeof ran)[number]): number => Date.parse(b.endedAt!) - Date.parse(b.queuedAt);
   const phases = phasesBy(f, "build");
-  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}`)) {
+  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}\u0000${[...new Set(b.plan)].sort().join("\u0001")}`)) {
     if (rows.length < L.ciSlowMinBuilds) continue;
     const med = median(rows.map(total));
     for (const b of rows) {
@@ -324,7 +327,7 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       } else parts.push("no pod phases recorded");
       if (b.steps?.length) parts.push(`steps: ${[...b.steps].sort((x, y) => y.durationMs - x.durationMs).slice(0, 8).map((s) => `${s.step} ${dur(s.durationMs)}`).join(", ")}`);
       collect(out, `ci-slow:${b.step}`, "ci-slow", {
-        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds): ${parts.join("; ")}`.slice(0, 600),
+        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds of the same plan): ${parts.join("; ")}`.slice(0, 600),
         ...(b.number && { ref: { repo: b.repo, number: b.number } }),
       });
     }
