@@ -1212,7 +1212,7 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
     const said = f.n ?? Math.max(0, ...before) + 1 + i;
     const n = taken.has(said) ? free() : said;
     taken.add(n);
-    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), taskId: task.id, state: "listed" };
+    const part: Part = { n, title: f.title, detail: f.detail, source: "review", blocking: f.blocking, ...(f.class && { class: f.class }), file: f.file, line: f.line, ...(f.placement && { placement: f.placement }), ...(f.severity && { severity: f.severity }), taskId: task.id, state: "listed" };
     // Code that belongs upstream is a follow-up, whatever the recommendation says: moving it is not a change to this PR.
     added.push((approved && f.blocking) || ((fixUp || (approved && recommends(said))) && !f.placement) ? plan(part) : part);
   });
@@ -1494,6 +1494,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
     }
     const notes: string[] = [];
+    // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.
+    const lows: string[] = [];
     let row1 = it.row;
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
@@ -1594,7 +1596,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
-      effects.push(...await postMergeEffects(db, item, task.id, end.result));
+      effects.push(...await postMergeEffects(db, item, task.id, end.result, lows));
     }
     let queued = row2.mergeQueued;
     let started = false;
@@ -1690,7 +1692,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at)));
+      effects.push(...(await d.followUpEffects(db, item, at, lows)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
@@ -1721,7 +1723,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (moved && gaveUp && original.wait?.kind === "github" && original.wait.detail.what === "deps") {
       notes.push(`the dependency pins at ${gaveUp.head.slice(0, 7)} could not be read (${gaveUp.fails} tries): it goes on with the pins CI built`);
     }
-    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null;
+    if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
+    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0;
     const refused = it.refused;
     // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
     const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";

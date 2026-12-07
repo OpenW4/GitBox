@@ -13,7 +13,7 @@ import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, liveOf, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
@@ -39,6 +39,9 @@ import { claimForWork, issueInfo, pullRequestInfo, releaseItem } from "../github
 import { pipelineMe } from "../github/pipeline-account.ts";
 import { ownerOf } from "../owners.ts";
 import { forPerson, worked } from "./assignment.ts";
+import { modelFollowUpDupeJudge, sameDefect, sameFileIssues, type FollowUpDupeJudge } from "./followup-dupes.ts";
+import { FOLLOWUP_LABEL } from "./followup-template.ts";
+import { scoped } from "../runner/job-scope.ts";
 
 /** The audit login of the core's writes. */
 export const ACTOR = "core";
@@ -51,6 +54,10 @@ export type WriterDeps = {
   discordKeys: () => DiscordKeys | null;
   /** The channel of `notify` effects; null when this instance has no Discord bot. */
   notice: () => NoticeSender | null;
+  /** Whether a follow-up is the same defect as an open issue of the same file (src/effects/followup-dupes.ts). */
+  followUpJudge: FollowUpDupeJudge;
+  /** The repos whose follow-up label the job made sure exists. */
+  labelled: () => Set<string>;
 };
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
@@ -208,11 +215,18 @@ async function deleteBranch(db: Db, d: WriterDeps, e: Of<"delete-branch">, row: 
   return { deleted: r.stdout === "gone" ? "gone already" : e.branch };
 }
 
+/** What filing a follow-up did: a new issue, or (`commented`) a comment on an open issue of the same defect. */
+export type FiledFollowUp = { number: number; url: string; repo: string; commented?: true };
+
 /**
  * Files a follow-up issue; `body` carries the row's marker, by which a resend finds the issue instead. What the filed issue
  * starts (the part's `filedAs`, a regression's fix) is the outbox's, after the write (src/effects/outbox.ts afterIssueFiled).
+ * A follow-up that names a file, other than a classed blocking post-merge finding (fixed at once), is first compared with the
+ * open follow-up and self-evaluation issues of its repo that name the same file: the first that is the same defect gets the
+ * follow-up as a comment instead of a new issue. A new issue gets the follow-up label, made once per repo and job; when the
+ * label cannot be made the issue is filed without it.
  */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<{ number: number; url: string; repo: string }> {
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<FiledFollowUp> {
   const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo);
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
@@ -224,8 +238,36 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
       if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url, repo: r };
     }
   }
-  const made = await createIssue({ db, login: ACTOR }, g, d.exec, { repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup" },
-    { by: "model", kind: "follow-up", model: null }, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
+  const w = { db, login: ACTOR };
+  const note: Note = { by: "model", kind: "follow-up", model: null };
+  if (e.file && !e.regression) {
+    for (const open of await sameFileIssues(db, repo, e.file)) {
+      const same = await sameDefect(db, { repo, followup: { title: e.title, body: e.body, file: e.file, line: e.line ?? null }, issue: open }, d.followUpJudge);
+      if (!same) continue;
+      const on = { repo, number: open.number };
+      if (mayHaveSent(row)) {
+        const found = await postedComment(d, on, row);
+        if (found) return { number: open.number, url: found.url ?? "", repo, commented: true };
+      }
+      const r = await ghComment(w, g, d.exec, "core-comment", { ...on, pr: false }, note, `The same defect was found again:\n\n${e.body}`, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
+      if (r.code !== 0) throw failed(`${repo}#${open.number}: the follow-up was not commented`, r);
+      return { number: open.number, url: r.stdout.trim().split("\n").pop() ?? "", repo, commented: true };
+    }
+  }
+  let labels: string[] = [];
+  const labelled = d.labelled();
+  if (labelled.has(repo)) labels = [FOLLOWUP_LABEL.name];
+  else {
+    try {
+      await ensureLabel(w, g, d.exec, { repo, ...FOLLOWUP_LABEL });
+      labelled.add(repo);
+      labels = [FOLLOWUP_LABEL.name];
+    } catch (err) {
+      console.error(`core: the label ${FOLLOWUP_LABEL.name} could not be made in ${repo}: ${oneLine(err instanceof Error ? err.message : String(err))}; the follow-up is filed without it`);
+    }
+  }
+  const made = await createIssue(w, g, d.exec, { repo, target: itemId(e.item), title: e.title, body: e.body, action: "core-followup", labels },
+    note, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
   return { ...made, repo };
 }
 
@@ -323,6 +365,9 @@ async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row
   return { edited: e.parts, ...(out.left && { skipped: out.left }) };
 }
 
+/** The repos whose follow-up label the running job made (ensureLabel), shared by every set of writers it uses. */
+const labelledRepos = scoped(() => new Set<string>());
+
 /**
  * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the effects step runs the merge pass
  * instead).
@@ -349,6 +394,8 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
       }
       return keys;
     }),
+    followUpJudge: deps?.followUpJudge ?? modelFollowUpDupeJudge,
+    labelled: deps?.labelled ?? labelledRepos,
     notice: deps?.notice ?? (() => {
       if (notice) return notice;
       const k = d.discordKeys();

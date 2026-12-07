@@ -3,6 +3,9 @@
 import { cleanLine, outsideCode } from "../task/review/post-format.ts";
 import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts";
 
+/** The label of every follow-up issue AutoCraft files, by which grooming and the comparison of new follow-ups find them. */
+export const FOLLOWUP_LABEL = { name: "autocraft-followup", color: "c5def5", description: "Follow-up work AutoCraft found in a pull request" };
+
 export const ISSUE_TITLE_MAX = 120;
 export const ISSUE_BODY_MAX = 6000;
 
@@ -61,6 +64,12 @@ export function refusal(texts: string[], login: string): string | null {
   if (/autocraft/i.test(all)) return "the text names the product";
   if (login && new RegExp(`(?<![\\w-])${login.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "i").test(all)) return "the text names the pipeline's account";
   return null;
+}
+
+/** The file and line of a follow-up body's Location line (issueBody), or null when it has none. */
+export function locationOf(body: string): { file: string; line: number | null } | null {
+  const m = /^Location: `([^`\n]+?)(?::(\d+))?`[ \t]*$/m.exec(body);
+  return m ? { file: m[1]!, line: m[2] ? Number(m[2]) : null } : null;
 }
 
 /**

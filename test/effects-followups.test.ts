@@ -216,3 +216,123 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
   await tdb.close();
 });
+
+async function mergedWith(db: Db, parts: ItemRow["parts"]): Promise<void> {
+  const r = await ensureItemRow(db, ITEM, "pr", AT);
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+}
+
+async function doneTask(db: Db, followUps: unknown[]): Promise<number> {
+  const t = await insertTask(db, { item: ITEM, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "aaa" }, AT);
+  await moveTask(db, t.id, ["queued"], { state: "done", at: AT, outcome: "pushed", result: { summary: "s", followUps: followUps as never } });
+  return t.id;
+}
+
+test("a low-severity part, task follow-up or post-merge finding is noted, not filed; a medium one is filed with its location", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [
+    { n: 1, title: "Reword the retry log line", source: "review", blocking: false, severity: "low", file: "src/log.ts", line: 4, state: "listed" },
+    { n: 2, title: "The queue drain stalls on an empty batch", source: "review", blocking: false, severity: "medium", file: "src/queue.ts", line: 80, state: "listed" },
+  ]);
+  await doneTask(db, [{ title: "Rename the helper", body: "Naming.", file: "src/util.ts", line: 9, severity: "low" }]);
+  const lows: string[] = [];
+  const effects = await followUpEffects(db, ITEM, AT, lows);
+  assert.deepEqual(effects.map((e) => e.kind === "open-issue" && e.title), ["The queue drain stalls on an empty batch"]);
+  assert.ok(effects[0]!.kind === "open-issue" && effects[0]!.body.includes("Location: `src/queue.ts:80`"));
+  assert.equal(lows.length, 2, "both low ones are noted for the item's history");
+  assert.ok(lows.some((l) => l.includes("Reword the retry log line") && l.includes("src/log.ts:4")));
+
+  const pmLows: string[] = [];
+  const pm = await postMergeEffects(db, ITEM, 9, { summary: "s", findings: [
+    { title: "Comment says seconds, code uses ms", detail: "Wording.", blocking: false, severity: "low", file: "src/time.ts", line: 3 },
+    { title: "Drops the last row", detail: "Stops early.", blocking: true, class: "regression", severity: "low", file: "src/rows.ts", line: 7 },
+  ] }, pmLows);
+  assert.deepEqual(pm.map((e) => e.kind === "open-issue" && e.title), ["Drops the last row"], "a blocking finding is filed whatever its severity");
+  assert.equal(pmLows.length, 1);
+  await tdb.close();
+});
+
+test("follow-ups of one item in the same file within 20 lines are filed once, the part first; one further away is filed too", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await mergedWith(db, [{ n: 1, title: "The drain loops when the lease ends", source: "review", blocking: false, file: "src/a.ts", line: 10, state: "listed" }]);
+  await doneTask(db, [
+    { title: "Lease expiry makes the drain repeat its batch", body: "Same place.", file: "src/a.ts", line: 25, severity: "high" },
+    { title: "The cache read fails on a cold start", body: "Elsewhere.", file: "src/a.ts", line: 60 },
+  ]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  const titles = effects.map((e) => e.kind === "open-issue" ? e.title : "");
+  assert.deepEqual(titles.sort(), ["The cache read fails on a cold start", "The drain loops when the lease ends"]);
+  await enqueue(db, effects, AT);
+  // A post-merge review's non-blocking finding next to one filed already is not filed again; a blocking one always is.
+  const later = await postMergeEffects(db, ITEM, 9, { summary: "s", findings: [
+    { title: "The drain retries forever", detail: "Again.", blocking: false, file: "src/a.ts", line: 15 },
+    { title: "The drain drops a batch", detail: "Broken.", blocking: true, file: "src/a.ts", line: 12 },
+  ] });
+  assert.deepEqual(later.map((e) => e.kind === "open-issue" && e.title), ["The drain drops a batch"]);
+  await tdb.close();
+});
+
+test("over the daily cap the higher severity is filed first and the rest wait for the next UTC day", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "followup_daily_max", "2");
+  const other = { repo: ITEM.repo, number: 8 };
+  const issue = (item: typeof ITEM, key: string, severity?: "high" | "medium") => ({ item, as: null, key: `followup:${item.repo}#${item.number}:${key}`, kind: "open-issue" as const, title: key, body: key, ...(severity && { severity }) });
+  let n = 100;
+  const sent: string[] = [];
+  const send = async (_db: Db, row: EffectRow) => { sent.push(row.effect.kind === "open-issue" ? row.effect.title : ""); return { ok: true as const, result: { number: ++n, url: "u" } }; };
+  await enqueue(db, [issue(ITEM, "earlier")], AT);
+  await runOutbox(db, AT, { send });
+  const later = "2026-11-29T15:00:00.000Z";
+  await enqueue(db, [issue(ITEM, "medium-a", "medium"), issue(other, "high-b", "high"), issue(other, "plain-b")], later);
+  await runOutbox(db, later, { send });
+  assert.deepEqual(sent, ["earlier", "high-b"], "one filed today and room for one: the high one goes");
+  const waiting = [...await effectsOf(db, ITEM), ...await effectsOf(db, other)].filter((r) => r.state === "pending");
+  assert.deepEqual(waiting.map((r) => r.nextAt), ["2026-11-30T00:00:00.000Z", "2026-11-30T00:00:00.000Z"], "the rest wait for the next UTC day");
+  assert.ok(waiting.every((r) => r.tries === 0), "a held follow-up counts no try");
+  await runOutbox(db, "2026-11-30T00:05:00.000Z", { send });
+  assert.deepEqual(sent.slice(2).sort(), ["medium-a", "plain-b"]);
+  await tdb.close();
+});
+
+test("a follow-up that is the same defect as an open follow-up of its file becomes a comment there; otherwise a labelled issue is filed", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  const q = queryDb(db);
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
+  await reloadRepoOwners(db);
+  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
+  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 31, kind: "issue", state: "OPEN", author: "lee", title: "Someone's note", body: "Location: `src/a.ts:12`", created_at: AT }));
+  const item = { repo: "app", number: 1 };
+  const r = await ensureItemRow(db, item, "pr", AT);
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA }, r.version));
+  const calls: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    calls.push(args);
+    if (args[0] === "issue" && args[1] === "create") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/40\n`, stderr: "" };
+    if (args[0] === "issue" && args[1] === "comment") return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/issues/${args[2]}#issuecomment-5\n`, stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const effect = { item, as: null, key: "followup:app#1:task:5:0", kind: "open-issue" as const, title: "Lease expiry repeats the drain", body: "Follow-up to #1.\n\nRepeats.\n\nLocation: `src/a.ts:14`", file: "src/a.ts", line: 14 };
+  const row: EffectRow = { id: 7, effect, state: "pending", tries: 0, nextAt: AT, createdAt: AT, doneAt: null, error: null, result: null };
+  const asked: number[] = [];
+  const same = coreWriters({ exec, labelled: () => new Set(), followUpJudge: { jev: async (_db, a) => { asked.push(a.issue.number); return "unsure"; }, haiku: async () => true } });
+  assert.deepEqual(await same["open-issue"]!(db, effect, row), { number: 30, url: `https://github.com/${TEST_OWNER}/app/issues/30#issuecomment-5`, repo: "app", commented: true });
+  assert.deepEqual(asked, [30], "only the open follow-up of the same file is compared");
+  assert.ok(calls.some((a) => a[0] === "issue" && a[1] === "comment" && a[2] === "30"));
+  assert.ok(!calls.some((a) => a[0] === "issue" && a[1] === "create"), "no new issue");
+
+  calls.length = 0;
+  const unsure = coreWriters({ exec, labelled: () => new Set(), followUpJudge: { jev: async () => "unsure", haiku: async () => "unread" } });
+  assert.equal((await unsure["open-issue"]!(db, effect, row) as { number: number }).number, 40);
+  const create = calls.find((a) => a[0] === "issue" && a[1] === "create")!;
+  assert.ok(create.includes("--label") && create.includes("autocraft-followup"), "a new follow-up carries the label");
+  assert.ok(calls.some((a) => a[0] === "label" && a[1] === "create"), "the label is made first");
+  await tdb.close();
+});

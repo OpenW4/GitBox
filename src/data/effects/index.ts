@@ -129,6 +129,19 @@ export async function recordEffectFailed(db: Db, row: EffectRow, error: string, 
   }).onConflict((oc) => oc.doNothing()));
 }
 
+/**
+ * The follow-up filings the daily cap counts (src/effects/followups.ts followUpCapHold): every `open-issue` row still pending,
+ * and those done at or after `since`. 1 statement.
+ */
+export async function followUpRows(db: Db, since: string): Promise<EffectRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
+    .where("kind", "=", "open-issue")
+    .where((eb) => eb.or([eb("state", "=", "pending"), eb.and([eb("state", "=", "done"), eb("done_at", ">=", since)])]))
+    .orderBy("id"));
+  return rows.map(rowOf);
+}
+
 /** Effects that ended failed, newest first (the health list). */
 export async function failedEffects(db: Db, limit: number): Promise<EffectRow[]> {
   const q = queryDb(db);

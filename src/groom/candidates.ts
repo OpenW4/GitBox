@@ -7,12 +7,33 @@ import { textRefs } from "../core/open-prs.ts";
 import type { MergedPr } from "../data/groom/index.ts";
 import type { Querier } from "../mirror.ts";
 import { ownerOf, slugOf } from "../owners.ts";
+import { FOLLOWUP_LABEL } from "../effects/followup-template.ts";
 
-/** A reference of an issue: `pr:<n>` (a merged pull request) or `commit:<sha>`. `at`: when it landed, when known. */
-export type Reference = { key: string; at: string | null; pr?: number; sha?: string };
+/**
+ * A reference of an issue: `pr:<n>` (a merged pull request), `commit:<sha>`, or `file:<sha>` (a commit that changed the file a
+ * follow-up's Location names, `location`). `at`: when it landed, when known.
+ */
+export type Reference = { key: string; at: string | null; pr?: number; sha?: string; location?: string };
 
 export const prKey = (n: number): string => `pr:${n}`;
 export const commitKey = (sha: string): string => `commit:${sha}`;
+export const fileKey = (sha: string): string => `file:${sha}`;
+
+/** Whether an own issue is a follow-up: it has the follow-up label, or its text starts a line with "Follow-up to" as the filing writes it. */
+export const isFollowUp = (issue: { body: string; labels: readonly string[] }): boolean => issue.labels.includes(FOLLOWUP_LABEL.name) || /^Follow-up to /m.test(issue.body);
+
+/**
+ * The newest commit on the default branch `branch` that changed `file` after `since`, or null when none did. A failed read
+ * throws, so the file is looked at again on the next sweep.
+ */
+export async function locationChange(gh: GhRead, repo: string, branch: string, file: string, since: string): Promise<{ sha: string; at: string | null; title: string } | null> {
+  const path = `repos/${slugOf(repo)}/commits?sha=${encodeURIComponent(branch)}&path=${encodeURIComponent(file)}&since=${encodeURIComponent(since)}&per_page=1`;
+  const r = await gh(["api", path, "--jq", ".[0] | select(. != null) | [.sha, (.commit.committer.date // \"\"), (.commit.message | split(\"\\n\")[0])] | @tsv"]);
+  if (r.code !== 0) throw new Error(`commits of ${file}: ${r.err.trim().slice(0, 200) || `exit code ${r.code}`}`);
+  const [sha, at, title] = r.out.trim().split("\t");
+  if (!sha || !/^[0-9a-f]{40}$/.test(sha)) return null;
+  return { sha, at: at || null, title: title ?? "" };
+}
 
 const numbers = (v: unknown): number[] => (Array.isArray(v) ? v.filter((n): n is number => Number.isInteger(n)) : []);
 const parsed = (s: string | null): unknown => { try { return s === null ? null : JSON.parse(s); } catch { return null; } };

@@ -29,7 +29,8 @@ import { CLAUDE_PROMPTS } from "../prompts/index.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { REPO_PATH } from "../sandbox/command.ts";
 import { actOnVerdict, GROOM_ACTOR, refName, type ActCtx } from "./act.ts";
-import { commitKey, mergedReferences, onDefaultBranch, readTimelines, type GhRead, type Reference } from "./candidates.ts";
+import { commitKey, fileKey, isFollowUp, locationChange, mergedReferences, onDefaultBranch, readTimelines, type GhRead, type Reference } from "./candidates.ts";
+import { locationOf } from "../effects/followup-template.ts";
 import { confirmInput, evidenceHolds, type DiffOf, type ShownRef } from "./confirm.ts";
 import type { GroomInput, GroomReply } from "./prompt.ts";
 import { GROOM_MAX_CHECKS, GROOM_MAX_FAILURES } from "./schedule.ts";
@@ -139,6 +140,23 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
       log(`groom ${repo}: timelines not read: ${oneLine(e)}; the sweep runs again next time`);
     }
   }
+  // On the sweep, a follow-up whose Location file changed on the default branch since it was filed: the newest such commit is a
+  // reference, so the check judges whether the defect is gone. A file that could not be read is looked at on the next sweep.
+  if (p.sweep) {
+    for (const i of own) {
+      const at = locationOf(i.body);
+      if (!at || !i.createdAt || !isFollowUp(i)) continue;
+      let c: Awaited<ReturnType<typeof locationChange>>;
+      try {
+        c = await locationChange(d.gh, repo, branch, at.file, i.createdAt);
+      } catch (e) { log(`  #${i.number}: ${oneLine(e)}; looked at again on the next sweep`); continue; }
+      if (!c) continue;
+      const known = (k: string): boolean => storedKeys.has(`${i.number}\n${k}`) || (found.get(i.number) ?? []).some((r) => r.key === k);
+      if (known(fileKey(c.sha)) || known(commitKey(c.sha))) continue;
+      (found.get(i.number) ?? found.set(i.number, []).get(i.number)!).push({ key: fileKey(c.sha), at: c.at, sha: c.sha, location: at.file });
+      titles.set(fileKey(c.sha), c.title);
+    }
+  }
   const fresh = [...found].flatMap(([number, refs]) => refs.filter((r) => !storedKeys.has(`${number}\n${r.key}`)).map((r) => ({ repo, number, key: r.key, refAt: r.at, title: titles.get(r.key) ?? "", foundAt: nowIso })));
   s.newRefs = fresh.length;
   if (p.dryRun) return dryRunLines(s, own, found, stored, fresh, log);
@@ -154,7 +172,12 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
   for (const r of rows) (byIssue.get(r.number) ?? byIssue.set(r.number, []).get(r.number)!).push(r);
   s.candidates = byIssue.size;
   const x: ActCtx = { db, w: { db, login: GROOM_ACTOR }, g: g!, q: d.querier, exec: d.exec, repo, branch, log };
-  const refOf = (r: GroomRef): ShownRef => ({ key: r.key, at: r.refAt, title: titles.get(r.key) || r.title, ...(r.key.startsWith("pr:") ? { pr: Number(r.key.slice(3)) } : { sha: r.key.slice("commit:".length) }) });
+  const refOf = (r: GroomRef): ShownRef => {
+    const base = { key: r.key, at: r.refAt, title: titles.get(r.key) || r.title };
+    if (r.key.startsWith("pr:")) return { ...base, pr: Number(r.key.slice(3)) };
+    if (r.key.startsWith("file:")) return { ...base, sha: r.key.slice("file:".length), location: locationOf(ownBy.get(r.number)?.body ?? "")?.file ?? "" };
+    return { ...base, sha: r.key.slice("commit:".length) };
+  };
 
   // A verdict an earlier run could not write in full (a failed write, a stop between comment and close) is written first.
   for (const [n, list] of byIssue) {

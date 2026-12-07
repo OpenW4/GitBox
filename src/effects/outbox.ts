@@ -5,7 +5,7 @@ import { atomically, retryRows } from "../db/rows.ts";
 import { loadItemRow, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
-import { onPostMergeFinding } from "./followups.ts";
+import { followUpCapHold, onPostMergeFinding } from "./followups.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectKind, type EffectOutcome, type EffectRow } from "./contract.ts";
 import { pacedBy, pacedResultOf } from "./paced.ts";
 import { emit } from "../item/events.ts";
@@ -58,7 +58,7 @@ export const OUTBOX_BUDGET_MS = 6 * 60_000;
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
-type Tally = { sent: number; failed: number; retried: number; paced: number; left: number };
+type Tally = { sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
@@ -163,8 +163,21 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
   }
 }
 
-/** Sends one claimed effect and settles it. True when it ended done or failed; false when it stays pending. */
+/** What a follow-up the daily cap held says while it waits. */
+export const FOLLOW_UP_CAPPED = "over the daily follow-up cap";
+
+/**
+ * Sends one claimed effect and settles it. True when it ended done or failed; false when it stays pending. A follow-up issue
+ * over the repo's daily cap (followUpCapHold) is not sent: it stays pending until the next day, with no try counted.
+ */
 async function sendOne(db: Db, row: EffectRow, now: string, send: EffectSender, out: Tally): Promise<boolean> {
+  if (row.effect.kind === "open-issue") {
+    const until = await followUpCapHold(db, row, now);
+    if (until !== null) {
+      if (await settleEffect(db, row.id, { state: "pending", tries: row.tries, nextAt: until, error: FOLLOW_UP_CAPPED })) out.capped = (out.capped ?? 0) + 1;
+      return false;
+    }
+  }
   let outcome: EffectOutcome;
   try {
     outcome = await send(db, row);
