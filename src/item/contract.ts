@@ -685,7 +685,8 @@ export type ItemRow = {
   ignored: Ignored[];
   /**
    * The items a person's `after #N` holds the item's work behind (design 7.1): no task starts until each has landed (a PR merged,
-   * an issue closed as completed). Goal work or pushing work sent without `after`, a release or a close clears it; absent: none.
+   * an issue closed as completed). Each item step removes the items that have landed and drops the field once none are left;
+   * goal work or pushing work sent without `after`, a release or a close clears it; absent: none.
    */
   after?: ItemKey[];
   /** Set while AutoCraft carries the PR to a pull request of its own (Carry); a push by someone else clears it. */

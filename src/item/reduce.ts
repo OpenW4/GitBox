@@ -1320,13 +1320,14 @@ function leftHead(it: Intent, f: Facts | null, task: Task, end: RunEnd, at: stri
 }
 
 /**
- * The row without the `after` items that have landed (a WaitLink of source `after` in state `merged`): nothing waits for them
- * any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still holds
- * (holdsOf). The row itself when nothing landed.
+ * The row without the `after` items that have landed (a holding WaitLink in state `merged`, whatever its source: the facts keep
+ * one link per item, so an item the text also names in a `Depends on` line has a `body` link, not an `after` one): nothing waits
+ * for them any more, so the facts' `after` links (itemsAfter) stop reading them. An item closed without landing stays: it still
+ * holds (holdsOf). The row itself when nothing landed.
  */
 function withoutLandedAfter(row: ItemRow, f: Facts): ItemRow {
   if (!row.after?.length) return row;
-  const landed = new Set((f.links?.waitsOn ?? []).filter((l) => l.source === "after" && l.state === "merged").map((l) => itemId(l.item)));
+  const landed = new Set((f.links?.waitsOn ?? []).filter((l) => l.hold && l.state === "merged").map((l) => itemId(l.item)));
   const after = row.after.filter((k) => !landed.has(itemId(k)));
   if (after.length === row.after.length) return row;
   const { after: _after, ...rest } = row;

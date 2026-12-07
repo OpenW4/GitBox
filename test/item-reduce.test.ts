@@ -548,6 +548,24 @@ test("an after item that merged leaves the row; one closed without landing stays
   }
 });
 
+test("an after item that the text also names in a Depends on line leaves the row once it merged", async () => {
+  const db = await testDb();
+  try {
+    const { s, deps } = world([rowOf(1, { goal: "merge", after: [key(30)] })], () => ({ type: "done", state: "idle", why: "it waits" }));
+    const load = deps.loadFacts!;
+    deps.loadFacts = async (...args) => {
+      const f = await load(...args);
+      // The facts keep the `Depends on` line's link and skip the `after` one for the same item.
+      const waitsOn: WaitLink[] = [{ item: key(30), source: "body", state: "merged", pin: null, head: null, atHead: true, repinRan: false, hold: true }];
+      return f && ({ ...f, links: { waitsOn } } as unknown as Facts);
+    };
+    await recheckItem(db, key(1), at(1), "recheck", { deps });
+    assert.equal(s.rows.get(itemId(key(1)))!.after, undefined, "the merged item leaves and the field goes");
+  } finally {
+    await db.close();
+  }
+});
+
 test("a review stopped on a question that the change is too large to review runs once new code is deployed", async () => {
   const db = await connectDb(":memory:");
   try {
