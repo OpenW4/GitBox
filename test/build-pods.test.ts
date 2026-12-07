@@ -15,8 +15,9 @@ import type { CapacityApi, ExecResult, KNode, KPod, KPvc, KResourceQuota, KubeAp
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
-import { claim, createTask, getTask } from "../src/build/tasks.ts";
-import { changeWarmRepos, queueWarm, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
+import { claim, createTask, getTask, warmKeyOf } from "../src/build/tasks.ts";
+import { setWarmTarget } from "../src/build/sizing.ts";
+import { changeWarmRepos, queueWarm, recordWarmBytes, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
 import { warmPlan } from "../src/worker/rust.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
@@ -364,13 +365,19 @@ test("when the capacity reads fail after a good one, a parallel run is capped to
     const steps = kube.only(id);
     assert.equal(steps.spec.containers.length, 3);
     assert.ok(summed(steps, "cpu") <= 6 && summed(steps, "memory") <= quantity("6Gi"), "together they fit the node of the last good read");
-    assert.match((await health())?.text ?? "", /could not be read.*capped to the nodes and quota read/);
+    const said = (await health())?.text ?? "";
+    assert.match(said, /could not be read.*capped to the nodes and quota read/);
+    // A pass that sizes no run, with a line of its own about the waiting pod: the warning stays first, its text unchanged.
+    clock += 6 * 60_000;
+    await capacityPass();
+    assert.equal((await health())?.text, said);
     await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
   } finally {
     kube.forbidden = false;
   }
   await capacityPass();
   assert.equal(kube.pods.size, 0);
+  assert.doesNotMatch((await health())?.text ?? "", /could not be read/, "a good read ends the warning");
   kube.nodes = [];
 });
 
@@ -407,6 +414,34 @@ test("a memory-short pinned parallel stage runs again with less shared memory, t
   assert.match(t.summary ?? "", /more than any build node offers/);
   assert.equal(kube.pods.size, 0);
   kube.nodes = [];
+});
+
+test("a memory-short pinned stage whose steps fit a node only without the in-memory warm copy restarts rather than failing as too large", async () => {
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1)");
+  await putRepos(d, { name: "app", visibility: "public" });
+  await createEnv(d, { id: "fixed", label: "Fixed", kind: "kubernetes", slots: 2, settings: { capacity: "fixed", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  await setWarmTarget(d, "app", "tmpfs", "op");
+  await recordWarmBytes(d, warmKeyOf("app"), 2e9);
+  const k = new FakeKube();
+  // Room for a step's 4Gi, not for that and the copy.
+  k.nodes = [sizedNode(6, 5)];
+  const state = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, state);
+  const id = await createTask(d, { step: "verify", repo: "app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 600 }] });
+  await run();
+  k.end(k.only(id));
+  await run();
+  k.end(k.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await run();
+  k.only(id).status = structuredClone(SHORT_MEMORY);
+  clock += 6 * 60_000;
+  await run();
+  assert.equal((await getTask(d, id))!.state, "running");
+  const log = (await d.all(d.k.selectFrom("build_task_logs").select("chunk").where("task_id", "=", id))).map((r) => String(r.chunk)).join("");
+  assert.match(log, /Restarted on another node/);
+  await d.close();
 });
 
 test("a task whose pod disappears is requeued once, then failed", async () => {
