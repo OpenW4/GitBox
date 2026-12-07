@@ -1,8 +1,9 @@
 // The work on the items a thread (or a command reply) follows, posted where the command was answered (src/discord/threads.ts).
 //
 // What is posted: for each followed item, its status line whenever it changes (the item's label and the state's public form from
-// view(), never a runner, Task Runner owner or infrastructure detail: "Working: Reviewing the PR.", "Waiting to start." (the
-// label is not repeated where the public form starts with it), "Merged."), and its result when it comes back to a person with a question: the numbered parts and the question's line word for
+// view(), never a runner, Task Runner owner or infrastructure detail: "Working: Reviewing the PR.", "Working: Queued to start."
+// (a task other than an update that no Task Runner has claimed, or whose call is held), "Waiting to start." (the label is not
+// repeated where the public form starts with it), "Merged."), and its result when it comes back to a person with a question: the numbered parts and the question's line word for
 // word, with a link button to the status comment (to the item where none is known). The status lines of one target that changed
 // together go in one message. A result that changes while its question stays open edits its message; a new link edits only the
 // button.

@@ -3,6 +3,9 @@
 import { cleanLine, outsideCode } from "../task/review/post-format.ts";
 import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts";
 
+/** The label of every follow-up issue AutoCraft files, by which grooming and the comparison of new follow-ups find them. */
+export const FOLLOWUP_LABEL = { name: "autocraft-followup", color: "c5def5", description: "Follow-up work AutoCraft found in a pull request" };
+
 export const ISSUE_TITLE_MAX = 120;
 export const ISSUE_BODY_MAX = 6000;
 
@@ -63,13 +66,20 @@ export function refusal(texts: string[], login: string): string | null {
   return null;
 }
 
+/** The file and line of a follow-up body's Location line (issueBody), or null when it has none. */
+export function locationOf(body: string): { file: string; line: number | null } | null {
+  const m = /^Location: `([^`\n]+?)(?::(\d+))?`[ \t]*$/m.exec(body);
+  return m ? { file: m[1]!, line: m[2] ? Number(m[2]) : null } : null;
+}
+
 /**
  * `from`: the pull request as named in another repo's issue (`owner/repo#n`); `#n` in the item's own repo. `found`: the class
  * of the post-merge finding it follows up, named in the first line.
  */
 export function issueBody(o: { number: number; body: string; file: string | null; line: number | null; from?: string; found?: NamedClass }): string {
   const where = o.file ? `\n\nLocation: \`${o.file.replace(/`/g, "")}${o.line ? `:${o.line}` : ""}\`` : "";
-  const text = `${cleanBody(o.body)}${where}`.slice(0, ISSUE_BODY_MAX);
+  // The body is cut before the Location line goes on: grooming and the comparison of new follow-ups read that line.
+  const text = `${cleanBody(o.body).slice(0, Math.max(0, ISSUE_BODY_MAX - where.length))}${where}`;
   const found = o.found ? `, which merged: its post-merge review found ${CLASS_FOUND[o.found]}` : "";
   return `Follow-up to ${o.from ?? `#${o.number}`}${found}.\n\n${text}\n`;
 }

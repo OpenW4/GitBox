@@ -16,7 +16,7 @@ export const GROOM_BODY_CHARS = 8_000;
 export const GROOM_DIFF_CHARS = 60_000;
 
 /** One reference as the prompt shows it. */
-export type GroomInputRef = { ref: string; kind: "pull request" | "commit"; title: string; landed: string | null; diff: string };
+export type GroomInputRef = { ref: string; kind: "pull request" | "commit" | "change of the Location file"; title: string; landed: string | null; diff: string };
 
 /** One check: the issue and every reference that landed on the default branch. */
 export type GroomInput = {
@@ -32,9 +32,9 @@ export type GroomInput = {
 /** The reply as kept. not-done carries no evidence and no missing points. */
 export type GroomReply = { verdict: GroomVerdictName; evidence: GroomEvidence[]; missing: string[] };
 
-export const GROOM_FIELDS = `ref (the issue as repo#number), issue (title, body cut at ${GROOM_BODY_CHARS.toLocaleString("en-US")} characters, opened) and references (each pull request merged into the default branch or commit on it that refers to the issue: ref (#number or the commit id), kind, title, landed (when a pull request merged, or for a commit when GitHub recorded its reference to the issue; or null) and diff, all diffs together cut at ${GROOM_DIFF_CHARS.toLocaleString("en-US")} characters in equal shares)`;
+export const GROOM_FIELDS = `ref (the issue as repo#number), issue (title, body cut at ${GROOM_BODY_CHARS.toLocaleString("en-US")} characters, opened) and references (each pull request merged into the default branch or commit on it that refers to the issue, or for a follow-up the newest commit on it that changed the file its Location line names: ref (#number or the commit id), kind (pull request, commit, or change of the Location file), title, landed (when a pull request merged, for a commit when GitHub recorded its reference to the issue, or for a change of the Location file the date it was committed; or null) and diff, all diffs together cut at ${GROOM_DIFF_CHARS.toLocaleString("en-US")} characters in equal shares)`;
 
-export const GROOM_TEMPLATE = `AutoCraft filed the GitHub issue below itself, as follow-up work. Since then, pull requests merged into the repository's default branch, or commits on it, refer to the issue. Decide whether the default branch now does everything the issue asks for.
+export const GROOM_TEMPLATE = `AutoCraft filed the GitHub issue below itself, as follow-up work. Since then, pull requests merged into the repository's default branch, or commits on it, refer to the issue. Decide whether the default branch now does everything the issue asks for. A reference of kind "change of the Location file" is a commit that changed the file the issue's Location line names without referring to the issue: for a defect, done means the code at the head no longer shows it.
 
 {{repo_access}} The checkout is the default branch at its current head. The diffs below may be cut; read the code for the rest. Open every file you cite and check that the line shows what you say.
 
