@@ -16,6 +16,7 @@ import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask } from "../src/build/tasks.ts";
+import { stepLines } from "../src/autoci/report.ts";
 import { changeWarmRepos, queueWarm, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
 import { warmPlan } from "../src/worker/rust.ts";
@@ -273,6 +274,11 @@ test("the steps of a parallel run are one pod's concurrent containers; the next 
   const done = (await getTask(db, passing))!;
   assert.equal(done.state, "done");
   assert.deepEqual(done.results.map((r) => r.step), ["fetch deps", "a", "b", "after"]);
+  assert.deepEqual(done.plan.filter((s) => s.parallel === "x").map((s) => s.name), ["a", "b"], "a build pod's claim keeps the parallel run");
+  const lines = stepLines(done.plan, done.results);
+  const together = lines.indexOf("- at the same time:");
+  assert.ok(together >= 0, "the check shows the run's steps as run at the same time");
+  assert.deepEqual(lines.slice(together + 1, together + 3).map((l) => l.split(":")[0]), ["  - a", "  - b"]);
 
   /** Ends the run's pod evicted with `message`, both of its steps killed. */
   const evict = async (message: string) => {

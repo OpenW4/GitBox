@@ -1,6 +1,6 @@
 // view(item): everything a surface shows (design 8.3). Status comment, Discord, MCP get_item and the dashboard render it. T1.9.
 import type { Db } from "../db/index.ts";
-import type { EventLine, ItemKey, ItemRow, Question, View, ViewLabel } from "./contract.ts";
+import type { EventLine, ItemKey, ItemRow, Part, Question, View, ViewLabel } from "./contract.ts";
 import { itemId, proposalOf } from "./contract.ts";
 import type { Break, Task } from "../task/contract.ts";
 import { ciMedianMsOf, fullReviewedAtHead, issueOfPr, loadItemRow, loadItemRows, openQuestion, eventLines } from "../data/item/index.ts";
@@ -15,6 +15,8 @@ import { waitLineText, type WaitRecord } from "../sched/wait-line.ts";
 import { loadView } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
 import { queueOf, type MergeQueue } from "../merge/adapter.ts";
+import { loadItems } from "../data/mirror/index.ts";
+import { editedBody } from "../github/edited-body.ts";
 import { delayed, headline, publicLine, stateSaid, yesText } from "./line.ts";
 
 /** The task a row shows: a running one first, the pushing one before read-only ones, else the oldest queued. */
@@ -91,15 +93,26 @@ async function queueFor(db: Db, row: ItemRow, queues: ReadonlyMap<string, MergeQ
 /** Whether an item's view reads its repo's CI median (a wait on CI shows as delayed past it). */
 const waitsOnCi = (row: ItemRow): boolean => row.state === "waiting" && row.wait?.kind === "ci";
 
+/** Whether an item's view reads its PR's mirrored title and body: an open PR with a part that is not dropped and has a suggestion. */
+const readsDescription = (row: ItemRow): boolean =>
+  row.kind === "pr" && row.state !== "merged" && row.state !== "closed" && row.parts.some((p) => p.suggested && p.state !== "dropped");
+
+/** The PR's title and body as the mirror has them; null when the mirror has no row for it. */
+async function descriptionOf(db: Db, item: ItemKey): Promise<Description | null> {
+  const got = (await loadItems(db, [item], "text")).get(itemId(item));
+  return got ? { title: got.title ?? null, body: got.body ?? null } : null;
+}
+
 /**
  * One item's view inputs; `held`: its running task's queued call, whose reason heldWhy reads for the whole batch. `medians`: the CI
  * median of each repo with an item waiting on CI, read once for the batch.
  */
 async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<string, MergeQueue>, medians: ReadonlyMap<string, number | null>): Promise<{ input: Omit<Parameters<typeof viewOf>[0], "held">; hold: RunHold }> {
-  const [question, tasks, history, queue, planned, breaks] = await Promise.all([
+  const [question, tasks, history, queue, planned, breaks, description] = await Promise.all([
     openQuestion(db, row.item), liveTasks(db, row.item), o.history === false ? [] : eventLines(db, row.item), queueFor(db, row, queues),
     row.kind === "issue" ? planTasksOf(db, row.item) : Promise.resolve([] as Task[]),
     row.kind === "pr" ? latestBreaks(db, row.item) : Promise.resolve(null),
+    readsDescription(row) ? descriptionOf(db, row.item) : Promise.resolve(null),
   ]);
   const task = shownTask(tasks);
   const ciMedianMs = o.ciMedianMs !== undefined ? o.ciMedianMs : waitsOnCi(row) ? (medians.has(row.item.repo) ? medians.get(row.item.repo) ?? null : await ciMedianMsOf(db, row.item.repo)) : null;
@@ -117,6 +130,7 @@ async function gather(db: Db, row: ItemRow, o: ViewOptions, queues: ReadonlyMap<
       now: o.now ?? new Date().toISOString(),
       ciMedianMs,
       reviewed: row.kind === "pr" && row.state === "idle" && row.goal === null ? await fullReviewedAtHead(db, row.item) : false,
+      description,
     },
     hold: await runHoldOf(db, task, { workspace: o.waits === true }),
   };
@@ -165,11 +179,44 @@ export async function views(db: Db, items: ItemKey[], o: ViewOptions = {}, loade
   return out;
 }
 
+/** A PR's title and body as the mirror has them. */
+export type Description = { title: string | null; body: string | null };
+
+/**
+ * Whether the PR's description already says suggestion `s`: each edit is made in `d.body` (editedBody leaves the body as it is
+ * and skips none) and the suggested title, if any, is the PR's title. An edit whose new text a later edit replaces also counts
+ * as made once its own `old` is gone: a body with both edits made holds neither of its texts.
+ */
+export function appliedSuggestion(s: NonNullable<Part["suggested"]>, d: Description): boolean {
+  if (s.title && s.title !== d.title) return false;
+  const body = d.body ?? "";
+  const made = (edits: readonly { old: string; new: string }[]): boolean => {
+    const edited = editedBody(body, edits);
+    return edited.body === body && !edited.skipped.length;
+  };
+  // Deleting `old` is already made only when `old` is not in the body.
+  return made(s.edits.filter((e, i) => !(s.edits.slice(i + 1).some((later) => later.old === e.new) && made([{ old: e.old, new: "" }]))));
+}
+
+/**
+ * The parts a view shows: on a merged or closed PR (`open` false) no part keeps its suggestion, and on an open one a part whose
+ * suggestion the PR's mirrored title and body already say (`description`, appliedSuggestion) loses it. Without a description
+ * (none read, or the mirror has no row) every suggestion stays. The row's parts are not changed.
+ */
+export function shownParts(parts: readonly Part[], open: boolean, description: Description | null): Part[] {
+  return parts.map((p) => {
+    if (!p.suggested || (open && (!description || !appliedSuggestion(p.suggested, description)))) return p;
+    const { suggested: _, ...rest } = p;
+    return rest;
+  });
+}
+
 /**
  * The view from loaded rows. Pure. `planTasks`: an issue's plan tasks and issue reviews with a result (planTasksOf), for its plan and
  * its investigation. `breaks`: the consumers a PR's newest full review at its current head found the change breaks (latestBreaks).
+ * `description`: the PR's mirrored title and body, read when a part has a suggestion (shownParts).
  */
-export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; breaks?: Break[] | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"] }): View {
+export function viewOf(o: { row: ItemRow; question: Question | null; task: Task | null; runner: string | null; held?: string | null; queue: View["queue"]; link: View["link"]; history: EventLine[]; planTasks?: Task[]; breaks?: Break[] | null; now: string; ciMedianMs: number | null; reviewed?: boolean; wait?: View["wait"]; description?: Description | null }): View {
   const { row, question, task } = o;
   const history = [...o.history].sort((a, b) => a.id - b.id);
   const answered = [...history].reverse().find((h) => h.kind === "answer");
@@ -203,7 +250,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       ...(proposalOf(question) && proposalOf(question)!.via !== "github" ? { offGithub: true as const } : {}),
       ...(question.cause.kind === "cannot" && question.cause.carry ? { carries: true as const } : {}),
     } : null,
-    parts: row.parts,
+    parts: shownParts(row.parts, open, o.description ?? null),
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,
     wait: o.wait ?? null,

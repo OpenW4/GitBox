@@ -9,7 +9,7 @@ import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type R
 import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
-import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
+import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
 import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes, loadTestedMainHeadBefore, type MainHeadRow } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
@@ -500,7 +500,32 @@ export async function mainFailingKnown(db: Db, repo: string, sha: string, now: n
 /** The failing tests and locations of a car tip (or PR head) as already read and stored, or `unread` when no read is stored. */
 export async function headFailingAt(db: Db, repo: string, sha: string): Promise<FailingTest[] | "unread"> {
   const keys = await knownHeadRead(db, repo, sha);
-  if (!keys) return "unread";
+  return keys ? failingOf(keys) : "unread";
+}
+
+/**
+ * headFailingAt for many heads of one repo, by head: the reads this process holds, then the stored ones in one statement. Each read
+ * also names `checks`, every check it holds (one whose rerun passed has no failing entry): a check red now that is not among them
+ * failed after the read was taken.
+ */
+export async function headFailingAtAll(db: Db, repo: string, shas: readonly string[]): Promise<Map<string, { failing: FailingTest[]; checks: string[] } | "unread">> {
+  const out = new Map<string, { failing: FailingTest[]; checks: string[] } | "unread">();
+  const rest: string[] = [];
+  for (const sha of new Set(shas)) {
+    const memo = headReads.get(headReadKey(repo, sha));
+    if (memo) out.set(sha, { failing: failingOf(memo), checks: Object.keys(memo) });
+    else rest.push(sha);
+  }
+  const stored = await loadPrHeadFailuresMany(db, repo, rest);
+  for (const sha of rest) {
+    const s = stored.get(sha);
+    out.set(sha, s?.state === "read" ? { failing: failingOf(s.keys), checks: Object.keys(s.keys) } : "unread");
+  }
+  return out;
+}
+
+/** A head's read failures as failing entries, per check. */
+function failingOf(keys: HeadFailures): FailingTest[] {
   const out: FailingTest[] = [];
   for (const [check, c] of Object.entries(keys)) {
     const e = entriesOf(c);

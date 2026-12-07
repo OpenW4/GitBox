@@ -389,6 +389,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // The workspace whose tools a workspace session's call uses (src/build/workspace-call.ts): the session's own call, or a
   // read-only sibling beside it (a review's specialist passes), which workspaces.remote_call_id does not name.
   ["remote_calls", "workspace_id", "INTEGER"],
+  // When a give-back check first found the call's bound login able to take it or not full (src/runner/core-route.ts
+  // giveBackCheck), so 'stayed full' at the queue limit also counts the looks made before the caller's job parked. NULL: none yet.
+  ["remote_calls", "room_seen_at", "INTEGER"],
   // The turns of a task run whose call ended because its Task Runner's harness login had to be renewed (TurnCut `login`), summed per task against LOGIN_CUTS_MAX.
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.

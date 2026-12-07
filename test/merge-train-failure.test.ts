@@ -11,6 +11,7 @@ import type { Db } from "../src/db/index.ts";
 import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
+import { recordFlakes } from "../src/data/merge/flakes.ts";
 import { applyVerdict, decideFailure, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { rebuildFrom } from "../src/merge/train/outside.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
@@ -18,6 +19,8 @@ import { repinFailedText } from "../src/merge/train/repin.ts";
 import { insertQuestion } from "../src/data/item/index.ts";
 import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, RerunStart, Waiting } from "../src/merge/train/types.ts";
 import { CAR_FIX_NOTE, PAUSED_NOTE } from "../src/merge/train/ci.ts";
+import type { CulpritCalls } from "../src/merge/train/culprit.ts";
+import { parseCulpritReply, type CulpritAsk } from "../src/merge/train/culprit-ask.ts";
 import type { CarTriage } from "../src/task/contract.ts";
 import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
@@ -595,6 +598,136 @@ test("a red car waiting for its culprit call moves to the top, and a moved car t
     const again = await handleFailures(w.ctx, out.train, new Map([[out.train.cars[0]!.id, running], [moved.id, failed(LATER)]]), o);
     assert.ok(again.train.cars.some((c) => c.id === moved.id), "the moved car stays");
     assert.ok(!again.train.cars.some((c) => c.parentId === moved.id), "it is not moved again");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a moved car's culprit call is read against the PRs it was asked about: its own culprit is ejected, one packed below it is left to its car", async () => {
+  const db = await migrated();
+  try {
+    loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+    const [red, above] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipC", below: null, root: "main1", members: [member(1), member(2)], state: "open", firstFailedAt: AT },
+      { repo: REPO, base: "tipC", tip: "topC", below: null, root: "main1", members: [member(3)], state: "open", firstFailedAt: AT },
+    ], AT, "test");
+    // #2 had its triage at this head before (for an earlier car), so the culprit call is asked instead.
+    await insertTask(db, { item: { repo: REPO, number: 2 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: red!.id + 100, tip: "tipOld", base: "tipOld~before", prs: [1, 2] } }, requestedBy: null, headAtStart: "head2" }, AT);
+    const w = worldOf(db, [waiting(1), waiting(2), waiting(3), waiting(4)]);
+    w.failing.set("tipC", [{ id: "check:docs", check: "docs" }]);
+    w.failing.set("topC", [{ id: "check:docs", check: "docs" }]);
+    const asks: CulpritAsk[] = [];
+    let answered = false;
+    const reply = JSON.stringify({ suspects: [{ number: 1, confidence: 0.9, why: "breaks the docs" }, { number: 3, confidence: 0.9, why: "breaks the docs too" }], flake: null });
+    const culprit: CulpritCalls = {
+      ask: async (_db, ask) => { asks.push(ask); return 5; },
+      asked: async () => asks[0]?.prs.map((p) => p.number) ?? null,
+      read: async (_db, _id, members) => (answered ? { state: "done", answer: parseCulpritReply(reply, members) ?? null } : { state: "waiting" }),
+    };
+    const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "docs", conclusion: "failure", runId: 7, steps: [{ job: "docs", step: "build", tail: "stale" }] }] });
+    const o = { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c: PassCtx, _t: unknown, c: Car) => w.failing.get(c.tip) ?? [] };
+    const out = await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()], [above!.id, failed()]]), o);
+    assert.deepEqual(asks[0]?.prs.map((p) => p.number).sort(), [1, 2, 3], "the call is asked over the red car and the failed car above it");
+    const moved = out.train.cars.find((c) => c.moved && c.parentId === red!.id);
+    assert.ok(moved && moved.culpritCall === 5, "the car moves with its culprit call");
+    const packed = out.train.cars.find((c) => c.members.some((m) => m.number === 3));
+    assert.ok(packed && packed.id !== moved.id, "the PR of the car above is packed below the moved car");
+
+    // The moved car fails again once the call answered, naming a PR of its own and the one now packed below it.
+    answered = true;
+    w.failing.set(moved.tip, [{ id: "check:docs", check: "docs" }]);
+    const green: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+    const again = await handleFailures(w.ctx, out.train, new Map([[packed.id, green], [moved.id, failed(LATER)]]), o);
+    const ejected = w.events.filter((e) => e.kind === "ejected");
+    assert.ok(ejected.some((e) => e.kind === "ejected" && e.item.number === 1 && e.car === moved.id && e.source === "model"), "the moved car's culprit is ejected");
+    assert.ok(!ejected.some((e) => e.kind === "ejected" && e.item.number === 3), "the PR packed below is left to its own car");
+    assert.ok(again.train.cars.some((c) => c.id === packed.id), "the car holding it runs on");
+    assert.ok(!w.started.some((s) => s.splitOf === moved.id), "the moved car is not split as having no culprit");
+  } finally {
+    await db.close();
+  }
+});
+
+const pendingReading = (): CarCiReading => ({ state: "pending", runs: [], first: null, at: LATER, ended: false });
+
+/**
+ * A car of #1 whose CI still runs, a red car of #2 and #3 on it, and a car of #4 above; #5 waits in no car. The red car's failure is
+ * read against the car below (redmain.ts carBaseline), so it is unread while that car runs.
+ */
+async function belowRunningWorld(db: Db) {
+  loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+  const [below, red, above] = await openBurst(db, [
+    { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+    { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2), member(3)], state: "open", firstFailedAt: AT },
+    { repo: REPO, base: "tipB", tip: "tipC", below: null, root: "main1", members: [member(4)], state: "open" },
+  ], AT, "test");
+  const w = worldOf(db, [waiting(1), waiting(2), waiting(3), waiting(4), waiting(5)]);
+  const o = { culprit: null, readLog: async () => null, start: startInto(w), rebuild: REBUILD };
+  return { below: below!, red: red!, above: above!, w, o };
+}
+
+const CHANGED = { id: "paint::blend::keeps_alpha", check: "test" };
+const FLAKY = { id: "paint::timer::ticks_in_time", check: "test" };
+
+test("a red car of two whose car below still runs is not moved, and the cars above keep their CI", async () => {
+  const db = await migrated();
+  try {
+    const t = await belowRunningWorld(db);
+    t.w.failing.set(t.red.tip, [CHANGED, FLAKY]);
+    const readings = new Map([[t.below.id, pendingReading()], [t.red.id, failed()], [t.above.id, pendingReading()]]);
+    const out = await handleFailures(t.w.ctx, await loadTrain(db, REPO), readings, t.o);
+    assert.ok(!out.train.cars.some((c) => c.parentId === t.red.id), "the red car is not moved");
+    assert.deepEqual(out.train.cars.map((c) => c.id), [t.below.id, t.red.id, t.above.id], "every car stays where it was");
+    assert.deepEqual(t.w.cancelled, [], "no car's CI is cancelled");
+    assert.ok(!t.w.events.some((e) => e.kind === "left-car"), "no PR leaves its car");
+    assert.equal(out.red?.id, t.red.id, "the red car is known red, so nothing is stacked on it");
+  } finally {
+    await db.close();
+  }
+});
+
+test("once the car below ended green, a known flake of the red car only reruns its failed jobs, and the cars above keep their CI", async () => {
+  const db = await migrated();
+  try {
+    const t = await belowRunningWorld(db);
+    await recordFlakes(db, REPO, "elsewhere", [{ entry: FLAKY.id, check: FLAKY.check }], AT, "2026-01-01T00:00:00.000Z");
+    t.w.failing.set(t.red.tip, [FLAKY]);
+    const greenReading: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+    const readings = new Map([[t.below.id, greenReading], [t.red.id, failed()], [t.above.id, pendingReading()]]);
+    const out = await handleFailures(t.w.ctx, await loadTrain(db, REPO), readings, t.o);
+    assert.deepEqual(t.w.reran, [[7]], "the failed run is rerun once");
+    assert.ok(!out.train.cars.some((c) => c.parentId === t.red.id), "the red car is not moved");
+    assert.deepEqual(out.train.cars.map((c) => c.id), [t.below.id, t.red.id, t.above.id], "no car is moved or rebuilt");
+    assert.deepEqual(t.w.cancelled, [], "the car above keeps its CI");
+    assert.ok(!t.w.events.some((e) => e.kind === "left-car"), "no PR leaves its car");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a read new failure with a lower car still running still moves the car", async () => {
+  const db = await migrated();
+  try {
+    loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+    // The bottom car still runs; the car right under the red car is green, so the red car's failure is read against it.
+    const [bottom, green, red, above] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(2)], state: "open" },
+      { repo: REPO, base: "tipB", tip: "tipC", below: null, root: "main1", members: [member(3), member(4)], state: "open", firstFailedAt: AT },
+      { repo: REPO, base: "tipC", tip: "tipD", below: null, root: "main1", members: [member(5)], state: "open" },
+    ], AT, "test");
+    const w = worldOf(db, [1, 2, 3, 4, 5, 6].map(waiting));
+    w.failing.set("tipC", [CHANGED]);
+    const greenReading: CarCiReading = { state: "green", runs: [], first: null, at: LATER, ended: true };
+    const readings = new Map([[bottom!.id, pendingReading()], [green!.id, greenReading], [red!.id, failed()], [above!.id, pendingReading()]]);
+    const out = await handleFailures(w.ctx, await loadTrain(db, REPO), readings, { culprit: null, readLog: async () => null, start: startInto(w), rebuild: REBUILD });
+    const moved = out.train.cars.at(-1);
+    assert.ok(moved?.moved && moved.parentId === red!.id, "the red car's PRs are on top of the train");
+    assert.deepEqual(moved.members.map((m) => m.number), [3, 4]);
+    const packed = out.train.cars.find((c) => c.base === red!.base);
+    assert.ok(packed && packed.id !== moved.id, "a car is built on the red car's base");
+    assert.deepEqual(packed.members.map((m) => m.number).sort(), [5, 6], "the car above and the waiting PR run under it");
+    assert.ok(out.train.cars.some((c) => c.id === bottom!.id) && out.train.cars.some((c) => c.id === green!.id), "the cars below stay");
   } finally {
     await db.close();
   }
