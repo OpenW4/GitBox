@@ -109,7 +109,7 @@ const liveJobs = (db: Db) => {
 
 /** Queued, running and parked (`waiting`) jobs. */
 export async function loadLiveJobs(db: Db): Promise<LiveJob[]> {
-  // Postgres returns the bigint saved_version as a string.
+  // The conversion of the bigint saved_version is defensive: the pool already parses int8 to a number.
   return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number), saved_version: r.saved_version === null ? null : Number(r.saved_version) }));
 }
 

@@ -1,8 +1,8 @@
 // Why a queued job or model call about an item does not start, for the item page, the agent's get_item and `workflow status`.
-// Each reason is read from the rule that holds the work back, so it cannot disagree with what happens. A job: the runner's start
-// pass (runner.ts startJobs): the pipeline switch, the claim's saved-state guard (src/data/jobs/queue.ts claimJob: a job whose
-// saved_version is newer than what the job host reads, this build's SAVED_STATE_VERSION under job_host runner and the newest
-// fresh job worker's under workers), task admission's in-flight limit (admission.ts), the same work or mutex
+// Each reason is read from the rule that holds the work back, so it cannot disagree with what happens. A job: the pipeline switch,
+// the claim's saved-state guard (src/data/jobs/queue.ts claimJob, not a rule of the start pass: a job whose saved_version is newer
+// than what the job host reads, this build's SAVED_STATE_VERSION under job_host runner and the newest fresh claiming job worker's
+// under workers), then the runner's start pass (runner.ts startJobs): task admission's in-flight limit (admission.ts), the same work or mutex
 // (concurrency.ts jobBlockOf), the taker rule (concurrency.ts untakenTest) and the Task Runners' room (src/remote/room.ts jobRoom). A call: the model queue's whyWaiting
 // (src/remote/queue-view.ts), the line the Work queue shows. Work none of them holds gets no reason. What only the runner process
 // knows is not read: its job ceiling counts its own processes against a capacity it reads itself, and a Claude job still preparing
@@ -81,10 +81,12 @@ export async function queuedJobWaits(db: Db, ids: readonly number[], o: { shown:
 type Reads = { live: readonly LiveJob[]; v: Awaited<ReturnType<typeof loadView>>; snapshot: Awaited<ReturnType<typeof loadQueue>>; cfg: Awaited<ReturnType<typeof freshConfig>>; shown: boolean };
 
 /**
- * Per queued job of `jobs`, why the runner's start pass passes it over now (startJobs, in its order); absent when nothing does. After
- * the pipeline switch, the claim's saved-state guard (claimJob): a job whose saved_version is newer than what the job host reads, this
- * build's SAVED_STATE_VERSION under job_host runner, the newest fresh job worker's under workers (none fresh: no reason here; the
- * health check's job-workers warning covers that). The workers are read only when a job of `jobs` has a saved_version.
+ * Per queued job of `jobs`, why it waits now; absent when nothing holds it back. The start pass's rules (startJobs) in its order, but
+ * with the claim's saved-state guard (claimJob) checked ahead of them, after the pipeline switch: the start pass itself never checks
+ * saved_version (under job_host workers it dispatches the job and only the worker's claim refuses it). The guard: a job whose
+ * saved_version is newer than what the job host reads, this build's SAVED_STATE_VERSION under job_host runner, the newest fresh
+ * claiming (not draining, not over its limit) job worker's under workers (none: no reason here; the health check's job-workers
+ * warning covers that). The workers are read only when a job of `jobs` has a saved_version.
  */
 async function jobWaits(db: Db, x: Reads, jobs: readonly LiveJob[]): Promise<Map<number, string>> {
   const { cfg, v, shown } = x;

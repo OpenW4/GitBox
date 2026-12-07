@@ -57,9 +57,12 @@ export async function loadJobWorkers(db: Db): Promise<JobWorkerRow[]> {
 /** Whether worker `r` beat within JOB_WORKER_FRESH_MS of `nowMs`. */
 export const freshWorker = (r: Pick<JobWorkerRow, "beat_at">, nowMs: number): boolean => r.beat_at !== null && nowMs - Date.parse(r.beat_at) <= JOB_WORKER_FRESH_MS;
 
-/** The newest saved-state version a fresh worker of `workers` reads (claimJob in its build); null when no fresh worker reports one. */
-export const readableVersion = (workers: readonly Pick<JobWorkerRow, "beat_at" | "saved_version">[], nowMs: number): number | null =>
-  workers.filter((w) => freshWorker(w, nowMs) && w.saved_version !== null).reduce<number | null>((m, w) => (m === null || w.saved_version! > m ? w.saved_version! : m), null);
+/**
+ * The newest saved-state version a fresh worker of `workers` reads (claimJob in its build); null when no such worker reports one.
+ * A worker that drains or is over its limit (`over_since`) claims nothing, so it does not count.
+ */
+export const readableVersion = (workers: readonly Pick<JobWorkerRow, "beat_at" | "saved_version" | "draining" | "over_since">[], nowMs: number): number | null =>
+  workers.filter((w) => freshWorker(w, nowMs) && !w.draining && w.over_since === null && w.saved_version !== null).reduce<number | null>((m, w) => (m === null || w.saved_version! > m ? w.saved_version! : m), null);
 
 /**
  * The jobs the job workers may run at once: the room of the fresh workers (a beat within JOB_WORKER_FRESH_MS of `nowMs`) that do not
