@@ -164,10 +164,10 @@ export async function mergeQueueRepos(db: Db): Promise<string[]> {
   return (await q.all(q.k.selectFrom("item_state").select("repo").distinct().where("merge_head", "is not", null))).map((r) => r.repo as string);
 }
 
-/** The issue whose implementation PR is `pr` (the item_state row with that pr_number), or null. */
+/** The issue whose implementation PR is `pr` (the item_state row with that pr_number; of two, the lowest number, as issuesOfPrs), or null. */
 export async function issueOfPr(db: Db, pr: ItemKey): Promise<ItemKey | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("item_state").select(["repo", "number"]).where("repo", "=", pr.repo).where("pr_number", "=", pr.number).where("kind", "=", "issue").limit(1));
+  const r = await q.get(q.k.selectFrom("item_state").select(["repo", "number"]).where("repo", "=", pr.repo).where("pr_number", "=", pr.number).where("kind", "=", "issue").orderBy("number").limit(1));
   return r ? { repo: r.repo as string, number: Number(r.number) } : null;
 }
 
@@ -180,7 +180,9 @@ export async function issuesOfPrs(db: Db, prs: readonly ItemKey[]): Promise<Map<
   if (!prs.length) return out;
   const q = queryDb(db);
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
-    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "pr_number"]).where("kind", "=", "issue")
+    // The repo list keeps SQLite's lookup to the PRs' repos; the pair list alone lets it walk every tracked repo's rows.
+    const repos = [...new Set(part.map(([repo]) => repo))];
+    const rows = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "pr_number"]).where("kind", "=", "issue").where("repo", "in", repos)
       .where(kx.tupleIn(db, ["repo", "pr_number"], part, ["text", "bigint"])).orderBy("number"));
     for (const r of rows) {
       const pr = keyOf({ repo: r.repo as string, number: Number(r.pr_number) });
@@ -723,13 +725,16 @@ export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; be
   return rows.map(eventLineOf);
 }
 
-/** The whole history of each item, oldest first, by `repo#number`; an item with none is absent. 1 statement per chunk. */
+/**
+ * The whole history of each item, oldest first, by `repo#number`; an item with none is absent. 1 statement per chunk, run `alone`
+ * (never fused into a `together` wave): the histories of many items can be many rows.
+ */
 export async function eventLinesMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, EventLine[]>> {
   const out = new Map<string, EventLine[]>();
   if (!items.length) return out;
   const q = queryDb(db);
   for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = (await q.all(q.k.selectFrom("item_events").select(EVENT_COLS).where(kx.refIn(db, "item_events", part)).orderBy("id"))) as EventDbRow[];
+    const rows = (await q.all(q.k.selectFrom("item_events").select(EVENT_COLS).where(kx.refIn(db, "item_events", part)).orderBy("id"), { alone: true, label: "item.eventLinesMany" })) as EventDbRow[];
     for (const r of rows) {
       const line = eventLineOf(r);
       const id = keyOf(line.item);

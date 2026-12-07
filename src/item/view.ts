@@ -112,9 +112,10 @@ type ChunkInputs = {
 };
 
 /**
- * Reads the view inputs of `rows` in four waves whose loaders take one statement per chunk of keys, and none when no item needs
- * them: the items' own rows in one `together` scope (questions, live tasks, history, plans, breaks, linked issues, reviews at head,
- * descriptions), then the runs of the running tasks shown, then the workspaces their open runs hold, then those workspaces' live calls.
+ * Reads the view inputs of `rows` in four waves whose loaders take a fixed number of statements per chunk of keys (one each, but
+ * two for the live calls), and none when no item needs them: the items' own rows in one `together` scope (questions, live tasks,
+ * history, plans, breaks, linked issues, reviews at head, descriptions), then the runs of the running tasks shown, then the
+ * workspaces their open runs hold, then those workspaces' live calls.
  */
 async function loadChunk(db: Db, rows: readonly ItemRow[], o: ViewOptions): Promise<ChunkInputs> {
   const items = rows.map((r) => r.item);

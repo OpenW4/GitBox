@@ -79,14 +79,14 @@ test("a merge check costs a fixed number of statements, however many one run sen
   }, 3, 8, { perEffect: PER_WRITE });
 });
 
-test("the status pass reads the views of all queued PRs at once, however many there are", async () => {
+test("the status pass reads the views of queued PRs once per chunk of up to a hundred, not once per PR", async () => {
   await expectFlat(async (size) => {
     const w = await setup(size);
     return { db: w.db, run: async () => assert.equal(await queueStatusEffects(w.db, AT), size) };
   }, 2, 12);
 });
 
-test("the merge-check pass reads the views of all queued PRs at once, however many there are", async () => {
+test("the merge-check pass reads the views of queued PRs once per chunk of up to a hundred, not once per PR", async () => {
   await expectFlat(async (size) => {
     const w = await setup(size);
     return { db: w.db, run: async () => assert.equal(await queueMergeCheckEffects(w.db, AT), size) };
