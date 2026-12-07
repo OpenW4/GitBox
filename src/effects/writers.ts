@@ -340,7 +340,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   const d: WriterDeps = {
     ...(deps?.live && { live: deps.live }),
     exec: deps?.exec ?? realExec,
-    querier: deps?.querier ?? (() => (client ??= new Client(1000))),
+    querier: deps?.querier ?? (() => (client ??= new Client(1000, undefined, { waits: false }))),
     discord: deps?.discord ?? bot,
     discordKeys: deps?.discordKeys ?? (() => {
       if (keys === undefined) {

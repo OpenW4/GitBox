@@ -120,7 +120,8 @@ export class Client {
 
   /**
    * Whether a call waits out a rate limit (sleeps until the reset). A client that does not wait throws Transient instead:
-   * a job that serves other work must not sleep for up to an hour inside one read.
+   * a job that serves other work must not sleep for up to an hour inside one read. Its errors read as rate limits (`rateLimited`,
+   * src/github/unsent.ts), so the outbox keeps a held write pending without counting a try.
    */
   private readonly waits: boolean;
 
@@ -209,7 +210,7 @@ export class Client {
     const { env, key } = await this.childEnv(ownerOfVariables(variables)).catch((e) => { throw markUnsent(e); });
     this.useRate(key);
     if (this.remaining !== null && this.remaining < this.reserve) {
-      await this.sleepUntilReset(`${this.remaining} points left, reserve ${this.reserve}`);
+      await this.sleepUntilReset(`rate limit reserve: ${this.remaining} points left, reserve ${this.reserve}`);
     }
     const r = await this.run(query, variables, env);
     if ((r.failed || r.errors.length > 0) && (r.text.includes("secondary rate limit") || r.text.includes("abuse"))) {

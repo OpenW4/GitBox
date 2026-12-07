@@ -49,7 +49,7 @@ export const PUBLISH_FAILED_NOTE = "its CI did not start after";
 
 export async function defaultTrainDeps(): Promise<TrainDeps> {
   const { Client } = await import("../../mirror.ts");
-  return { exec, querier: new Client(1000), now: () => new Date(), root: fixupDir(), mainHead: mainHeadOf };
+  return { exec, querier: new Client(1000, undefined, { waits: false }), now: () => new Date(), root: fixupDir(), mainHead: mainHeadOf };
 }
 
 const short = (sha: string): string => sha.slice(0, 7);
