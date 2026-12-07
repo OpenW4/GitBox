@@ -9,6 +9,7 @@ import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStat
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { liveSessionsQuery, sessionRowsOf } from "./sessions.ts";
+import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
 
@@ -1016,13 +1017,14 @@ const unplacedRunTasksOf = (rows: readonly Record<string, unknown>[]): Map<numbe
   new Map(rows.map((r) => { const t = taskOf(r as unknown as TaskDbRow); return [t.id, t] as const; }));
 
 /** Runs claimed and not ended, for the sweep and the runner lease checks. */
-export async function liveRuns(db: Db, o?: { runner?: string }): Promise<TaskRun[]> {
+export async function liveRuns(db: Db, o?: { runner?: string; taskId?: number }): Promise<TaskRun[]> {
   return liveRunsOf(await queryDb(db).all(liveRunsQuery(db, o)));
 }
 
-const liveRunsQuery = (db: Db, o?: { runner?: string }) => {
+const liveRunsQuery = (db: Db, o?: { runner?: string; taskId?: number }) => {
   let sel = queryDb(db).k.selectFrom("task_runs").select(RUN_COLS).where("ended_at", "is", null);
   if (o?.runner !== undefined) sel = sel.where("runner_login", "=", o.runner);
+  if (o?.taskId !== undefined) sel = sel.where("task_id", "=", o.taskId);
   return sel.orderBy("id");
 };
 const liveRunsOf = (rows: readonly Record<string, unknown>[]): TaskRun[] => rows.map((r) => runOf(r as unknown as RunDbRow));
@@ -1143,12 +1145,41 @@ export function runLanesOf(rows: readonly Record<string, unknown>[], queuedRows:
  * lost `run-ended` or `run-lost`). The task step hands each end to the reducer again; the event keys make that idempotent.
  */
 export async function endedRunsOfRunningTasks(db: Db, o?: { taskId?: number }): Promise<TaskRun[]> {
+  return (await queryDb(db).all(endedRunsQuery(db, o))).map((r: unknown) => runOf(r as RunDbRow));
+}
+
+function endedRunsQuery(db: Db, o?: { taskId?: number }) {
   const q = queryDb(db);
   let sel = q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id").select(RUN_COLS.map((c) => `r.${c}` as const) as any)
     .where("t.state", "=", "running").where("r.ended_at", "is not", null)
     .where((eb: any) => eb.not(eb.exists(eb.selectFrom("task_runs as n").select(eb.lit(1).as("one")).whereRef("n.task_id", "=", "r.task_id").whereRef("n.id", ">", "r.id"))));
   if (o?.taskId !== undefined) sel = sel.where("r.task_id", "=", o.taskId);
-  return (await q.all(sel.orderBy("r.id"))).map((r: unknown) => runOf(r as RunDbRow));
+  return sel.orderBy("r.id");
+}
+
+/** What a task job reads before it acts on its task (taskJobRows). */
+export type TaskJobRows = {
+  task: Task | null;
+  /** The task's open runs (liveRuns of the task). */
+  live: TaskRun[];
+  /** Its newest run when that ended while the task runs (endedRunsOfRunningTasks of the task). */
+  ended: TaskRun[];
+  /** The settings under the keys asked for (settingsQuery). */
+  settings: Map<string, string | null>;
+};
+
+/** Task `taskId` with its open and lost-end runs, and the settings under `keys`, in one statement. */
+export async function taskJobRows(db: Db, taskId: number, keys: readonly string[]): Promise<TaskJobRows> {
+  const r = await kx.readColumns(db, {
+    task: queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where("id", "=", taskId),
+    live: liveRunsQuery(db, { taskId }), ended: endedRunsQuery(db, { taskId }), settings: settingsQuery(db, keys),
+  }, "task.jobRows");
+  const task = r.task?.[0];
+  return {
+    task: task ? taskOf(task as unknown as TaskDbRow) : null,
+    live: liveRunsOf(r.live ?? []), ended: (r.ended ?? []).map((x) => runOf(x as unknown as RunDbRow)),
+    settings: new Map((r.settings ?? []).map((x) => [String(x.key), x.value === null || x.value === undefined ? null : String(x.value)] as const)),
+  };
 }
 
 /**

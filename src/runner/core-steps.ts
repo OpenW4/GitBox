@@ -38,8 +38,8 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
-import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun, taskJobRows } from "../data/task/index.ts";
+import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
@@ -349,41 +349,50 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string): 
  * them, and the next job loses the run.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
-  if (!(await coreOn(db))) return OFF;
+  // A task job reads its task, the task's runs and the core switch in one statement. What it reads after a write of its own (a
+  // lost end sent again, a run lost) it reads again.
+  const first = o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null;
+  if (!(first ? configOf(first.settings).coreV2 : await coreOn(db))) return OFF;
   if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];
   let lost = 0;
+  let wrote = false;
+  const taskOf = async (id: number): Promise<Task | null> => (first && !wrote && first.task?.id === id ? first.task : await loadTask(db, id));
 
   // A run whose end was written but not applied (the reducer's event was lost): its end goes to the reducer again.
-  for (const run of await endedRunsOfRunningTasks(db, o.taskId !== undefined ? { taskId: o.taskId } : undefined)) {
+  for (const run of first ? first.ended : await endedRunsOfRunningTasks(db)) {
     if (executing.has(run.id) || !run.end) continue;
-    const task = await loadTask(db, run.taskId);
+    const task = await taskOf(run.taskId);
     if (!task) continue;
     const at = run.endedAt ?? clock();
+    wrote = true;
     await emit(db, endEvent(task, run.id, run.end, at));
     await readMoved(db, task, run.end, at);
     lost++;
   }
 
-  for (const run of await liveRuns(db)) {
-    if (executing.has(run.id) || (o.taskId !== undefined && run.taskId !== o.taskId)) continue;
-    const task = await loadTask(db, run.taskId);
+  for (const run of first && !wrote ? first.live : await liveRuns(db, o.taskId !== undefined ? { taskId: o.taskId } : undefined)) {
+    if (executing.has(run.id)) continue;
+    const task = await taskOf(run.taskId);
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind);
     const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
       || (await openCallLeft(db, run, deps) && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
-    else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
+    else {
+      wrote = true;
+      if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
+    }
   }
 
   const own = o.taskId;
   const claims = own === undefined ? await claimable(db, now)
     : work.some(({ task }) => task.id === own) ? []
     : o.login !== undefined ? await claimableOn(db, now, own, o.login)
-    : (await loadTask(db, own))?.state === "queued" ? await claimable(db, now, own) : [];
+    : (await taskOf(own))?.state === "queued" ? await claimable(db, now, own) : [];
   for (const { task: routed, login, pre } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
     const task = await loadTask(db, routed.id);
