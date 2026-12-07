@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
@@ -251,6 +252,25 @@ export async function writeItemRow(db: Db, row: ItemRow, version: number): Promi
       .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version));
     return r.changes === 1;
   });
+}
+
+/**
+ * Sets the wait detail of many waiting rows in one statement per 500, each only while its version is still `version` (a
+ * compare-and-set that takes only the rows' locks), bumping it and `updated_at`. Returns the ids (`repo#number`) of the rows
+ * written: a row another write changed since it was read is left as it is.
+ */
+export async function writeWaitDetails(db: Db, rows: readonly { item: ItemKey; version: number; detail: unknown }[], at: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(rows, 500)) {
+    const v = kx.valuesTable(db, part.map((r) => ({ r: r.item.repo, n: r.item.number, was: r.version, detail: JSON.stringify(r.detail) })), { r: "text", n: "bigint", was: "bigint", detail: "text" }, "v");
+    const done = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_state").from(v)
+      .set((eb) => ({ wait_detail: eb.ref("v.detail"), updated_at: at, version: eb("version", "+", 1) }))
+      .whereRef("repo", "=", "v.r").whereRef("number", "=", "v.n").whereRef("version", "=", "v.was").where("state", "=", "waiting")
+      .returning(["repo", "number"]))));
+    for (const r of done) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
+  }
+  return out;
 }
 
 /** The items waiting on any of the keys (index item_state_wait), each with the key its wait matched. */

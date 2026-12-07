@@ -33,29 +33,37 @@ export type BatchChange = CarChange;
 /** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before the pass was done. */
 export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[]; left?: true };
 
-/** Applies one merge event through the reducer (`merge-event`) and resolves once it is written. */
+/**
+ * Applies one merge event through the reducer (`merge-event`) and resolves once it is written. A `car-place` may instead be held
+ * back: it resolves before the write, which comes before the repo's next other event is applied and at the latest with the pass's
+ * `FlushMergeEvents` (without the reducer where only the PR's place moves, src/item/place.ts).
+ */
 export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
+
+/** Writes what `ApplyMergeEvent` held back of the repo's events. It does not reject. */
+export type FlushMergeEvents = () => Promise<void>;
 
 export interface MergeAdapter {
   /**
    * Hands the repo's queue to the train, in the runner job `job`; returns what it did in this pass. The queue is read under the repo's
    * lease, so every entry (head, approver, rank, red main) is the one next() last wrote. With `apply` each event is applied through it
    * as it happens, and awaited before the train goes on (a landing's `merge-started` before its push), and `events` comes back empty;
-   * without it the events come back in `events`. With `o.timeUp` (the job's time slice) the pass stops at its next clean point
-   * once it is true (runQueue), the rest of the queue waits for the next pass, and the pass comes back with `left`.
+   * without it the events come back in `events`. `o.flush` is called before each round releases the lease, so what `apply` held
+   * back is written under it and never over what a later pass wrote. With `o.timeUp` (the job's time slice) the pass stops at its
+   * next clean point once it is true (runQueue), the rest of the queue waits for the next pass, and the pass comes back with `left`.
    */
-  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent, o?: { timeUp?: () => Promise<boolean> }): Promise<MergePass>;
+  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent, o?: { timeUp?: () => Promise<boolean>; flush?: FlushMergeEvents }): Promise<MergePass>;
 }
 
 /**
- * The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, `apply`, and `timeUp`,
- * true once the job's time is up.
+ * The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, `apply`, `flush`, and
+ * `timeUp`, true once the job's time is up.
  */
-export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent; timeUp?: () => Promise<boolean> };
+export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent; flush?: FlushMergeEvents; timeUp?: () => Promise<boolean> };
 
 /** The adapter over the train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }),
+  run: (db, repo, job, apply, o) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -106,7 +114,11 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
         if (pass.left) left = true;
       } finally {
-        await release(db, queueLease(repo), job.id);
+        try {
+          await deps.flush?.();
+        } finally {
+          await release(db, queueLease(repo), job.id);
+        }
       }
       if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
       if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }

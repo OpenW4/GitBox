@@ -9,6 +9,7 @@ import { createEnv } from "../src/build/envs.ts";
 import { withSettingsSnapshot } from "../src/data/control/index.ts";
 import type { Exec } from "../src/github/exec.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
+import { openBatch, updateBatches } from "../src/data/merge/index.ts";
 import { emit } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { withSharedReads } from "../src/item/pass-reads.ts";
@@ -25,6 +26,7 @@ import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/write.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
+import { applyPlaces, type PlaceEvent } from "../src/item/place.ts";
 import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, tmpdir, world, type World } from "./world-db.ts";
@@ -227,6 +229,109 @@ test("a job whose time is up starts no merge pass past each worker's first, and 
   assert.deepEqual([...all].sort(), repos, "with time left every due repo is passed");
 });
 
+test("a pass's queue places cost a fixed number of statements, and each queued PR's wait holds its new place", async () => {
+  const head = (i: number) => `${i}`.padEnd(40, "a");
+  const placesOf = (n: number, until: string): PlaceEvent[] => Array.from({ length: n }, (_, i) => ({ kind: "car-place", item: { repo: "app", number: i + 1 }, head: head(i + 1), place: { in: "queue", wait: { kind: "pace", until } } }));
+  const { large } = await expectFlat(async (size) => {
+    const w = await setup(size);
+    return { db: w.db, run: async () => assert.deepEqual(await applyPlaces(w.db, placesOf(size, T1), AT), []) };
+  }, 3, 8, { perEffect: 0 });
+  assert.ok(large.statements <= 8, `${large.statements} statements for 8 places`);
+
+  // Through the effects job: the pass's places reach each row's wait.
+  const w = await setup(3);
+  const later = new Date(Date.parse(T1) + 60_000).toISOString();
+  const lines = async () => Number((await w.db.prepare("SELECT COUNT(*) AS n FROM item_events").get())!.n);
+  const before = await lines();
+  const merge = { run: async (_db: unknown, _repo: string, _job: unknown, apply: (e: unknown) => Promise<void>) => {
+    for (const e of placesOf(3, later)) await apply(e);
+    return { events: [], batches: [] };
+  } } as never;
+  await effectsStep(w.db, AT, { querier: null, merge, send: async () => ({ ok: true, result: null }) });
+  const waits = await w.rows("SELECT number, wait_ref, wait_detail FROM item_state ORDER BY number");
+  assert.deepEqual(waits.map((r) => [r.wait_ref, JSON.parse(String(r.wait_detail)).close]), [1, 2, 3].map(() => ["queue:app", { kind: "pace", until: later }]));
+  assert.equal(await lines(), before, "a new queue place writes no history line");
+  // A car place for a PR that waits in the queue is the reducer's.
+  const car: PlaceEvent = { kind: "car-place", item: { repo: "app", number: 1 }, head: head(1), place: { in: "car", car: 7, index: 1, of: 1, minutesLeft: null } };
+  assert.deepEqual(await applyPlaces(w.db, [car], AT), [car]);
+});
+
+const headOf = (n: number): string => `${n}`.padEnd(40, "a");
+const carPlace = (number: number, car: number, index: number): PlaceEvent => ({ kind: "car-place", item: { repo: "app", number }, head: headOf(number), place: { in: "car", car, index, of: 2, minutesLeft: 10 } });
+const queuePlace = (number: number): PlaceEvent => ({ kind: "car-place", item: { repo: "app", number }, head: headOf(number), place: { in: "queue", wait: { kind: "pace", until: T1 } } });
+const detailOf = async (w: World, n: number) => JSON.parse(String((await w.rows("SELECT wait_detail FROM item_state WHERE number = ?", n))[0]!.wait_detail));
+
+/** A car of PRs 1..n whose PR #70 has one check running and one passed, each PR waiting in it with the counts of an earlier read. */
+async function inCar(n: number, held: (i: number) => { held?: string; until?: string } = () => ({})): Promise<{ w: World; car: number }> {
+  const w = await setup(n);
+  const numbers = Array.from({ length: n }, (_, i) => i + 1);
+  const { id } = await openBatch(w.db, { repo: "app", baseSha: "main0", commitSha: "tip0", parentId: null, taskId: null, members: numbers.map((i) => ({ number: i, head_oid: headOf(i) })), at: T0, build: null, runId: "car", prs: numbers });
+  await updateBatches(w.db, "app", [{ id, at: T0, set: { state: "open", pr_number: 70, pr_url: "https://github.com/o/app/pull/70" } }]);
+  await w.db.prepare("INSERT INTO pr_checks (repo, number, head_oid, state, is_draft, overall, checks, mergeable, maintainer_can_modify, fetched_at) VALUES ('app', 70, 'tip0', 'OPEN', 0, 'pending', ?, 'MERGEABLE', 1, ?)")
+    .run(JSON.stringify([{ name: "a", state: "pending" }, { name: "b", state: "success" }]), T1);
+  for (const i of numbers) {
+    const detail = { head: headOf(i), running: 2, total: 2, batch: id, ...held(i), car: { index: 2, of: 2, minutesLeft: 30 } };
+    await w.db.prepare("UPDATE item_state SET wait_ref = ?, wait_detail = ? WHERE number = ?").run(`batch:${id}`, JSON.stringify(detail), i);
+  }
+  return { w, car: id };
+}
+
+test("a car place written directly holds the car's PR and its CI counts as stored now", async () => {
+  const { w, car } = await inCar(1);
+  assert.deepEqual(await applyPlaces(w.db, [carPlace(1, car, 1)], AT), []);
+  const d = await detailOf(w, 1);
+  assert.deepEqual([d.car.index, d.car.minutesLeft, d.car.pr?.number], [1, 10, 70]);
+  assert.deepEqual([d.running, d.total], [1, 2]);
+});
+
+test("a car held for a retry keeps its hold until the retry time, then its place is the reducer's", async () => {
+  const later = new Date(Date.parse(AT) + 60_000).toISOString();
+  const { w, car } = await inCar(2, (i) => ({ held: "not yet", until: i === 1 ? later : AT }));
+  const due = carPlace(2, car, 1);
+  assert.deepEqual(await applyPlaces(w.db, [carPlace(1, car, 1), due], AT), [due]);
+  const d = await detailOf(w, 1);
+  assert.deepEqual([d.held, d.until, d.car.index], ["not yet", later, 1]);
+  assert.equal((await detailOf(w, 2)).car.index, 2);
+});
+
+test("all of an item's places go to the reducer when a later one does not fit its row", async () => {
+  const w = await setup(2);
+  const events = [queuePlace(1), queuePlace(2), carPlace(1, 7, 1)];
+  assert.deepEqual(await applyPlaces(w.db, events, AT), [events[0], events[2]]);
+  assert.equal((await detailOf(w, 1)).close, undefined);
+  assert.equal((await detailOf(w, 2)).close?.kind, "pace");
+});
+
+test("a place whose row changed between the read and the write goes to the reducer", async () => {
+  const w = await setup(2);
+  // Another writer moves PR 1's row on after the rows were read, right before the places' write.
+  const write = w.db.write;
+  let moved = false;
+  w.db.write = (async (fn, o) => {
+    if (!moved) {
+      moved = true;
+      await w.db.prepare("UPDATE item_state SET version = version + 1 WHERE number = 1").run();
+    }
+    return await write.call(w.db, fn, o);
+  }) as typeof write;
+  const left = await applyPlaces(w.db, [queuePlace(1), queuePlace(2)], AT);
+  w.db.write = write;
+  assert.deepEqual(left, [queuePlace(1)]);
+  assert.equal((await detailOf(w, 1)).close, undefined);
+});
+
+test("when the places cannot be applied together, each goes through the reducer", async () => {
+  const w = await setup(3);
+  // An unreadable row fails the one read of all rows, and the reducer's step of that item alone.
+  await w.db.prepare("UPDATE item_state SET wait_detail = '{' WHERE number = 1").run();
+  const merge = { run: async (_db: unknown, _repo: string, _job: unknown, apply: (e: unknown) => Promise<void>) => {
+    for (const n of [1, 2, 3]) await apply(queuePlace(n));
+    return { events: [], batches: [] };
+  } } as never;
+  await effectsStep(w.db, AT, { querier: null, merge, send: async () => ({ ok: true, result: null }) });
+  for (const n of [2, 3]) assert.equal((await detailOf(w, n)).close?.kind, "pace", `PR ${n}`);
+});
+
 /** The comment effects' state and error, by PR number. */
 const effectStates = async (w: World): Promise<Map<number, { state: string; error: string | null }>> =>
   new Map((await w.rows("SELECT number, state, error FROM effects WHERE kind = 'comment' ORDER BY id")).map((r) => [Number(r.number), { state: String(r.state), error: r.error === null ? null : String(r.error) }]));
@@ -367,7 +472,7 @@ function trainMerge(): MergeAdapter & { told: Map<number, number> } {
     if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }) };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }) };
 }
 
 const total = (m: ReadonlyMap<number, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
