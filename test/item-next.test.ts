@@ -1800,6 +1800,16 @@ describe("review, implement and merge on an issue", () => {
     assert.ok(plain.type === "ask");
     assert.deepEqual(plain.ask.recommendation, [{ word: "implement", thenMerge: false }]);
     assert.ok(!plain.ask.options?.some((o) => o.commands.some((c) => c.word === "implement" && c.thenMerge)));
+    // A review that recommends implementing and merging, or merging, an issue nobody approved for merging asks to implement only.
+    const unapprovedRow = { ...issue().row, goal: "review" as const, started: MIRA, approved: null };
+    for (const commands of [[{ word: "implement" as const, thenMerge: true }], [{ word: "merge" as const, fullReview: false }]]) {
+      const asked = decide(issue({ row: unapprovedRow, reviewDone: true, review: { taskId: 40, recommendation: { text: "Implement it and merge it.", commands } } }));
+      assert.ok(asked.type === "ask" && asked.ask.kind === "recommendation");
+      assert.deepEqual(asked.ask.recommendation, [{ word: "implement", thenMerge: false }], JSON.stringify(commands));
+      assert.match(asked.ask.text, /merge is not approved/, "the text does not leave the review's merge standing");
+      assert.ok(!asked.ask.recommendation.some((c) => c.word === "merge"));
+      assert.ok(!asked.ask.options?.some((o) => o.commands.some((c) => c.word === "implement" && c.thenMerge)));
+    }
   });
 });
 
