@@ -226,7 +226,7 @@ function startWaits(p: Pod): { name: string; ms: number }[] {
  * scheduled, sandbox, each container's wait and run, and ready.
  */
 function podLine(p: Pod, from: number, origin = "the claim"): string {
-  const parts = [`pod made ${dur(p.createdAt - from)} after ${origin}`];
+  const parts = from === p.createdAt ? [] : [`pod made ${dur(p.createdAt - from)} after ${origin}`];
   if (p.scheduled !== null) parts.push(`scheduled ${dur(p.scheduled - p.createdAt)} later`);
   if (p.sandbox !== null && p.scheduled !== null) parts.push(`sandbox ${dur(p.sandbox - p.scheduled)} later`);
   const waits = startWaits(p);
@@ -330,9 +330,10 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
 
 /**
  * Pods up more than 3 minutes late: a build task's first pod, timed from the claim, and the workspace pods made between a run's
- * claim and its end. A workspace's first recorded pod is timed from the claim, so a wait for a slot stays visible; a later pod is
- * the workspace resumed after a park (a gate build or a queued call, which task-start-gap measures) and is timed from its own
- * creation. A run is flagged once, with its slowest pod.
+ * claim and its end. A workspace's first recorded pod is timed from the claim, so a wait for a slot before it stays visible; a later
+ * pod is the workspace resumed after a park (a gate build or a queued call, which task-start-gap measures) and is timed from its
+ * own creation. A wait for a slot before a resumed pod is not measured: pod phases do not record when the workspace was requested,
+ * so it cannot be told apart from the park and queue waits. A run is flagged once, with its slowest pod.
  */
 function podStartSlow(out: Map<string, Group>, f: Facts): void {
   const L = EVAL_LIMITS;
