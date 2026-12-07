@@ -46,6 +46,9 @@ export function skipItem(key: string, log: (line: string) => void, why: string, 
   log(`  ${label}: skipped: ${why}`);
 }
 
+/** The lease of a repo's merge queue: one pass at a time moves its default branch (owner, 11-26). */
+export const queueLease = (repo: string): string => `merge-queue:${repo}`;
+
 /** Takes the lease for the job. False when another running job holds it. */
 export async function take(db: Db, key: string, jobId: number, step: string): Promise<boolean> {
   return (await takeLeases(db, [key], { id: jobId, step })).has(key);

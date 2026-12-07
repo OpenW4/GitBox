@@ -441,11 +441,13 @@ export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; nu
 /**
  * Sets aside the PR's ejection at `head` (car `car`): its CI fix found the failure is not the PR's, or a person said to put it in a
  * car again. Written as the `batch-again` audit row the item core reads for both cars and batch-era batches, under the item's and the
- * repo's merge domains. The item core's step, which holds only its item's domain, runs again under the writer lock to write it. 1 statement.
+ * repo's merge domains. The item core's step, which holds only its item's domain, runs again under the writer lock to write it. It
+ * is stamped `at` (now by default; the core's step passes its own time) and covers only the ejections at that head made at or before
+ * it: a later ejection at the same head holds the PR again. 1 statement.
  */
-export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string): Promise<void> {
+export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string, at = new Date().toISOString()): Promise<void> {
   db.requireWriter("the merge train's ejections");
-  await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at: new Date().toISOString(), details: { head: key.head, batch: car, summary: null, why } }]),
+  await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at, details: { head: key.head, batch: car, summary: null, why } }]),
     { locks: [itemDomain(key), mergeDomain(key.repo)] });
 }
 
