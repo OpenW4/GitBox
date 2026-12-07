@@ -9,7 +9,7 @@ import { prepareEnvironment, type PreparedEnv, type SandboxInfo } from "./enviro
 import { removeContainer, runContainer, type RunOutcome } from "./container.ts";
 import { applyPatch } from "./patch.ts";
 import { discardDir, removeTree, STUCK_PREFIX } from "./rmtree.ts";
-import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, sourceDownloadCap, sourceFailure, SourceTooLarge } from "./tarball.ts";
+import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, taskSourceSetting, WORKER_SOURCE_SETTING } from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
@@ -110,14 +110,14 @@ export function collectArtifacts(out: string, globs: string[], taken: Set<string
 }
 
 /**
- * The largest tree a task's source may unpack to: the repo's source size limit the task carries (the setting's default from a
- * coordinator that sends none), capped by the worker's own `maxSourceMb` when it sets one. `workerCap` says whether that cap
- * is the binding one: set and below the task's limit, so a source refused for its size was refused by the worker's setting.
+ * The largest tree a task's source may unpack to and the setting a refusal over it names: the repo's source size limit the task
+ * carries with its setting (taskSourceSetting), or the worker's own `maxSourceMb` when it sets one no higher: then a raise of the
+ * setting alone would not help.
  */
-export function sourceMaxBytes(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "sourceMaxBytes">): { maxBytes: number; workerCap: boolean } {
+export function sourceLimitOf(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "repo" | "sourceMaxBytes" | "sourceSetting">): { bytes: number; setting: string } {
   const limit = task.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
-  const own = cfg.maxSourceMb === undefined ? undefined : cfg.maxSourceMb * 1024 ** 2;
-  return own !== undefined && own < limit ? { maxBytes: own, workerCap: true } : { maxBytes: limit, workerCap: false };
+  const own = cfg.maxSourceMb === undefined ? Infinity : cfg.maxSourceMb * 1024 ** 2;
+  return own <= limit ? { bytes: own, setting: WORKER_SOURCE_SETTING } : { bytes: limit, setting: taskSourceSetting(task.repo, task) };
 }
 
 export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: TaskSink, signal: AbortSignal, o: { fetchImpl?: typeof fetch; note?: (s: string) => void; crates?: CrateVerifier } = {}): Promise<ExecResult> {
@@ -141,15 +141,15 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
     if (!image) return { results, summary: `no image for toolchains ${wanted.join(", ")}`, cancelled: false };
 
     await emit("source", `fetching source for ${task.repo}@${task.headSha.slice(0, 12)}\n`);
-    const { maxBytes, workerCap } = sourceMaxBytes(cfg, task);
+    const limit = sourceLimitOf(cfg, task);
     try {
+      const maxBytes = limit.bytes;
       const files = await downloadAndExtract(task.sourceUrl, paths.src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, o.fetchImpl);
       await emit("source", `unpacked ${files} files\n`);
     } catch (e) {
-      // Refused under the worker's own cap: say so, since `maxSourceMb` once capped only the compressed download.
-      const failure = `${sourceFailure(e)}${workerCap && e instanceof SourceTooLarge ? `, over the worker's maxSourceMb of ${cfg.maxSourceMb} MiB` : ""}`;
-      await emit("source", `${failure}\n`);
-      return { results, summary: failure.slice(0, 300), cancelled: false };
+      const why = sourceFailure(e, { repo: task.repo, sha: task.headSha, setting: limit.setting });
+      await emit("source", `${why}\n`);
+      return { results, summary: why.slice(0, SOURCE_SUMMARY_MAX), cancelled: false };
     }
     if (task.patch !== undefined) {
       const err = await applyPatch(task.patch, paths.src, dir);

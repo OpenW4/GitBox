@@ -1912,9 +1912,10 @@ function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, err
  *
  * A seed at the task's own head (`on: "pr"`) is held while that head, `task.headAtStart` (the item's head when none is set), is the
  * one refused: a post-merge review seeds at the merge commit and a read-only task a push did not cancel at its old head, neither
- * of them the PR's head now. A seed at the default branch's head (`on: "default"`) is the head the run read live, while the facts
- * hold the mirror's last read: it is held while the mirror has no head, shows the refused one, or has not moved since the task was
- * queued (it may lag), and ends when the mirror shows another head. The setting named is the one in force now when it is known
+ * of them the PR's head now. A commit on the default branch's side (`on: "default"`: a seed at its head, or a merge build's
+ * default-branch parent) is one the run read live, while the facts hold the mirror's last read: it is held while the mirror has no
+ * head, shows the refused one, or has not moved since the task or the refused build (`seen`) was queued (it may lag), and ends
+ * when the mirror shows another head. The setting named is the one in force now when it is known
  * (`setting`, from the repo's override or the instance value), else the one the run ended under.
  */
 function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): PausedWait | null {
@@ -1922,17 +1923,17 @@ function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): 
   if (!s || f.sourceMaxBytes === undefined || s.bytes <= f.sourceMaxBytes) return null;
   if (!seedsAt(task, s, f)) return null;
   const ref = refs.sourceSize(f.item.repo);
-  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting } };
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting, ...(s.atLeast && { atLeast: s.atLeast }) } };
 }
 
 /**
  * Whether the task still seeds at the commit a run refused (`head`, `on` as in Tries.lastSource): sourceHeld's head rule, which
  * cloneHeld shares.
  */
-function seedsAt(task: Task | TaskSpec, s: { head: string; on: "pr" | "default" }, f: Facts): boolean {
+function seedsAt(task: Task | TaskSpec, s: { head: string; on: "pr" | "default"; seen?: string }, f: Facts): boolean {
   if (s.on === "pr") return (task.headAtStart ?? (f.kind === "pr" ? f.github.head : f.github.defaultHead)) === s.head;
   const mirror = f.github.defaultHead;
-  return mirror === null || mirror === s.head || mirror === task.headAtStart;
+  return mirror === null || mirror === s.head || mirror === task.headAtStart || mirror === s.seen;
 }
 
 /**

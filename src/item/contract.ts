@@ -280,11 +280,11 @@ export type PausedWait =
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
-   * A queued task whose last run found the source at `head` (the commit the task seeds at) at `bytes`, over the repo's source
-   * size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is raised above it (a
-   * write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
+   * A queued task whose last run found the source at `head` (the commit it refused) at `bytes` (`atLeast`: more than that), over
+   * the repo's source size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is
+   * raised above `bytes` (a write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
    */
-  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string }> & { ref: `source-size:${string}`; until?: never })
+  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string; atLeast?: true }> & { ref: `source-size:${string}`; until?: never })
   /**
    * A queued task whose last run found that AutoCraft's clone of the repo lacks `lacks` objects of the commit at `head` (`missing`: the first few ids) (the commit
    * the task seeds at), and a repair of the clone did not bring them (CloneIncompleteEnd). Ends when that head moves; no time ends it.
@@ -801,11 +801,12 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   /**
-   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or the
-   * default branch's head the run read), the source's size and the setting that gave the limit then. queuedHold holds the task on
-   * it while the task still seeds at that commit and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
+   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or one
+   * on the default branch's side), the source's size (`atLeast`: a lower bound of it), the setting that gave the limit then, and
+   * `seen`, the default branch's head when the refused build was queued. queuedHold holds the task on it while that commit stands
+   * and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
    */
-  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string };
+  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string; atLeast?: true; seen?: string };
   /**
    * The newest run ended on a commit AutoCraft's clone lacks objects of after a repair (CloneIncompleteEnd): the commit (`on` as for
    * lastSource) and the objects still missing. queuedHold holds the task on it while the task still seeds at that commit.

@@ -94,6 +94,8 @@ test("a finding that a car base cannot be built holds only at the head it was fo
   assert.equal(unbuildableBase(tasks, [], "d".repeat(40), "h1", "m1"), null, "another base");
   assert.equal(unbuildableBase([found(2, "h1", { ...bad, why: "gone" })], [], base, "h1", "m1"), null, "a gone end is read again live");
   assert.equal(unbuildableBase([found(3, "h1", { ...bad, detail: "archive too large when unpacked" })], [], base, "h1", "m1"), null, "a size refusal clears with the limit");
+  const sized = "the source of demo@cccccccc is more than 1.4 MiB, over the 1 MiB source size limit (setting source_max_mib:demo)";
+  assert.equal(unbuildableBase([found(4, "h1", { ...bad, detail: sized })], [], base, "h1", "m1"), null, "a size refusal worded with its size and setting clears with the limit too");
   const asked = (head: string, defaultHead?: string) => ({
     id: 1, item, state: "withdrawn", askedAt: "2026-01-01T00:00:00Z", kind: "cannot", text: "", recommendation: [],
     cause: { kind: "cannot", head, rule: "base-unbuildable", base, ...(defaultHead ? { defaultHead } : {}) },

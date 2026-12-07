@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
+import { SOURCE_SUMMARY_MAX } from "../../worker/tarball.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks, type TaskRecord } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
@@ -186,7 +187,8 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
   if (t.results.length === 0) {
     const source = sourceRefusalOf(t);
-    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
+    // A refused source keeps its whole summary, which ends with the setting that raises the limit.
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
   }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "infra-failed", reason: `the lint task's ${oom.step} step ran out of memory` };
