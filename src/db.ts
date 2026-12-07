@@ -505,7 +505,7 @@ const BASE_INDEXES = [
   // The workspace tool hosts look for queued tool calls, and for running ones under another holder's lease (src/build/workspace-host.ts).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_queued ON workspace_calls(workspace_id) WHERE state = 'queued'",
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_running ON workspace_calls(workspace_id) WHERE state = 'running'",
-  // The health check's read of the last day's failed tool calls that hit a start deadline: the last hour's count and when the run began (src/data/build/workspace-calls.ts countStartDeadlines).
+  // The health check's read of the failed tool calls that hit a start deadline: the last hour's count and when the run began, walking back newest first (src/data/build/workspace-calls.ts countStartDeadlines).
   "CREATE INDEX IF NOT EXISTS main.workspace_calls_failed ON workspace_calls(finished_at) WHERE state = 'failed'",
   // Covers the claims' read of the queued remote calls (src/remote/calls.ts queuedCalls) and the room count, so neither walks the overflow pages of each row's bundle.
   // remote_calls_queued, the same index without the pick columns, stays while the previous release may still read it

@@ -52,6 +52,11 @@ test("the workspace-start check's since is when the current run of start-deadlin
     assert.ok(Date.parse(run.since!) > nowMs - isolated, "the run stops at a gap as long as the window");
     const inWindow = [10, 40, 80, 110, 300].filter((m) => m * min <= START_DEADLINE_WINDOW_MS).length;
     assert.equal(run.count, inWindow, "the count is of the window's start-deadline failures");
+    const day = 24 * 60 * min;
+    for (let m = 120; m <= 30 * 60; m += 30) if (m !== 40 && m !== 80 && m !== 110) await fail(m * min, { start: "exec" });
+    const long = await check();
+    assert.ok(Date.parse(long.since!) < nowMs - day, "a run of failures longer than a day goes back past it");
+    assert.equal(long.since, ago(30 * 60 * min), "the long run goes back to its first failure");
   } finally {
     await t.close();
   }

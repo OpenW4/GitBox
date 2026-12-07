@@ -58,8 +58,8 @@ export type HealthFacts = {
   takers: TakerRow[] | null;
   /**
    * Workspace tool calls of the last START_DEADLINE_WINDOW_MS that hit a start deadline: of the exec into the pod, or of the relay.
-   * `since`: the first failure of the current run (start-deadline failures less than START_DEADLINE_WINDOW_MS apart, read back up to
-   * START_DEADLINE_LOOKBACK_MS); null with none in the window.
+   * `since`: the first failure of the current run (start-deadline failures less than START_DEADLINE_WINDOW_MS apart, however far back
+   * the run goes); null with none in the window.
    */
   startDeadlines: { exec: number; relay: number; since: string | null };
   /** The job workers and the jobs dispatched to them (src/data/jobs/workers.ts), and where jobs run (setting job_host). */
