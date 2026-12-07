@@ -23,9 +23,8 @@ import { queuedHold } from "../item/next.ts";
 import { sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
-import { withdrawCall } from "../remote/calls.ts";
 import { takeReplies } from "../data/runners/index.ts";
-import { earlierCallOf, HarnessFault } from "../task/session.ts";
+import { earlierCallOf, HarnessFault, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
@@ -34,7 +33,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
+import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
@@ -261,9 +260,10 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
  * process is gone: this job itself before the runner restarted, or an earlier job of the task that ended. It goes on from its
  * last model call (src/task/session.ts cutOff) instead of being lost: always in a resumed job, and in any other job when that
- * call is still open (a Task Runner works on it, or its reply waits unread), at most RUN_TAKEOVERS_MAX times per run. A stop
- * the job may not resume from leaves such a call (openRunCall), so a restart never fails the work a Task Runner does meanwhile;
- * a cancel or the job's own end withdraws it, and the next job loses the run.
+ * call is still open (a Task Runner works on it, or its reply waits unread), or, for a run in its passes, when a pass call its
+ * passes record names is (openCallLeft), at most RUN_TAKEOVERS_MAX times per run. A stop the job may not resume from leaves such
+ * calls (openRunCall), so a restart never fails the work a Task Runner does meanwhile; a cancel or the job's own end withdraws
+ * them, and the next job loses the run.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -291,7 +291,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind);
     const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
-      || (run.callId !== null && await (deps?.session?.earlierCall ?? earlierCallOf)(db, run.callId) === "open" && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
+      || (await openCallLeft(db, run, deps) && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
@@ -324,6 +324,23 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   if (newer) throw newer;
   if (parked) throw parked;
   return { did: work.length + lost };
+}
+
+/**
+ * Whether a run whose job ended left a model call still open that the task's next job can go on from (src/task/session.ts
+ * cutOff): its last call (task_runs.call_id), or, for a run in its passes, a pass call its passes record names. A pass call
+ * counts only when the record has a plan and the run noted its workspace, as cutOff goes on from such a record only.
+ */
+async function openCallLeft(db: Db, run: TaskRun, deps: Partial<CoreDeps> | undefined): Promise<boolean> {
+  const earlier = deps?.session?.earlierCall ?? earlierCallOf;
+  if (run.callId !== null && await earlier(db, run.callId) === "open") return true;
+  if (run.workspaceId === null) return false;
+  const record = await loadPassRecord(db, run.id);
+  if (record?.plan == null) return false;
+  for (const c of Object.values(record.calls ?? {})) {
+    if (typeof c?.call === "string" && await earlier(db, c.call) === "open") return true;
+  }
+  return false;
 }
 
 /**
@@ -380,17 +397,16 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
 }
 
 /**
- * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call is
- * withdrawn when still open, so it holds no Task Runner slot and no workspace the next try needs, and its unread reply is
- * cleared. The gate build tasks it left stay while the task runs: its next try gates the same change on them
- * (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts stopTasks) or no longer runs.
+ * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call and
+ * the pass calls its passes record names are withdrawn when still open, so they hold no Task Runner slot and no workspace the
+ * next try needs, and their unread replies are cleared. The gate build tasks it left stay while the task runs: its next try
+ * gates the same change on them (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts
+ * stopTasks) or no longer runs.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
-  const callId = run.callId === null ? NaN : Number(run.callId);
-  if (Number.isSafeInteger(callId)) {
-    await withdrawCall(db, callId, `its task's run ended: ${why}`).catch(() => false);
-    await takeReplies(db, [callId], Date.parse(at)).catch(() => undefined);
-  }
+  const record = await loadPassRecord(db, run.id).catch(() => null);
+  const ids = await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(() => []);
+  if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(() => undefined);
   if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }

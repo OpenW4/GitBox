@@ -953,10 +953,16 @@ function passBook(db: Db, runId: number, record: PassRecord, earlier = false): P
   };
 }
 
-/** Withdraws a run's open call and its passes' open calls, before its try starts again elsewhere. */
-async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<void> {
-  const ids = [...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c.call)];
-  await withdrawCalls(db, ids.map((id) => ({ id: Number(id), reason })));
+/**
+ * Withdraws a run's open call and its passes' open calls: before its try starts again elsewhere, and when the run is lost
+ * (src/runner/core-steps.ts lose). Returns the ids it asked to withdraw, whatever their state, so the caller can clear their
+ * unread replies too.
+ */
+export async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<number[]> {
+  const ids = [...new Set([...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c?.call)]
+    .filter((c): c is string => typeof c === "string").map(Number).filter((id) => Number.isSafeInteger(id)))];
+  await withdrawCalls(db, ids.map((id) => ({ id, reason })));
+  return ids;
 }
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
