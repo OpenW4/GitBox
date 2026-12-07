@@ -415,7 +415,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     comment: (db, e, row) => comment(db, d, e, e.body, noteOf(e), "core-comment", row),
     "comment-edit": (db, e, row) => editComment(db, d, e, row),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
-    "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec: d.exec, ...(batch && { batch }) }),
+    "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),
     reply: (db, e, row) => reply(db, d, e, row),
     "approve-runs": (db, e, row) => approveRuns(db, d, e, row),
     "rerun-failed": (db, e, row) => rerunFailed(db, d, e, row),

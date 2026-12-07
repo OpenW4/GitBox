@@ -81,8 +81,13 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
       }
       const s = statusWith(v, slug);
       if (line === s.line) continue;
-      const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };
-      if (line === null) firsts.push({ effect, person: byPerson(v.people.startedBy) || byPerson(v.people.approvedBy) });
+      const person = byPerson(v.people.startedBy) || byPerson(v.people.approvedBy);
+      // What the writer needs of the item goes with the comment, so the send reads no item state.
+      const effect: Effect = {
+        item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body,
+        person, final: v.state === "merged" || v.state === "closed", issue: v.kind === "issue",
+      };
+      if (line === null) firsts.push({ effect, person });
       else edits.push(effect);
     }
   }
@@ -124,19 +129,31 @@ async function firstPostRoom(db: Db, at: string): Promise<number> {
 
 const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
 
-/** The sender of the `status-comment` effect (install it with installEffectWriters). */
+/**
+ * What the write needs of the item, as the queue pass stored it in the effect: whether a person started or approved it, whether
+ * the line is final (merged or closed), and whether it is an issue. A row queued before they were stored reads the item's row.
+ */
+async function statusFlagsOf(db: Db, e: StatusEffect): Promise<{ person: boolean; final: boolean; issue: boolean }> {
+  if (e.person !== undefined && e.final !== undefined && e.issue !== undefined) return { person: e.person, final: e.final, issue: e.issue };
+  const it = await loadItemRow(db, e.item);
+  return {
+    person: e.person ?? (byPerson(it?.started?.login) || byPerson(it?.approved?.login)),
+    final: e.final ?? (it?.state === "merged" || it?.state === "closed"),
+    issue: e.issue ?? it?.kind === "issue",
+  };
+}
+
+/** The sender of the `status-comment` effect (install it with installEffectWriters): it writes the comment as the queue pass stored it. */
 export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; runId?: string } = {}): Promise<{ commentId: string | null }> {
   const { repo, number } = e.item;
   const prev = await loadStatusRow(db, repo, number);
   // Deleted on GitHub (final with no comment id): never posted again.
   if (prev?.final && prev.comment_id === null && prev.line !== null) return { commentId: null };
   const at = (o.now?.() ?? new Date()).toISOString();
-  // The item's row holds all the write reads of it (kind, state, who started and approved it); its view is not built.
-  const it = await loadItemRow(db, e.item);
+  const { person, final, issue } = await statusFlagsOf(db, e);
   // An item a person started or approved needs neither switch for its comment: their start is its approval. The automatic rule is not a person.
-  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(it?.started?.login) || byPerson(it?.approved?.login) }] });
+  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: person }] });
   if ("refused" in g) throw new Error(g.refused);
-  const issue = it?.kind === "issue";
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}) };
   const run = o.exec ?? realExec;
   const details = { run: o.runId ?? `effect:${row.id}`, line: e.line.split("\n")[0]! };
@@ -153,6 +170,6 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
   }
   const commentId = prev?.comment_id ?? commentIdOf(r.stdout);
   const base: StatusRow = prev ?? { repo, number, comment_id: null, author: null, line: null, steps: "[]", final: 0, failures: 0, retry_at: null, updated_at: at, pinged: null, ping_failures: 0 };
-  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: it?.state === "merged" || it?.state === "closed" ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
+  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: final ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
   return { commentId };
 }

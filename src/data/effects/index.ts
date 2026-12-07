@@ -95,11 +95,12 @@ export async function releaseEffects(db: Db, rows: readonly { id: number; nextAt
     .where((eb: any) => eb.and([eb("effects.id", "=", eb.ref("v.id")), eb("effects.state", "=", "pending"), eb("effects.leased_until", "=", leaseUntil)])))));
 }
 
-/** The items (`repo#number`) with a pending effect of `kind`. 1 statement. */
-export async function pendingEffectItems(db: Db, kind: Effect["kind"]): Promise<Set<string>> {
+/** The payload of each item's (`repo#number`) newest pending effect of `kind`. 1 statement. */
+export async function pendingEffects(db: Db, kind: Effect["kind"]): Promise<Map<string, Effect>> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.effects").select(["repo", "number"]).where("state", "=", "pending").where("kind", "=", kind));
-  return new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`));
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "repo", "number", "payload"]).where("state", "=", "pending").where("kind", "=", kind).orderBy("id"));
+  // Ordered by id: a newer row of the item replaces an older one.
+  return new Map(rows.map((r) => [`${r.repo}#${Number(r.number)}`, JSON.parse(r.payload) as Effect] as const));
 }
 
 /**
