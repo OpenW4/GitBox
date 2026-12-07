@@ -90,9 +90,12 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
       doWords();
       break;
     case "ignore":
-      if (!words) return no(t("ignore needs the pull request to stop waiting for."));
+      if (!words) return no(t("ignore needs the item to stop waiting for."));
       out.push({ word: "ignore", target: words });
       break;
+    // `after` only holds the goal work of the same command, so it is never a skill run alone.
+    case "after":
+      return no(t("after holds the goal work of a command until the items it names have landed: send it at the end of that command, as in implement and merge after #443."));
     case "backlog": case "hold": case "resume": case "take": case "release":
       out.push({ word: e.id });
       break;
@@ -120,7 +123,8 @@ export type SkillFit = { entry: RegistryEntry; args: string[]; example: SkillArg
 const TAKE_ARG: Record<Take, () => string> = {
   instructions: () => "instructions",
   parts: () => "parts",
-  item: () => t("instructions (the pull request)"),
+  item: () => t("instructions (the item)"),
+  items: () => t("instructions (the items to wait for)"),
   reason: () => t("instructions (the close reason)"),
   words: () => t("instructions (words for the author)"),
   weight: () => t("instructions (the weight)"),

@@ -554,6 +554,44 @@ test("after holds the work behind the items it names: a wait that comes back to 
   assert.equal(ended.row.after, undefined);
 });
 
+test("a router reading with after waits as the typed after does, and a proposal's after is refused on yes as a typed one is", async () => {
+  const k = (number: number) => ({ repo: "photocraft", number });
+  const text = "review, implement and merge after issue 30";
+  const plan = { kind: "skills" as const, skills: [{ skill: "review" as const }, { skill: "implement" as const }, { skill: "merge" as const }, { skill: "after" as const, targets: ["#30"] }], weight: null };
+  const readers = (score: number) => ({ choose: async () => null, translate: async () => ({ plan, confidence: 0.9 }), score: async () => score });
+  const known = (items: string[]) => async () => ({ known: new Set(items), publicRepos: new Set(["photocraft"]), edges: [] });
+
+  const ran = world(rowOf({ kind: "issue" }), null);
+  ran.store.afterGraph = known(["photocraft#30"]);
+  assert.equal((await send(text, ran, {}, { readers: readers(0.97) })).kind, "applied");
+  const e = ran.events[0]!;
+  assert.ok(e.kind === "command" && e.commands.some((c) => c.word === "after" && c.on[0]?.repo === "photocraft" && c.on[0]?.number === 30), "the event keeps the resolved item");
+  assert.deepEqual(ran.now().row.after, [k(30)]);
+  const typed = world(rowOf({ kind: "issue" }), null);
+  typed.store.afterGraph = known(["photocraft#30"]);
+  await send("review, implement and merge after #30", typed);
+  assert.deepEqual(ran.now().row, typed.now().row, "the reading starts what the typed command starts");
+
+  // Below the bar the reading is proposed, with its after resolved for the item; a yes to it is checked as sending the after is.
+  const asked = world(rowOf({ kind: "issue" }), null);
+  assert.equal((await send(text, asked, {}, { readers: readers(0.5) })).kind, "ambiguous");
+  const proposal = asked.events.find((x) => x.kind === "proposal");
+  assert.ok(proposal?.kind === "proposal" && proposal.recommendation.some((c) => c.word === "after" && c.on[0]?.repo === "photocraft"), "the proposal waits for the item's own #30");
+  const question = (): Question => ({
+    id: 9, item: ITEM, kind: "recommendation", text: proposal.line, recommendation: proposal.recommendation, options: [],
+    cause: { kind: "recommendation", head: "h1", taskId: null, proposal: { from: "mira", via: "github" } }, taskId: null, askedAt: AT, inbox: ["mira"], state: "open",
+  });
+  const unread = world(rowOf({ kind: "issue" }), question());
+  unread.store.afterGraph = known([]);
+  const no = await send("yes", unread);
+  assert.equal(no.kind, "refused", "an item AutoCraft has not read holds nothing");
+  assert.equal(unread.events.length, 0, "nothing is applied");
+  const read = world(rowOf({ kind: "issue" }), question());
+  read.store.afterGraph = known(["photocraft#30"]);
+  assert.equal((await send("yes", read)).kind, "applied");
+  assert.deepEqual(read.now().row.after, [k(30)]);
+});
+
 test("an after's refused chain does not name an item of a private repo the sender cannot see", async () => {
   const pc = (number: number) => ({ repo: "photocraft", number });
   const vault = { repo: "vault", number: 5 };

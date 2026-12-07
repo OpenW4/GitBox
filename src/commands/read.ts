@@ -13,7 +13,8 @@
 //
 // A reading runs only when (readingRuns): Jev's score clears the bar of the plan's risk (READ_BARS: low 0.75, medium 0.8, high 0.8)
 // with a lead of READ_MARGIN; the plan is on the message's own items; and the text holds no hedge, negation, condition or question,
-// apart from conditions the plan's workflow meets anyway (green CI beside a merge); on an item approved for merge, work that does
+// apart from conditions the plan's workflow meets anyway (green CI beside a merge, a wait for the items its after names, going on
+// without the item its ignore names); on an item approved for merge, work that does
 // not ask for the merge runs only when the text says nothing of it ("leave the merge to me"). A plan that only holds runs at the low bar
 // whatever the text says, on Haiku's own confidence when Jev gives no score; a question is only answered, and a plan that only
 // carries out the message as instructions may hold the message's own not, if and when. When Jev's choice and Haiku's plan run the
@@ -207,13 +208,14 @@ export type ReadContext = { ask: ReadAsk; quiet: boolean; choice: ChoiceItem[]; 
 
 /**
  * The plan's items: `text` when the text names an item that is neither one of the message's own nor one the plan names itself (a
- * close's duplicate, autorepin's or ignore's pull request), so it may only be proposed.
+ * close's duplicate, autorepin's pull request, the item ignore stops waiting for, the items after waits for), so it may only be proposed.
  */
 const fitOf = (read: ReadText, plan: RunPlan): "own" | "text" => {
   const own = (r: ItemRef): boolean => read.own.some((o) => sameRef(r, o));
   const its = plan.kind === "skills" ? plan.skills.flatMap((s) => [
     ...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? read.repo ?? "", number: s.reason.of.number }] : []),
     ...(s.target ? refsIn(s.target, read.repo) : []),
+    ...(s.targets ?? []).flatMap((x) => refsIn(x, read.repo)),
   ]) : [];
   return refsIn(read.text, read.repo).some((r) => !own(r) && !its.some((t) => sameRef(r, t))) ? "text" : "own";
 };
@@ -295,10 +297,13 @@ export const within = <T>(ms: number, p: Promise<T>): Promise<T | null> => {
   return Promise.race([p.catch(() => null), new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); })]).finally(() => clearTimeout(timer));
 };
 
-/** Steps that carry out the message's own words: a fix or fix-up with instructions, an implementation, an answer to a task's question. */
+/**
+ * Steps that carry out the message's own words: a fix or fix-up with instructions, an implementation, an answer to a task's question.
+ * An `after` beside them only holds them.
+ */
 const carriesWords = (p: RunPlan): boolean =>
   p.kind === "request" || p.kind === "answer" ||
-  (p.kind === "skills" && p.skills.some((s) => !!s.instructions) && p.skills.every((s) => s.skill === "implement" || ((s.skill === "fix" || s.skill === "fix-up") && !s.parts?.length)));
+  (p.kind === "skills" && p.skills.some((s) => !!s.instructions) && p.skills.every((s) => s.skill === "implement" || s.skill === "after" || ((s.skill === "fix" || s.skill === "fix-up") && !s.parts?.length)));
 
 /**
  * A plan that only carries out the message as instructions (a fix or an implementation in its words, no merge): the message's own
@@ -311,6 +316,11 @@ const asInstructions = (p: RunPlan, read: Pick<ReadText, "text" | "approved">): 
 
 /** Whether the plan's workflow holds a review before its merge, so "if the review is clean" is a condition it meets. */
 const reviews = (p: RunPlan): boolean => p.kind === "skills" && p.skills.some((s) => s.skill === "review" || s.skill === "fix-up" || s.skill === "implement");
+/** The items the plan itself waits for (after) and stops waiting for (ignore), as written: conditions it meets (withoutAccepted). */
+const waitsOf = (p: RunPlan): { after: string[]; ignore: string[] } => ({
+  after: p.kind === "skills" ? p.skills.flatMap((s) => (s.skill === "after" ? s.targets ?? [] : [])) : [],
+  ignore: p.kind === "skills" ? p.skills.flatMap((s) => (s.skill === "ignore" && s.target ? [s.target] : [])) : [],
+});
 /** What the plan's workflow does anyway, as Jev's score sees it. */
 const workflowOfPlan = (p: RunPlan): string[] => workflowOf({ merges: approvesMerge(p), reviews: reviews(p) });
 
@@ -329,7 +339,7 @@ export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved"
   // request ("merge main", "merge conflicts") is no word about the merge (namesTheMerge).
   if (read.approved && r.plan.kind !== "question" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
   return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
-    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan) })));
+    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan), ...waitsOf(r.plan) })));
 };
 
 /** The score a reading must reach to run (readingRuns): the bar of the plan's risk, or the low bar for a plan that only holds. */

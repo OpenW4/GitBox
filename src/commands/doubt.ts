@@ -33,10 +33,34 @@ const ACCEPTED: readonly { re: RegExp; needs: "merge" | "entry" }[] = [
   { re: /(?<![\w-])(?:only\s+)?(?:(?:after|once|when|if)\s+(?:the\s+|a\s+)?review(?:\s+(?:is\s+)?(?:done|passes|finished|clean))?|(?:after|once|when)\s+(?:it's\s+|it is\s+|it has been\s+)?reviewed)(?![\w-])/gi, needs: "entry" },
 ];
 
-/** The text without the conditions the plan's workflow meets anyway: green CI beside a merge, the review beside a merge that reviews first. */
-export function withoutAccepted(text: string, o: { merges: boolean; reviews: boolean }): string {
+/** An item as a wait names it: `#12`, `repo#12`, `owner/repo#12`, or `issue 12`, `PR 12`, `pull request #12`. */
+const WAIT_REF = String.raw`(?:(?:(?:the\s+)?(?:issue|pr|pull\s+request)\s+)?(?:[\w.-]+\/)?[\w.-]*#\d+|(?:the\s+)?(?:issue|pr|pull\s+request)\s+\d+)`;
+/** After a wait clause: more of the condition ("after #443 and Friday", "without #450, or later"), which keeps the clause. */
+const MORE_AFTER = String.raw`(?![\w-])(?!\s*(?:,|&|(?<![\w-])(?:and|or|but|unless|if)(?![\w-]))\s*[\w@#])`;
+/** A wait for items to land: "after #443", "once lib#12 lands", "only after issue 443 and #450 are merged". */
+const AFTER_ITEMS = new RegExp(String.raw`(?<![\w-])(?:only\s+)?(?:after|once|when|as\s+soon\s+as)\s+(${WAIT_REF}(?:\s*(?:,|\band\b|&)\s*${WAIT_REF})*)(?:\s+(?:(?:has|have)\s+(?:landed|been\s+merged|been\s+closed)|(?:is|are)\s+(?:merged|closed|done|in|landed)|lands?|merges?|closes?|(?:gets?|goes|go)\s+(?:merged|closed|in)))?${MORE_AFTER}`, "gi");
+/** Going on without an item: "without #450", "without waiting for lib#12". */
+const WITHOUT_ITEM = new RegExp(String.raw`(?<![\w-])without\s+(?:waiting\s+(?:for|on)\s+)?(${WAIT_REF})${MORE_AFTER}`, "gi");
+
+/** The items a wait clause names, as repo name ("" when not written) and number. */
+const waitRefs = (s: string): { repo: string; number: number }[] =>
+  [...s.matchAll(/(?:((?:[\w.-]+\/)?[\w.-]+)?#|(?:issue|pr|pull\s+request)\s+)(\d+)/gi)].map((m) => ({ repo: (m[1] ?? "").split("/").pop()!.toLowerCase(), number: Number(m[2]) }));
+/** Whether every item of a wait clause is one of the plan's own (`mine`, as written): the same number, and the same repo when both write one. */
+const allMine = (clause: string, mine: readonly string[]): boolean => {
+  const own = mine.flatMap(waitRefs);
+  const said = waitRefs(clause);
+  return said.length > 0 && said.every((r) => own.some((o) => o.number === r.number && (!o.repo || !r.repo || o.repo === r.repo)));
+};
+
+/**
+ * The text without the conditions the plan meets anyway: green CI beside a merge, the review beside a merge that reviews first, a
+ * wait for exactly the items its after waits for (`after`), and going on without the item its ignore names (`ignore`).
+ */
+export function withoutAccepted(text: string, o: { merges: boolean; reviews: boolean; after?: readonly string[]; ignore?: readonly string[] }): string {
   let s = text;
   for (const { re, needs } of ACCEPTED) if (o.merges && (needs === "merge" || o.reviews)) s = s.replace(re, " ");
+  if (o.after?.length) s = s.replace(AFTER_ITEMS, (m, refs: string) => (allMine(refs, o.after!) ? " " : m));
+  if (o.ignore?.length) s = s.replace(WITHOUT_ITEM, (m, ref: string) => (allMine(ref, o.ignore!) ? " " : m));
   return s;
 }
 

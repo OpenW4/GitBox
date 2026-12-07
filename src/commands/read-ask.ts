@@ -65,7 +65,7 @@ export const READ_VOCABULARY = [
   `- Weights for the "weight" field: ${WEIGHT_HELP.filter((w) => w.word !== "(none)").map((w) => w.word).join(", ")} (urgent 10, high 8, low 2).`,
   "",
   "Plan kinds (the \"kind\" field):",
-  "- skills: run these skills in order. Each is {\"skill\": name, \"instructions\": the message's own words for it or null, \"parts\": plan part numbers or null}; close may carry \"reason\" (completed, not planned, duplicate of #n), autorepin and ignore a \"target\" pull request. A merge in the list approves the merge. \"weight\" sets the priority, else null. \"answersQuestion\": true when the message answers the open question.",
+  "- skills: run these skills in order. Each is {\"skill\": name, \"instructions\": the message's own words for it or null, \"parts\": plan part numbers or null}; close may carry \"reason\" (completed, not planned, duplicate of #n), autorepin a \"target\" pull request, ignore a \"target\" item it stops waiting for, and after \"targets\", the items it waits for (#n for this repository, repo#n or owner/repo#n otherwise). A merge in the list approves the merge. \"weight\" sets the priority, else null. \"answersQuestion\": true when the message answers the open question.",
   `- answer-yes: run the open recommendation as it stands (yes, ${YES_WORDS.filter((w) => w !== "yes").slice(0, 6).join(", ")} and the like). Only when a question is open.`,
   "- answer: the message answers the open question of an item with \"answerRuns\" in its own words: it picks one of the question's choices or says how to go on, and that task runs again with the message as its instructions; \"text\" is the message. On such an item an answer in words is answer, not request.",
   "- question: the message only asks a question about the item and asks for nothing to be done; \"text\" is the message.",
@@ -109,10 +109,18 @@ export const readState = (a: ReadAsk): string => safe({
   items: a.items.slice(0, READ_ITEMS_MAX).map((i) => ({ ...i, ...(i.parts && { parts: i.parts.slice(0, READ_PARTS_MAX).map((p) => ({ n: p.n, title: cut(p.title, READ_TITLE_CHARS) })) }) })),
 });
 
+/** `after <item>` in a command as describePlan writes it, and its meaning for Jev. */
+const AFTER_IN = /(?<![\w-])after\s+(?:[\w.\/-]*)#\d/i;
+const AFTER_MEANING = SKILLS.find((s) => s.id === "after")!.summary;
+
 /** Jev's request state: the message, the plan as a person would type it, the meanings of the command words it uses, and its workflow. */
 export function scoreState(a: ScoreAsk): string {
   const words = COMMANDS.filter((c) => [c.word, ...c.aliases].some((w) => new RegExp(`(?<![\\w-])${w.replace(/[- ]/g, "[-\\s]?")}(?![\\w-])`, "i").test(a.command)));
-  const meanings = Object.fromEntries([...(/^yes(?![\w-])/i.test(a.command) ? [["yes", YES_MEANING]] : []), ...(/^answer:/i.test(a.command) ? [["answer", ANSWER_MEANING]] : []), ...words.map((c) => [c.word, c.short])]);
+  const meanings = Object.fromEntries([
+    ...(/^yes(?![\w-])/i.test(a.command) ? [["yes", YES_MEANING]] : []), ...(/^answer:/i.test(a.command) ? [["answer", ANSWER_MEANING]] : []), ...words.map((c) => [c.word, c.short]),
+    // `after` has no command word of its own (COMMANDS), so its meaning is named when the command waits for an item.
+    ...(AFTER_IN.test(a.command.split(":")[0]!) ? [["after", AFTER_MEANING]] : []),
+  ]);
   return safe({ message: cut(a.message, READ_TEXT_CHARS), command: a.command, meanings, ...(a.workflow?.length ? { workflow: a.workflow } : {}) });
 }
 
