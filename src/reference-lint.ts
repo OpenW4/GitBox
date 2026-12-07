@@ -76,11 +76,16 @@ export function quotedTexts(texts: readonly string[], source: Float64Array): Set
 const loaded = new Map<string, { fileKey: string; file: { stamp: string; hashes: Float64Array } | null }>();
 /** Shingle file rebuilds per reference folder: the running one, or the folder stamp and time of the last that failed. */
 const rebuilds = new Map<string, { running: Promise<void> } | { failedStamp: string; failedAt: number }>();
-/** A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. */
+/**
+ * A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. Every
+ * folder's rebuild runs on one shared worker, one at a time, and this time counts from when the folder's rebuild starts on
+ * it, so waiting behind other folders' rebuilds (all of them at once after a deploy) does not use it up. A stuck rebuild
+ * fails only its own folder, which then waits REBUILD_RETRY_MS; the queued rebuilds go on to a new worker.
+ */
 const REBUILD_TIMEOUT_MS = 15 * 60_000;
 /** A failed rebuild is not tried again for the same folder within this time. */
 const REBUILD_RETRY_MS = 10 * 60_000;
-const shingleThread = new ThreadCall<ShingleBuild, ShingleBuilt>(new URL("./reference-shingles-worker.ts", import.meta.url), "reference shingles", undefined, { timeoutMs: REBUILD_TIMEOUT_MS });
+const shingleThread = new ThreadCall<ShingleBuild, ShingleBuilt>(new URL("./reference-shingles-worker.ts", import.meta.url), "reference shingles", undefined, { timeoutMs: REBUILD_TIMEOUT_MS, timeFrom: "start" });
 
 const code = (e: unknown): string | undefined => (e as NodeJS.ErrnoException).code;
 
