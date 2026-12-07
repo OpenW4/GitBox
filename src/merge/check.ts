@@ -90,15 +90,19 @@ export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge"> | 
   }
 }
 
+/** The line of a check put back in progress after a success whose merge did not go through. */
+const reopenText = (): string => t("Not merged yet: AutoCraft tries again");
+
 /**
- * Puts the check back in progress on `head` right after a merge call that did not merge, so the success posted for it does not
- * leave the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is logged and the next effects pass
- * writes the check again.
+ * Puts the check back in progress on `head` after a merge call that did not merge, so the success posted for it does not leave
+ * the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is only logged, and the row stays success.
+ * The effects pass (wantedCheck, whose sweep picks up such a row) and the next train pass (src/merge/train/land.ts landedAlready)
+ * put the check back in progress then.
  */
 export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<void> {
   try {
     const prev = await loadMergeCheck(db, o.repo, o.number);
-    const r = await send(db, w, g, exec, "merge-check-update", prev, { repo: o.repo, number: o.number, head: o.head, status: "in_progress", text: t("Not merged yet: AutoCraft tries again"), final: false }, o.details ?? {});
+    const r = await send(db, w, g, exec, "merge-check-update", prev, { repo: o.repo, number: o.number, head: o.head, status: "in_progress", text: reopenText(), final: false }, o.details ?? {});
     if (r !== true) log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${r.reason}`);
   } catch (e) {
     log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${clip(String((e as Error).message ?? e))}`);
@@ -124,7 +128,9 @@ export function queueText(v: Pick<View, "public" | "label"> & { queue: View["que
 /**
  * The check an item should show, or null for none. In progress at the item's head while it is approved for merge and open;
  * completed when it leaves the queue: success once merged, neutral with the reason otherwise. An item with no check posted yet
- * gets one only while it is in the queue of a repo whose check is on.
+ * gets one only while it is in the queue of a repo whose check is on. A success left open on an item that is not merged (posted for
+ * a merge that did not go through) goes back in progress at the commit it was posted on, never straight to neutral: a later pass
+ * goes on from there as from any other open check.
  */
 export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
   const { view: v, row } = o;
@@ -133,6 +139,8 @@ export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label
   const done = (status: MergeCheckStatus, text: string, final: boolean): WantedCheck | null => (open ? { head: open.head, status, text, final } : null);
   // Success only on the commit that merged: a check open on an earlier head completes neutral there.
   if (v.state === "merged") return open && open.head !== o.head ? done("neutral", t("Merged at a later commit"), true) : done("success", open?.status === "success" ? open.text : t("Merged"), true);
+  // The success would let anyone's merge of that commit through the ruleset.
+  if (open?.status === "success") return { head: open.head, status: "in_progress", text: reopenText(), final: false };
   if (v.state === "closed") return done("neutral", t("Closed without merging"), true);
   if (!o.on) return done("neutral", t("The {name} check is off for this repository", { name: MERGE_CHECK_NAME }), true);
   if (v.state === "parked") return done("neutral", v.label === "Backlog" ? t("In the backlog") : v.people.heldBy ? t("On hold by {login}", { login: v.people.heldBy }) : t("On hold"), false);
@@ -170,9 +178,13 @@ type MergeCheckEffect = Extract<Effect, { kind: "merge-check" }>;
 /**
  * Which items a pass looks at. None given: every candidate. `repos`, `items`: the candidates in those repos, and those items.
  * `changedSince`: with `items`, the candidates in the repos where a PR row changed since then. `sweep`: with `items`, the candidates
- * in the repos where a row changed after its check was written, an approved item has no open check, or the repo's check went off.
+ * in the repos where a row changed after its check was written, an approved item has no open check, the repo's check went off, or
+ * a check is left as success on an item that is not merged (written more than SUCCESS_GRACE_MS ago).
  */
 export type CheckScope = { repos?: readonly string[]; items?: readonly ItemKey[]; changedSince?: string; sweep?: boolean };
+
+/** How long the sweep leaves a success alone after it was written: a landing posts it right before its push. */
+export const SUCCESS_GRACE_MS = 5 * 60_000;
 
 /**
  * What the writes of one batch of an outbox run share (src/effects/outbox.ts OutboxBatch): the repos' settings and the views of every
@@ -200,7 +212,8 @@ async function wantedOf(db: Db, at: string, o: CheckScope, shared?: CheckBatch):
   if (!live.length && !(shared ? shared.open : await anyOpenMergeCheck(db))) return [];
   let scope: { repos?: readonly string[]; items?: readonly ItemKey[] } = o;
   if (o.changedSince !== undefined || o.sweep) {
-    const due = await mergeCheckDueRepos(db, live, o.sweep ? { sweep: true } : { since: o.changedSince! });
+    const before = new Date(Date.parse(at) - SUCCESS_GRACE_MS).toISOString();
+    const due = await mergeCheckDueRepos(db, live, o.sweep ? { sweep: true, before } : { since: o.changedSince! });
     scope = { repos: due.filter((r) => !dry.has(r)), items: o.items ?? [] };
   }
   const cands = (await mergeCheckCandidates(db, live, scope)).filter((c) => !dry.has(c.item.repo));

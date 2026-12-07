@@ -89,11 +89,31 @@ export async function anyOpenMergeCheck(db: Db): Promise<boolean> {
 }
 
 /**
+ * The repo's checks left as success and not final on a PR that is not merged: neither the mirror (`items`) nor the item core
+ * (`item_state`) shows it merged; a PR with no row in either counts as not merged (a car's integration PR). A success that the
+ * train posted for a landing that never pushed, which src/merge/train/land.ts landedAlready puts back in progress. 1 statement.
+ */
+export async function openSuccessMergeChecks(db: Db, repo: string): Promise<MergeCheckRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.merge_checks as c")
+    .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "c.repo").onRef("i.number", "=", "c.number"))
+    .leftJoin("main.item_state as s", (j) => j.onRef("s.repo", "=", "c.repo").onRef("s.number", "=", "c.number"))
+    .select(["c.repo", "c.number", "c.head", "c.check_id", "c.status", "c.text", "c.final", "c.updated_at"])
+    .where("c.repo", "=", repo).where("c.status", "=", "success").where("c.final", "=", 0)
+    .where((eb) => eb.or([eb("i.state", "is", null), eb("i.state", "<>", "MERGED")]))
+    .where((eb) => eb.or([eb("s.state", "is", null), eb("s.state", "<>", "merged")]))
+    .orderBy("c.number"));
+  return rows.map(rowOf);
+}
+
+/**
  * The repos where a check may need a write. `since`: a PR row of the repo changed since then (a change of one row can move every
  * other queued item's place). `sweep`: a candidate (mergeCheckCandidates) whose row changed after its check was last written, an
- * approved queued item with no open check, or an open check in a repo whose check is not in `on`. 1 statement.
+ * approved queued item with no open check, an open check in a repo whose check is not in `on`, or a check left as success on an
+ * item that is not merged and last written before `before` (a failed reopen after a landing that did not push; the cutoff
+ * keeps the sweep off a success a landing has just posted and is about to push). 1 statement.
  */
-export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { since: string } | { sweep: true }): Promise<string[]> {
+export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { since: string } | { sweep: true; before: string }): Promise<string[]> {
   const q = queryDb(db);
   if ("since" in o) {
     const rows = await q.all(q.k.selectFrom("main.item_state as s").select("s.repo").distinct().where("s.kind", "=", "pr").where("s.updated_at", ">=", o.since));
@@ -106,6 +126,7 @@ export async function mergeCheckDueRepos(db: Db, on: readonly string[], o: { sin
     .where("s.kind", "=", "pr")
     .where((eb) => eb.or([
       eb.and([eb("c.repo", "is not", null), eb("c.final", "=", 0), ...(on.length ? [eb.or([eb("s.updated_at", ">", eb.ref("c.updated_at")), kx.inList(db, "s.repo", [...on], "text", true)])] : [])]),
+      eb.and([eb("c.final", "=", 0), eb("c.status", "=", "success"), eb("s.state", "<>", "merged"), eb("c.updated_at", "<", o.before)]),
       ...(on.length ? [eb.and([queued(db, eb, on), eb.or([eb("c.repo", "is", null), eb("c.final", "=", 1), eb("s.updated_at", ">", eb.ref("c.updated_at"))])])] : []),
     ])));
   return rows.map((r) => r.repo);
