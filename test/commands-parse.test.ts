@@ -153,6 +153,12 @@ test("after a close's colon, the words are its closing comment; words that doubt
   // A reason after the colon is the reason, as without the colon; words after it are the comment.
   assert.deepEqual(closeOf("close: duplicate of #12"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } } });
   assert.deepEqual(closeOf("close: duplicate of #12: same loader bug"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } }, comment: "same loader bug" });
+  // The `not` of a not-planned reason doubts nothing; only the comment after the reason is checked.
+  for (const notPlanned of ["close: not planned", "close: as not planned"]) {
+    assert.deepEqual(closeOf(notPlanned), { word: "close", reason: { as: "not-planned" } }, notPlanned);
+  }
+  assert.deepEqual(closeOf("close: not planned: out of scope"), { word: "close", reason: { as: "not-planned" }, comment: "out of scope" });
+  assert.equal(parse("close: not planned: maybe later").kind, "ambiguous");
   for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged"]) {
     assert.equal(parse(`close: ${unclear}`).kind, "ambiguous", unclear);
   }

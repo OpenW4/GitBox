@@ -22,8 +22,10 @@
 //                                     before the colon and only they decide whether the work merges. After a bare merge, words
 //                                     that doubt or take it back anywhere in the tail ("merge: cancel that") are the router's,
 //                                     and a tail of only yes or thanks adds nothing
-//   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; words that
-//                                     doubt or take it back, a condition or a clause about the process are the router's
+//   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; a reason
+//                                     right after the colon (`close: not planned: <words>`) is read first, and only the words
+//                                     after it are the comment; words that doubt or take it back, a condition or a clause about
+//                                     the process are the router's
 //   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
 //   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
 //                                     "for now" only beside a hold ("no, wait", "hold for now")
@@ -237,21 +239,25 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const heads = norm(head) === "fix" ? [] : r.parts;
     return { kind: "commands", items: [], parts: withWeight([...heads, { word: "fix", part: text, text, colon: true }], r.weight) };
   }
-  // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router.
+  // A close with no work, items or yes beside it. `close: duplicate of #12` names the reason after the colon, as
+  // `close duplicate of #12` does; any words after it are the comment. The reason is read before the doubt check, so the `not`
+  // of `close: not planned` doubts nothing.
+  const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word)) && !r.items.length && !r.yes;
+  const bare = closes && r.parts.some((p) => p.word === "close" && !p.reason);
+  const asWhole = bare ? readClose(`close ${tail}`) : null;
+  const split = bare && !asWhole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
+  const named = asWhole ?? (split ? readClose(`close ${split[1]!}`) : null);
+  const said = asWhole ? "" : named ? split![2]!.trim() : tail;
+  // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router; after a
+  // close's reason, only the comment after it is checked.
   const plainTail = tail.replace(/`[^`\n]*`/g, " ");
+  const doubted = (named ? said : tail).replace(/`[^`\n]*`/g, " ");
   const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
-  if (final && (TAKES_BACK.test(plainTail) || GUARD.test(plainTail) || MEANING_WORDS.test(plainTail))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  if (final && (TAKES_BACK.test(doubted) || GUARD.test(doubted) || MEANING_WORDS.test(doubted))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
-  // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
-  // clause about the process.
-  const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
-  if (closes && !r.items.length && !r.yes) {
-    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
-    const bare = r.parts.some((p) => p.word === "close" && !p.reason);
-    const whole = bare ? readClose(`close ${tail}`) : null;
-    const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
-    const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
-    const said = whole ? "" : named ? split![2]!.trim() : tail;
+  // The words after the colon, or after the reason there, are the closing comment, unless they read as a condition or a clause
+  // about the process.
+  if (closes) {
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
       const comment = said.slice(0, COMMAND_TEXT_MAX);
       const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
