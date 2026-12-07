@@ -105,7 +105,7 @@ test("among fully ready gate builds of a band an urgent or heavier one goes befo
   assert.ok(of(urgent.job) > of(high.job) && of(high.job) > of(older.job), JSON.stringify([of(urgent.job), of(high.job), of(older.job)]));
 });
 
-test("inside a people/tier group a higher score never ranks lower, a fully ready build is above the rest, and the bands keep their bounds", () => {
+test("inside a people/tier group a higher score never ranks lower and one steps higher ranks higher, a fully ready build is above the rest, and the bands keep their bounds", () => {
   for (const strict of [true, false]) {
     for (const person of [true, false]) {
       for (const weight of [5, 8, 10]) {
@@ -115,6 +115,9 @@ test("inside a people/tier group a higher score never ranks lower, a fully ready
         for (let i = 1; i < rests.length; i++) assert.ok(tops[i]! >= tops[i - 1]! && lows[i]! >= lows[i - 1]!, `non-decreasing: ${tops} / ${lows}`);
         assert.ok(tops.at(-1)! > tops[0]!, `the rest still counts among fully ready builds: ${tops}`);
         assert.ok(Math.min(...tops) > Math.max(...lows), "a fully ready build goes before its group's other builds");
+        const low = (r: number) => priorityOf(base + r, strict), top = (r: number) => topPriorityOf(base + r, strict);
+        assert.ok(low(100) > low(10), `scores steps apart do not tie among builds not fully ready: ${lows}`);
+        assert.ok(top(30) > top(3) && top(300) > top(30), `scores steps apart do not tie among fully ready builds: ${tops}`);
       }
     }
   }

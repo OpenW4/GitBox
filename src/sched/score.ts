@@ -213,23 +213,30 @@ const gateBand = (s: number): number => Math.max(0, Math.min(2, bandOfScore(s)))
 /** The most a gate build's in-band part adds to its band's floor (gatePriority stays at or below it). */
 const gateTop = (band: number): number => (band === 1 ? TRAIN_PRIORITY - BUILD_BAND_SPAN - 1 : BUILD_BAND_SPAN - 1);
 
+/** The rest of a score (W × A / C) from which a gate build has the top slot of its part. */
+const GATE_REST_TOP = 1000;
+
 /**
  * A gate build's priority in its band. The band's gateTop + 1 slots are split, in order, by the score's people-first split (only
  * with `strict` on), its weight tier and the build's readiness: a group per people/tier pair (6 with strict on, else 3), equal
- * slots each, its lower half for builds that are not fully ready and its upper half for fully ready ones. Inside that part the rest
- * of the score (W × A / C) climbs one slot per quadrupling, up to the part's top. So people's work goes before automatic work and
- * urgent before lighter whether a build is ready or not, and a fully ready build only before the builds of its own group. Never
- * above the band's floor + gateTop (in band 1 below TRAIN_PRIORITY) and never below 0.
+ * slots each (where they do not divide, as in band 1, the highest groups get one fewer), a group's lower half (rounded down) for
+ * builds that are not fully ready and the rest for fully ready ones. That part's slots are spread evenly over the log of the rest of
+ * the score (W × A / C) up to GATE_REST_TOP; a part has only 2 or 3 of them with strict on and 4 or 5 off, so builds with close
+ * scores tie and the claim takes the older (byClaimOrder). So people's work goes before automatic work and urgent before lighter
+ * whether a build is ready or not, and a fully ready build only before the builds of its own group. Never above the band's floor +
+ * gateTop (in band 1 below TRAIN_PRIORITY) and never below 0.
  */
 function gatePriority(s: number, ready: boolean, strict: boolean): number {
   const band = gateBand(s), part = Math.max(0, s - band * BAND_SPAN);
   const person = strict && part >= STRICT_SPLIT;
   const tier = Math.max(0, Math.min(2, Math.floor((part - (person ? STRICT_SPLIT : 0)) / TIER_SPAN)));
   const rest = part % TIER_SPAN;
-  const groups = strict ? 6 : 3, size = Math.floor((gateTop(band) + 1) / groups), notReady = Math.floor(size / 2);
+  const groups = strict ? 6 : 3, group = (person ? 3 : 0) + tier;
+  const startOf = (g: number): number => Math.ceil((g * (gateTop(band) + 1)) / groups);
+  const start = startOf(group), size = startOf(group + 1) - start, notReady = Math.floor(size / 2);
   const len = ready ? size - notReady : notReady;
-  const slot = Math.min(len - 1, Math.floor(Math.log2(1 + rest) / 2));
-  return band * BUILD_BAND_SPAN + ((person ? 3 : 0) + tier) * size + (ready ? notReady : 0) + slot;
+  const slot = Math.min(len - 1, Math.floor((len * Math.log2(1 + rest)) / Math.log2(1 + GATE_REST_TOP)));
+  return band * BUILD_BAND_SPAN + start + (ready ? notReady : 0) + slot;
 }
 
 /**
@@ -240,7 +247,7 @@ function gatePriority(s: number, ready: boolean, strict: boolean): number {
 export const priorityOf = (s: number, strict: boolean): number => gatePriority(s, false, strict);
 
 /**
- * build_tasks.priority of a fully ready gate build (its item waits only on it) of a task with score `s`: at the top of its
+ * build_tasks.priority of a fully ready gate build (its item waits only on it) of a task with score `s`: in the upper part of its
  * people/tier group in its band, above every build of that group that is not fully ready (priorityOf), but below the groups of
  * people's work (with `strict` on) and of a higher tier; in band 1 still below TRAIN_PRIORITY.
  */
