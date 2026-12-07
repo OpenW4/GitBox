@@ -236,7 +236,8 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it, and `takeoverAt`, when
- * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue). `what: "dep-default"`:
+ * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue); with `proof`, the
+ * takeover made the changes but a layer's failure stopped their proof, and `takeoverAt` is when the proof runs again. `what: "dep-default"`:
  * the head pins `pin`, which is not on its repo's default branch nor on `branches` (its other integration branches); the sync
  * checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS (src/deps/links.ts recheckOffDefault) and tells the
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
@@ -246,7 +247,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -506,14 +507,16 @@ export type StandingReview = { id: string; login: string; at: string };
  * (src/task/takeover.ts), absent on facts that do not read it: `reviews`, the standing reviews with their node ids (empty while a
  * stored reading has none); `clock`, the latest of those reviews and the author's last activity; `takeoverAt`, when AutoCraft takes
  * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id); and
- * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself.
+ * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself, with
+ * `proof` when that task's proof was stopped by a layer's failure: the task, the commit and points to prove, and when the
+ * proof-only retry is due (src/task/takeover-text.ts takeoverRan).
  */
 export type ChangesRequested = {
   by: string[];
   reviews?: StandingReview[];
   clock?: string | null;
   takeoverAt?: string | null;
-  takeover?: { updated: boolean; ran: boolean };
+  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
 };
 export type QuestionState = "open" | "answered" | "withdrawn";
 

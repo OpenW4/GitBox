@@ -1567,14 +1567,29 @@ function githubWait(f: Facts, detail: Extract<Wait, { kind: "github" }>["detail"
  * after the latest of the reviews and the author's last activity), and comes due then (waitsDue). Once due, a branch far behind the
  * default branch takes its merge first (`update` with the takeover's trigger, which merges only past TAKEOVER_BEHIND_COMMITS), then
  * the takeover runs, once for these reviews and this clock: it makes the requested changes and proves them, and the reducer
- * dismisses the reviews or asks the maintainers. After it the hold stays until the reviews no longer stand.
+ * dismisses the reviews or asks the maintainers. A proof a layer's failure stopped (takeover.proof) runs again on its own at that
+ * commit once the infra backoff after the task's end has passed (the wait names when, `proof`): a `do` with the same trigger and
+ * `takeover.proof`, which reads and changes nothing; its own layer failures are bounded by the retry rule. Once the head moved
+ * off that commit, nothing runs again. After it the hold stays until the reviews no longer stand.
  */
 function reviewHold(f: PrFacts): Next | null {
   const cr = f.merge.changesRequested;
   if (!cr) return null;
   const reviewer = cr.by.length ? cr.by.join(", ") : undefined;
   const at = cr.takeoverAt, reviews = cr.reviews ?? [], clock = cr.clock;
-  if (at && clock && reviews.length && !cr.takeover?.ran) {
+  const proof = cr.takeover?.proof;
+  if (at && clock && reviews.length && proof && f.github.head === proof.commit) {
+    if (f.now < proof.at) {
+      return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}), takeoverAt: proof.at, proof: true },
+        `AutoCraft made the changes ${reviewer ?? "a maintainer"} requested, but their check could not run: it runs again at ${proof.at}`);
+    }
+    const spec: TaskSpec = {
+      item: f.item, kind: "do", scope: "push", pushes: pushesOf("do", "push"), instruction: takeoverText(reviews),
+      trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews, clock, proof: { taskId: proof.taskId, commit: proof.commit, points: proof.points } } }, requestedBy: null, headAtStart: proof.commit,
+    };
+    return startSpec(f, spec, `the check of the changes AutoCraft made for ${reviewer ?? "a maintainer"}'s review could not run: it runs again at ${proof.commit.slice(0, 7)}`);
+  }
+  if (at && clock && reviews.length && !cr.takeover?.ran && !proof) {
     if (f.now < at) {
       return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}), takeoverAt: at },
         `${reviewer ?? "A maintainer"} requested changes; AutoCraft takes them over at ${at} unless the author acts first`);

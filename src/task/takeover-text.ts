@@ -3,7 +3,7 @@
 // takeover.classify and takeover.proof), and the dismissal message. No imports with side effects, so the facts, next(), the
 // reducer and the prompt registry use it.
 import type { StandingReview } from "../item/contract.ts";
-import type { Task, TakeoverPoint } from "./contract.ts";
+import { INFRA_BACKOFF_MS, type Task, type TakeoverPoint } from "./contract.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 
 const HOUR_MS = 3_600_000;
@@ -30,12 +30,25 @@ export function sameTakeover(trigger: Task["trigger"], reviews: readonly Standin
 
 /**
  * What ran for the takeover of `reviews` at `clock` (MergeFacts.changesRequested.takeover): its update of the branch, and the
- * takeover task, each counted once ended. Author activity moves the clock, so a later takeover starts afresh.
+ * takeover task, each counted once ended. Author activity moves the clock, so a later takeover starts afresh. A takeover whose
+ * newest ended `do` had its proof stopped by a layer's failure (TakeoverResult.infra) has not run: `proof` names that task, the
+ * commit and points it was to prove, and when its proof-only retry is due (INFRA_BACKOFF_MS after it ended).
  */
-export function takeoverRan(tasks: readonly Pick<Task, "kind" | "trigger" | "state">[], reviews: readonly StandingReview[], clock: string | null): { updated: boolean; ran: boolean } {
+export function takeoverRan(tasks: readonly Pick<Task, "id" | "kind" | "trigger" | "state" | "result" | "endedAt">[], reviews: readonly StandingReview[], clock: string | null): TakeoverRan {
   const ended = tasks.filter((t) => t.state === "done" && sameTakeover(t.trigger, reviews, clock));
-  return { updated: ended.some((t) => t.kind === "update"), ran: ended.some((t) => t.kind === "do" && t.trigger.preset === "takeover") };
+  const dos = ended.filter((t) => t.kind === "do" && t.trigger.preset === "takeover");
+  const updated = ended.some((t) => t.kind === "update");
+  const newest = dos.reduce<(typeof dos)[number] | null>((a, t) => (!a || (t.endedAt ?? "") > (a.endedAt ?? "") || ((t.endedAt ?? "") === (a.endedAt ?? "") && t.id > a.id) ? t : a), null);
+  const tk = newest?.result?.takeover;
+  const end = newest?.endedAt ? Date.parse(newest.endedAt) : NaN;
+  if (newest && tk?.infra && tk.commit && Number.isFinite(end)) {
+    return { updated, ran: false, proof: { taskId: newest.id, commit: tk.commit, points: tk.points.map((p) => p.text), at: new Date(end + INFRA_BACKOFF_MS[0]!).toISOString() } };
+  }
+  return { updated, ran: dos.length > 0 };
 }
+
+/** What ran for a takeover (takeoverRan). */
+export type TakeoverRan = { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
 
 /** The reviewers of a takeover, as its texts name them. */
 export const reviewersOf = (reviews: readonly Pick<StandingReview, "login">[]): string => [...new Set(reviews.map((r) => r.login))].join(", ");

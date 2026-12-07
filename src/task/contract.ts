@@ -162,9 +162,11 @@ export type TaskTrigger = {
   afterUpdate?: string;
   /**
    * A review takeover (src/task/takeover.ts): the standing changes-requested reviews it takes over and the clock they were due by
-   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it.
+   * (MergeFacts.changesRequested). On the `update` next() starts first, and on the `do` with preset `takeover` after it. `proof`:
+   * a proof-only retry of task `taskId`'s proof, which a layer's failure stopped (TakeoverResult.infra): the run reads the reviews
+   * live and proves `points` at `commit`, with no reading of the reviews and no session.
    */
-  takeover?: { reviews: StandingReview[]; clock: string };
+  takeover?: { reviews: StandingReview[]; clock: string; proof?: { taskId: number; commit: string; points: string[] } };
   /** The surface and message a `do` reply goes back to. */
   replyTo?: { via: By["via"]; ref?: string };
   /** The event key of the person's command or answer that asked for the task (`read:<message key>` for a message read later): a withdraw of it names it. */
@@ -414,6 +416,8 @@ export type TaskResult = {
  * What a review takeover found (src/task/takeover.ts). `classification`: the reviews asked for concrete code changes, or object to
  * the scope or design (`why`). For changes: the points they asked for, each proven or not with path:line evidence at `commit`, the
  * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
+ * `infra`: the proof was stopped by a layer's failure (a Task Runner with no room, a failed call, a commit GitHub did not give):
+ * the reducer asks nothing about it, and next() runs the proof again at `commit` after the infra backoff (TaskTrigger.takeover.proof).
  */
 export type TakeoverResult = {
   reviews: StandingReview[];
@@ -422,6 +426,7 @@ export type TakeoverResult = {
   points: TakeoverPoint[];
   commit: string | null;
   error?: string;
+  infra?: { layer: InfraLayer; error: string };
 };
 /** One requested change and its proof: `evidence` are the places at the head that show it made, each checked to exist there. */
 export type TakeoverPoint = { text: string; proven: boolean; evidence: { path: string; line: number }[]; why?: string };

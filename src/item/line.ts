@@ -334,6 +334,11 @@ function waitDraft(wait: Wait): Draft {
         case "log": return shown(said(t("Waiting for GitHub to provide the CI log; ends when it is readable."), t("Waiting for GitHub to provide the CI log")));
         case "changes-requested": {
           const reviewer = d.reviewer ?? t("A reviewer");
+          if (d.takeoverAt && d.proof) {
+            const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
+            return shown(said(t("AutoCraft made the changes {reviewer} requested, but the check of them could not run; it runs again at {at} and dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
+              t("{reviewer} requested changes; AutoCraft checks its changes again at {at}", { reviewer, at })));
+          }
           if (d.takeoverAt) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
             return shown(said(t("{reviewer} requested changes; unless the author acts first, AutoCraft makes the requested changes at {at} and dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),

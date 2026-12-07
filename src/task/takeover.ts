@@ -8,14 +8,14 @@
 // maintainers otherwise (src/item/reduce.ts takeoverEnds); an objection asks them and changes nothing.
 import type { Db } from "../db/index.ts";
 import { loadItems, refKey } from "../data/mirror/index.ts";
-import { InfraError } from "../effects/infra.ts";
+import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { Client } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
 import { t } from "../i18n/index.ts";
 import { readReviewTexts, type ReviewText } from "../merge/changes-requested.ts";
 import type { StandingReview } from "../item/contract.ts";
-import type { KindModule, RunEnd, Task, TakeoverPoint, TakeoverResult, TaskResult, TaskRun } from "./contract.ts";
+import type { InfraLayer, KindModule, RunEnd, Task, TakeoverPoint, TakeoverResult, TaskResult, TaskRun } from "./contract.ts";
 import type { GateDeps } from "./gate.ts";
 import { runTask, type SessionDeps } from "./session.ts";
 import { askTaskRunner } from "./push-check.ts";
@@ -121,12 +121,38 @@ async function checked(points: readonly string[], verdicts: readonly TakeoverPoi
   }));
 }
 
+/** What the proof of `points` at `head` found: each point with its verdict, or every point unproven with why the proof could not run. */
+type Proved = { points: TakeoverPoint[]; error?: string; infra?: { layer: InfraLayer; error: string } };
+
+/**
+ * The proof (takeover.proof) of `points` at `head`, from the reviewed commit of `standing`. A reply with no answer, or an error no
+ * layer classes, leaves every point unproven with the reason (`error`); a layer's failure leaves them unproven with that layer
+ * (`infra`), or, with `rethrow`, goes up as the run's infra end.
+ */
+async function prove(db: Db, task: Task, d: TakeoverDeps, standing: readonly ReviewText[], head: string, points: string[], rethrow: boolean): Promise<Proved> {
+  const unproven = points.map((text): TakeoverPoint => ({ text, proven: false, evidence: [] }));
+  try {
+    const tree = await d.tree(db, task, reviewedCommit(standing), head);
+    const verdicts = await d.prove(db, task, { ref: `${task.item.repo}#${task.item.number}`, head, points, diff: tree.diff });
+    return verdicts ? { points: await checked(points, verdicts, tree, head) } : { points: unproven, error: t("the proof gave no answer") };
+  } catch (e) {
+    const layer = infraLayerOf(e);
+    if (layer && rethrow) throw e;
+    return layer ? { points: unproven, infra: { layer, error: errorText(e) } } : { points: unproven, error: errorText(e) };
+  }
+}
+
 /**
  * One run of a review takeover. The reviews are read live first: one that no longer requests changes is not taken over (nothing to
  * do when none does). The classification's objection ends the run needs-decision; its changes run the session with them as its
  * instruction. A pushed or nothing-to-do end is proved: TaskResult.takeover carries each point with its verdict, the places
- * checked at the head, and the commit; a proof that could not run leaves every point unproven with the reason. A reading with no
- * answer fails the try (the retry rule asks after the second); a GitHub or runner failure is infra.
+ * checked at the head, and the commit. A proof with no answer, or one that failed outside any layer, leaves every point unproven
+ * with the reason (`error`), and the reducer asks the maintainers. A layer's failure during the proof (GitHub, a Task Runner, the
+ * call) still ends the run with the session's outcome, so its push is kept, and marks the proof `infra`: the reducer asks nothing,
+ * and next() starts a proof-only run at that commit after the infra backoff (TaskTrigger.takeover.proof). That run makes no
+ * reading of the reviews and no session; it ends nothing-to-do with its proof, and a layer's failure in it is the run's infra end,
+ * which the retry rule backs off and bounds. A reading of the reviews with no answer fails the try (the retry rule asks after the
+ * second); a GitHub or runner failure before the session is infra.
  */
 export async function takeoverRun(db: Db, task: Task, run: TaskRun, kind: KindModule, deps: { session: SessionDeps; gate: GateDeps }, d: TakeoverDeps = takeoverDeps): Promise<RunEnd> {
   const tk = task.trigger.takeover;
@@ -136,6 +162,12 @@ export async function takeoverRun(db: Db, task: Task, run: TaskRun, kind: KindMo
   const standing = texts.filter((x) => x.state === "CHANGES_REQUESTED");
   const reviews = tk.reviews.filter((r) => standing.some((x) => x.id === r.id));
   if (!reviews.length) return { end: "outcome", outcome: "nothing-to-do", result: { summary: t("The review no longer requests changes: nothing to take over.") } };
+  if (tk.proof) {
+    const { commit, points } = tk.proof;
+    const p = await prove(db, task, d, standing, commit, points, true);
+    const takeover: TakeoverResult = { reviews, classification: "changes", points: p.points, commit, ...(p.error !== undefined && { error: p.error }) };
+    return { end: "outcome", outcome: "nothing-to-do", result: { summary: t("The requested changes at {commit} were checked again.", { commit: commit.slice(0, 7) }), takeover } };
+  }
   const ref = `${task.item.repo}#${task.item.number}`;
   const title = (await loadItems(db, [task.item], "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
   const cls = await d.classify(db, task, { ref, title, reviews: standing.map(inputOf) });
@@ -144,17 +176,11 @@ export async function takeoverRun(db: Db, task: Task, run: TaskRun, kind: KindMo
   const end = await d.session(db, { ...task, instruction: takeoverInstruction(reviews, cls.points) }, run, kind, deps.session);
   if (end.end !== "outcome" || (end.outcome !== "pushed" && end.outcome !== "nothing-to-do")) return end;
   const head = end.pushedHead ?? start;
-  let points: TakeoverPoint[] = cls.points.map((text) => ({ text, proven: false, evidence: [] }));
-  let error: string | undefined;
-  try {
-    const tree = await d.tree(db, task, reviewedCommit(standing), head);
-    const verdicts = await d.prove(db, task, { ref, head, points: cls.points, diff: tree.diff });
-    if (verdicts) points = await checked(cls.points, verdicts, tree, head);
-    else error = t("the proof gave no answer");
-  } catch (e) {
-    error = errorText(e);
-  }
-  const takeover: TakeoverResult = { reviews, classification: "changes", points, commit: head, ...(error !== undefined && { error }) };
+  const p = await prove(db, task, d, standing, head, cls.points, false);
+  const takeover: TakeoverResult = {
+    reviews, classification: "changes", points: p.points, commit: head,
+    ...(p.error !== undefined && { error: p.error }), ...(p.infra && { infra: p.infra }),
+  };
   const result: TaskResult = { ...end.result, takeover };
   return { ...end, result };
 }
