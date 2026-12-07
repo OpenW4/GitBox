@@ -22,11 +22,11 @@ import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
-import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
+import { loadMadePushes, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
-import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
+import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow, type WorkspaceStateName } from "../data/build/index.ts";
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
@@ -38,7 +38,7 @@ import { loadJobs } from "../data/jobs/index.ts";
 import type { JobRow } from "../data/jobs/types.ts";
 import { promisedSlots, sessionEnvs, unplacedRuns } from "../build/slot-promises.ts";
 import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
-import { optionalChecksOf } from "../optional-checks.ts";
+import { optionalChecksFrom, optionalChecksOf } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { GATE_CHECK } from "../task/ci-logs.ts";
@@ -67,15 +67,16 @@ import { depsReadState, pinsInherited, readsDeps, slugsOf, touchesManifests } fr
 import { changedFrom, pinCheck, pinCommit } from "../deps/on-default.ts";
 import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
-import { loadCoreHealth } from "../runner/core-health.ts";
+import { coreHealthOf } from "../runner/core-health.ts";
 import { loadPassFaults } from "../runner/core-pass-faults.ts";
-import { aheadFor, ownRunner, runnerRoute, viewFor, type AheadView } from "../runner/core-route.ts";
+import { cachedAhead, loadRouteView, ownRunner, runnerRoute, viewFor, type AheadView } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
 import { rateLimited } from "../github/unsent.ts";
-import { githubIdentity, plainLogin } from "../github/identity.ts";
+import { GITHUB_IDENTITY_KEY, identityOf, plainLogin } from "../github/identity.ts";
 import { reposKey, sharedRead } from "./pass-reads.ts";
+import { keptRead, loadFactsContext } from "./facts-context.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -921,10 +922,11 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
 }
 
 /**
- * The repo-wide reads of the facts that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): the
- * repo rows, the optional checks, the repo pins, and the no-CI signal while it names no repo (a repo's first stored checks end
- * it, and the pass stores checks itself). The switches, trips and limits, the core's health, the own logins and the GitHub
- * identity are read at every event, as outside a pass.
+ * The repo-wide reads that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): for the facts,
+ * the repo pins and the no-CI signal while it names no repo (a repo's first stored checks end it, and the pass stores checks
+ * itself); the repo rows for prefetchReads and the optional checks for ciFacts. The facts take their repo rows, optional
+ * checks, switches, trips and limits, the core's health, the own logins and the GitHub identity from the facts context
+ * (src/item/facts-context.ts), which checks them for writes at every event, as outside a pass.
  */
 const shared = {
   repoRows: (db: Db, repos: string[]) => sharedRead(db, `repos|${reposKey(repos)}`, () => loadRepos(db, { names: repos })),
@@ -1357,6 +1359,13 @@ const keyOf = (k: ItemKey): string => itemId(k);
 const headOf = (repo: string, number: number, head: string): string => `${repo}#${number}@${head}`;
 const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduce<string | null>((a, x) => (x && (a === null || x > a) ? x : a), null);
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
+/** The entries of `m` under `keys`. */
+const only = <V>(m: ReadonlyMap<string, V>, keys: readonly string[]): Map<string, V> => new Map(keys.flatMap((k) => (m.has(k) ? [[k, m.get(k)!] as const] : [])));
+/** The settings the facts of items in `repos` read: the only ones their facts context holds. */
+const factSettings = (repos: readonly string[]): string[] => [
+  SETTINGS.pipelineEnabled.name, SETTINGS.pipelineLogin.name, SETTINGS.appSlugs.name, SETTINGS.sourceMaxMib.name, SETTINGS.coreHealth.name, GITHUB_IDENTITY_KEY,
+  ...repos.flatMap((r) => [REPO_SETTINGS.mergeDryRun, REPO_SETTINGS.reviewTakeoverHours, REPO_SETTINGS.sourceMaxMib, REPO_SETTINGS.optionalChecks].map((d) => settingKey(d.name, r))),
+];
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
 /**
  * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
@@ -1644,13 +1653,18 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
 
-  // Wave 1: the rows and what every item reads. The repo-wide reads `shared` names are read once per merge pass
-  // (src/item/pass-reads.ts).
-  const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
-    loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), shared.repoRows(db, repoNames), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), shared.optionalChecks(db), shared.noCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", SETTINGS.sourceMaxMib.name, ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r), settingKey(REPO_SETTINGS.sourceMaxMib.name, r)])]),
-    loadLinks(db, uniq), shared.repoDeps(db, repoNames),
+  // Wave 1: the rows and what every item reads. The repo-wide rows come from the facts context (src/item/facts-context.ts); the
+  // repo-wide reads `shared` names are read once per merge pass (src/item/pass-reads.ts).
+  const mergedSince = (l: Map<string, LimitRow>): string | null => ((l.get("merge")?.perDay ?? null) === null ? null : maxIso(dayStartOf(now), l.get("merge")?.resetAt) ?? dayStartOf(now));
+  const [rows, ctx, latestMain, live, noCi, links, repoDeps] = await db.together(() => Promise.all([
+    loadItemRows(db, uniq), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) } }), loadLatestMainHeads(db, repoNames),
+    liveTasksMany(db, uniq), shared.noCi(db, repoNames), loadLinks(db, uniq), shared.repoDeps(db, repoNames),
   ]));
+  const tracked = only(ctx.tracked, repoNames), repoRows = only(ctx.repos, repoNames.filter((r) => tracked.has(r)));
+  const optionalOf = optionalChecksFrom(ctx.settings), trips = ctx.trips, limits = ctx.limits, cfg = ctx.config;
+  // Inside a write the context holds the items' repos only: a link or pin that names another one reads it.
+  const reposNamed = (names: string[]): Promise<ReadonlyMap<string, { visibility: string | null }>> =>
+    ctx.inWrite && names.some((n) => !repoNames.includes(n)) ? loadRepos(db, { names, all: true }) : Promise.resolve(only(ctx.repos, names));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
   const basePins = new Map<string, DepPin[]>();
   for (const d of repoDeps) basePins.set(d.repo, [...(basePins.get(d.repo) ?? []), ...d.pins]);
@@ -1682,7 +1696,6 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // holds; the wait graph is read once for all of them.
   const cycleCandidates = present.some((k) => (rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0) || (rowOf(k).goal !== null && holdsWork(k)));
   const mergeLimit = limits.get("merge")?.perDay ?? null;
-  const limitSince = maxIso(dayStartOf(now), limits.get("merge")?.resetAt) ?? dayStartOf(now);
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
@@ -1690,9 +1703,9 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
-    aheadFor(db, nowMs),
-    loadEnvs(db, { enabled: true, nowMs }),
-    mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
+    cachedAhead(db, nowMs) ?? keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs)).then((view): AheadView => ({ view, order: [] })),
+    keptRead(db, ctx, "envs", nowMs, () => loadEnvs(db, { enabled: true, nowMs })),
+    Promise.resolve(ctx.merged),
     openQuestionsOf(db, present), tasksOfMany(db, present, { limit: TASK_WINDOW }), effectsOfMany(db, present),
     loadItemReads(db, prKeys),
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
@@ -1701,7 +1714,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     manifestDependentKeys.length ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
     loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
-    linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
+    reposNamed(linkRepos),
     loadGates(db, prKeys),
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
@@ -1709,7 +1722,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
   const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
-  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await loadRepos(db, { names: pinRepos, all: true }))]) : linkRepoRows;
+  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await reposNamed(pinRepos))]) : linkRepoRows;
 
   // Wave 3: comments by each item's own author, the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
@@ -1728,7 +1741,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
   // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
   // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
-  const coreHealth = await loadCoreHealth(db);
+  const coreHealth = coreHealthOf(cfg.coreHealth);
   const releasedAt = coreHealth.releasedAt ?? null;
   const layerChecks = coreHealth.layers;
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
@@ -1751,12 +1764,12 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     })).then((xs) => new Map(xs)),
     triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
-    workspacePool(db, envs, nowMs),
+    keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs)),
     loadLanding(db, prHeads),
-    prKeys.length ? githubIdentity(db) : Promise.resolve(null),
+    Promise.resolve(prKeys.length ? identityOf(ctx.settings.get(GITHUB_IDENTITY_KEY)) : null),
     loadEjectionsAt(db, prHeads),
     loadReleasedHeads(db, prKeys),
-    prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
+    Promise.resolve(prKeys.length ? ownLoginsOf(cfg, ctx.appSlug) : new Set<string>()),
   ]));
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a
   // set-aside covers only the ejections made before it, so a second ejection at the same head holds the PR again.

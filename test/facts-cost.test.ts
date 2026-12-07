@@ -1,6 +1,7 @@
 // The statement budget of loading item facts: loadFactsMany at 1, 16 and 100 PRs with the rows a day's work leaves them
-// (tasks with runs, effects, checks, commits, comments, files, questions; some red heads), and one reducer step that writes.
-// The bounds are the measured counts with a small margin: work that makes the load cheaper lowers them.
+// (tasks with runs, effects, checks, commits, comments, files, questions; some red heads), first on a handle that has read
+// nothing (cold) and then again (warm: the facts context, src/item/facts-context.ts, holds the repo-wide rows), and one reducer
+// step that writes. The bounds are the measured counts with a small margin: work that makes the load cheaper lowers them.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
@@ -11,8 +12,8 @@ import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toISOString();
 
-/** Upper bounds on the statements, by items loaded; the reducer step's under `step`. */
-const BUDGET = { 1: 62, 16: 68, 100: 104, step: 138 } as const;
+/** Upper bounds on the statements, by items loaded, cold and warm; the reducer step's under `step`. */
+const BUDGET = { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116 } as const;
 
 let current: World[] = [];
 afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
@@ -68,10 +69,12 @@ const shown = (s: DbStats): string => `${s.statements} statements${s.roundTrips 
 for (const k of [1, 16, 100] as const) {
   test(`loading the facts of ${k} PR${k > 1 ? "s" : ""} stays within its statement budget`, async () => {
     const w = await setup(k);
-    const { value, stats } = await w.db.meter(() => loadFactsMany(w.db, keys(k), T1));
-    assert.equal(value.size, k, "every PR has facts");
-    console.log(`facts of ${k}: ${shown(stats)}`);
-    assert.ok(stats.statements <= BUDGET[k], `facts of ${k}: ${stats.statements} statements, budget ${BUDGET[k]}`);
+    for (const run of ["cold", "warm"] as const) {
+      const { value, stats } = await w.db.meter(() => loadFactsMany(w.db, keys(k), T1));
+      assert.equal(value.size, k, "every PR has facts");
+      console.log(`facts of ${k}, ${run}: ${shown(stats)}`);
+      assert.ok(stats.statements <= BUDGET[run][k], `facts of ${k}, ${run}: ${stats.statements} statements, budget ${BUDGET[run][k]}`);
+    }
   });
 }
 

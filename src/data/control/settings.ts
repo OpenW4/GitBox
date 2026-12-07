@@ -551,6 +551,9 @@ export async function loadControl(db: Db): Promise<ControlSnapshot> {
   return { settings, tracked, trips, limits };
 }
 
+/** The Config of stored settings rows, by stored key (repo keys as `<name>:<repo>`). */
+export const configOf = (rows: ReadonlyMap<string, string | null>): Config => makeConfig((k) => rows.get(k) ?? undefined);
+
 /** Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). */
 export async function freshConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {
   const q = queryDb(db);
