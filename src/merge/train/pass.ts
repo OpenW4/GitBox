@@ -18,15 +18,15 @@ import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } fro
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildBurst, fixesOf, type BurstCar } from "./build.ts";
-import { CAR_FIX_NOTE, githubCarCi, MEMBER_LEFT, NOT_GRANTED, PAUSED_NOTE, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
+import { githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
-import { handleFailures, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
+import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
-import { advanceRepin, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
+import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
@@ -45,6 +45,13 @@ export type PassOptions = {
    * cars keep them (PassCtx.paused).
    */
   paused?: ReadonlyMap<number, string>;
+  /**
+   * True once the job's time is up (StepContext.timeUp). Asked in step 6 before each new place after the first: once true, the
+   * places not told wait for the next pass, which starts telling at the first of them (placeFrom), and the pass has `left`.
+   * Steps 1–5 always finish once started: they write car rows together with their events, and every pass that starts builds
+   * the queue's next car, however late in the job.
+   */
+  timeUp?: () => Promise<boolean>;
 };
 
 /** The closing comment of the cars the code before the train built: the first pass supersedes them. */
@@ -64,8 +71,9 @@ const errorOf = (e: unknown): string => oneLine(String((e as Error)?.message ?? 
 
 /**
  * One pass over `repo` with its queue in rank order (`queueOf`, src/merge/adapter.ts). Every queued PR comes out of it in a car or
- * with the close rule's wait (`car-place`), so none waits without a named reason. `deps` replaces GitHub, git and the clock (the
- * simulator passes its own `ci` and `exec`).
+ * with the close rule's wait (`car-place`), so none waits without a named reason, except when the job's time runs out while it
+ * tells the places (`o.timeUp`): the PRs not told yet keep their last place until the next pass tells them, and the result has
+ * `left`. `deps` replaces GitHub, git and the clock (the simulator passes its own `ci` and `exec`).
  */
 export async function trainPass(db: Db, repo: string, queued: readonly Waiting[], o: PassOptions = {}, deps?: TrainDeps): Promise<TrainPassResult> {
   const d = deps ?? await defaultTrainDeps();
@@ -175,20 +183,39 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       : after.close ? { kind: "pace", until: new Date(now.getTime() + params.paceMs).toISOString() } : after.wait;
   }
   if (dryRun) return { events, cars: [] };
-  // Cleanup only: a failure here never undoes or hides what the pass did.
+  await sweepQuietly(ctx, train);
+  // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait. Once the job's time is up the places
+  // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
+  // at least one, so the whole queue is told however late each job's passes run.
+  const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
+  const toTell = queue.flatMap((w, at) => {
+    const place = places.get(w.item.number);
+    return place && !gone.has(`${w.item.number}@${w.head}`) && placeIsNew(repo, w.item.number, w.head, place) ? [{ w, at, place }] : [];
+  });
+  const from = placeFrom.get(repo);
+  const fromAt = from === undefined ? -1 : queue.findIndex((w) => w.item.number === from);
+  const start = Math.max(0, toTell.findIndex((t) => t.at >= fromAt));
+  let left = false;
+  for (const [i, { w, place }] of [...toTell.slice(start), ...toTell.slice(0, start)].entries()) {
+    if (i > 0 && o.timeUp && (await o.timeUp())) {
+      log(`merge ${repo}: the job's time is up; ${toTell.length - i} places not told yet wait for the next pass`);
+      placeFrom.set(repo, w.item.number);
+      left = true;
+      break;
+    }
+    await emit({ kind: "car-place", item: w.item, head: w.head, place });
+  }
+  if (!left) placeFrom.delete(repo);
+  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)), ...(left ? { left: true as const } : {}) };
+}
+
+/** The sweep of ended cars. Cleanup only: a failure here never undoes or hides what the pass did. */
+async function sweepQuietly(ctx: PassCtx, train: Train): Promise<void> {
   try {
     await sweep(ctx, train);
   } catch (e) {
-    log(`merge ${repo}: the sweep of ended cars failed: ${errorOf(e)}; tried again next pass`);
+    ctx.log(`merge ${ctx.repo}: the sweep of ended cars failed: ${errorOf(e)}; tried again next pass`);
   }
-  // 6. Each PR's place: car n of m with its minutes of CI left, or the close rule's wait.
-  const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
-  for (const w of queue) {
-    if (gone.has(`${w.item.number}@${w.head}`)) continue;
-    const place = places.get(w.item.number);
-    if (place) await emit({ kind: "car-place", item: w.item, head: w.head, place });
-  }
-  return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
 }
 
 /**
@@ -236,9 +263,6 @@ const START_TRY = /\(start try (\d+)\)/;
 /** The fixed refusals of a car's start, kept whole in its summary. */
 const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === NOT_GRANTED || error === TIP_MISSING ? error : oneLine(error));
 
-/** Whether the car waits for its model triage or is paused for one: the triaged PR is out of the queue while its CI fix task runs. */
-const heldForTriage = (car: Car): boolean => !!car.summary?.startsWith(PAUSED_NOTE) || (car.fixAt !== null && !!car.summary?.startsWith(CAR_FIX_NOTE));
-
 /** Whether car member `m` is held out of the queue only by a merge pause or unread pins, at its car head (PassCtx.paused). */
 const pausedAt = (ctx: PassCtx, m: CarMember): boolean => ctx.paused?.get(m.number) === m.head;
 
@@ -256,11 +280,13 @@ function leftOf(ctx: PassCtx, queued: ReadonlyMap<number, string>, car: Car): Ca
  * The lowest car that waits for its model triage, or is paused for one, and every car above it are left to the failure step and the
  * start step: the triaged PR is out of the queue while its CI fix task runs, and the triage's verdict, the paused cars' resumption or
  * the landing's guard handles them. So is a car below it that lost a member, until the triage ends, since rebuilding it would close
- * the car above it with the triage waiting; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
+ * the car above it with the triage waiting; the landing leaves such a car alone too (land.ts land), when its guard or a review refuses
+ * a member of it and it would not carry the triage car; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
  * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
  * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
  * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
- * Returns the train after.
+ * Above a kept red car that waits for the car below within its hold (failure.ts holdsNewCarsOff), only the old cars' PRs are packed:
+ * the PRs waiting in no car are not stacked on it. Returns the train after.
  */
 export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOptions): Promise<Train> {
   const queued = new Map(ctx.queue.map((w) => [w.item.number, w.head]));
@@ -278,8 +304,11 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
       ctx.log(`  ${car.branch}: ${text}; left in its car until the triage of ${stack[stop]!.branch} ends`);
       return train;
     }
-    ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}`);
-    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true });
+    // A red car below that waits for the car below it takes no waiting PR on top of it (as pass step 5 stacks no car on it).
+    let red: Car | undefined;
+    for (const c of stack.slice(0, idx)) if (await holdsNewCarsOff(ctx, train, c)) { red = c; break; }
+    ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}${red ? `; the waiting PRs stay out while ${red.branch} waits for the car below` : ""}`);
+    return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true, ...(red ? { keepWaiting: true } : {}) });
   }
   return train;
 }
@@ -392,15 +421,17 @@ async function baseMissing(ctx: PassCtx, stack: readonly Car[], idx: number): Pr
 
 /**
  * A car whose repin failed: it is rebuilt without the members that change the moved pins, which go back to the queue with the
- * reason. From the second failed try for the same target, the first of them also asks the repo's maintainers (a merge refusal only
- * a person clears, repin-failed): a yes tries the repin again.
+ * reason. From the second failed try that counts against it (repin.ts advanceRepin), the first of them also asks the repo's
+ * maintainers (a merge refusal only a person clears, repin-failed), unless a question about those upstreams is open already: then
+ * the PRs are dropped with no question, and while it stays open the cars are built without them (repin.ts repinHook), so the rest
+ * of the car and the cars above it go on. A yes tries the repin again.
  */
 export async function repinFailed(ctx: PassCtx, train: Train, idx: number, car: Car, p: Extract<RepinProgress, { kind: "failed" }>, rebuild: RebuildOptions): Promise<Train> {
   const text = repinFailedText(p.plan, p.why);
   const drop = new Set(p.plan.movers.filter((n) => car.members.some((m) => m.number === n)));
   ctx.log(`  ${car.branch}: ${text}`);
   const after = await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop });
-  const asked = p.failures >= 2 ? car.members.find((m) => drop.has(m.number)) : undefined;
+  const asked = p.failures >= 2 && !await repinAsked(ctx.db, ctx.repo, p.plan) ? car.members.find((m) => drop.has(m.number)) : undefined;
   if (asked) await ctx.emit({ kind: "refused", item: key(ctx.repo, asked.number), head: asked.head, reason: text, canClear: false, repin: true });
   return after;
 }
@@ -608,12 +639,24 @@ async function carChanges(db: Db, repo: string, before: Train, after: Train): Pr
 
 /** The last place told per PR in this process (`<repo>#<n>` → head and place), so a pass repeats none. */
 const placeTold = new Map<string, string>();
+const placeKey = (repo: string, number: number, head: string, place: CarPlace): [string, string] => [`${repo}#${number}`, `${head} ${JSON.stringify(place)}`];
+/** Whether the place differs from the last one told for the PR, without marking it told. */
+function placeIsNew(repo: string, number: number, head: string, place: CarPlace): boolean {
+  const [k, v] = placeKey(repo, number, head, place);
+  return placeTold.get(k) !== v;
+}
 function placeNew(repo: string, number: number, head: string, place: CarPlace): boolean {
-  const k = `${repo}#${number}`, v = `${head} ${JSON.stringify(place)}`;
+  const [k, v] = placeKey(repo, number, head, place);
   if (placeTold.get(k) === v) return false;
   placeTold.set(k, v);
   return true;
 }
+
+/**
+ * Per repo, the PR whose place a pass cut short by the job's time did not tell first: the next pass starts telling there, so a
+ * queue whose top places change every pass cannot keep its tail untold.
+ */
+const placeFrom = new Map<string, number>();
 
 /** The last `dry-run` line told per PR in this process, so a dry pass that repeats the last one adds nothing to the item's history. */
 const dryTold = new Map<string, string>();
@@ -627,6 +670,7 @@ function dryLineNew(repo: string, e: Extract<MergeEvent, { kind: "dry-run" }>): 
 /** Forgets what this process told the core (tests and the simulator run several worlds in one process). */
 export function forgetTold(): void {
   placeTold.clear();
+  placeFrom.clear();
   dryTold.clear();
   singleTried.clear();
   forgetStale();

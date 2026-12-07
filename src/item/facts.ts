@@ -15,16 +15,16 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, questionsOf } from "../data/item/index.ts";
-import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
-import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, unplacedRunTasks } from "../data/task/index.ts";
+import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -40,7 +40,7 @@ import { optionalMatcher } from "../core/optional-checks.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { GATE_CHECK } from "../task/ci-logs.ts";
 import { recalledRequired } from "../merge/required-checks.ts";
-import { repoHasNoCi, reposWithNoCi } from "../merge/no-ci.ts";
+import { reposWithNoCi } from "../merge/no-ci.ts";
 import { mainMark } from "../merge/ci-state.ts";
 import { flakeConfig, knownFlakesIn, testsOf } from "../merge/flakes.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
@@ -72,6 +72,7 @@ import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { githubIdentity, plainLogin } from "../github/identity.ts";
+import { reposKey, sharedRead } from "./pass-reads.ts";
 import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
@@ -247,7 +248,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
   const deps: FactsDeps = { ...realDeps(), ...o.deps };
   const key = keyOf(item);
   const [rows, prs, approvals, repos] = await db.together(() => Promise.all([
-    loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), loadRepos(db, { names: [item.repo] }),
+    loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo]),
   ]));
   const row = rows.get(key), pr = prs.get(key)?.item, head = pr?.head_oid;
   if (row?.kind !== "pr" || !pr || !head || pr.state !== "OPEN") return out;
@@ -258,7 +259,7 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
   };
   const ci = await ciFacts(db, item, head, null, { readHead });
   // Whether a head in a repo with no CI has the build AutoCraft runs as its check (GitHub).
-  if (row.goal === "merge" && ci.total === 0 && (await repoHasNoCi(db, item.repo))) await readKnownBuildInto(deps.knownBuild, item.repo, head, buildManifestOf((await repoToolchain(db, item.repo)).toolchain));
+  if (row.goal === "merge" && ci.total === 0 && (await shared.noCi(db, [item.repo])).has(item.repo)) await readKnownBuildInto(deps.knownBuild, item.repo, head, buildManifestOf((await repoToolchain(db, item.repo)).toolchain));
   // What the tree CI tested holds (git, GitHub), for the update of a red head whose failures the default branch brought in.
   if (row.goal === "merge" && !row.redMain && ci.state === "red" && ci.noNewFailures === false) {
     const current = (await loadLatestMainHeads(db, [item.repo])).get(item.repo)?.head_sha ?? null;
@@ -884,6 +885,19 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
   return { awaiting: a.runs.length > 0, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
 }
 
+/**
+ * The repo-wide reads of the facts that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): the
+ * repo rows, the optional checks, the repo pins, and the no-CI signal while it names no repo (a repo's first stored checks end
+ * it, and the pass stores checks itself). The switches, trips and limits, the core's health, the own logins and the GitHub
+ * identity are read at every event, as outside a pass.
+ */
+const shared = {
+  repoRows: (db: Db, repos: string[]) => sharedRead(db, `repos|${reposKey(repos)}`, () => loadRepos(db, { names: repos })),
+  optionalChecks: (db: Db) => sharedRead(db, "optional-checks", () => optionalChecksOf(db)),
+  noCi: (db: Db, repos: string[]) => sharedRead(db, `no-ci|${reposKey(repos)}`, () => reposWithNoCi(db, repos), (none) => none.size === 0),
+  repoDeps: (db: Db, repos: string[]) => sharedRead(db, `repo-deps|${reposKey(repos)}`, () => loadRepoDeps(db, { repos })),
+};
+
 /** The most earlier red default-branch heads `fromDefault` compares a PR's failures with, newest first. */
 const FROM_DEFAULT_HEADS = 10;
 const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "optional"].includes(h.state) ? h.state : h.settled_state);
@@ -1239,9 +1253,17 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
  */
 export async function workspaceSlotFree(db: Db, item: ItemKey, nowMs: number, pushes = true, envs?: readonly EnvRecord[]): Promise<boolean> {
   envs ??= await sessionEnvironments(db, nowMs);
-  const pool = await workspacePool(db, envs, nowMs);
-  const pods = podsOf(envs, { active: pool.active, holds: pool.holders.has(keyOf(item)) });
-  return pushes ? pods.workspace : pods.readOnly ?? pods.workspace;
+  return poolTakes(envs, await workspacePool(db, envs, nowMs))({ item, pushes });
+}
+
+/**
+ * Whether the session environment's pool (`envs`, and `pool` as workspacePool read it) takes a model task now: podsOf's workspace
+ * fact for a pushing task, which an item among `pool.holders` reuses its ready workspace for, its readOnly fact for any other
+ * (the pod check of src/item/next.ts queuedHold). A misconfigured pool takes none. Pure.
+ */
+export function poolTakes(envs: readonly EnvRecord[], pool: { active: number; holders: ReadonlySet<string> }): (task: { item: ItemKey; pushes: boolean }) => boolean {
+  const free = podsOf(envs, { active: pool.active }), held = podsOf(envs, { active: pool.active, holds: true });
+  return ({ item, pushes }) => (pushes ? (pool.holders.has(keyOf(item)) ? held : free).workspace : free.readOnly ?? free.workspace);
 }
 
 /** The enabled environments workspaceSlotFree reads the slots of. */
@@ -1396,11 +1418,12 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
 
-  // Wave 1: the rows and what every item reads.
+  // Wave 1: the rows and what every item reads. The repo-wide reads `shared` names are read once per merge pass
+  // (src/item/pass-reads.ts).
   const [rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, limits, cfg, links, repoDeps] = await db.together(() => Promise.all([
-    loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), loadRepos(db, { names: repoNames }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), optionalChecksOf(db), reposWithNoCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", SETTINGS.sourceMaxMib.name, ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r), settingKey(REPO_SETTINGS.sourceMaxMib.name, r)])]),
-    loadLinks(db, uniq), loadRepoDeps(db, { repos: repoNames }),
+    loadItemRows(db, uniq), loadTrackedRepos(db, repoNames), shared.repoRows(db, repoNames), loadLatestMainHeads(db, repoNames),
+    liveTasksMany(db, uniq), shared.optionalChecks(db), shared.noCi(db, repoNames), loadTrips(db, { active: true }), loadStageLimits(db, MERGE_LIMIT_DEFAULTS), readConfig(db, ["pipeline_enabled", "pipeline_login", SETTINGS.sourceMaxMib.name, ...repoNames.flatMap((r) => [settingKey(REPO_SETTINGS.mergeDryRun.name, r), settingKey(REPO_SETTINGS.reviewTakeoverHours.name, r), settingKey(REPO_SETTINGS.sourceMaxMib.name, r)])]),
+    loadLinks(db, uniq), shared.repoDeps(db, repoNames),
   ]));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
   const basePins = new Map<string, DepPin[]>();
@@ -1438,17 +1461,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, questions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
     aheadFor(db, nowMs),
     loadEnvs(db, { enabled: true, nowMs }),
     mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
-    Promise.all(present.map(async (k) => {
-      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: TASK_WINDOW }), effectsOf(db, k)]);
-      return { k, question, tasks, effects };
-    })),
+    openQuestionsOf(db, present), tasksOfMany(db, present, { limit: TASK_WINDOW }), effectsOfMany(db, present),
     loadItemReads(db, prKeys),
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
@@ -1461,17 +1481,17 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
   ]));
+  const own = present.map((k) => ({ k, question: questions.get(keyOf(k)) ?? null, tasks: ownTasks.get(keyOf(k)) ?? [], effects: ownEffects.get(keyOf(k)) ?? [] }));
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
   const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
   const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await loadRepos(db, { names: pinRepos, all: true }))]) : linkRepoRows;
 
-  // Wave 3: comments by each item's author (one read per author), the batches and the car below, a red-main PR's targets, tries.
+  // Wave 3: comments by each item's own author, the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();
   for (const k of prKeys) { const a = prAuthor(rowOf(k), prs.get(keyOf(k))?.item.author); if (a) authorOf.set(keyOf(k), a); }
   for (const k of issueKeys) { const a = issues.get(keyOf(k))?.author; if (a) authorOf.set(keyOf(k), a); }
-  const byAuthor = new Map<string, ItemKey[]>();
-  for (const k of present) { const a = authorOf.get(keyOf(k)); if (a) (byAuthor.get(a) ?? byAuthor.set(a, []).get(a)!).push(k); }
+  const authored = present.flatMap((k) => { const author = authorOf.get(keyOf(k)); return author ? [{ repo: k.repo, number: k.number, author }] : []; });
   // Only repos with a PR on a red-main branch name read their red-main state; the branch name alone proves nothing.
   const onRedBranch = prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? ""));
   const redRepos = [...new Set(onRedBranch.map((k) => k.repo))];
@@ -1497,7 +1517,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
   const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
-    Promise.all([...byAuthor].map(([author, ks]) => loadCommentStats(db, ks, { authors: [author] }))).then((ms) => new Map(ms.flatMap((m) => [...m]))),
+    loadAuthorCommentStats(db, authored),
     loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
       for (const sha of shas) {
@@ -1506,7 +1526,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       }
       return [key, null] as const;
     })).then((xs) => new Map(xs)),
-    Promise.all(present.map(async (k) => [keyOf(k), await triesAt(db, k, headOfItem(k), rowOf(k).triesSince, releasedAt)] as const)).then((xs) => new Map(xs)),
+    triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     workspacePool(db, envs, nowMs),
     loadLanding(db, prHeads),
@@ -1516,13 +1536,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
   const ours = new Set([...selfLogins].map(plainLogin));
-  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
+  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a
+  // set-aside covers only the ejections made before it, so a second ejection at the same head holds the PR again.
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
     const head = headOfItem(k);
     if (!head) continue;
     const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
-    if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
+    if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
   // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at
@@ -2063,7 +2084,7 @@ export function pushesBetween(edges: readonly OwnEdge[], base: string, top: stri
 export async function ciFacts(db: Db, item: ItemKey, head: string, redMain: FailingTest[] | null, depsIn?: Partial<FactsDeps>): Promise<CiFacts> {
   const read = depsIn?.readHead ?? readHead;
   const [checks, approvals, optionalOf, noCi, effects] = await db.together(() => Promise.all([
-    loadChecks(db, [item]), loadRunApprovals(db, [item]), optionalChecksOf(db), reposWithNoCi(db, [item.repo]), effectsOf(db, item),
+    loadChecks(db, [item]), loadRunApprovals(db, [item]), shared.optionalChecks(db), shared.noCi(db, [item.repo]), effectsOf(db, item),
   ]));
   const stored = checks.get(keyOf(item));
   const approval = approvals.get(headOf(item.repo, item.number, head));

@@ -921,7 +921,7 @@ export async function loadPassRouter(db: Db, task: Task, own: string | null, pla
 
 /** How long a bound runner must stay unable to take its queued call before the call is given back. */
 export const GIVE_BACK_AFTER_MS = 2 * 60_000;
-/** The most a turn waits in the call queue for its Task Runner. */
+/** The turn queue limit: an item session turn's give-back check's `holdMs` and, except for a sibling pass, which sets none, its caller's queue limit. */
 export const TURN_QUEUE_WAIT_MS = 30 * 60_000;
 const GIVE_BACK_CHECK_MS = 15_000;
 
@@ -1015,7 +1015,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
 /**
  * Whether a call queued `queuedMs` so far, with a hold limit of `holdMs`, is kept for a runner's hold that ends at `until`
  * (heldUntil; null: no known end) rather than given back: the end is after `nowMs`, the call is still within the limit, and the end
- * comes before its time in the queue reaches the limit. giveBackCheck's keep rule. Pure.
+ * comes before its time in the queue reaches the limit. The keep rule of giveBackCheck and of the no-taker sweep. Pure.
  */
 export const keepsForHold = (until: number | null, nowMs: number, queuedMs: number, holdMs: number): boolean =>
   until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs;

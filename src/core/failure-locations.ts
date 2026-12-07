@@ -169,16 +169,35 @@ const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 /** The name on a `✖ <name> (<n>ms)` line, without the duration. */
 export function nodeName(line: string): string {
+  return nodeNameAndDuration(line).name;
+}
+
+/** The name on a `✖` line, and whether the line ends in its `(<n>ms)` duration. */
+function nodeNameAndDuration(line: string): { name: string; timed: boolean } {
   const text = line.trimStart().slice(1).trim();
   const at = text.lastIndexOf(" (");
-  return at >= 0 && NODE_DURATION.test(text.slice(at + 1)) ? text.slice(0, at).trim() : text;
+  return at >= 0 && NODE_DURATION.test(text.slice(at + 1)) ? { name: text.slice(0, at).trim(), timed: true } : { name: text, timed: false };
+}
+
+/**
+ * Whether the `✖` line at `j` with no duration starts a name that runs onto the next lines, rather than a test cancelled before it
+ * started (node prints no duration for it): that one is followed, past blank lines, by an indented error line with no duration, or
+ * by the next `test at` line. Any other next line, or none, continues the name.
+ */
+function nameRunsOn(lines: readonly string[], j: number): boolean {
+  let k = j + 1;
+  while (k < lines.length && lines[k]!.trim() === "") k++;
+  const next = lines[k];
+  if (next === undefined) return true;
+  if (NODE_AT.test(next)) return false;
+  return !/^\s/.test(next) || nodeNameAndDuration(`✖ ${next}`).timed;
 }
 
 /**
  * node:test's failing tests in every `✖ failing tests:` section, as `<file>: <name>` (the line and column left out, since they
  * move with edits; a test named after its file, which is how a whole file fails, as the bare path), and each file a `failures by
  * file` list names that has no test there, as its bare path. `missed`: why these are not all the failures (a section cut short,
- * or a failure with no key), else null. Null when the log has neither section nor list.
+ * or a failure with no key, such as a name that runs onto another line), else null. Null when the log has neither section nor list.
  */
 function nodeTests(lines: readonly string[]): { tests: string[]; missed: string | null } | null {
   const out = new Set<string>();
@@ -192,9 +211,13 @@ function nodeTests(lines: readonly string[]): { tests: string[]; missed: string 
     // A failing TODO test has a `⚠` line instead: it is no failure.
     const j = [i + 1, i + 2].find((k) => /^\s*✖ /.test(lines[k] ?? ""));
     if (j === undefined) continue;
-    const name = nodeName(lines[j]!);
+    const { name, timed } = nodeNameAndDuration(lines[j]!);
     const file = repoPath(at[1]!);
-    if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name)) { dropped = true; continue; }
+    // A name that runs onto another line, which its first line alone does not key, shows as a `✖` line with no duration (the
+    // duration ends the name's last line, whether the next line is indented, blank or not), or one followed by an unindented line.
+    // A cancelled test also has no duration, but an error line follows it: that name is whole.
+    const more = timed ? /^\S/.test(lines[j + 1] ?? "") : nameRunsOn(lines, j);
+    if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name) || more) { dropped = true; continue; }
     files.add(file);
     out.add(repoPath(name) === file ? file : `${file}: ${name}`);
   }
