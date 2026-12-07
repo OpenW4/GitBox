@@ -321,14 +321,6 @@ export async function openCallsOfJob(db: Db, jobId: number): Promise<{ id: numbe
   return (await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forShare() : sel)).map((r) => ({ id: Number(r.id), state: r.state }));
 }
 
-/** The calls of jobs `jobIds` still queued (none leased), by id: a timed wake stamps them (src/runner/park.ts wakeDueJobs). */
-export async function queuedCallsOfJobs(db: Db, jobIds: number[]): Promise<number[]> {
-  if (!jobIds.length) return [];
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "job_id", jobIds, "bigint")).where("state", "=", "queued").orderBy("id"));
-  return rows.map((r) => Number(r.id));
-}
-
 /** Of jobs `ids`, those with a call a Task Runner holds. */
 export async function jobsWithLeasedCalls(db: Db, ids: number[]): Promise<Set<number>> {
   if (!ids.length) return new Set();

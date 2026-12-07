@@ -19,7 +19,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 
-test("task admission: task calls leave other jobs their room under inflight, stalled runs stop counting, jobs mode unchanged", async () => {
+test("task admission: task calls leave other jobs their room under inflight, stalled runs stop counting, jobs mode gates new task jobs only", async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "task-admission-")), "t.db"));
   await db.run(db.k.insertInto("access").values({ login: "olga", role: "operator" }));
   const token = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;

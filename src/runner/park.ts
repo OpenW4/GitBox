@@ -19,7 +19,7 @@ import type { Db } from "../db/index.ts";
 import { SETTINGS, type SettingsSnapshot } from "../data/control/index.ts";
 import { parkJob as writePark, wakeDue, wakeKey, wakeKeysOf } from "../data/jobs/index.ts";
 import { startingWorkspacesOf, unendedTasksOf } from "../data/build/index.ts";
-import { callsEndedSince, markCallersSeen, openCallsOf, openCallsOfJob, queuedCallsOfJobs } from "../data/runners/index.ts";
+import { callsEndedSince, markCallersSeen, openCallsOf, openCallsOfJob } from "../data/runners/index.ts";
 import { runningTasksOf } from "../data/task/index.ts";
 import { scaled } from "../remote/time-scale.ts";
 
@@ -192,14 +192,12 @@ export async function parkJob(db: Db, jobId: number, req: ParkRequest): Promise<
 
 /**
  * The runner tick's wake of the parked jobs whose `wake_at` has come; their ids. Their calls still queued get a caller stamp
- * PARK_RECHECK_MS ahead, as the park gives them: a woken job may wait for a job process a while before it starts and polls its
- * call, and meanwhile the call stays claimable, and an adoption counts that wait in its queued_ms.
+ * PARK_RECHECK_MS ahead, as the park gives them, in the wake's own transaction (wakeDue `stampAt`): a woken job may wait for a job
+ * process a while before it starts and polls its call, and meanwhile the call stays claimable, and an adoption counts that wait
+ * in its queued_ms.
  */
-export async function wakeDueJobs(db: Db, nowMs: number = Date.now()): Promise<number[]> {
-  const ids = await wakeDue(db, { now: new Date(nowMs).toISOString() });
-  if (ids.length) await markCallersSeen(db, await queuedCallsOfJobs(db, ids), nowMs + PARK_RECHECK_MS);
-  return ids;
-}
+export const wakeDueJobs = (db: Db, nowMs: number = Date.now()): Promise<number[]> =>
+  wakeDue(db, { now: new Date(nowMs).toISOString(), stampAt: nowMs + PARK_RECHECK_MS });
 
 /** `autocraft-server runner unpark`: wakes every parked job now (the rollback of `runner_park`); their ids. */
 export const unparkAll = (db: Db): Promise<number[]> => wakeDue(db, { all: true });
