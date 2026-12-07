@@ -149,16 +149,16 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
  * the newest ended run at the head.
  *
  * `stoppedAt`: where its build stopped. For a failure, the first failed step in plan order; when that step is in a parallel run
- * (src/build/pods.ts parallelRuns), the run's last step instead, so the run has one stop whichever of its steps failed (every step
- * of a parallel run runs to its end; nothing after the run does). With no failure, the first step that has no result. A read
- * stored before stops were named by their parallel run keeps the failed step's name, so it may not match a newer read: its
- * failures then count as new.
+ * (src/build/pods.ts parallelRuns), the run's last step instead, so the run has one stop whichever of its steps failed (the steps
+ * of a parallel run start together, so one that fails does not stop the others; nothing after the run runs). `stoppedRun`: that
+ * run's step names, absent outside one, so a stop stored under another step of the run still matches it. With no failure,
+ * `stoppedAt` is the first step that has no result.
  *
  * `failed`: every failed step (a non-zero or missing exit, a timeout or out of memory) in plan order, each with the end of its own
  * log. The steps share `maxBytes`: once it is used up `cut` is set and no further step is read. Null when no ended run with a build
- * is known there. 2 statements, and 1 per failed step.
+ * is known there. 2 statements (3 when no run carries `checkId`), and 2 per failed step read.
  */
-export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; failed: { step: string; text: string }[]; cut: boolean } | null> {
+export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; stoppedRun?: string[]; failed: { step: string; text: string }[]; cut: boolean } | null> {
   const q = queryDb(db);
   const base = () => q.k.selectFrom("ci_runs").select(["task_id"]).where("repo", "=", o.repo).where("state", "=", "ended").where("task_id", "is not", null);
   const run = (o.checkId ? await q.get(base().where("check_id", "=", o.checkId)) : undefined)
@@ -171,8 +171,8 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
   const bad = task.results.filter((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled).sort((a, b) => at(a.step) - at(b.step));
   const done = new Set(task.results.map((x) => x.step));
   const first = bad[0];
-  const inRun = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step))) : undefined;
-  const stoppedAt = inRun ? task.plan[inRun[inRun.length - 1]!]!.name : first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
+  const stoppedRun = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step)))?.map((i) => task.plan[i]!.name) : undefined;
+  const stoppedAt = stoppedRun?.at(-1) ?? first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
   const failed: { step: string; text: string }[] = [];
   let left = o.maxBytes, cut = false;
   for (const b of bad) {
@@ -182,7 +182,7 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
     if (size >= left) { cut = true; break; }
     left -= size;
   }
-  return { stoppedAt, failed, cut };
+  return { stoppedAt, ...(stoppedRun && { stoppedRun }), failed, cut };
 }
 
 /** Superseded runs (their head is not run any more) are kept this long after they ended. */
