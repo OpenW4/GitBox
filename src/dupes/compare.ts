@@ -84,8 +84,8 @@ export function defaultCompareDeps(db: Db): CompareDeps {
   return {
     querier: new Client(500), fetchDiff: ghDiff,
     baseCheckout: (repo) => baseCheckout(db, repo),
-    ask: ((id: "dupes.compare-prs.opus" | "dupes.compare-issues.sonnet", model: string, input: ComparePrs | CompareIssues, checkout?: string, lint?: Lint) =>
-      askClaude(id, model, [input] as never, db, { checkout, reference: checkout ? referenceDir(input.ref.split("#")[0]!) : undefined, lint })) as CompareDeps["ask"],
+    ask: (async (id: "dupes.compare-prs.opus" | "dupes.compare-issues.sonnet", model: string, input: ComparePrs | CompareIssues, checkout?: string, lint?: Lint) =>
+      await askClaude(id, model, [input] as never, db, { checkout, reference: checkout ? await referenceDir(input.ref.split("#")[0]!) : undefined, lint })) as CompareDeps["ask"],
     now: () => new Date(),
   };
 }
@@ -186,7 +186,7 @@ async function compareChunk(x: Ctx, s: KindSet, numbers: number[], usage: { u: U
     const model = PR_PROMPT.models[0]!;
     usage.model = model;
     // Carry points reach the close comment and the kept PR's suggestion: they get the reference checks of posted text.
-    const dir = referenceDir(s.repo);
+    const dir = await referenceDir(s.repo);
     const semantic = dir ? deps.semantic ?? defaultSemanticDeps(x.db, input.ref) : undefined;
     const r = await runModelStep(x.db, COMPARE_PRS, { numbers, input }, { ctx: { dir, semantic }, ask: (i, lint) => deps.ask("dupes.compare-prs.opus", model, i.input, checkout ?? undefined, lint) });
     usage.u = add(usage.u, r.usage);

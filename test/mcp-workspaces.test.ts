@@ -499,6 +499,54 @@ test("a resumed build line without a recorded call reattaches its start row, or 
   assert.match(b.text, /1\. failed \(exit 2\)/);
 });
 
+test("a resumed build line counts its wait and run time from when its start call returned, not from its start row's start", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  // The start rows were made 10 minutes ago, and their start calls returned seconds ago (they waited for the workspace to resume).
+  const rowAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  const calledAt = new Date(Date.now() - 5_000).toISOString();
+  const insert = async (v: { tool: string; args: string; n?: number; parent_id?: number }): Promise<number> => Number((await w.db.get(w.db.k.insertInto("workspace_calls").values({ workspace_id: ws, state: "running", created_at: rowAt, started_at: rowAt, agent_login: "maint", ...v }).returning("id")))!.id);
+  // Two builds an earlier runner left with line 1 running on a recorded call.
+  const seed = async (command: string, n: number): Promise<{ build: number; start: number }> => {
+    const build = await insert({ tool: BUILD_TOOL, args: JSON.stringify({ steps: [command], step_minutes: 60, files: [], log_lines: 0 }) });
+    const dir = `${BUILD_LOG_DIR}/${build}`;
+    const start = await insert({ tool: "shell", n, parent_id: build, args: JSON.stringify({ command: `mkdir -p '${dir}' && bash -c '${command}' > '${dir}/line-1.log' 2>&1`, background: true }) });
+    const progress = { startedAt: rowAt, phase: "lines", lines: [{ line: 1, command, state: "running", exitCode: null, seconds: null, call: start, calledAt, log: `${dir}/line-1.log` }] };
+    await w.db.run(w.db.k.updateTable("workspace_calls").set({ progress: JSON.stringify(progress) }).where("id", "=", build));
+    return { build, start };
+  };
+  const a = await seed("cargo build", 7);
+  const b = await seed("cargo test", 8);
+  let looksA = 0;
+  const server = new AgentWorkspaceServer(w.db, null, () => {}, () => ({
+    whenReady: async () => {},
+    call: async (tool: string, args: any, row: number) => {
+      let res: WorkspaceToolResult;
+      // A waits in line once, then is found killed; B is found timed out at once.
+      if (tool === "shell_status" && args.id === a.start) {
+        res = ++looksA === 1
+          ? { text: "waiting for an agent build slot: 1st in line; 8 of 8 in use (bob 8); the command has not started" }
+          : { text: "killed after 3.0 s, 0 bytes of output in all\n(no new output)" };
+      } else if (tool === "shell_status" && args.id === b.start) res = { text: "timed out after 4.0 s, 0 bytes of output in all\n(no new output)" };
+      else throw new Error(`unexpected ${tool}`);
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      return res;
+    },
+  }));
+  await server.recover();
+  await settle(server);
+  const ra = (await call(maint, "workspace_result", { workspace: ws, call: a.build, wait_sec: 5 })).text;
+  const waited = /1\. killed, (\d+) s, waited (\d+) s for an agent build slot: cargo build/.exec(ra);
+  assert.ok(waited, ra);
+  assert.equal(Number(waited[1]), 3, `the run time is the pod's, not the time since the start row: ${ra}`);
+  assert.ok(Number(waited[2]) < 60, `the wait leaves out the time before the start call returned: ${ra}`);
+  const rb = (await call(maint, "workspace_result", { workspace: ws, call: b.build, wait_sec: 5 })).text;
+  const ran = /1\. timed out, (\d+) s: cargo test/.exec(rb);
+  assert.ok(ran, rb);
+  assert.equal(Number(ran[1]), 4, `the run time is the pod's, not the time since the start row: ${rb}`);
+});
+
 test("a build line waiting for an agent build slot names the wait in its progress and result, and its time limit counts from its start", async () => {
   const w = await fresh();
   const maint = envOf(w, "maintainer");

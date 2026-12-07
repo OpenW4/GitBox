@@ -3,8 +3,12 @@
 // with the step the runner was in when it began, the labelled section that held the loop (src/loop-sections.ts), the CPU
 // time the main thread spent meanwhile and the garbage collection inside it. CPU time well below the stall means the thread
 // waited (a synchronous system call, or no CPU to run on); the collector's share is part of the CPU time.
+//
+// Those lines come once a stall has ended. A block is also reported while it lasts, from a thread of its own (the watchdog,
+// src/runner/watchdog.ts): past 5 s, then every 10 s, with the step, the last section entered and the main thread's state.
 import { PerformanceObserver } from "node:perf_hooks";
-import { sectionsOn, takeHeld, turn, type Held } from "../loop-sections.ts";
+import { onSectionEnter, sectionsOn, takeHeld, turn, type Held } from "../loop-sections.ts";
+import { startWatchdog, type WatchdogOptions } from "./watchdog.ts";
 
 const EVERY_MS = 100;
 const MIN_MS = 1_000;
@@ -16,6 +20,8 @@ export type Stalls = {
   step(name: string): void;
   /** Logs the stall now running out, if any: for a caller about to exit, before the next tick would. */
   check(): void;
+  /** Resolves once the watchdog thread watches (at once without one). */
+  ready: Promise<void>;
   stop(): void;
 };
 
@@ -31,9 +37,11 @@ function placeOf(h: { whole: Held | null; seen: Held | null }, stalled: number):
   return `in no labelled section${h.whole ? ` (longest ${h.whole.path} ${s(h.whole.ms)})` : ""}`;
 }
 
-export function watchStalls(log: (line: string) => void, opts: { minMs?: number; everyMs?: number } = {}): Stalls {
+/** `watchdog`: the options of the thread that reports a block while it lasts; false starts none. */
+export function watchStalls(log: (line: string) => void, opts: { minMs?: number; everyMs?: number; watchdog?: WatchdogOptions | false } = {}): Stalls {
   const everyMs = opts.everyMs ?? EVERY_MS, minMs = opts.minMs ?? MIN_MS;
   let step = "startup";
+  const dog = opts.watchdog === false ? null : startWatchdog(opts.watchdog);
   let last = performance.now();
   const cpuNow = (): number => { const u = process.threadCpuUsage?.(); return u ? (u.user + u.system) / 1000 : NaN; };
   let cpu = cpuNow();
@@ -61,7 +69,9 @@ export function watchStalls(log: (line: string) => void, opts: { minMs?: number;
     log(`${p.text}gc ${s(gcIn(p.from, p.to))})`);
   };
   sectionsOn(true);
+  if (dog) onSectionEnter(dog.section);
   const check = (): void => {
+    dog?.beat();
     flush();
     const now = performance.now(), used = cpuNow();
     const stalled = now - last - everyMs;
@@ -77,12 +87,20 @@ export function watchStalls(log: (line: string) => void, opts: { minMs?: number;
   const timer = setInterval(check, everyMs);
   timer.unref();
   return {
-    step: (name) => void (step = name),
+    step: (name) => {
+      step = name;
+      dog?.step(name);
+    },
     check: () => (check(), flush()),
+    ready: dog?.ready ?? Promise.resolve(),
     stop: () => {
       clearInterval(timer);
       flush();
       gc.disconnect();
+      if (dog) {
+        onSectionEnter(null);
+        dog.stop();
+      }
       sectionsOn(false);
     },
   };
