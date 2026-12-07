@@ -1362,8 +1362,17 @@ const EXT_SH = 'set -e; d=/work/ext/$1; find "$d" -mindepth 1 -delete; tar -x -f
 /** Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
 async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<void> {
   const { db } = c.d;
-  const left = () => Math.max(10_000, deadline - c.now());
-  const put = await withArchive(name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now), { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
+  // The clone repair between the sends (withArchive) is not the put's time: its limit moves by the time the repair took.
+  let sentAt: number | null = null, repairedMs = 0;
+  const left = () => Math.max(10_000, deadline + repairedMs - c.now());
+  const put = await withArchive(name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => {
+    if (sentAt !== null) repairedMs += c.now() - sentAt;
+    try {
+      return await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now);
+    } finally {
+      sentAt = c.now();
+    }
+  }, { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
   if (put.header?.kind !== "ok") throw new Error(`${name} could not be copied in: ${put.error ?? describeHeader(put.header)}`);
   const r = await execWs(db, c.api, id, ["run", "300", "--", "sh", "-c", EXT_SH, "ext", name], { tool: "seed", args: { ext: name, unpack: true }, timeoutMs: 310_000 }, c.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) throw new Error(`${name} could not be unpacked (${r.error ?? describeHeader(r.header)})`);
