@@ -148,6 +148,34 @@ test("a build is slow only when it is both long and well over its own repo and s
   assert.deepEqual(slow, [`build:${builds[4]!.id}`]);
 });
 
+test("a resumed workspace pod is timed from when it was made, a workspace's first pod from the claim", () => {
+  const M = 60_000, S = 1000;
+  const claimed = NOW - 3 * H;
+  const phases: EvalFacts["podPhases"] = [];
+  // One workspace pod: made at `made`, scheduled `schedS` seconds later and ready `readyS` seconds after it was made.
+  const pod = (ws: number, name: string, made: number, schedS: number, readyS: number) => {
+    const row = (phase: string, at: number) => ({ kind: "workspace" as const, refId: ws, pod: name, podCreatedAt: iso(made), stage: null, phase, startedAt: iso(at), endedAt: null });
+    phases.push(row("created", made), row("scheduled", made + schedS * S), row("ready", made + readyS * S));
+  };
+  // A: its first pod was up before the claim; it resumed 40 minutes after the claim and was ready 20 s later.
+  pod(1, "ws-1-a", claimed - H, 5, 30);
+  pod(1, "ws-1-b", claimed + 40 * M, 5, 20);
+  // B: resumed 30 minutes after the claim and waited 10 minutes for a node.
+  pod(2, "ws-2-a", claimed - H, 5, 30);
+  pod(2, "ws-2-b", claimed + 30 * M, 600, 630);
+  // C: its first pod was made 10 minutes after the claim and was ready quickly.
+  pod(3, "ws-3-a", claimed + 10 * M, 5, 20);
+  const run = (id: number, workspaceId: number): EvalFacts["taskRuns"][number] => ({
+    id, taskId: id, kind: "ci-fix", repo: "app", number: id, try: 1, claimedAt: iso(claimed), endedAt: iso(claimed + 2 * H), endKind: "done", outcome: "pushed",
+    layer: null, error: null, workspaceId, firstCallId: null,
+  });
+  const facts: EvalFacts = { queuedCalls: [], runners: [], liveJobs: [], endedJobs: [], audit: [], merged: [], builds: [], taskRuns: [run(11, 1), run(12, 2), run(13, 3)], firstCalls: [], podPhases: phases };
+  const evidence = detect({ facts, checks: [], nowMs: NOW, runnerFreshMs: 0 }).filter((g) => g.detector === "pod-start-slow").flatMap((g) => g.evidence);
+  assert.deepEqual(evidence.map((e) => e.id).sort(), ["run:12", "run:13"]);
+  assert.match(evidence.find((e) => e.id === "run:12")!.note, /resumed pod/);
+  assert.doesNotMatch(evidence.find((e) => e.id === "run:13")!.note, /resumed pod/);
+});
+
 const D = 24 * H;
 const BOT = "craft-bot";
 

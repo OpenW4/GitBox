@@ -483,7 +483,7 @@ Once an hour the `eval` step looks for stalls, loops, repeated failures, slow st
 | `health-stays-on` | A health check stays in warning or failure for an hour or more. | `health:<check>` |
 | `calls-per-merge` | A pull request merged in the last 7 days took at least 15 model calls and 3 times the median of merged pull requests. | `calls-per-merge` |
 | `ci-slow` | A build task (AutoCraft CI, a push's build check, a merge car's build) takes over 15 minutes from queued to ended and over 1.5 times the 7-day median of the same repo and step (at least 3 builds). | `ci-slow:<step>` |
-| `pod-start-slow` | A build or workspace pod is scheduled or ready more than 3 minutes after its task was claimed. | `pod-start:build:<step>`, `pod-start:workspace:<kind>` |
+| `pod-start-slow` | A build pod or a workspace's first pod is scheduled or ready more than 3 minutes after its task was claimed, or a resumed workspace pod more than 3 minutes after it was made. | `pod-start:build:<step>`, `pod-start:workspace:<kind>` |
 | `task-start-gap` | An item task's first model call starts more than 2 minutes after its workspace was ready. | `task-start-gap:<kind>` |
 | `task-waits-free-runner` | An item task waits 5 minutes or more for a Task Runner while a runner that may take it reports free slots. | `runner-wait:<why>` |
 | `stalled-item` | An open item stays in one wait (a Task Runner, a pod, GitHub, infrastructure, an ended backoff or timed limit) or working with no live task, unchanged past its wait kind's bound; waits on people, CI and other items are left out. | `stalled:item:<wait kind>` |
