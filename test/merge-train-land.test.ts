@@ -768,6 +768,47 @@ test("a car below a moved car waiting for its triage whose tip is not in the cac
   await w.db.close();
 });
 
+test("a car whose tip is not in the cache is started again only when it can be built as it was; another refusal of that start counts one try", async () => {
+  for (const kind of ["other tip", "build fails", "member left", "start refused"] as const) {
+    const w = await world();
+    const { cars, waiting, heads } = await twoCars(w);
+    const low = cars[0]!;
+    await updateCars(w.db, REPO, [{ id: low.id, at: T0, set: { state: "checking", pr: null, prAt: null, fork: null } }]);
+    const { ci, calls } = fakeCi();
+    let starts = 0;
+    const start: CarCi["start"] = async (car) => {
+      if (car.id !== low.id) return ci.start(car);
+      return { ok: false, error: ++starts === 1 ? TIP_MISSING : "GitHub refused the push" };
+    };
+    // PR 1 left the queue and its car is still there, as `leftQueue` leaves a car below one held for its triage.
+    const queued = kind === "member left" ? waiting.filter((x) => x.item.number !== 1) : waiting;
+    const events: MergeEvent[] = [];
+    const ctx = ctxOf(w, queued, heads, { ...ci, start }, events);
+    const other = buildOf(w);
+    let builds = 0;
+    const build = async (git: unknown, input: BuildInput) => {
+      builds++;
+      if (kind === "build fails" && builds === 1) throw new Error("git failed");
+      const built = await other(git, input);
+      return kind === "start refused" || kind === "member left" ? { ...built, tip: low.tip } : built;
+    };
+    const after = await startPending(ctx, await loadTrain(w.db, REPO), { build: build as never, who: { name: "t", email: "t@example.com" } });
+    const row = await w.db.k.selectFrom("merge_batches").select(["state", "summary"]).where("id", "=", low.id).executeTakeFirstOrThrow();
+    if (kind === "start refused") {
+      assert.equal(starts, 2, `${kind}: the car built again is started once more`);
+      assert.deepEqual(row, { state: "checking", summary: "CI not started (start try 1): GitHub refused the push" }, kind);
+      assert.deepEqual(after.cars.map((c) => c.id), cars.map((c) => c.id), `${kind}: no car is rebuilt`);
+      assert.deepEqual(calls, [], `${kind}: the car above is left running`);
+    } else {
+      assert.equal(starts, 1, `${kind}: no second start`);
+      assert.deepEqual(row, { state: "superseded", summary: TIP_MISSING }, kind);
+      assert.ok(!after.cars.some((c) => cars.some((o) => o.id === c.id)), `${kind}: the car and the one above are rebuilt`);
+      assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), kind === "member left" ? [1] : [], kind);
+    }
+    await w.db.close();
+  }
+});
+
 test("a car below a moved car waiting for its triage whose start tries ran out ends, and the moved car is rebuilt on its base with its triage kept", async () => {
   const w = await world();
   const { cars, waiting, heads, ci, summary } = await unstartedB(w, (car) => (car.id === cars[1]!.id ? { ok: false, error: "GitHub refused the push" } : null));
