@@ -231,6 +231,53 @@ test("a per-repo poll past its budget stops between repos, reads the first one, 
   assert.equal(cursor.org_high_water, null);
 });
 
+test("a per-repo pass stopped at the budget is an error when every repo it read failed, and no error when one read worked", async () => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const perRepo = (fail: boolean) => {
+    const read: string[] = [];
+    const c = {
+      spent: 0, remaining: 4000 as number | null, read,
+      async query(q: string, v: Record<string, unknown>) {
+        if (q.includes("repositoryOwner")) {
+          const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
+          return { repositoryOwner: { repositories: { nodes: [repo("a"), repo("b")], pageInfo: { hasNextPage: false, endCursor: null } } } };
+        }
+        if (!read.includes(String(v.name))) read.push(String(v.name));
+        if (fail) throw new Error("boom");
+        const open = (v.states as string[]).includes("OPEN");
+        return { repository: { issues: conn(open ? [node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")] : []), pullRequests: conn([]) } };
+      },
+    };
+    return c;
+  };
+  const run = async (db: Db) => (await db.get(db.k.selectFrom("sync_runs").select(["ended_at", "mode", "error"])))!;
+
+  // Every read fails, and the budget stops the pass after the first repo.
+  {
+    const { db } = await scratch();
+    await saveSyncState(db, { org_high_water: null });
+    const c = perRepo(true);
+    await assert.rejects(syncPass(db, c, { ...opts, pastBudget: () => c.read.length > 0 }, { reason: async () => "test", chores: [], stuck: [] }), /boom/);
+    assert.deepEqual(c.read, ["a"], "the budget stopped the pass after the first repo");
+    const r = await run(db);
+    assert.ok(r.ended_at, "the run is finished");
+    assert.match(String(r.error), /boom/, "a pass whose every read failed is an error");
+  }
+
+  // The first read works, then the budget stops the pass: a clean stop.
+  {
+    const { db } = await scratch();
+    await saveSyncState(db, { org_high_water: null });
+    const c = perRepo(false);
+    await syncPass(db, c, { ...opts, pastBudget: () => c.read.length > 0 }, { reason: async () => "test", chores: [], stuck: [] });
+    assert.deepEqual(c.read, ["a"]);
+    const r = await run(db);
+    assert.equal(r.error, null, "a stop is no error");
+    assert.match(String(r.mode), /per-repo, stopped at the time budget/);
+  }
+});
+
 test("sync stores the text hashes the planner compares", async () => {
   const { db } = await scratch();
   const n = { ...node("a", 1), title: "Crash on open", body: "<!-- t -->See [docs](http://x.y) now\n```\ncode\n```" };
