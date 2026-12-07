@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { NoTakerError } from "../src/agents/call.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadGroomMarks, loadGroomRefs, loadReposWithDueRefs, loadReposWithNewMerges, saveGroomMark } from "../src/data/groom/index.ts";
 import type { Exec } from "../src/github/git.ts";
@@ -14,6 +15,7 @@ import { runGroom, type GroomDeps } from "../src/groom/index.ts";
 import type { GroomInput, GroomReply } from "../src/groom/prompt.ts";
 import { GROOM_MAX_FAILURES } from "../src/groom/schedule.ts";
 import type { Querier } from "../src/mirror.ts";
+import { leaseSkipKeys, UNITS_RAN } from "../src/runner/leases.ts";
 import { OPERATOR, T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -210,6 +212,24 @@ test("a failed confirm call counts against its issue only; the other issues are 
   assert.equal(s.noAnswer, 1);
   assert.deepEqual(w.gh.writesOf("close").map((x) => x.number), [6]);
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[1, null]]);
+});
+
+test("a check no Task Runner takes waits without a count, and its pool unit is not counted as ran", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+  f.deps.confirm = async () => { throw new NoTakerError("no Task Runner takes groom.confirm"); };
+  // Outside a job the counts are the process's, which other tests move too: the count must not grow with this run.
+  const unitsRan = () => Number(leaseSkipKeys().find((k) => k.startsWith(UNITS_RAN))?.slice(UNITS_RAN.length) ?? 0);
+  const before = unitsRan();
+
+  const s = await run(w, f);
+  assert.equal(unitsRan(), before);
+  assert.deepEqual([s.waiting, s.checked, s.noAnswer], [1, 0, 0]);
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[0, null]]);
+  assert.equal(f.comments.length, 0);
+  assert.deepEqual(w.gh.writesOf("close"), []);
 });
 
 test("a reference whose diff cannot be read is not judged; the check is made again", async () => {
