@@ -138,6 +138,25 @@ test("update runs that record a park as a failure show by the third, with their 
   assert.ok(failing.folded.some((f) => f.detector === "repeated-asks" && f.count === 3), "the questions it asked are grouped under it");
 });
 
+test("runs failing with the same infrastructure error show to every reader, the error text to staff only", async () => {
+  const w = await newWorld();
+  const error = "the pod went away: node gpu-node-7 was evicted";
+  for (const n of [31, 32, 33]) {
+    const at = iso(NOW - (60 - n) * M);
+    const { id } = (await w.db.get(w.db.k.insertInto("tasks").values({ repo: "app", number: n, kind: "update", pushes: 1, state: "queued", created_at: at }).returning("id"))) as { id: number };
+    await w.db.run(w.db.k.insertInto("task_runs").values({ task_id: id, try: 1, claimed_at: at, ended_at: at, end_kind: "infra", layer: "pod", error }));
+  }
+  const failing = async (staff: boolean) => {
+    const r = await find(w, { staff });
+    return { f: flat(r.findings).find((f) => f.detector === "step-failing" && f.key.startsWith("task-failed:update:")), text: monitorLines(r, NOW).join("\n") };
+  };
+  const staff = await failing(true), other = await failing(false);
+  assert.ok(staff.f && other.f && staff.f.key === other.f.key, "both readers see the failing step");
+  assert.ok(staff.f.evidence.every((e) => e.note.includes(error)) && staff.text.includes(error));
+  assert.ok(other.f.evidence.every((e) => !e.note.includes("gpu-node-7") && /update task \d+ try 1 failed \(infrastructure: pod\)/.test(e.note)), "others get the note without the error");
+  assert.ok(!other.text.includes("gpu-node-7"), other.text);
+});
+
 test("a quiet hour with only waits on people, an open question, held items and normal call volume shows no problem", async () => {
   const w = await newWorld();
   await callRuns(w, steady(40, NOW));

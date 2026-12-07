@@ -16,17 +16,17 @@ const task: Task = {
 const decision = (question: unknown): SessionReport => ({ outcome: "needs-decision", summary: "The fix changes what the check tests.", question } as SessionReport);
 
 test("a ci-fix decision whose options are words is a question whose options run the ci-fix again with them, the first recommended; one with no question text keeps what the model sent", async () => {
-  const plain = await ciFixKind.end(task, decision("Should the check on main change instead of the test?"));
+  const plain = ciFixKind.end(task, decision("Should the check on main change instead of the test?"));
   assert.equal(plain.end === "outcome" && plain.outcome, "needs-decision");
 
-  const worded = await ciFixKind.end(task, decision({ text: "Which side should change?", recommendation: "change the test to match main", options: [{ label: "Change the test", commands: "make the test read the new file" }] }));
+  const worded = ciFixKind.end(task, decision({ text: "Which side should change?", recommendation: "change the test to match main", options: [{ label: "Change the test", commands: "make the test read the new file" }] }));
   assert.ok(worded.end === "outcome" && worded.outcome === "needs-decision");
   const q = worded.result!.question!;
   assert.deepEqual(q.options, [{ label: "Change the test", commands: [{ word: "answer", instructions: "Change the test" }] }]);
   assert.deepEqual(q.recommendation, q.options[0]!.commands, "a yes runs the first option");
 
   const sent = { options: [{ label: "Change the test" }] };
-  const unread = await ciFixKind.end(task, decision(sent));
+  const unread = ciFixKind.end(task, decision(sent));
   assert.ok(unread.end === "outcome" && unread.outcome === "failed");
   assert.deepEqual(unread.result?.unreadQuestion, sent);
 });

@@ -191,10 +191,13 @@ export type WarmNote = { warm: string | null; warmCommit: string | null };
 export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: { deadlineSec?: number }; owner: string | null; ciCheckout: boolean; toolchain: string };
 export type WorkspaceMove = { id: number; from: WorkspaceStateName[]; to: WorkspaceStateName; set?: Partial<Omit<WorkspaceRow, "id">> };
 export type WorkspaceSource = { ids: number[] } | { env: string; states: WorkspaceStateName[] } | { remoteCallIds: number[] } | { idsFrom: SelectQueryBuilder<any, any, { id: number }> };
-/** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */
+/**
+ * `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod
+ * was created, with the bookkeeping of `result.acct` (`later` 1: the command's build pod is made later, while it waits in line).
+ */
 export type CallActivity = {
   running: { id: number; tool: string; deadlineAt: string }[];
-  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
+  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null; later: number | null }[];
 };
 /** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };

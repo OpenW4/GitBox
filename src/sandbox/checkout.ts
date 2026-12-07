@@ -2,9 +2,9 @@
 // built from the bare cached clone without a working tree. Only regular files
 // are written, one by one, under validated paths: no symlinks, submodules,
 // devices or `.git` entries exist in the copy, and nothing in it is executed.
+// The checkouts are on a shared volume: every file system call here is asynchronous.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { GIT_ENV, HARDENING, gitDirEnv } from "../github/git.ts";
@@ -111,24 +111,32 @@ export class BatchReader {
 }
 
 /** Writes the blobs of `entries` from `git cat-file --batch` into `dir` as they arrive; false when git failed or the output was not complete. */
-function writeBlobs(gitDir: string, entries: Entry[], dir: string): Promise<boolean> {
-  return new Promise((resolve, reject) => {
-    const p = spawn("git", [...HARDENING, "cat-file", "--batch"], { cwd: gitDir, env: { ...process.env, ...GIT_ENV, ...gitDirEnv(gitDir) }, stdio: ["pipe", "pipe", "ignore"], timeout: 300_000 });
-    let failed: Error | null = null;
-    const reader = new BatchReader(entries.length, (i, blob) => {
-      const f = join(dir, entries[i]!.path);
-      mkdirSync(dirname(f), { recursive: true });
-      writeFileSync(f, blob, { mode: 0o644, flag: "wx" });
-    });
-    p.stdout.on("data", (d: Buffer) => {
-      if (failed) return;
-      try { reader.push(d); } catch (e) { failed = e as Error; p.kill("SIGKILL"); }
-    });
+async function writeBlobs(gitDir: string, entries: Entry[], dir: string): Promise<boolean> {
+  const p = spawn("git", [...HARDENING, "cat-file", "--batch"], { cwd: gitDir, env: { ...process.env, ...GIT_ENV, ...gitDirEnv(gitDir) }, stdio: ["pipe", "pipe", "ignore"], timeout: 300_000 });
+  const closed = new Promise<number | null>((resolve, reject) => {
     p.on("error", reject);
-    p.on("close", (code) => (failed ? reject(failed) : resolve(code === 0 && reader.end())));
-    p.stdin.on("error", () => {});
-    p.stdin.end(entries.map((e) => `${e.oid}\n`).join(""));
+    p.on("close", resolve);
   });
+  void closed.catch(() => {}); // awaited below, once the output is read
+  p.stdin.on("error", () => {});
+  p.stdin.end(entries.map((e) => `${e.oid}\n`).join(""));
+  const ready: { path: string; blob: Buffer }[] = [];
+  const reader = new BatchReader(entries.length, (i, blob) => ready.push({ path: entries[i]!.path, blob }));
+  try {
+    // The next chunk is read only once the blobs of this one are written, so git waits for a slow volume.
+    for await (const d of p.stdout) {
+      reader.push(d as Buffer);
+      for (const { path, blob } of ready.splice(0)) {
+        const f = join(dir, path);
+        await mkdir(dirname(f), { recursive: true });
+        await writeFile(f, blob, { mode: 0o644, flag: "wx" });
+      }
+    }
+  } catch (e) {
+    p.kill("SIGKILL");
+    throw e;
+  }
+  return (await closed) === 0 && reader.end();
 }
 
 export type CheckoutResult = { ok: true; dir: string; files: number; bytes: number } | { ok: false; reason: string };
@@ -144,8 +152,8 @@ const inflight = new Map<string, Promise<CheckoutResult>>();
  */
 export async function buildCheckout(gitDir: string, sha: string, dest: string, caps: CheckoutCaps = DEFAULT_CAPS): Promise<CheckoutResult> {
   if (!/^[0-9a-f]{40,64}$/.test(sha)) return { ok: false, reason: "not a commit id" };
-  if (existsSync(dest)) {
-    touch(dest);
+  if (await exists(dest)) {
+    await touchCheckout(dest);
     return { ok: true, dir: dest, files: 0, bytes: 0 };
   }
   // A second call for the same commit shares the first one's build: both would write the same temporary directory.
@@ -154,8 +162,8 @@ export async function buildCheckout(gitDir: string, sha: string, dest: string, c
   if (running) return running;
   // Others may await it: built as no job's (src/runner/job-scope.ts), so the end of the job that started it does not stop it.
   const build = outsideJob(() => oneBuild(async (): Promise<CheckoutResult> => {
-    if (existsSync(dest)) {
-      touch(dest);
+    if (await exists(dest)) {
+      await touchCheckout(dest);
       return { ok: true, dir: dest, files: 0, bytes: 0 };
     }
     const ls = await lsTree(gitDir, sha, caps);
@@ -165,19 +173,19 @@ export async function buildCheckout(gitDir: string, sha: string, dest: string, c
     const bytes = entries.reduce((a, e) => a + e.size, 0);
     if (entries.length > caps.maxFiles || bytes > caps.maxBytes) return { ok: false, reason: `tree too large (${entries.length} files, ${bytes} bytes)` };
     const tmp = `${dest}.tmp-${process.pid}`;
-    rmSync(tmp, { recursive: true, force: true });
-    mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    await rm(tmp, { recursive: true, force: true });
+    await mkdir(tmp, { recursive: true, mode: 0o700 });
     try {
       if (!(await writeBlobs(gitDir, entries, tmp))) {
-        rmSync(tmp, { recursive: true, force: true });
+        await rm(tmp, { recursive: true, force: true });
         return { ok: false, reason: "could not read the commit's files" };
       }
-      mkdirSync(dirname(dest), { recursive: true });
-      renameSync(tmp, dest);
+      await mkdir(dirname(dest), { recursive: true });
+      await rename(tmp, dest);
       await writeFile(bytesFile(dest), String(bytes)).catch(() => {});
     } catch (e) {
-      rmSync(tmp, { recursive: true, force: true });
-      if (existsSync(dest)) return { ok: true, dir: dest, files: entries.length, bytes };
+      await rm(tmp, { recursive: true, force: true });
+      if (await exists(dest)) return { ok: true, dir: dest, files: entries.length, bytes };
       return { ok: false, reason: `could not write the checkout: ${(e as Error).message}`.slice(0, 200) };
     }
     sizes.set(key, bytes);
@@ -192,7 +200,7 @@ const held = new Map<string, number>();
 /** Marks checkouts as in use by a running call, so pruning and sweeping skip them; the returned function releases them. */
 export function holdCheckouts(dirs: string[]): () => void {
   const list = dirs.map((d) => resolve(d));
-  for (const d of list) { held.set(d, (held.get(d) ?? 0) + 1); touchCheckout(d); }
+  for (const d of list) { held.set(d, (held.get(d) ?? 0) + 1); void touchCheckout(d); }
   let done = false;
   return () => {
     if (done) return;
@@ -200,18 +208,20 @@ export function holdCheckouts(dirs: string[]): () => void {
     for (const d of list) {
       const n = (held.get(d) ?? 1) - 1;
       if (n > 0) held.set(d, n); else held.delete(d);
-      touchCheckout(d);
+      void touchCheckout(d);
     }
   };
 }
 
 export const checkoutHeld = (dir: string): boolean => held.has(resolve(dir));
 
-export function touchCheckout(dir: string): void { touch(dir); }
-
-function touch(dir: string): void {
-  try { const t = new Date(); utimesSync(dir, t, t); } catch { /* pruning then sees an older time */ }
+export async function touchCheckout(dir: string): Promise<void> {
+  const t = new Date();
+  await utimes(dir, t, t).catch(() => { /* pruning then sees an older time */ });
 }
+
+/** Whether `path` is there, without holding the event loop on a network volume. */
+export const exists = (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
 
 /** Bytes of the files of finished checkouts, by resolved path: written once and never changed, so measured once per process. */
 const sizes = new Map<string, number>();
