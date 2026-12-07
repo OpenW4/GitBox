@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { AUTO_RULE, infraRetryMs, itemId, triesKey } from "../src/item/contract.ts";
-import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait } from "../src/item/contract.ts";
+import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait, WaitLink } from "../src/item/contract.ts";
 import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
@@ -534,6 +534,49 @@ test("a question next() asks again unchanged stays open instead of being withdra
     assert.equal(asks, 1, "asked once");
     assert.equal(withdrawals, 0, "never withdrawn to be asked again");
     assert.equal(s.rows.get(itemId(key(1)))!.state, "asking");
+  } finally {
+    await db.close();
+  }
+});
+
+test("an after item that merged leaves the row; one closed without landing stays, since it still holds", async () => {
+  const db = await testDb();
+  try {
+    const { s, deps } = world([rowOf(1, { goal: "merge", after: [key(30), key(31), key(32)] })], () => ({ type: "done", state: "idle", why: "it waits" }));
+    const states = new Map<number, WaitLink["state"]>([[30, "merged"], [31, "open"], [32, "closed"]]);
+    const load = deps.loadFacts!;
+    deps.loadFacts = async (...args) => {
+      const f = await load(...args);
+      const waitsOn = [...states].map(([n, state]): WaitLink => ({ item: key(n), source: "after", state, pin: null, head: null, atHead: true, repinRan: false, hold: true }));
+      return f && ({ ...f, links: { waitsOn } } as unknown as Facts);
+    };
+    const after = () => s.rows.get(itemId(key(1)))!.after?.map(itemId);
+    await recheckItem(db, key(1), at(1), "recheck", { deps });
+    assert.deepEqual(after(), [itemId(key(31)), itemId(key(32))], "the merged item leaves; the open and the closed one stay");
+    states.set(31, "merged");
+    await recheckItem(db, key(1), at(2), "recheck", { deps });
+    assert.deepEqual(after(), [itemId(key(32))], "a closed item still holds the work, so it stays on the row");
+    states.set(32, "merged");
+    await recheckItem(db, key(1), at(3), "recheck", { deps });
+    assert.equal(s.rows.get(itemId(key(1)))!.after, undefined, "once every item landed, the field goes");
+  } finally {
+    await db.close();
+  }
+});
+
+test("an after item that the text also names in a Depends on line leaves the row once it merged", async () => {
+  const db = await testDb();
+  try {
+    const { s, deps } = world([rowOf(1, { goal: "merge", after: [key(30)] })], () => ({ type: "done", state: "idle", why: "it waits" }));
+    const load = deps.loadFacts!;
+    deps.loadFacts = async (...args) => {
+      const f = await load(...args);
+      // The facts keep the `Depends on` line's link and skip the `after` one for the same item.
+      const waitsOn: WaitLink[] = [{ item: key(30), source: "body", state: "merged", pin: null, head: null, atHead: true, repinRan: false, hold: true }];
+      return f && ({ ...f, links: { waitsOn } } as unknown as Facts);
+    };
+    await recheckItem(db, key(1), at(1), "recheck", { deps });
+    assert.equal(s.rows.get(itemId(key(1)))!.after, undefined, "the merged item leaves and the field goes");
   } finally {
     await db.close();
   }

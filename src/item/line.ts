@@ -71,7 +71,7 @@ export function yesText(question: Pick<Question, "recommendation" | "cause">): s
  * clause without the details (the runner, counts in parentheses, what ends the wait). `pub` is what public surfaces (Discord, the
  * GitHub status comment and merge check) show: no internal login (a Task Runner owner's or a sign-in wait's; a wait on the author or a reviewer names that public
  * GitHub login on purpose), Task Runner, slot, quota, login-refresh, offline, pod, volume, workspace
- * environment or infrastructure detail, and nothing that changes at every check that settles. `head` and `pub` have no closing
+ * environment or infrastructure detail, no retry time, and nothing that changes at every check that settles. `head` and `pub` have no closing
  * punctuation: headline() and publicLine() add it.
  */
 export type Said = { line: string; head: string; pub: string };
@@ -207,14 +207,14 @@ export function waitLine(wait: Wait, locale?: string): string {
 
 /** A PR in the merge queue: what the close rule waits for before a car takes it (CiWait `close`), when the train told it. */
 function queueSaid(close: CloseWait | undefined): Draft {
-  const head = t("Waiting in the merge queue for the next car");
-  if (!close) return said(t("Waiting in the merge queue for the next car; ends when a car takes it."), head);
+  const head = t("Waiting in the landing queue for the next car");
+  if (!close) return said(t("Waiting in the landing queue for the next car; ends when a car takes it."), head);
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
     : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");
   return close.until
-    ? said(t("Waiting in the merge queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
-    : said(t("Waiting in the merge queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
+    ? said(t("Waiting in the landing queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
+    : said(t("Waiting in the landing queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
 }
 
 /** A wait's sentence; publicly a case shows its own words only when it opts in, else its kind's generic form (WAIT_PUBLIC). */
@@ -236,7 +236,9 @@ function waitDraft(wait: Wait): Draft {
       }
       if (d.batch !== undefined && d.held && d.until) {
         const until = when(d.until);
-        return shown(said(t("{car} did not land ({reason}); it is tried again at {until}.", { car: carName(d, true), reason: oneLine(d.held, 160), until }), t("{car} is tried again at {until}", { car: carName(d, true), until })));
+        // Publicly without the time, which moves at every retry.
+        return said(t("{car} did not land ({reason}); it is tried again at {until}.", { car: carName(d, true), reason: oneLine(d.held, 160), until }), t("{car} is tried again at {until}", { car: carName(d, true), until }),
+          t("{car} is tried again", { car: carName(d, true) }));
       }
       if (d.batch !== undefined && d.reruns && !wait.ref.startsWith("queue:")) {
         return shown(said(t("Rerunning the failed CI of {car}; ends when the rerun finishes.", { car: carName(d) }), t("Rerunning the failed CI of {car}", { car: carName(d) })));
@@ -339,6 +341,11 @@ function waitDraft(wait: Wait): Draft {
         case "log": return shown(said(t("Waiting for GitHub to provide the CI log; ends when it is readable."), t("Waiting for GitHub to provide the CI log")));
         case "changes-requested": {
           const reviewer = d.reviewer ?? t("A reviewer");
+          if (d.takeoverAt && d.proof) {
+            const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
+            return shown(said(t("The check of the changes {reviewer} requested could not run; it runs again at {at}, and AutoCraft dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
+              t("{reviewer} requested changes; AutoCraft checks for them again at {at}", { reviewer, at })));
+          }
           if (d.takeoverAt) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
             return shown(said(t("{reviewer} requested changes; unless the author acts first, AutoCraft makes the requested changes at {at} and dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
@@ -423,8 +430,12 @@ function waitDraft(wait: Wait): Draft {
         // The size rounds up, so a source a few KiB over a limit of whole MiB never reads as equal to it.
         const mib = (n: number) => String(Math.round((n / 1024 ** 2) * 10) / 10);
         const mibUp = (n: number) => String(Math.ceil((n / 1024 ** 2) * 10) / 10);
-        const vars = { head: d.head.slice(0, 7), size: mibUp(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
-        return said(t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars),
+        // A lower bound (a build's unpack stopped at the limit) is not rounded up, and is not said as the size.
+        const vars = { head: d.head.slice(0, 7), size: d.atLeast ? mib(d.bytes) : mibUp(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
+        const full = d.atLeast
+          ? t("Paused by the source size limit: the source at {head} is more than {size} MiB (its full size was not measured), over the {limit} MiB limit (setting {setting}); ends when the limit is raised above {size} MiB or the head moves.", vars)
+          : t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars);
+        return said(full,
           t("Paused by the source size limit ({setting})", vars), t("Paused by the source size limit"));
       }
       if (wait.detail.by === "clone-incomplete") {
@@ -455,14 +466,15 @@ function waitDraft(wait: Wait): Draft {
     }
     case "backoff": {
       const until = when(wait.until);
-      if ("merge" in wait.detail) return shown(said(t("The merge is tried again at {until} ({reason}).", { until, reason: wait.detail.merge }), t("The merge is tried again at {until}", { until })));
+      // A retry time moves at every retry, so the public forms below leave it out.
+      if ("merge" in wait.detail) return said(t("The merge is tried again at {until} ({reason}).", { until, reason: wait.detail.merge }), t("The merge is tried again at {until}", { until }), t("The merge is tried again"));
       // Publicly without the error, which can name infrastructure.
       const unreadSaid = (u: { head: string; error: string }): Draft => {
         const head = u.head.slice(0, 7), reason = oneLine(u.error, 160);
         return said(t("The diff at {head} could not be read: {reason}; tried again at {until}.", { head, reason, until }), t("The diff at {head} could not be read: {reason}", { head, reason }), t("The diff at {head} could not be read", { head }));
       };
       if ("diff" in wait.detail) return unreadSaid(wait.detail.diff);
-      if ("ci" in wait.detail) return shown(said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until })));
+      if ("ci" in wait.detail) return said(t("AutoCraft CI could not run: {reason}; it runs again at {until}.", { until, reason: wait.detail.ci }), t("AutoCraft CI could not run; it runs again at {until}", { until }), t("AutoCraft CI could not run"));
       if (wait.detail.unread) return unreadSaid(wait.detail.unread);
       // Publicly without the layer.
       const layer = wait.detail.layer ? t(" in the {layer} layer", { layer: wait.detail.layer }) : "";
@@ -492,7 +504,7 @@ function waitDraft(wait: Wait): Draft {
 function cannotWhy(rule: string | null): string {
   switch (rule) {
     case "human-review": return t("A person must review this on GitHub");
-    case "repin-failed": return t("The merge train could not repin its dependency");
+    case "repin-failed": return t("The landing queue could not repin its dependency");
     case "protected-file": return t("The fix needs a protected file only a person can change");
     case "approver-access": return t("The approver no longer has access");
     case "base-not-default": return t("The PR's base is not the default branch");

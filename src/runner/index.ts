@@ -115,7 +115,8 @@ async function serve(): Promise<void> {
   stalls.step("the worker API start");
   // A single-process install (SQLite, or AUTOCRAFT_JOB_WORKER=inline) runs the job worker in this process, on the runner's database
   // handle, so job_host `workers` runs the same code as the worker pods; it claims only while job_host is `workers`.
-  // The two share a holder id, so each leaves the other's jobs alone when it takes back expired leases.
+  // The two share a holder id, so each leaves the other's jobs alone when it takes back expired leases, and the worker claims no
+  // job the runner runs or has not yet recorded the end of.
   const worker = db.dialect === "sqlite" || envVar("JOB_WORKER") === "inline" ? await inlineJobWorker(db, (id) => runner.runs(id)) : null;
   const runner = new Runner({ db, lockFile: lock, maxJobs: Number(envVar("RUNNER_JOBS")) || DEFAULT_MAX_JOBS, ...(worker && { alsoMine: (id: number) => worker.host.mine(id) }) });
   // Fencing: a leader that lost its lease starts nothing more, kills its jobs and exits at once, so its container restarts

@@ -219,6 +219,22 @@ test("a failed read of the monitor's records or the health checks is named in th
   assert.ok([...(await loadEvalCauses(w.db)).keys()].some((k) => k.startsWith("task-failed:update:")));
 });
 
+test("a reader who is not staff does not read the health checks or Task Runner waits, and none of them shows in unread", async () => {
+  const w = await newWorld();
+  const calls = { checks: 0, runnerWaits: 0 };
+  const counting = {
+    ...sources,
+    checks: async () => { calls.checks++; throw new Error("no answer"); },
+    runnerWaits: async () => { calls.runnerWaits++; throw new Error("no answer"); },
+  };
+  const other = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, sources: counting });
+  assert.deepEqual(calls, { checks: 0, runnerWaits: 0 });
+  assert.deepEqual(other.unread, []);
+  const staff = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: true, sources: counting });
+  assert.deepEqual(calls, { checks: 1, runnerWaits: 1 });
+  assert.deepEqual(staff.unread, ["health", "runner-waits"]);
+});
+
 test("the investigation of a cause keyed by a private repo does not get its name", async () => {
   const w = await newWorld();
   await putRepos(w.db, { name: "app", visibility: "private", default_branch: "main" });

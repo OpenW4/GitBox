@@ -235,7 +235,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
     const task = c.moved && c.fixTask !== null ? await loadTask(ctx.db, c.fixTask) : null;
     const asked = task?.trigger.carFix?.car;
     if (task && (task.state === "queued" || task.state === "running") && task.item.number === m.number && task.headAtStart === m.head && asked !== undefined && asked !== c.id) {
-      await ctx.emit({ kind: "car-fix-ended", item: { repo, number: m.number }, head: m.head, car: asked, reason: `its car left the train: ${why}` });
+      await ctx.emit({ kind: "car-fix-ended", item: { repo, number: m.number }, head: m.head, car: asked, reason: `its car left the landing queue: ${why}` });
     }
   };
   const top = o.onTop?.members.length ? { parent: source!, members: o.onTop.members, carry: o.onTop.car } : null;

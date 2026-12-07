@@ -63,6 +63,17 @@ export const gitDirEnv = (dir: string): { GIT_DIR: string } => ({ GIT_DIR: resol
 export const NETWORK_GIT_TIMEOUT_MS = 30 * 60_000;
 const NETWORK = new Set(["fetch", "push", "ls-remote"]);
 
+/**
+ * A git command ended by a signal (its time limit sends SIGTERM): the clone or the host stalled, not the work. Named, so
+ * infraLayerOf (src/effects/infra.ts) reads it as the github layer's without loading this module.
+ */
+export class GitKilledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitKilledError";
+  }
+}
+
 export class Git {
   readonly dir: string;
   private run: Exec;
@@ -131,9 +142,10 @@ export class Git {
     return !m[3] || (await this.git(["update-ref", m[3], m[2]!])).code === 0;
   }
 
-  /** Like git(), failing on a non-zero exit. */
+  /** Like git(), failing on a non-zero exit; a command ended by a signal throws GitKilledError. */
   async must(args: string[], opts: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
     const r = await this.git(args, opts);
+    if (r.signal) throw new GitKilledError(`git ${args[0]} failed: ${failReason(r)}`);
     if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
     return r.stdout;
   }
@@ -237,6 +249,8 @@ export class Git {
    */
   async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
     const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
+    // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
+    if (r.signal) throw new GitKilledError(`git merge-tree failed: ${failReason(r)}`);
     if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     const parts = r.stdout.split("\0");
     const tree = parts[0]!.trim();

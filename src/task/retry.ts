@@ -1,6 +1,7 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
 // fourth is wait infra, which ends at INFRA_SAME_MAX ends of a task in a row with one error or INFRA_GIVE_UP_MAX since the newest
-// outcome, stop that went on, or stop counted as a failed work try by asking a person `cannot` (infra-repeats), and for a queued or running task a new head or command
+// outcome, stop that went on, or stop counted as a failed work try, or since the ends of a task that ended at the bound, by
+// asking a person `cannot` (infra-repeats), and for a queued or running task a new head or command
 // (a new `triesSince`) does not reset that count; an ask past the bound, after the question before it was cleared, is marked
 // `retried`, so a layer recovery does not end it again; an end that found no room (NO_ROOM) counts toward neither
 // (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
@@ -43,6 +44,8 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
     if (!end.error.startsWith(NO_ROOM)) {
       const s = tries.sameInfra;
       const same = s !== undefined && s.key === infraErrorKey(end.error) && (taskId === undefined || s.taskId === taskId || s.carries === true) ? s.n + 1 : 1;
+      // The backoff series and the overall count start fresh after a task that ended at the bound (triesAt). The next task's
+      // first end reaches the bound only through the carried same-error streak, when that already held INFRA_SAME_MAX - 1.
       const all = (tries.infraBound ?? 0) + 1;
       if (same >= INFRA_SAME_MAX || all >= INFRA_GIVE_UP_MAX) {
         // Past the bound, the streak carried over a question already cleared: this ask is the one after its extra try.

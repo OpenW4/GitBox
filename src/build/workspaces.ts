@@ -97,13 +97,18 @@ export async function resumeWorkspace(db: Db, id: number, now = Date.now()): Pro
   return await resumeWorkspace(db, id, now);
 }
 
-/** Ends a live workspace; the launcher's next pass deletes its pod and volume. */
+/** Ends a live workspace; the launcher's next pass deletes its pod and volume. One that held a slot, or a parked one, sends the capacity re-check. */
 export async function endWorkspace(db: Db, id: number, now = Date.now()): Promise<boolean> {
   if (await moveWorkspace(db, id, POD_STATES, "ended", {}, now)) {
     await workspaceFreed(db);
     return true;
   }
-  return await moveWorkspace(db, id, LIVE_STATES.filter((s) => !POD_STATES.includes(s)), "ended", {}, now);
+  // A parked row frees a slot too when the claim counted it as about to resume (src/item/facts.ts resumingParked): the items it refused check again.
+  if (await moveWorkspace(db, id, ["parked"], "ended", {}, now)) {
+    await workspaceFreed(db);
+    return true;
+  }
+  return await moveWorkspace(db, id, LIVE_STATES.filter((s) => !POD_STATES.includes(s) && s !== "parked"), "ended", {}, now);
 }
 
 /** What a reseed did: the new base commit, or why not. `outdated`: the pod's helper has no `reseed` (an older image made it). */

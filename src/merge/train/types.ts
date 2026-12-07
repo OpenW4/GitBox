@@ -122,6 +122,8 @@ export type Car = {
   /** Reruns of its failed jobs (at most one per tip), and when the last one was asked for. */
   ciReruns: number;
   ciRerunAt: string | null;
+  /** When its first refused rerun was taken back: the refusal bound counts from it. Null: none refused, or a rerun started or counts as used since. */
+  rerunRefusedAt: string | null;
   /** The merge.culprit call it waits for; null: none asked. */
   culpritCall: number | null;
   /** The one rebuild of a car on which no check reported within the CI report bound. */
@@ -323,7 +325,7 @@ export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFail
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
- * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first failure), `used` (no rerun can start:
+ * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first refused try), `used` (no rerun can start:
  * nothing can be rerun, the refusal is final, or it went on past that bound; the car is handled as one whose rerun was used).
  */
 export type RerunStart = "started" | "again" | "used";
@@ -417,6 +419,8 @@ export type TrainDeps = {
   /** Every git and gh command. */
   exec: Exec;
   querier: Querier;
+  /** The client of the reads after a landing's push, which cannot be undone: none keeps back a read for its reserve. Defaults to `querier`. */
+  afterLanding?: Querier;
   now: () => Date;
   /** Directory holding one bare cache repository per repo. */
   root: string;

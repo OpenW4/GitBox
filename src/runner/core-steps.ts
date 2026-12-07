@@ -21,12 +21,14 @@ import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { applyPlaces, type PlaceEvent } from "../item/place.ts";
 import { loadFacts, loadFactsMany, poolTakes, sessionEnvironments, workspacePool, workspaceSlotFree } from "../item/facts.ts";
+import { sessionEnvs } from "../build/slot-promises.ts";
+import { workspaceSlotsOf } from "../build/envs.ts";
 import { queuedHold } from "../item/next.ts";
 import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
-import { earlierCallOf, HarnessFault, runCallIds, withdrawRunCalls } from "../task/session.ts";
+import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
@@ -40,7 +42,7 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, routeOn, routeRunnable, slotBudgetOf, type SlotBudget } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -70,6 +72,11 @@ export type StepOptions = {
   job?: MergeJob;
   /** A task job's task; without it the task step claims and runs every task it may (the simulator's one lane). */
   taskId?: number;
+  /**
+   * The Task Runner login the schedule bound the task job's task to (taskWork): the job checks only that its task may still go
+   * there (claimableOn) instead of routing every queued task. Absent: a job queued without it, which routes the queue.
+   */
+  login?: string;
   log?: (line: string) => void;
   /**
    * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
@@ -214,14 +221,18 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
  * the tasks whose hold (src/item/next.ts queuedHold) is the runner wait, so a paused task, or one waiting for a pod or an infra
  * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses, and tasks the workspace pool holds
  * (poolCands), are left out before any facts are read; the other holds are read for the tasks the pass would bind, and kept
- * RUNNABLE_KEEP_MS. The schedule and every task job read the same order over all queued tasks, so a job claims only what this
- * order gives its task.
+ * RUNNABLE_KEEP_MS. Each item's facts read the workspace slots as if no other task took one, so the pass also binds no more tasks
+ * than the session environment has free slots for (slotBudget), read once per call: a task past them waits for this pass only,
+ * never kept, and the tasks behind it get its runner room. claim checks the slot again. The schedule reads it and passes each
+ * task's login to the task's job, which checks only its own task there (claimableOn); a job queued without a login reads the same
+ * order over all queued tasks, so it claims only what this order gives its task.
  */
 async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
   const queued = await queuedCands(db, now);
   if (!queued.length) return new Map();
   const nowMs = Date.parse(now);
   const cands = await poolCands(db, queued, nowMs);
+  const [view, slots] = await db.together(() => Promise.all([loadRouteView(db, nowMs), slotBudget(db, nowMs)]));
   for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
   const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
     const fresh = batch.filter(({ task }) => !runnableKept.has(task.id));
@@ -235,8 +246,21 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
     }
     return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
   };
-  const routes = await routeRunnable(await loadRouteView(db, nowMs), cands, runnable, (ahead) => keepAhead(db, nowMs, ahead));
+  const routes = await routeRunnable(view, cands, runnable, (ahead) => keepAhead(db, nowMs, ahead), slots);
   return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
+}
+
+/**
+ * The free workspace slots a routing pass may hand out, as podsOf counts them (src/item/facts.ts workspacePool): undefined
+ * without exactly one session environment, where every task waits for a pod or an infra wait anyway.
+ */
+async function slotBudget(db: Db, nowMs: number): Promise<SlotBudget | undefined> {
+  const envs = await sessionEnvironments(db, nowMs);
+  const session = sessionEnvs(envs);
+  if (session.length !== 1) return undefined;
+  const pool = await workspacePool(db, envs, nowMs);
+  const slots = workspaceSlotsOf(session[0]!);
+  return slotBudgetOf(slots, pool.active, pool.holders);
 }
 
 /**
@@ -271,12 +295,31 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
 }
 
 /**
+ * The task a task job may claim on the login the schedule bound it to (taskWork), checked on its own: still queued and routable
+ * (queuedCands: no backoff, no switch pausing it, a pushing task's item working or waiting for a runner), `login` still a route
+ * for it with room (routeOn: its settings or its user's part in the item, its runners' readiness, models and free slots less the
+ * runs bound to it), and its hold the runner wait on facts read now (a pause, an infra or pod wait or an upstream holds it).
+ * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass.
+ */
+async function claimableOn(db: Db, now: string, taskId: number, login: string): Promise<{ task: Task; login: string }[]> {
+  const [cand] = await queuedCands(db, now, { taskId });
+  if (!cand) return [];
+  const route = routeOn(await loadRouteView(db, Date.parse(now)), cand, login);
+  if (!route) return [];
+  const f = (await factsOf(db, [cand.task.item], now)).get(itemId(cand.task.item));
+  const hold = f ? queuedHold(cand.task, f) : null;
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login }] : [];
+}
+
+/**
  * Claims queued tasks for Task Runners and runs them, each to its end, at once beside each other. A harness task's run,
  * which the reducer claimed in its own transaction, is run here too. A claimed run this process does not execute is lost
- * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off.
+ * (the job that ran it ended): it ends as infra on the runner layer, and the retry rule backs it off; a cancelled task's run
+ * ends as cancelled, which counts for nothing.
  *
- * With `o.taskId` (a task job) only that task: claimed when it may be; its harness run run; or its open run ended as lost
- * when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
+ * With `o.taskId` (a task job) only that task: claimed when it may be (on `o.login`, the schedule's binding, checked by
+ * claimableOn; with no login, by a routing pass over the queue), and not looked for when its run goes on or it is not queued;
+ * its harness run run; or its open run ended as lost when a job before this one left it. A harness run goes on in any job, a resumed one too (a park on the gate's build task, or a
  * restart): it makes its merge again from the task's starting head, its gate finds the build task it waited for
  * (src/task/build-check.ts gateTaskOnce), and the push's head lease refuses a second push of a branch an earlier execution moved.
  * A task's jobs never overlap (src/runner/core-schedule.ts), so the Task Runner run a job finds open was begun by a job whose
@@ -318,7 +361,12 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
   }
 
-  for (const { task: routed, login } of await claimable(db, now, o.taskId)) {
+  const own = o.taskId;
+  const claims = own === undefined ? await claimable(db, now)
+    : work.some(({ task }) => task.id === own) ? []
+    : o.login !== undefined ? await claimableOn(db, now, own, o.login)
+    : (await loadTask(db, own))?.state === "queued" ? await claimable(db, now, own) : [];
+  for (const { task: routed, login } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
     const task = await loadTask(db, routed.id);
     if (!task) continue;
@@ -404,22 +452,27 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
     if (e instanceof ParkedError || e instanceof NewerStateError) throw e;
     // runTask ends every failure itself, except a stop of its job (StoppedError), AutoCraft's own fault (HarnessFault) and a
     // fault before it ran. An own fault (FaultEnd) holds `harness` on health, and the task waits for a deploy of new code
-    // (src/runner/core-health.ts releaseFaults), with no backoff and no try.
+    // (src/runner/core-health.ts releaseFaults), with no backoff and no try. A stop because the task no longer runs
+    // (TaskStoppedError: it was cancelled) is a cancelled end, no try and no layer's failure; any other stop of the job (the
+    // pipeline switched off) is a runner-layer infra end, and the task is tried again.
     const message = e instanceof Error ? e.message : String(e);
     end = e instanceof HarnessFault
       ? { end: "fault", error: `AutoCraft's own fault: ${message}` }
-      : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
+      : e instanceof TaskStoppedError
+        ? { end: "cancelled", error: `the job was stopped: ${message}` }
+        : { end: "infra", layer: infraLayerOf(e) ?? "runner", error: e instanceof StoppedError ? `the job was stopped: ${message}` : message };
   } finally {
     executing.delete(run.id);
   }
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "clone-incomplete" ? `clone incomplete: ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "clone-incomplete" ? `clone incomplete: ${end.error}` : end.end === "cancelled" ? `cancelled: ${end.error}` : end.outcome}`);
 }
 
 /**
- * A run whose executor is gone ends as infra on the runner layer; false when it had ended meanwhile. Its last model call and
+ * A run whose executor is gone ends as infra on the runner layer, or as cancelled (CancelledEnd) when its task was cancelled,
+ * which is no try and no layer's failure; false when it had ended meanwhile. Its last model call and
  * the pass calls its passes record names are withdrawn when still open, so they hold no Task Runner slot and no workspace the
  * next try needs, and their unread replies are cleared. The gate build tasks it left stay while the task runs: its next try
  * gates the same change on them (src/task/build-check.ts queue); they are cancelled when the task ends (src/task/stop.ts
@@ -432,7 +485,10 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
   await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(failed("withdrawing the calls"));
   if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(failed("clearing the replies"));
   if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
-  return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
+  const endAt = (state: Task["state"] | undefined): RunEnd => state === "cancelled" ? { end: "cancelled", error: why } : { end: "infra", layer: "runner", error: why };
+  // The task's state is read again in the end's write: a cancel since `task` was read (stopTasks leaves the open run to its
+  // job) still ends the run as cancelled.
+  return await finish(db, task, run.id, endAt(task.state), at, async () => endAt((await loadTask(db, task.id))?.state ?? task.state));
 }
 
 /**
@@ -441,15 +497,21 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
  * running task). An implementation that opened a PR then first tries the late hand-over (handLate) again with its end, in a
  * write of its own under the same locks, so the instructions that came after the push still reach the PR and the issue marks
  * them handed when the event applies; only when that write fails too is the end written as it came. False when the run had
- * ended.
+ * ended. `again`, when given, decides the end once more inside the write, from what holds then (lose: the task's state); it
+ * never decides an implementation's pushed end.
  */
-async function finish(db: Db, task: Task, runId: number, end: RunEnd, at: string): Promise<boolean> {
-  const event = endEvent(task, runId, end, at);
+async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
+  let end = given;
+  let event = endEvent(task, runId, end, at);
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   const locks = [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])];
   try {
     const wrote = await db.write(async () => {
+      if (again) {
+        end = await again();
+        event = endEvent(task, runId, end, at);
+      }
       const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
       if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event);
@@ -504,21 +566,22 @@ async function readMoved(db: Db, task: Task, end: RunEnd, at: string): Promise<v
 function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent {
   return end.end === "infra"
     ? { item: task.item, at, kind: "run-lost", taskId: task.id, runId, layer: end.layer, error: end.error, ...(end.movedTo !== undefined && { movedTo: end.movedTo }) }
-    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId };
+    : { item: task.item, at, kind: "run-ended", taskId: task.id, runId, ...(end.end === "cancelled" && { cancelled: true as const }) };
 }
 
 /**
  * The tasks a task job is due for: the queued model tasks the routing binds now (routedTasks: those whose hold is the runner wait,
- * bound to a runner with room); harness tasks the reducer claimed; and tasks with an open run. The job itself decides (taskStep
- * with its task) on facts read then, so a job queued for a task whose hold changed meanwhile ends having done nothing.
+ * bound to a runner with room), each with the login it was bound to; harness tasks the reducer claimed; and tasks with an open run
+ * (`login` null). The job itself decides (taskStep with its task and login) on facts read then, so a job queued for a task whose
+ * hold or route changed meanwhile ends having done nothing.
  */
-export async function taskWork(db: Db, now: string): Promise<Task[]> {
-  const out = new Map<number, Task>();
-  for (const { task } of (await routedTasks(db, now)).values()) out.set(task.id, task);
+export async function taskWork(db: Db, now: string): Promise<{ task: Task; login: string | null }[]> {
+  const out = new Map<number, { task: Task; login: string | null }>();
+  for (const r of (await routedTasks(db, now)).values()) out.set(r.task.id, r);
   for (const run of [...(await liveRuns(db)), ...(await endedRunsOfRunningTasks(db))]) {
     if (out.has(run.taskId)) continue;
     const task = await loadTask(db, run.taskId);
-    if (task) out.set(task.id, task);
+    if (task) out.set(task.id, { task, login: null });
   }
   return [...out.values()];
 }
@@ -835,8 +898,8 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   // Status comments whose state line changed without a row change (CI counts, a runner's state): open started items, and rows
   // changed since their comment's last write that a status pass missed.
   await queueStatusEffects(db, now, { sweep: true }).catch((e) => log(`status comments: ${e instanceof Error ? e.message : String(e)}`));
-  // Merge checks a status pass missed: rows changed after their check was written, approved items with no open check, and
-  // open checks in repos whose check was turned off.
+  // Merge checks a status pass missed: rows changed after their check was written, approved items with no open check, open
+  // checks in repos whose check was turned off, and successes left on items not merged (src/merge/check.ts SUCCESS_GRACE_MS).
   await queueMergeCheckEffects(db, now, { sweep: true }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));

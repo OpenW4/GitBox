@@ -298,7 +298,7 @@ function After() {
       <Part title={t("Following progress")}>
         <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and what ends the wait. Below it is the chat with AutoCraft: what people said on every surface and AutoCraft's replies, one row per task it ran, and the open question last, with its numbered findings and what a yes runs. The message box under the chat takes commands, answers, questions and notes. The GitHub tab shows the item's text and conversation; Events lists everything that happened, with each task's tries and cost.")}</p>
         <p>{t("Home lists the questions for you, notes people wrote to you, the items that wait longer than expected, the repos and what runs now. The Home entry in the sidebar counts your questions and unread notes.")}</p>
-        <p>{t("The Work queue shows the tasks running and waiting. The Merge train page shows when the queued pull requests land: each repo's merge train, car by car, with who queued each pull request, the landing estimate of each car and filters for your own pull requests.")}</p>
+        <p>{t("The Work queue shows the tasks running and waiting. The Landing queue page shows when the queued pull requests land: each repo's landing queue, car by car, with who queued each pull request, the landing estimate of each car and filters for your own pull requests.")}</p>
       </Part>
       <Part title={t("When AutoCraft asks you")}>
         <p>{t("AutoCraft asks one question with one recommendation, with the findings numbered, on the item's page and in its status comment on GitHub. The question reaches whoever started the item, whoever approved its merge and the people who wrote in its chat; anyone with write access to the repo may answer.")}</p>
@@ -502,7 +502,7 @@ function Examples() {
 
 function Roles() {
   const rows: [string, string[]][] = [
-    [t("Viewer"), [t("Reads items, Work queue, Merge train, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
+    [t("Viewer"), [t("Reads items, Work queue, Landing queue, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
     [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Writes notes to people on an item, and asks the model about it."), t("Turns the repo's automatic work on or off, approves Fix red main, edits the repo's guidance for reviews, resumes paused steps and releases outside authors' items."), t("Connects a Task Runner.")]],
     [t("Operator"), [t("Everything a maintainer can, on every repo where they have write access."), t("Admin: users and access, health, instance settings, inference, storage, GitHub App, Discord and limits.")]],
     [t("Outside contributor"), [t("Sees the status of their own issues and pull requests.")]],

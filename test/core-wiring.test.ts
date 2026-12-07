@@ -15,7 +15,7 @@ import type { Exec } from "../src/github/git.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, statusCandidates, writeItemRow } from "../src/data/item/index.ts";
 import { layerHealthy } from "../src/effects/infra.ts";
-import { endRun, insertRun, insertTask, loadRun, loadTask, moveTask } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadRun, loadTask, moveTask, triesAt } from "../src/data/task/index.ts";
 import { reduceItem } from "../src/item/reduce.ts";
 import { enqueue, installEffectWriters } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
@@ -27,7 +27,13 @@ import { emit } from "../src/item/events.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
-import type { RunEnd } from "../src/task/contract.ts";
+import { KINDS } from "../src/task/kinds/index.ts";
+import type { KindModule, RunEnd } from "../src/task/contract.ts";
+import { sessionDeps, TaskStoppedError } from "../src/task/session.ts";
+import { StoppedError } from "../src/agents/call.ts";
+import { loadEvalFacts } from "../src/data/eval/index.ts";
+import { detect } from "../src/eval/detect.ts";
+import { queryDb } from "../src/db/query-db.ts";
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -449,6 +455,76 @@ test("a Discord-sent reply effect reaches the Discord writer through installEffe
     assert.deepEqual((await effectsOf(db, item)).filter((e) => e.effect.key === "reply:d1").map((e) => e.state), ["done"]);
   } finally {
     installEffectWriters({});
+    await t.close();
+  }
+});
+
+test("review runs cancelled during their try leave the next review's infra counts at the head unchanged and are no step failure", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const reviewAt = async () => (await triesAt(db, item, HEAD, null)).review;
+    const before = await reviewAt();
+    const open = async (callId: string | null = null) => {
+      const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId, workspaceId: null, claimedAt: START });
+      return { task, run };
+    };
+    const runs: number[] = [], tasks: number[] = [];
+    // The runs end an hour after the claim, which the self-evaluation reads below.
+    const END = "2026-12-01T09:00:00.000Z", now = () => END;
+    // Cancelled while the try runs: the session finds the task no longer running before its next turn.
+    const cancelledDuring: KindModule = { ...KINDS.review, run: async (d, task) => {
+      assert.ok(await moveTask(d, task.id, ["running"], { state: "cancelled", at: START }));
+      throw new TaskStoppedError(task.id, "cancelled");
+    } };
+    for (let i = 0; i < 3; i++) {
+      const { task, run } = await open();
+      await taskStep(db, START, { now, kinds: { review: cancelledDuring } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
+      runs.push(run.id);
+      tasks.push(task.id);
+    }
+    // Cancelled while its run was open and its job gone: the next job loses the run.
+    for (let i = 0; i < 3; i++) {
+      const { task, run } = await open();
+      assert.ok(await moveTask(db, task.id, ["running"], { state: "cancelled", at: START }));
+      await taskStep(db, START, { now }, { taskId: task.id });
+      runs.push(run.id);
+      tasks.push(task.id);
+    }
+    // Cancelled after the next job read the task, while it looks for the run's last call: the run still ends as cancelled.
+    {
+      const { task, run } = await open("999");
+      const earlierCall = async (d: Db) => {
+        assert.ok(await moveTask(d, task.id, ["running"], { state: "cancelled", at: START }));
+        return "ended" as const;
+      };
+      await taskStep(db, START, { now, session: { ...sessionDeps, earlierCall } }, { taskId: task.id });
+      runs.push(run.id);
+      tasks.push(task.id);
+    }
+    for (const id of runs) assert.equal((await loadRun(db, id))?.end?.end, "cancelled", `run ${id}`);
+    for (const id of tasks) assert.equal((await loadTask(db, id))?.state, "cancelled", `task ${id}`);
+    const q = queryDb(db);
+    const ended = await q.all(q.k.selectFrom("main.item_events").select("line").where("event_key", "in", runs.map((id) => `run-ended:${id}`)));
+    assert.equal(ended.length, runs.length, "each cancelled run writes its history line");
+    for (const e of ended) assert.match(e.line ?? "", /cancelled/, "the line says the task was cancelled");
+    const after = await reviewAt();
+    assert.deepEqual([after?.infra ?? 0, after?.infraBound ?? 0, after?.lastLayer], [before?.infra ?? 0, before?.infraBound ?? 0, before?.lastLayer], "cancelled runs count toward no infra failure");
+    const since = Date.parse(START) - 3_600_000;
+    const facts = await loadEvalFacts(db, { sinceMs: since, mergedSinceMs: since, buildsSinceMs: since });
+    assert.ok(facts.taskRuns.filter((r) => runs.includes(r.id) && r.endedAt !== null).length === runs.length, "the self-evaluation reads the cancelled runs");
+    assert.deepEqual(detect({ facts, checks: [], nowMs: Date.parse(END) + 60_000, runnerFreshMs: 0 }).filter((g) => g.detector === "step-failing").map((g) => g.key), [], "cancelled runs are no step failure");
+
+    // A stop of the job itself (the pipeline switched off) is still a runner-layer infra failure, and the task is tried again.
+    const switchedOff: KindModule = { ...KINDS.review, run: async () => { throw new StoppedError("the pipeline was switched off"); } };
+    const { task, run } = await open();
+    await taskStep(db, START, { now, kinds: { review: switchedOff } }, { taskId: task.id, job: { id: 1, resumes: 1 } });
+    const end = (await loadRun(db, run.id))?.end;
+    assert.deepEqual(end?.end === "infra" ? [end.end, end.layer] : end, ["infra", "runner"]);
+    assert.ok(((await reviewAt())?.infra ?? 0) > (after?.infra ?? 0), "a switched-off pipeline's stop counts as an infra failure");
+  } finally {
     await t.close();
   }
 });

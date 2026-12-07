@@ -66,10 +66,11 @@ export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
   /**
    * "outcome", "infra", "stopped" (the session was stopped at its progress limits), "fault" (AutoCraft's own fault), "unread"
-   * (the PR's diff could not be read), "source-size" (the source is over the repo's size limit) or "clone-incomplete" (AutoCraft's
-   * clone lacks objects of the seed's commit, and a repair did not bring them) once ended.
+   * (the PR's diff could not be read), "source-size" (the source is over the repo's size limit), "clone-incomplete" (AutoCraft's
+   * clone lacks objects of the seed's commit, and a repair did not bring them) or "cancelled" (the task was cancelled while the
+   * run ran) once ended.
    */
-  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | "clone-incomplete" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | "clone-incomplete" | "cancelled" | null; outcome: Outcome | null; layer: InfraLayer | null;
   /** `cost`: what its turns reported, in USD; `costUnreported`: its turns that reported no cost (absent: none), shown as not reported, never as $0. */
   turns: number; cost: number; costUnreported?: number;
   /** Staff only: the failure reason or infra error text. */

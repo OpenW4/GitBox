@@ -203,7 +203,7 @@ export function reportText(r: MergeReport): string {
 function trainText(m: TrainMetrics): string {
   const min = (x: number) => Math.round(x / 6_000) / 10;
   const from = m.ciFrom === "cars" ? "car runs" : m.ciFrom === "main" ? "the default branch's CI" : "the fallback";
-  return `train now: C ${min(m.ciMs)} min (from ${from}); ${Math.round(m.approvalsPerMin * 600) / 10} approvals per hour over ${min(m.windowMs)} min; `
+  return `the landing queue's measures now: C ${min(m.ciMs)} min (from ${from}); ${Math.round(m.approvalsPerMin * 600) / 10} approvals per hour over ${min(m.windowMs)} min; `
     + `ejection share ${m.ejectionShare === null ? "-" : `${Math.round(m.ejectionShare * 100)}%`}; runner queue ${m.queueMs === null ? "-" : `${min(m.queueMs)} min`}; ${Math.round(m.ciMinutes)} CI minutes in that window`;
 }
 

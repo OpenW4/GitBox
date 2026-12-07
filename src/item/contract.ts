@@ -252,7 +252,9 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * are not read yet; the same poll reads them. `what: "carry"`: AutoCraft opens the pull request that carries this one
  * (ItemRow.carry) and closes this one; `reason` says why it cannot push here. `what: "changes-requested"`: `reviewer` names the
  * writers whose review holds the PR (MergeFacts.changesRequested); a mirror event on the item re-checks it, and `takeoverAt`, when
- * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue). `what: "dep-default"`:
+ * AutoCraft takes the review over unless the author acts (src/task/takeover.ts), re-plans it then (waitsDue); with `proof`, the
+ * takeover's session pushed the changes or found them made, but a layer's failure stopped their proof, and `takeoverAt` is when the
+ * proof runs again. `what: "dep-default"`:
  * the head pins `pin`, which is not on its repo's default branch nor on `branches` (its other integration branches); the sync
  * checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS (src/deps/links.ts recheckOffDefault) and tells the
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
@@ -264,7 +266,7 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
  * "ci-read" existed is read the same way.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; proof?: true; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -278,11 +280,11 @@ export type PausedWait =
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
-   * A queued task whose last run found the source at `head` (the commit the task seeds at) at `bytes`, over the repo's source
-   * size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is raised above it (a
-   * write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
+   * A queued task whose last run found the source at `head` (the commit it refused) at `bytes` (`atLeast`: more than that), over
+   * the repo's source size limit `limitBytes` (now), which setting `setting` (now) gives (SourceSizeEnd). Ends when the limit is
+   * raised above `bytes` (a write of the setting re-checks it, event `source-limit-changed`) or that head moves; no time ends it.
    */
-  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string }> & { ref: `source-size:${string}`; until?: never })
+  | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string; atLeast?: true }> & { ref: `source-size:${string}`; until?: never })
   /**
    * A queued task whose last run found that AutoCraft's clone of the repo lacks `lacks` objects of the commit at `head` (`missing`: the first few ids) (the commit
    * the task seeds at), and a repair of the clone did not bring them (CloneIncompleteEnd). Ends when that head moves; no time ends it.
@@ -558,14 +560,16 @@ export type StandingReview = { id: string; login: string; at: string };
  * (src/task/takeover.ts), absent on facts that do not read it: `reviews`, the standing reviews with their node ids (empty while a
  * stored reading has none); `clock`, the latest of those reviews and the author's last activity; `takeoverAt`, when AutoCraft takes
  * them over, null when it does not (an item outside the workflow, the repo's review_takeover_hours at 0, a review with no id); and
- * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself.
+ * `takeover`, what ran for these reviews at this clock: the takeover's update of the branch, and the takeover task itself, with
+ * `proof` when that task's proof was stopped by a layer's failure: the task, the commit it was to read and the points, and when
+ * the proof-only retry is due (src/task/takeover-text.ts takeoverRan).
  */
 export type ChangesRequested = {
   by: string[];
   reviews?: StandingReview[];
   clock?: string | null;
   takeoverAt?: string | null;
-  takeover?: { updated: boolean; ran: boolean };
+  takeover?: { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
 };
 export type QuestionState = "open" | "answered" | "withdrawn";
 
@@ -752,7 +756,8 @@ export type ItemRow = {
   ignored: Ignored[];
   /**
    * The items a person's `after #N` holds the item's work behind (design 7.1): no task starts until each has landed (a PR merged,
-   * an issue closed as completed). Goal work or pushing work sent without `after`, a release or a close clears it; absent: none.
+   * an issue closed as completed). Each item step removes the items that have landed and drops the field once none are left;
+   * goal work or pushing work sent without `after`, a release or a close clears it; absent: none.
    */
   after?: ItemKey[];
   /** Set while AutoCraft carries the PR to a pull request of its own (Carry); a push by someone else clears it. */
@@ -761,6 +766,14 @@ export type ItemRow = {
   carriedFrom?: CarriedFrom | null;
   /** A run found the PR's live head moved while the mirror still shows the old one (HeadLeft); a head-moved event clears it. */
   headLeft?: HeadLeft | null;
+  /**
+   * When a person last asked for a plain issue review (`review`, `review and implement`, `review and plan`, or a `plan` that has
+   * the issue reviewed first: a bare one, or any on an issue with no goal; the By.at of their command). While it is set, a
+   * person's earlier investigation does not make the issue's review an investigation (src/item/facts.ts issueInvestigates, which
+   * reads only whether it is set); a later `investigate` clears it. Not written once an issue review since the start has ended.
+   * Absent or null: no such request.
+   */
+  reviewAskedAt?: string | null;
   version: number;
   updatedAt: string;
 };
@@ -788,11 +801,12 @@ export type Tries = {
   /** Runs that ended because the diff could not be read (UnreadEnd), and the newest one's reason when it is the newest run. */
   unread?: number; lastUnread?: string;
   /**
-   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or the
-   * default branch's head the run read), the source's size and the setting that gave the limit then. queuedHold holds the task on
-   * it while the task still seeds at that commit and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
+   * The newest run ended on a source over its size limit (SourceSizeEnd): the commit it refused (`on`: the task's own head, or one
+   * on the default branch's side), the source's size (`atLeast`: a lower bound of it), the setting that gave the limit then, and
+   * `seen`, the default branch's head when the refused build was queued. queuedHold holds the task on it while that commit stands
+   * and the limit now (FactsBase.sourceMaxBytes) is below `bytes`.
    */
-  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string };
+  lastSource?: { head: string; on: "pr" | "default"; bytes: number; setting: string; atLeast?: true; seen?: string };
   /**
    * The newest run ended on a commit AutoCraft's clone lacks objects of after a repair (CloneIncompleteEnd): the commit (`on` as for
    * lastSource) and the objects still missing. queuedHold holds the task on it while the task still seeds at that commit.
@@ -800,10 +814,13 @@ export type Tries = {
   lastClone?: { head: string; on: "pr" | "default"; missing: string[]; lacks: number };
   /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome, stop that
-   * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too.
+   * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too. The ends of a
+   * task that ended at the bound (infra-repeats) clear it and `infra`, so the next task of its key counts from its own first end.
    * `sameInfra`: the newest of them in a row with one error (infraErrorKey), with that key, how many, and the task of the newest.
-   * A new task starts its own streak unless `carries`: that task ended at the bound, so the try after its question goes on with
-   * the streak and the same error asks again. Ends that found no room (NO_ROOM) count toward neither; an outcome, a stop that went on, or a stop counted as a failed work try ends both.
+   * A new task starts its own streak unless `carries`: that task ended at the bound, so the next task goes on with the streak
+   * and ends at the bound again once the streak reaches INFRA_SAME_MAX (at its first end with that error only when the streak
+   * already held INFRA_SAME_MAX - 1), while other ends back off or wait as usual. Ends that found no room (NO_ROOM) count toward
+   * neither; an outcome, a stop that went on, or a stop counted as a failed work try ends both.
    */
   infraBound?: number;
   sameInfra?: { key: string; n: number; taskId: number; carries?: true };
@@ -836,8 +853,11 @@ export type Tries = {
    * starts `conflict` on it, whatever GitHub's mergeability says; a conflict that merged or found the merge clean ends it, so it
    * cannot start another. `from`: the default head the mirror had read when next() started the update (TaskTrigger.notOurs.main);
    * the update may have fetched a newer one, so check 13 also counts the end while the stored default head is still `from`.
+   * `problems`: the merge was clean but the gate refused the merged tree at lint (TaskResult.unclean `problems`); check 13 passes
+   * them to the conflict task (TaskTrigger.lintRefused) while GitHub does not call the PR conflicting. A conflict started for them
+   * ends this only once it pushed, found the default branch merged or found the branch cannot take the merge (src/data/task triesOfRows), so a session that changed nothing counts toward the conflict's tries.
    */
-  unclean?: { taskId: number; base: string; from?: string };
+  unclean?: { taskId: number; base: string; from?: string; problems?: string[] };
 };
 /**
  * The key of `FactsBase.tries`: the kind, `do:<taskId>` for a do task, `ci-fix:car` for a merge train car's CI fix
@@ -1398,10 +1418,16 @@ export type IssueFacts = FactsBase & {
   /** The newest issue review task (an investigation included) and its recommendation; null when there is none. */
   review: { taskId: number; recommendation: Recommendation | null } | null;
   /**
-   * The issue's review is an investigation (review scope `investigate`): it is classified as a bug (a type label on GitHub first,
-   * else the settled classification), or a person asked for an investigation since it was started (src/item/facts.ts issueInvestigates).
+   * The issue's review is an investigation (review scope `investigate`): it is classified as a bug (`bug`), or a person asked for
+   * an investigation since it was started and that is still their latest review request: no plain review was asked for after it
+   * (ItemRow.reviewAskedAt; src/item/facts.ts issueInvestigates).
    */
   investigates: boolean;
+  /**
+   * The issue is classified as a bug (a type label on GitHub first, else the settled classification; src/item/facts.ts
+   * issueIsBug), so its review is an investigation whoever asked. Absent: it is not.
+   */
+  bug?: boolean;
   implementationPr: { number: number; state: "open" | "merged" | "closed" } | null;
   /**
    * The issue's current plan (src/task/plan.ts currentPlan): the newest plan task's, when it is newer than the newest issue review.
@@ -1520,7 +1546,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
    */
   | { kind: "carry-back"; to: ItemKey; head: string; since: string; moved: Carried }
   | { kind: "run-claimed"; taskId: number; runId: number; runner: string | null }
-  | { kind: "run-ended"; taskId: number; runId: number }
+  /** `cancelled`: the run ended because its task was cancelled while it ran (CancelledEnd), which its history line says. */
+  | { kind: "run-ended"; taskId: number; runId: number; cancelled?: true }
   /** `movedTo`: the live head the run's diff read found when the PR had left the task's start head (InfraEnd.movedTo). */
   | { kind: "run-lost"; taskId: number; runId: number; layer: InfraLayer; error: string; movedTo?: string }
   /**

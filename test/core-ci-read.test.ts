@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { T0, world } from "./world-db.ts";
 import type { Db } from "../src/db/index.ts";
-import type { Querier } from "../src/mirror.ts";
+import { Transient, type Querier } from "../src/mirror.ts";
 import { mergeStep, taskWork } from "../src/runner/core-steps.ts";
 import { loadPassFaults, recordPassFault } from "../src/runner/core-pass-faults.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
@@ -69,7 +69,7 @@ test("a goal PR with no stored checks is read from GitHub by the merge job and l
     item: { repo: "app", number: 1 }, kind: "do", scope: "read-only", pushes: false, instruction: "what does check.sh test?", trigger: {},
     requestedBy: { login: "maint", at: now, via: "github" }, headAtStart: HEAD,
   }, now);
-  assert.ok((await taskWork(db, now)).some((t) => t.id === ask.id), "an ask on an item waiting for CI is scheduled");
+  assert.ok((await taskWork(db, now)).some((t) => t.task.id === ask.id), "an ask on an item waiting for CI is scheduled");
 
   // The merge pass of the repo, which a request-merge wakes, throws.
   await enqueue(db, [{ item: { repo: "app", number: 1 }, as: null, key: "rm:1", kind: "request-merge", head: HEAD }], now);
@@ -82,7 +82,7 @@ test("a goal PR with no stored checks is read from GitHub by the merge job and l
   const row = await loadItemRow(db, { repo: "app", number: 1 });
   assert.ok(row, "the item has a row");
   assert.ok(!(row.wait?.kind === "ci" && row.wait.ref === `head:${HEAD}`), `the item no longer waits for CI at its head: ${row.state} ${JSON.stringify(row.wait)}`);
-  assert.ok((await taskWork(db, now)).some((t) => t.id === ask.id), "the ask is still scheduled");
+  assert.ok((await taskWork(db, now)).some((t) => t.task.id === ask.id), "the ask is still scheduled");
   assert.ok(logs.some((l) => l.includes("the batch did not form")), "the failed merge pass is logged");
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "health lists the failed merge pass");
 
@@ -295,5 +295,29 @@ test("a CI read cut short at time-up stores what it read, keeps the faults of th
   assert.deepEqual(asked, ["lib"], "the repo whose readings are oldest is read first");
   assert.equal(await storedIn("lib"), n);
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["ci app"], "the repo the read did not reach keeps its fault; the one it read clears");
+  w.close();
+});
+
+test("a merge pass GitHub's rate limit stops is that repo's merge fault, and the other repos' passes go on", async () => {
+  const w = await (await world()).repo();
+  const db = w.db as unknown as Db;
+  const now = new Date().toISOString();
+  await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
+  await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('lib', 'op', ?, 0)").run(now);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  await enqueue(db, [
+    { item: { repo: "app", number: 1 }, as: null, key: "rm:app#1", kind: "request-merge", head: HEAD },
+    { item: { repo: "lib", number: 1 }, as: null, key: "rm:lib#1", kind: "request-merge", head: HEAD },
+  ], now);
+  const ran: string[] = [];
+  // A pass the train's reserve error escapes from (the reads of src/merge/train/land.ts and guard.ts let it through): mergeStep records it for that repo only.
+  const merge = { run: async (_db: Db, repo: string) => {
+    ran.push(repo);
+    if (repo === "app") throw new Transient("rate limit reserve: 10 points left, reserve 1000");
+    return { events: [], batches: [] };
+  } };
+  await mergeStep(db, now, { send: async () => ({ ok: true, result: null }), merge: merge as never });
+  assert.deepEqual(ran.sort(), ["app", "lib"], "both repos' passes ran");
+  assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "only the stopped repo has a merge fault");
   w.close();
 });

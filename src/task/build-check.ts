@@ -9,6 +9,7 @@ import { NO_ROOM, type CannotBlock, type GateInput, type GateProblem, type Infra
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, MAX_PATCH_BYTES, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
+import { SOURCE_SUMMARY_MAX } from "../worker/tarball.ts";
 import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
 import { tasksOf } from "../data/task/index.ts";
@@ -271,7 +272,8 @@ export async function readBuildTest(db: Db, t: TaskRecord, o: { tail?: boolean }
   if (t.state === "done") return { kind: "passed" };
   if (t.results.length === 0) {
     const source = sourceRefusalOf(t);
-    return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, ...(source && { source }) };
+    // A refused source keeps its whole summary, which ends with the setting that raises the limit.
+    return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, ...(source && { source }) };
   }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "lost", layer: "pod", reason: `build task ${t.id}: the ${oom.step} step ran out of memory` };

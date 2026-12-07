@@ -10,6 +10,7 @@
 // it again (review_gates; the fresher read wins); `heldBy` decides on it for the planner and for the landing alike.
 import type { Querier } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
+import { isRateLimited } from "../github/unsent.ts";
 import { markGateFailures, saveGates } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
@@ -93,14 +94,15 @@ export const heldReason = (by: readonly string[]): string => `changes requested 
 
 const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${FORMAL_REVIEWS} } } }`;
 
-/** A small live read of one PR's writer reviews; undefined when it fails. */
-async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void): Promise<WriterReview[] | undefined> {
+/** A small live read of one PR's writer reviews; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
+async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
   try {
     const res = await q.query(SMALL_QUERY, { owner: ownerOf(repo), name: repo, number });
     const pr = res?.repository?.pullRequest;
     if (!pr) throw new Error("no such PR");
     return writerReviews((pr.latestOpinionatedReviews?.nodes ?? []) as FormalNode[]);
   } catch (e) {
+    if (limits && isRateLimited(e)) throw e;
     log(`  ${repo}#${number}: could not read its reviews (${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 200)})`);
     return undefined;
   }
@@ -108,10 +110,11 @@ async function readReviews(q: Querier, repo: string, number: number, log: (line:
 
 /**
  * A live read of the PR's writer reviews, stored for the planner: a success resets the failure count and returns the reviews, a
- * failure adds one and returns the failed reads in a row so far.
+ * failure adds one and returns the failed reads in a row so far. A read GitHub's rate limit held back is no failed read: its error
+ * is thrown and nothing is counted.
  */
 export async function readGate(db: Db, q: Querier, repo: string, number: number, log: (line: string) => void, at: string): Promise<{ reviews: WriterReview[] } | { failures: number }> {
-  const reviews = await readReviews(q, repo, number, log);
+  const reviews = await readReviews(q, repo, number, log, true);
   if (!reviews) return { failures: await markGateFailures(db, repo, number, at) };
   await saveGates(db, [gateRow(repo, number, reviews, at)]);
   return { reviews };

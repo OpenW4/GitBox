@@ -290,6 +290,76 @@ test("a pin not on its upstream's default branch is read again once that branch 
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: M2, seen: M2, on: true });
 });
 
+test("a pin of a head read before on-default readings existed is checked once at that head, tells its PR, and then holds it when off", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { offDefaultPins } = await import("../src/item/facts.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40);
+  const T = "2026-12-01T10:00:00.000Z";
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M1}', 'main', 'success', '[]', '[]', 't1', 't1', 't1');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  // Read at the current head, before readings existed: the pin has none.
+  const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins;
+  assert.equal(pins[0]?.onDefault, undefined);
+  await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+  assert.deepEqual(offDefaultPins(pins, H, [], []), [], "an unread pin holds nothing");
+  let asked = 0;
+  const client = { spent: 0, remaining: null, query: async () => { asked++; return { a0: { defaultBranchRef: { target: { oid: M1 }, compare: { status: "DIVERGED" } } } }; } };
+
+  assert.equal(await recheckOffDefault(db, client, T), 1, "the PR is told of the pin's first reading");
+  assert.equal(asked, 1, "the unread pin is checked");
+  const stored = (await loadPrDeps(db, [app5])).get("app#5")!;
+  assert.deepEqual(stored.pins[0]?.onDefault, { upstream: "lib", main: M1, seen: M1, on: false, checkedAt: T });
+  const off = offDefaultPins(stored.pins, H, [], []);
+  assert.deepEqual(off.map((p) => [p.upstream, p.commit, p.check]), [["lib", PIN, "off"]], "the pin off the default branch now holds the PR");
+
+  assert.equal(await recheckOffDefault(db, client, T), 0);
+  assert.equal(asked, 1, "once read, the pin waits for its next check like any other");
+});
+
+test("a pin with no on-default reading that its head only inherits gets its first reading once, holds nothing, and is not checked again", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40), M2 = "2".repeat(40);
+  const T1 = "2026-12-01T10:00:00.000Z", T2 = "2026-12-01T10:30:00.000Z";
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${T1}');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body, changed_files) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '', 1);
+    INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/main.rs', 1, 0, 'MODIFIED');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M1}', 'main', 'success', '[]', '[]', 't1', 't1', 't1');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins;
+  await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+  let asked = 0;
+  const client = { spent: 0, remaining: null, query: async () => { asked++; return { a0: { defaultBranchRef: { target: { oid: M1 }, compare: { status: "DIVERGED" } } } }; } };
+
+  await recheckOffDefault(db, client, T1);
+  assert.equal(asked, 1, "the unread pin is checked though its head only inherits it");
+  assert.ok((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, "and has a reading");
+  assert.equal((await loadFacts(db, app5, T1))!.links?.offDefault, undefined, "an inherited pin holds nothing");
+
+  await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M2}', 'main', 'success', '[]', '[]', 't2', 't2', 't2');`);
+  assert.equal(await recheckOffDefault(db, client, T2), 0);
+  assert.equal(asked, 1, "once read, an inherited pin is not checked again though its upstream moved");
+});
+
 test("a pin a PR only inherits from its base (its whole file list touches no manifest) is neither held nor checked again; one its manifest change brings still is", async () => {
   const { connectDb } = await import("./helpers/raw-db.ts");
   const { recheckOffDefault } = await import("../src/deps/links.ts");
