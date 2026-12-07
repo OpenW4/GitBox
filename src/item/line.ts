@@ -128,7 +128,8 @@ export const publicLine = (s: Said): string => sentence(s.pub);
  * What a task is doing, as a phrase; `runner` is the login whose Task Runner has it. `held`: why the task's call waits for a Task
  * Runner to take it (view.ts heldCallOf), which the phrase says instead of naming the runner as running it. Publicly a held call
  * and a task no Task Runner has claimed read only as queued to start (the item's label is Working, so not as waiting), and a
- * running task as what it does, without the runner or why the call waits.
+ * running task as what it does, without the runner or why the call waits. An update task is never claimed by a Task Runner, so
+ * it always reads as what it does.
  */
 function taskPhrase(task: Task, runner: string | null, held: string | null): Said {
   if (held && task.kind !== "update") return { line: t("{why}; ends when a Task Runner takes the {task} task's call.", { why: held, task: task.kind }), head: plain(held), pub: t("Queued to start") };

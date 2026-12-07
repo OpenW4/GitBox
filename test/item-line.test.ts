@@ -105,7 +105,7 @@ test("the public form of a runner, pod or infra wait, a held call or running wor
   // waiting), not as the work; an update has no runner and reads as its work.
   const unclaimed = (kind: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: { kind, scope: null } as unknown as Task, runner: null }));
   assert.equal(unclaimed("review"), "Queued to start.");
-  assert.equal(publicLine(working[1]!), "Queued to start.");
+  assert.equal(publicLine(working[1]!), unclaimed("review"));
   assert.notEqual(unclaimed("update"), "Queued to start.");
   assert.notEqual(publicLine(working[0]!), "Queued to start.");
 });
