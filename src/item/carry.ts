@@ -20,7 +20,7 @@ import { ghCloseCarried, ghClosePr, ghOpenPr, httpStatus, pushCarryBranch, type 
 import { forkOf } from "../github/fork.ts";
 import { ownPrSelect } from "../github/adopt.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
-import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
+import { exec as realExec, failReason, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { emit } from "./events.ts";
@@ -344,8 +344,9 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
         throw x instanceof InfraError ? x : new InfraError("github", `${itemId(item)}: ${main} could not be fetched: ${x instanceof Error ? x.message : String(x)}`);
       }
       const base = await git.git(["merge-base", mainHead, head]);
-      if (base.code === 1 && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
-      if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${oneLine(base.stderr) || `exit code ${base.code}`}`);
+      // A merge-base killed at its time limit also exits 1 with no output: it reaches the infra error below, not this one.
+      if (base.code === 1 && !base.signal && !base.stdout.trim()) throw new Error(`${itemId(item)}: the head ${short(head)} has no merge base with ${main}`);
+      if (base.code !== 0) throw new InfraError("github", `${itemId(item)}: git merge-base failed: ${failReason(base)}`);
       const diff = await git.git(["diff", "--no-renames", "--name-only", "-z", base.stdout.trim(), head]);
       if (diff.code !== 0) throw new InfraError("github", `${itemId(item)}: git diff failed: ${oneLine(diff.stderr) || `exit code ${diff.code}`}`);
       return diff.stdout.split("\0").filter(Boolean);

@@ -91,7 +91,9 @@ export async function readIdle(db: Db, o: { nowMs: number; prev: IdleReading | n
       if (h) out.held.workspace = h;
     } catch (err) { fail("workspace", err); }
     try {
-      out.idle.build = await buildEntry(db, nowMs, e, r.build.n);
+      const b = await buildEntry(db, nowMs, e, r.build.n);
+      out.idle.build = b.idle;
+      kept("build", b.kept);
     } catch (err) { fail("build", err); }
     try {
       out.idle.github = await githubEntry(db, nowMs, r.paced);
@@ -121,13 +123,14 @@ function sessionEnv(envs: readonly EnvRecord[]): EnvRecord | null {
  * Build pods: each environment's free slots (its slots, under cluster capacity the ones that fit, less its claimed and running
  * tasks), or, where the head of the queue did not fit at the launcher's last pass (EnvHeadWait), the default-size pods that would
  * within its slots. Only while tasks have waited over IDLE_WAIT_MS, an environment with free units runs the claim's own choice
- * (src/build/choose.ts chooseTasks) over its own inputs: a task it would take now and has not is idle-while-waiting; behind a head
- * that did not fit, those after the head. A task the claim's rules pass over is not counted. The warm producer's environments
- * are left out: their builds wait for their repo's interval.
+ * (src/build/choose.ts chooseTasks) over its own inputs: a task it would take now and has not is idle-while-waiting. Behind a head
+ * that did not fit, the tasks after the head are `kept`, not idle: the launcher backfills every task that fits in the room left (beside
+ * the head's room once it holds it, after build_head_reserve_minutes), so the ones left queued are those its fit rule keeps out. A task the claim's rules pass over is
+ * not counted. The warm producer's environments are left out: their builds wait for their repo's interval.
  */
-async function buildEntry(db: Db, nowMs: number, envs: readonly EnvRecord[], waiting: number): Promise<IdleEntry> {
+async function buildEntry(db: Db, nowMs: number, envs: readonly EnvRecord[], waiting: number): Promise<{ idle: IdleEntry; kept: IdleEntry }> {
   let free = 0;
-  const requests: IdleRequest[] = [];
+  const requests: IdleRequest[] = [], keptReqs: IdleRequest[] = [];
   for (const env of envs) {
     if (!env.enabled || !env.online || env.pausedReason || !env.capabilities || (env.kind === "kubernetes" && envSettings(env).warmWriter)) continue;
     const head = env.health?.headWait ?? null, room = env.slots - env.running;
@@ -141,11 +144,16 @@ async function buildEntry(db: Db, nowMs: number, envs: readonly EnvRecord[], wai
     const cfg = await readConfig(db, [...claimConfigKeys(inputs), "warm_min_interval_minutes"]);
     const chosen = await chooseTasks(inputs, { free: units + (head ? 1 : 0), nowMs, config: cfg, warmMinIntervalMinutes: cfg.warmMinIntervalMinutes });
     const queuedAt = new Map(inputs.candidates.map((t) => [t.id, t.queuedAt]));
-    const rule = head ? `the head of the build queue does not fit (needs ${Math.round(head.cpuM / 100) / 10} CPU, ${gib(head.memBytes)}) while ${units} default-size pods would`
-      : env.health?.state === "fail" ? `pod launcher: ${env.health.text.slice(0, 100)}` : "the claim would take it and the launcher has not";
-    for (const p of head ? chosen.picks.slice(1) : chosen.picks) requests.push({ waitedMs: nowMs - Date.parse(queuedAt.get(p.id) ?? new Date(nowMs).toISOString()), rule });
+    const waitedMs = (id: number): number => nowMs - Date.parse(queuedAt.get(id) ?? new Date(nowMs).toISOString());
+    if (head) {
+      const rule = `does not fit beside the head of the build queue at the launcher's last pass (the head needs ${Math.round(head.cpuM / 100) / 10} CPU, ${gib(head.memBytes)})`;
+      for (const p of chosen.picks.slice(1)) keptReqs.push({ waitedMs: waitedMs(p.id), rule });
+      continue;
+    }
+    const rule = env.health?.state === "fail" ? `pod launcher: ${env.health.text.slice(0, 100)}` : "the claim would take it and the launcher has not";
+    for (const p of chosen.picks) requests.push({ waitedMs: waitedMs(p.id), rule });
   }
-  return entryOf(free, requests);
+  return { idle: entryOf(free, requests), kept: entryOf(free, keptReqs) };
 }
 
 /**

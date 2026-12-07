@@ -293,7 +293,7 @@ test("a review reads the discussion maintainers first, gets the default branch's
       ownerStatements: async () => ["demo#3 (2026-01-01): We will not add a second config format."],
       standing: async () => ({ goal: "merge", started: null, approved: { login: "mira", at: at(1), via: "github" } }),
       repoDocs: async () => [{ name: "AGENTS.txt", text: "Use tabs." }],
-      reference: () => true,
+      reference: async () => true,
     },
   };
   const end = await runTask(db, task(20, { kind: "review", scope: "full", pushes: false, headAtStart: HEAD1, trigger: {} }), run(20, 20), reviewKind, deps);
@@ -380,5 +380,41 @@ test("a session that fails after its last fetch_dependencies call failed in Auto
   }
   const capped = await runWith(34, [mirror, mirror, mirror]);
   assert.ok(capped.end === "outcome" && capped.outcome === "failed", JSON.stringify(capped));
+  await t.close();
+});
+
+test("a session that fails after its last tool calls' execs never started waits on the workspace layer, whose check runs an exec", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const at = new Date().toISOString();
+  const wsId = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "demo", base_sha: HEAD1, env_id: "k", state: "ready", state_at: at, created_at: at, updated_at: at }).returning("id")))!.id);
+  const call = Number((await db.get(db.k.insertInto("remote_calls").values({
+    step: "do", stage: 1, prompt_id: "task.do", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state: "done",
+    since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
+  }).returning("id")))!.id);
+  const agentRun = Number((await db.get(db.k.insertInto("agent_runs").values({
+    step: "do", stage: 1, prompt_id: "task.do", prompt_version: "1", provider: "remote", model: "opus", state: "done", started_at: at, call_id: call,
+  }).returning("id")))!.id);
+  const start = { text: "failed: workspace exec could not start: error dialing backend", isError: true, infra: true, layer: "cluster", start: "exec" };
+  await db.run(db.k.insertInto("workspace_calls").values(Array.from({ length: 3 }, () => ({
+    workspace_id: wsId, run_id: agentRun, tool: "shell", args: "{}", state: "done", result: JSON.stringify(start), created_at: new Date().toISOString(),
+  }))));
+  const deps: SessionDeps = {
+    turn: async () => ({ callId: String(call), report: { outcome: "failed", summary: "The workspace did not answer" }, cost: 0 }),
+    workspace: {
+      workspaceFor: async (_db, s, seed) => ({ id: String(wsId), repo: s.item.repo, head: seed.ref! }),
+      placeInputs: async () => {},
+      readChange: async () => null,
+      releaseWorkspace: async () => {},
+    },
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Bump craft-libs", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const end = await runTask(db, task(40, { kind: "do", scope: "read-only", pushes: false, trigger: {} }), run(40, 40), kind("do"), deps);
+  assert.ok(end.end === "infra" && end.layer === "workspace", JSON.stringify(end));
+  assert.ok(end.end === "infra" && end.error.startsWith("the workspace stopped answering") && end.error.includes("dialing backend"), "the error names the workspace stopping");
   await t.close();
 });
