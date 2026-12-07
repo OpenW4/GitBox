@@ -1506,7 +1506,8 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
     const woken = await db.meter(() => itemsWaitingOn(db, moved.keys));
     const quick = await db.meter(() => db.read(() => db.together(() => Promise.all([lockItemRow(db, key(1)), readWaitState(db, key(1), { kind: "item", ref: prRef }, at(1))]))));
     assert.ok(dry.stats.statements <= woken.stats.statements + quick.stats.statements, `a dry re-check reads no more than the key lookup and the quick check (${dry.stats.statements} against ${woken.stats.statements} and ${quick.stats.statements})`);
-    assert.ok(dry.stats.statements < full.stats.statements, `fewer than the full step (${dry.stats.statements} against ${full.stats.statements})`);
+    // The dry step's statements include the key lookup, which the full step taken by itself does not.
+    assert.ok(dry.stats.statements < woken.stats.statements + full.stats.statements, `fewer than the key lookup and the full step (${dry.stats.statements} against ${woken.stats.statements} and ${full.stats.statements})`);
 
     // A command that queues a task writes, and the step reads its writes back without loading the facts again.
     let loads = 0;
