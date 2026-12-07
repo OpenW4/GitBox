@@ -5,7 +5,7 @@
 // refuse its run's writes. Outside a job the role fence applies as before. Postgres only: SQLite fences nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claimJob, markResumed } from "../src/data/jobs/index.ts";
+import { claimJob, markCancelQueued, markResumed } from "../src/data/jobs/index.ts";
 import { forgetDomainSetting } from "../src/db/domains.ts";
 import { assertFence, FENCED_CODE, FencedError, isFenced, setFence } from "../src/db/fence.ts";
 import { jobsWrite } from "../src/data/jobs/queue.ts";
@@ -121,6 +121,27 @@ test("writes outside a job keep the role fence", { skip: needsPg }, async () => 
   });
 });
 
+test("a taken-back job that is cancelled before anyone claims it still refuses the old run's writes; a parked or ended one does not", { skip: needsPg }, async () => {
+  await withApp(async (db, rowDb) => {
+    const a = await claimed(db, "pod-a:1");
+    const ws = writes(db, rowDb, a.id);
+    await takeBack(db, a.id);
+    assert.equal((await markCancelQueued(db, { ids: [a.id] }, "someone")).length, 1);
+    for (const [name, w] of Object.entries(ws)) {
+      await assert.rejects(a.scope.run(w), isFenced, `the cancelled job's ${name} is refused`);
+    }
+    await assert.rejects(a.scope.run(() => assertFence(db)), FencedError);
+    assert.deepEqual(await probes(db, a.id), []);
+
+    // The job's own park and end keep `started_at`, so its run's writes still pass.
+    const p = await claimed(db, "pod-a:1");
+    await parkedQueued(db, p.id);
+    await markCancelQueued(db, { ids: [p.id] }, "someone");
+    for (const w of Object.values(writes(db, rowDb, p.id))) await p.scope.run(w);
+    await p.scope.run(() => assertFence(db));
+  });
+});
+
 /** Resolves once some session of the database waits for a lock. */
 async function someoneWaits(db: Db): Promise<void> {
   for (let i = 0; i < 300; i++) {
@@ -211,8 +232,11 @@ for (const mode of ["lock", "serializable"] as const) {
           }, kind.opts));
           await wrote;
           const resume = resumeJobs(db, [{ id: a.id, kind: "crash" }], "its lease ran out");
-          await someoneWaits(db);
-          release();
+          try {
+            await someoneWaits(db);
+          } finally {
+            release();
+          }
           await write;
           assert.ok((await resume).has(a.id), "the job is taken back");
           assert.deepEqual(await probes(db, a.id), ["held"]);
@@ -229,10 +253,20 @@ for (const mode of ["lock", "serializable"] as const) {
             await open;
             return got;
           });
-          await inTakeBack;
+          // A take-back that fails ends its transaction and rejects `taking`: that error, not a timeout, is the failure.
+          try {
+            await Promise.race([inTakeBack, taking]);
+          } catch (e) {
+            done();
+            throw e;
+          }
           const late = c.scope.run(() => db.write(() => db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'late')").run(c.id), kind.opts));
-          await someoneWaits(db);
-          done();
+          late.catch(() => {}); // Its refusal is asserted below; if the wait check fails first, it must not surface as an unhandled rejection.
+          try {
+            await someoneWaits(db);
+          } finally {
+            done();
+          }
           assert.ok((await taking).has(c.id), "the job is taken back");
           await assert.rejects(late, (e: unknown) => isFenced(e) && (e as { code?: unknown }).code === FENCED_CODE, "the stalled run's write after the take-back is refused");
           assert.deepEqual(await probes(db, c.id), []);
