@@ -21,6 +21,7 @@ import { CHECKPOINT_EVERY_MS, IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESU
 import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
 import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
+import { idleReady } from "../src/build/workspace-idle.ts";
 import { seedFetchDir, seedFetchWait } from "../src/build/workspace-fetch.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -370,6 +371,22 @@ test("a background command the session has not seen end keeps the workspace from
   await pass();
   assert.equal((await getWorkspace(db, id))!.state, "ready", "a status that saw it running does not let it go");
   await done("shell_status", { ref: bg, ms: 2000, bytes: 0, ended: 1 });
+  await pass();
+  assert.equal((await getWorkspace(db, id))!.state, "parked", "parked once the session saw it end");
+});
+
+test("a foreground command waiting in line for its build pod keeps the workspace from parking past its own limit", async () => {
+  const id = await readyWorkspace();
+  const queued = Number((await db.get(db.k.insertInto("workspace_calls").values({
+    workspace_id: id, n: 8, tool: "shell", state: "done", result: JSON.stringify({ text: "", acct: { bg: 1, limit: 120, later: 1 } }), created_at: iso(clock), started_at: iso(clock), finished_at: iso(clock),
+  }).returning("id")))!.id);
+  clock += IDLE_PARK_MS + 60_000;
+  await pass();
+  assert.equal((await getWorkspace(db, id))!.state, "ready", "the waiting command holds the pod past its own limit");
+  assert.ok(!(await idleReady(db, "pods", clock)).has(id), "and its slot");
+  await db.run(db.k.insertInto("workspace_calls").values({
+    workspace_id: id, n: 8, tool: "shell_status", state: "done", result: JSON.stringify({ text: "", acct: { ref: queued, ms: 1000, bytes: 0, ended: 1 } }), created_at: iso(clock), started_at: iso(clock), finished_at: iso(clock),
+  }));
   await pass();
   assert.equal((await getWorkspace(db, id))!.state, "parked", "parked once the session saw it end");
 });

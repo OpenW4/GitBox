@@ -1344,7 +1344,9 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
           : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
         if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
           await c.stopIfEnded();
-          // A streak of execs that never started is the cluster's exec failing (the item then waits on the cluster layer's health).
+          // `down.layer` is always `workspace` (see workspaceStopped). The run waits on that layer even when the calls' execs never
+          // started: its check runs a command in the pod, so it also waits out a cluster exec outage that the cluster's check
+          // (listing pods, an access review) passes.
           return { end: "infra", layer: down.layer, error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
         }
       }
