@@ -391,7 +391,8 @@ export class JobHost {
 
   /**
    * Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume
-   * (endJob). Then the pool closes and the ends not recorded yet are tried once more.
+   * (endJob). Their ends are recorded before the pool closes, which can take a worker's after-commit settle (HOST_CLOSE_MS) and
+   * must not hold them back past the runner's stop time; then the pool closes and the ends not recorded yet are tried once more.
    */
   async stop(): Promise<void> {
     this.stopping = true;
@@ -400,6 +401,7 @@ export class JobHost {
     await cancels.run();
     await this.idle();
     clearInterval(timer);
+    await this.recordEnds();
     await this.pool?.close();
     await this.recordEnds();
     this.stopRenewing();

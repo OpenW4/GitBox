@@ -128,7 +128,7 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
       new Promise<boolean>((r) => { limit = setTimeout(() => r(false), HOST_CLOSE_MS); }),
     ]);
     clearTimeout(limit);
-    if (!settled) console.error(`worker: the database's after-commit work still runs ${HOST_CLOSE_MS / 1000} s after the stop; exiting without it`);
+    if (!settled) console.error(`worker: the database's after-commit work still runs ${HOST_CLOSE_MS / 1000} s after the jobs ended; exiting without it`);
     process.exit(0);
   };
 

@@ -1,5 +1,6 @@
 // Fake pipeline steps for the runner and API tests (AUTOCRAFT_EXTRA_STEPS).
 // They call no model and touch nothing outside the test database.
+import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { queryDb } from "../src/db/query-db.ts";
 import type { StepDef } from "../src/runner/steps.ts";
@@ -204,6 +205,19 @@ export const steps: StepDef[] = [
       };
       for (let k = 1; k <= Number(ctx.params.n); k += 2) await Promise.all([post(k, 0), post(k + 1, 150)]);
       return `${failed} failed`;
+    },
+  },
+  {
+    name: "test-stubborn",
+    title: "Stubborn child",
+    description: "Test step: starts a child process that ignores SIGTERM, logs its pid and returns without waiting for it.",
+    stage: 2,
+    requires: "operator",
+    params: [],
+    run: async (ctx) => {
+      const child = spawn("sh", ["-c", "trap '' TERM; while :; do sleep 1; done"], { stdio: "ignore" });
+      ctx.log(`stubborn child ${child.pid}`);
+      return "stubborn child left running";
     },
   },
   {

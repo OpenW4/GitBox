@@ -169,6 +169,27 @@ describe("worker pool", () => {
     assert.ok(await usageRow(`after-commit-${a}`), "the worker exited only once the after-commit work had written its row");
   });
 
+  test("a restarted worker takes with it a child its job left running that ignores SIGTERM", async () => {
+    db ??= await connectDb(dbFile);
+    const logs = join(dir, "logs-stubborn");
+    mkdirSync(logs, { recursive: true });
+    const pool = new WorkerPool({ db, dbTarget: dbFile, logs, killAfterMs: 30_000, forward: false, log: () => {}, size: 1 });
+    const a = await running("test-stubborn", {});
+    const b = await running("test-other", { ms: 600_000 });
+    assert.equal((await ends(pool, logs, a, "test-stubborn")).code, 0);
+    const bEnd = ends(pool, logs, b, "test-other");
+    const pid = Number(/stubborn child (\d+)/.exec(readFileSync(join(logs, `job-${a}.log`), "utf8"))?.[1]);
+    assert.ok(pid > 0, "the step logged its child's pid");
+    const alive = (): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    assert.ok(alive(), "the child runs before the restart");
+    pool.kill(b);
+    await bEnd;
+    pool.check();
+    await pool.close();
+    for (let i = 0; i < 50 && alive(); i++) await sleep(100);
+    assert.equal(alive(), false, "the child that ignores SIGTERM is killed with its worker's process group");
+  });
+
   test("a worker whose after-commit work never ends still exits at its stop", async () => {
     db ??= await connectDb(dbFile);
     const logs = join(dir, "logs-never");
@@ -177,6 +198,6 @@ describe("worker pool", () => {
     const id = await running("test-after-commit", { mode: "never" });
     assert.equal((await ends(pool, logs, id, "test-after-commit")).code, 0);
     await pool.close();
-    assert.match(readFileSync(join(logs, "worker-0.log"), "utf8"), /after-commit work still runs .* after the stop/);
+    assert.match(readFileSync(join(logs, "worker-0.log"), "utf8"), /after-commit work still runs .* after the jobs ended/);
   });
 });
