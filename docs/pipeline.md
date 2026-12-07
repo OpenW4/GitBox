@@ -288,7 +288,7 @@ A new head, a new instruction or an answer resets both counts.
 
 ### Effects
 
-Writes that are not pushes (posting or editing a comment, approving fork runs, rerunning jobs, closing, opening a follow-up issue) go to an outbox in the same transaction as the state change and are sent through the write wrapper, idempotently. A failed effect retries after 1, 5 and 15 minutes; the fourth failure is final and health lists it. It never changes the item's state. An effects job sends up to 4 items' effects at a time, each item's in the order they were added and one at a time; after 6 minutes it takes no new ones and leaves the rest to the next job.
+Writes that are not pushes (posting or editing a comment, approving fork runs, rerunning jobs, closing, opening a follow-up issue) go to an outbox in the same transaction as the state change and are sent through the write wrapper, idempotently. A failed effect retries after 1, 5 and 15 minutes; the fourth failure is final and health lists it. It never changes the item's state. An effects job sends up to 4 items' effects at a time, each item's in the order they were added and one at a time; after 6 minutes it takes no new ones and leaves the rest to the next job. Once the job has used its slice of its deadline it also starts no merge pass past each worker's first; a merge pass already running starts no further round and, once it has built its car, tells no further place after its first (the repo's next pass starts telling at the first place left); and the CI read sends no further query after its first, which reads the repos whose readings are oldest. What is left stays due for the next job, and a repo left so keeps its failed pass on health until a pass or read reaches its end.
 
 ## Merging
 
