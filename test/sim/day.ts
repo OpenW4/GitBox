@@ -3,14 +3,14 @@
 // wall time per event batch, the database load per simulated minute, and the sweep's corrections.
 //
 // It runs the core the way production schedules it (src/runner/core-schedule.ts): one task job per task a runner may take,
-// beside each other, rather than the single task lane of run.ts; the item and effects steps after every act and clock tick;
+// beside each other, rather than the single task lane of run.ts; the item, merge, effects and status steps after every act and clock tick;
 // the sweep every SWEEP_EVERY_MS. Not part of the suite: scripts/simday.ts runs it.
 import { performance } from "node:perf_hooks";
 import type { Db, DbEvent } from "../../src/db/index.ts";
 import { saveSettings } from "../../src/data/control/settings.ts";
 import { setStageLimit } from "../../src/data/control/limits.ts";
 import { STEP_STATS, takeStepStats } from "../../src/item/step-stats.ts";
-import { effectsStep, itemStep, sweepStep, taskStep, taskWork } from "../../src/runner/core-steps.ts";
+import { effectsStep, itemStep, mergeStep, statusStep, sweepStep, taskStep, taskWork } from "../../src/runner/core-steps.ts";
 import { SWEEP_EVERY_MS } from "../../src/item/sweep.ts";
 import { emit } from "../../src/item/events.ts";
 import { request } from "../../src/commands/request.ts";
@@ -55,9 +55,11 @@ export type DayMetrics = {
   emit: Timing;
   /** One request(): a person's command read and applied. */
   request: Timing;
-  /** The item step (time-due re-check), the effects step (outbox and merge passes), the sweep. */
+  /** The item step (time-due re-check), the merge step (merge wakes, CI reads and merge passes), the effects step (the outbox), the status step, the sweep. */
   itemStep: Timing;
+  mergeStep: Timing;
   effectsStep: Timing;
+  statusStep: Timing;
   sweepStep: Timing;
   /** The slowest emit in each simulated hour. */
   emitMaxByHour: number[];
@@ -125,7 +127,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
   const t0 = Date.parse(start);
   const emits: Sample[] = [];
   const requests: Sample[] = [];
-  const steps = { item: [] as Sample[], effects: [] as Sample[], sweep: [] as Sample[] };
+  const steps = { item: [] as Sample[], merge: [] as Sample[], effects: [] as Sample[], status: [] as Sample[], sweep: [] as Sample[] };
   /** Runs `fn` metered, and records its wall time and round trips. */
   const measure = async <T>(d: Db, into: Sample[], fn: () => Promise<T>): Promise<T> => {
     const t = performance.now();
@@ -248,9 +250,9 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
     let taskDid = 0;
     let taskError: unknown = null;
     const startTasks = async (): Promise<void> => {
-      for (const t of await taskWork(db, clock.now())) {
+      for (const { task: t, login } of await taskWork(db, clock.now())) {
         if (flights.has(t.id)) continue;
-        const p = taskStep(db, clock.now(), deps, { taskId: t.id, job: { id: ++jobSeq, resumes: 0 } }).then(
+        const p = taskStep(db, clock.now(), deps, { taskId: t.id, ...(login !== null && { login }), job: { id: ++jobSeq, resumes: 0 } }).then(
           (r) => { taskDid += r.did; },
           (e: unknown) => { taskError ??= e; },
         ).finally(() => { flights.delete(t.id); });
@@ -263,11 +265,13 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
         if (round >= maxRounds) { unsettled.push(`${clock.now()}: ${maxRounds} rounds`); return; }
         const before = w.state.emitted + w.state.writes.length + taskDid;
         const item = await timed(steps.item, () => itemStep(db, clock.now(), deps));
+        const merge = await timed(steps.merge, () => mergeStep(db, clock.now(), deps));
         const effects = await timed(steps.effects, () => effectsStep(db, clock.now(), deps));
+        const status = await timed(steps.status, () => statusStep(db, clock.now(), deps));
         await startTasks();
         await settle();
         if (taskError) throw taskError;
-        if (item.did + effects.did === 0 && before === w.state.emitted + w.state.writes.length + taskDid) return;
+        if (item.did + merge.did + effects.did + status.did === 0 && before === w.state.emitted + w.state.writes.length + taskDid) return;
       }
     };
 
@@ -355,7 +359,7 @@ export async function runDay(db: Db, o: DayRunOptions = {}): Promise<DayResult> 
 
   const metrics: DayMetrics = {
     wallMs: round(wallMs),
-    emit: timing(emits), request: timing(requests), itemStep: timing(steps.item), effectsStep: timing(steps.effects), sweepStep: timing(steps.sweep),
+    emit: timing(emits), request: timing(requests), itemStep: timing(steps.item), mergeStep: timing(steps.merge), effectsStep: timing(steps.effects), statusStep: timing(steps.status), sweepStep: timing(steps.sweep),
     emitMaxByHour: Array.from(emitMaxByHour, (x) => x ?? 0),
     db: {
       queries: minutes.reduce((s, m) => s + m.queries, 0), ms: round(minutes.reduce((s, m) => s + m.ms, 0)),

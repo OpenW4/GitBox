@@ -1,7 +1,7 @@
 // The operator release of a PR the merge train ejected from a car at its head: the ejection is set aside so the merge queue considers
 // the PR again. It changes only local tables, is audited and writes nothing to GitHub.
 import { loadPrMirror } from "./data/mirror/index.ts";
-import { loadEjectionsAt, releaseEjection } from "./data/merge/index.ts";
+import { ejectionReleased, loadEjectionsAt, loadReleasedHeads, releaseEjection } from "./data/merge/index.ts";
 import { headOf } from "./core/rules.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
@@ -36,8 +36,13 @@ async function openItem(db: Db, repo: string, n: number): Promise<Item> {
 export async function batchAgain(db: Db, by: string, repo: string, n: number): Promise<void> {
   const it = await openItem(db, repo, n);
   if (it.kind !== "pr") throw new ActionError(409, `${repo}#${n} is not a pull request`);
-  const ejection = it.head ? (await loadEjectionsAt(db, [{ repo, number: n, head: it.head }])).get(`${repo}#${n}@${it.head}`) : undefined;
-  if (!it.head || !ejection) throw new ActionError(409, `${repo}#${n} is not held by a merge-car ejection at its current head`);
+  const key = `${repo}#${n}@${it.head}`;
+  const ejection = it.head ? (await loadEjectionsAt(db, [{ repo, number: n, head: it.head }])).get(key) : undefined;
+  // An ejection already set aside holds nothing. Setting it aside again would also cover an ejection that a running pass of the train
+  // writes next, since that one is stamped with the pass's start.
+  if (!it.head || !ejection || ejectionReleased(await loadReleasedHeads(db, [{ repo, number: n }]), key, ejection)) {
+    throw new ActionError(409, `${repo}#${n} is not held by a merge-car ejection at its current head`);
+  }
   const why = `${by} set the ejection aside`;
   await releaseEjection(db, by, { repo, number: n, head: it.head }, ejection.car, why);
   // The core re-reads the item at once: nothing else it waits on marks the release.
