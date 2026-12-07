@@ -157,7 +157,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const own = followUp ? r.sticky_login : r.forLogin;
     const renewsAt = asked && picked === null && own ? loginRenewalOf(v, own) : null;
     const waitedMs = r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince));
-    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own, waitedMs) : null;
+    const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own, r.repos, waitedMs, canWrite) : null;
     const pool = waits === null && asked && !followUp && picked === null && r.forLogin === null ? poolWaitOf(v, r, nowMs, showPicker) : null;
     const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, held: held && { ...held, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
@@ -176,15 +176,20 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
 
 /**
  * The usage hold with a known end that a turn bound to `login`'s Task Runners waits out (WhyCall.held); else null. As the turn's
- * give-back check reads it: none of the login's fresh runners that take calls is ready, their reason is quota-held (loginState's
- * rule, core-route.ts unreadyWhy), and the end (heldUntil) keeps a call queued `queuedMs` so far within the turn's queue limit
- * (keepsForHold, TURN_QUEUE_WAIT_MS). A hold the turn gives the call back for is not named.
+ * give-back check reads it: the login may write to every repo of the call (`canWrite`), none of its fresh runners that take calls
+ * is ready, their reason is quota-held (loginState's rule, core-route.ts unreadyWhy), and the end the turn waits for (heldUntil)
+ * keeps a call queued `queuedMs` so far within the turn's queue limit (keepsForHold, TURN_QUEUE_WAIT_MS). It is named only when
+ * that end is a usage hold's: one that is another runner's login refresh or renewal is not. A hold the turn gives the call back
+ * for is not named.
  */
-function usageHoldOf(v: RemoteView, login: string, queuedMs: number): RunnerWait | null {
+function usageHoldOf(v: RemoteView, login: string, repos: readonly string[], queuedMs: number, canWrite: (login: string, repo: string) => boolean): RunnerWait | null {
   const key = login.toLowerCase(), s = v.snapshot, nowMs = v.now;
+  if (!repos.every((repo) => canWrite(login, repo))) return null;
   const fresh = s.runners.filter((r) => r.login.toLowerCase() === key && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= nowMs - STATUS_FRESH_MS);
   if (!fresh.length || fresh.some((r) => freshReady(s, r, nowMs)) || unreadyWhy(s, fresh) !== "quota-held") return null;
   const until = heldUntil(s, login, nowMs);
+  const quotaEnds = fresh.flatMap((r) => (r.readiness === "quota-held" && r.until !== null && Date.parse(r.until) > nowMs ? [Date.parse(r.until)] : []));
+  if (until === null || !quotaEnds.length || Math.min(...quotaEnds) !== until) return null;
   return keepsForHold(until, nowMs, queuedMs, TURN_QUEUE_WAIT_MS) ? { login, hold: "usage-limit", until } : null;
 }
 

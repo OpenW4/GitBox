@@ -136,7 +136,7 @@ both("giveBackCheck: a runner that stops taking calls during a hold, or a hold t
   assert.match((await open(late + 2 * MIN + GIVE_BACK_AFTER_MS, 31 * MIN + GIVE_BACK_AFTER_MS)) ?? "", /quota-held/);
 });
 
-both("a bound call whose runner holds for its usage limit until a known time names that wait", async ({ db }) => {
+both("a bound call whose runner holds for its usage limit until a known time within the turn's queue limit names that wait", async ({ db }) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.access").values({ login: "olga", role: "operator" }));
   const tokenId = (await createToken(db, "olga", "helper", { kind: "runner" })).row.id;

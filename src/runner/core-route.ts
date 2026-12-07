@@ -936,7 +936,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
     const holds = why === "login-refresh" || why === "quota-held";
-    const end = holds && keepsForHold(until, nowMs, queuedMs, holdMs) ? until : null;
+    const end = holds && until !== null && keepsForHold(until, nowMs, queuedMs, holdMs) ? until : null;
     kept = end;
     if (end !== null) {
       // The wait for its end is no give-back wait: one starts only once the end has passed.
@@ -971,7 +971,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
  * (heldUntil; null: no known end) rather than given back: the end is after `nowMs`, the call is still within the limit, and the end
  * comes before its time in the queue reaches the limit. giveBackCheck's keep rule. Pure.
  */
-export const keepsForHold = (until: number | null, nowMs: number, queuedMs: number, holdMs: number): until is number =>
+export const keepsForHold = (until: number | null, nowMs: number, queuedMs: number, holdMs: number): boolean =>
   until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs;
 
 /** The give-back reasons that count toward a cool-off, as its reason names them. */
