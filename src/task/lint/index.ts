@@ -50,8 +50,8 @@ export type Finding = { level: "warning" | "error"; code: string | null; message
 export type LintTimeout = { step: string; timeoutSec: number };
 /**
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
- * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran), "network" when the
- * dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
+ * memory, neither clippy's output nor its stderr returned, or no clippy output although cargo finished); `infra` "workspace"
+ * when no step ran at all (its pod was lost or never ran), "network" when the dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
  * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `timedOut`: a step
  * ran to its time cap and was stopped (lintTimeoutOf), apart from a memory kill, a lost pod and the dependency fetch (a
  * network failure): another try on the same tree may stop the same way.
@@ -161,6 +161,14 @@ export const FETCH_STEP = rustPlan({ test: false })[0]!.name;
 /** Cargo's refusal under `--locked`, or pnpm's under `--frozen-lockfile`, to rewrite a lock file that no longer matches the manifests. */
 export const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file|ERR_PNPM_OUTDATED_LOCKFILE/i;
 
+/**
+ * Cargo's output once it got as far as compiling: its `Finished` line for a build that ran to its end, or `could not compile`
+ * for one that failed. Cargo stops before either on a manifest or lock file error.
+ */
+const CARGO_BUILT = /^\s*Finished\b|^error: could not compile\b/m;
+/** ANSI colour codes, which cargo writes before its status words when CARGO_TERM_COLOR is `always`. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+
 /** Whether the patch adds, changes or deletes a `Cargo.toml` or `Cargo.lock`. */
 export function touchesCargoFiles(patch: string): boolean {
   return /^(?:\+\+\+ b|--- a)\/(?:\S*\/)?Cargo\.(?:toml|lock)$/m.test(patch);
@@ -205,7 +213,12 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   const patch = (await loadTasks(db, [taskId], { patch: true })).get(taskId)?.patch ?? "";
   const fmt = await artifactText(db, taskId, FORMAT_ARTIFACT);
   const clippy = await artifactText(db, taskId, CLIPPY_ARTIFACT);
-  if (clippy === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
-  const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy, await artifactText(db, taskId, CLIPPY_ERR_ARTIFACT) ?? "", o.against ?? patch)];
+  const clippyErr = await artifactText(db, taskId, CLIPPY_ERR_ARTIFACT);
+  // An empty clippy.txt is not stored: cargo stopped before it built anything and said why on stderr, which findingsOf turns
+  // into a finding. A missing clippy.txt after cargo got as far as compiling (it finished, or its build failed) was dropped
+  // (over the size cap, or the task's artifact budget was used up), so its diagnostics are lost and the stderr has none to report.
+  if (clippy === null && clippyErr === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
+  if (clippy === null && CARGO_BUILT.test((clippyErr ?? "").replace(ANSI, ""))) return { kind: "infra-failed", reason: "the lint task's clippy output was not returned although cargo got as far as building" };
+  const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy ?? "", clippyErr ?? "", o.against ?? patch)];
   return { kind: "result", formatDiff: fmt && fmt.trim() ? gitFormatDiff(fmt) : null, findings };
 }

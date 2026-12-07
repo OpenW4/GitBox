@@ -63,7 +63,7 @@ export const contentTypeOf = (name: string): string => CONTENT_TYPES[name.slice(
 
 type Collected = { name: string; path: string; bytes: number };
 
-/** Files matching `globs` below `out`. Symlinks and anything resolving outside `out` are skipped. */
+/** Files matching `globs` below `out`. Symlinks, empty files and anything resolving outside `out` are skipped. */
 export function collectArtifacts(out: string, globs: string[], taken: Set<string>, budget: { total: number; count: number }, note: (s: string) => void): Collected[] {
   const root = realpathSync(out);
   const found: Collected[] = [];
@@ -85,6 +85,11 @@ export function collectArtifacts(out: string, globs: string[], taken: Set<string
       const st = lstatSync(real);
       if (!st.isFile()) continue;
       seen.add(real);
+      // The server refuses an empty artifact, and a refused upload would stop the files after it from being sent.
+      if (st.size === 0) {
+        note(`artifact skipped (empty): ${rel}`);
+        continue;
+      }
       if (st.size > LIMITS.artifactBytes) {
         note(`artifact skipped (over ${LIMITS.artifactBytes / 1024 / 1024} MB): ${rel}`);
         continue;
