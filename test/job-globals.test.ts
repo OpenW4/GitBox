@@ -142,6 +142,7 @@ const ALLOWED: Record<string, string> = {
   "health-checks.ts:cached": CACHE,
   "i18n/index.ts:tables": CACHE,
   "i18n/index.ts:active": SYNC,
+  "item/facts-context.ts:states": KEYED,
   "item/facts.ts:realSensitive": SETUP,
   "item/facts.ts:realTested": SETUP,
   "item/facts.ts:installed": TEST,

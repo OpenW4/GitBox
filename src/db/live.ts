@@ -2,6 +2,8 @@
 // tables the dashboard reads. Triggers fire for writes from every process (runner,
 // sync, sandbox worker, dashboard), so no code path can forget to signal.
 import type { DatabaseSync } from "node:sqlite";
+import type { RawBuilder, SqlBool } from "kysely";
+import { sql } from "./sql.ts";
 
 /**
  * Columns that move without a change to what a page shows: fetch and compute times, content hashes
@@ -43,6 +45,9 @@ export function shownSettings(key: string): string {
   const likes = BOOKKEEPING_SETTING_LIKE.map((l) => ` AND ${key} NOT LIKE '${l}' ESCAPE '\\'`).join("");
   return `${key} NOT IN (${names})${likes}`;
 }
+
+/** shownSettings as a Kysely condition on the column `key`. */
+export const shownSettingsWhere = (key: string): RawBuilder<SqlBool> => sql<SqlBool>`${sql.raw(shownSettings(key))}`;
 
 /** One table's contribution to a topic: its writes bump the topic's counter when `when` (SQLite syntax, `new`/`old` rows) holds. */
 export type Source = {

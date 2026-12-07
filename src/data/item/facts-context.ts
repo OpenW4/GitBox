@@ -1,11 +1,10 @@
 // The repo-wide rows item facts read (src/item/facts-context.ts), in one statement: a SELECT whose columns are the rows of each part
 // as JSON, plus the change counters (src/db/live.ts) of the topics the caller names, all from one snapshot. A part given the
 // counters it was read at is read again only when one of its topics' counters moved since; otherwise its column is NULL.
-import { sql } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { shownSettings } from "../../db/live.ts";
+import { shownSettingsWhere } from "../../db/live.ts";
 import { stageLimitsQuery, trackedReposQuery, tripsQuery } from "../control/index.ts";
 import { countMergesQuery } from "../merge/index.ts";
 
@@ -29,7 +28,7 @@ function partQuery(db: Db, p: PartRead) {
   switch (p.part) {
     case "tracked": return trackedReposQuery(db);
     case "repos": return k.selectFrom("main.repos").select(["name", "default_branch", "visibility"]).orderBy("name");
-    case "settings": return k.selectFrom("main.settings").select(["key", "value"]).where(sql<boolean>`${sql.raw(shownSettings('"key"'))}`).orderBy("key");
+    case "settings": return k.selectFrom("main.settings").select(["key", "value"]).where(shownSettingsWhere('"key"')).orderBy("key");
     case "trips": return tripsQuery(db, { active: true });
     case "limits": return stageLimitsQuery(db);
     case "app": return k.selectFrom("main.github_app").select("slug").where("id", "=", 1);
@@ -47,14 +46,13 @@ function rowsOf(v: unknown): Record<string, unknown>[] {
 /** Reads `parts` and the counters of `topics` (which hold every part's topics) in one statement. */
 export async function readFactsContext(db: Db, parts: readonly PartRead[], topics: readonly string[]): Promise<ContextRows> {
   const q = queryDb(db);
-  const seqOf = (t: string) => sql`COALESCE((SELECT "seq" FROM "change_seq" WHERE "topic" = ${t}), 0)`;
   const row = await q.get(q.k.selectNoFrom((eb) => [
     kx.jsonRows(db, eb.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", [...topics])).as("seqs"),
     ...parts.map((p) => {
       const rows = kx.jsonRows(db, partQuery(db, p));
       if (!p.unless) return rows.as(p.part);
-      const same = sql.join(p.topics.map((t) => sql`${seqOf(t)} = ${p.unless![t] ?? 0}`), sql` AND `);
-      return sql<string | null>`CASE WHEN ${same} THEN NULL ELSE ${rows} END`.as(p.part);
+      const same = eb.and(p.topics.map((t) => eb(eb.fn.coalesce(eb.selectFrom("change_seq").select("seq").where("topic", "=", t), eb.lit(0)), "=", p.unless![t] ?? 0)));
+      return eb.case().when(same).then(eb.lit(null)).else(rows).end().as(p.part);
     }),
   ]), { alone: true, label: "item.readFactsContext" });
   const r = (row ?? {}) as Record<string, unknown>;
