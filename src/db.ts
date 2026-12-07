@@ -18,6 +18,7 @@ import { MENTION_KEY, SLUGS_KEY, namesOf, parseSlugs } from "./github/slugs.ts";
 import { SIM_THRESHOLD } from "./dupes/scan.ts";
 import { featuresRepoOnlySqlite } from "./db/feature-repo-only.ts";
 import { sonarOptionalSqlite } from "./db/sonar-optional.ts";
+import { sonarPrefixSqlite } from "./db/sonar-prefix.ts";
 import { runnerMaxCallsSqlite } from "./db/runner-max-calls.ts";
 import { takeoverHoursSqlite } from "./db/takeover-hours.ts";
 import { buildClassAutoSqlite } from "./db/build-class-auto.ts";
@@ -851,6 +852,7 @@ function backfill(db: DatabaseSync): void {
   backfillRunTokensSqlite(db);
   backfillItemSessionsSqlite(db);
   sonarOptionalSqlite(db);
+  sonarPrefixSqlite(db);
   repoSwitchSqlite(db);
   switchOffUnapprovedSqlite(db);
   runsRecheckSqlite(db);
