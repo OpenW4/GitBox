@@ -66,8 +66,11 @@ const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?(
 /**
  * A reason at the start of a bare close's colon tail, then a comma, semicolon, full stop or space and the comment
  * (`close: duplicate of #12, same bug`). A full stop ends the reason only before a space or the end, so `a.b#12` stays one ref.
+ * `completed` and `not planned` end only at a comma, semicolon or full stop: a space after them starts a sentence (`completed by #99`).
  */
-const LEAD_REASON = /^((?:as\s+)?(?:completed|not[-\s]planned|(?:a\s+)?(?:duplicate|dupe|dup)\s+of\s+[^\s,;]+?))(?:[,.;](?:\s+|$)|\s+)([\s\S]*)$/i;
+const LEAD_REASON = /^(?:((?:as\s+)?(?:completed|not[-\s]planned))[,.;](?:\s+|$)|((?:as\s+)?(?:a\s+)?(?:duplicate|dupe|dup)\s+of\s+[^\s,;]+?)(?:[,.;](?:\s+|$)|\s+))([\s\S]*)$/i;
+/** An item named in words after a duplicate's reason (`#13`, `issue 13`, `photocraft#13`, an issue or pull URL). */
+const NAMES_ITEM = /#\d|\b(?:issues?|prs?|pull(?:\s+requests?)?)\s+\d|\/(?:issues|pull)\/\d/i;
 /** A tail that opens with a duplicate wording: it never becomes a plain close, as its reason is the duplicate. */
 const DUPLICATE_LEAD = /^(?:as\s+)?(?:a\s+)?(?:duplicate|dupe|dup)(?![\w-])/i;
 
@@ -263,9 +266,11 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
     const byColon = split ? readClose(`close ${split[1]!}`) : null;
     const lead = bare && !whole && !byColon ? LEAD_REASON.exec(tail) : null;
-    const byLead = lead ? readClose(`close ${lead[1]!}`) : null;
+    const byLead = lead ? readClose(`close ${lead[1] ?? lead[2]!}`) : null;
     const named = whole ?? byColon ?? byLead;
-    const rest = byColon ? split![2]! : byLead ? lead![2]! : "";
+    const rest = byColon ? split![2]! : byLead ? lead![3]! : "";
+    // A comment after a duplicate's reason that names more items leaves the choice of item to the router.
+    if (byLead?.as === "duplicate" && NAMES_ITEM.test(rest)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
     const said = whole ? "" : named ? (emptyTail(rest) ? "" : rest.trim()) : tail;
     if (bare && !named && DUPLICATE_LEAD.test(tail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
