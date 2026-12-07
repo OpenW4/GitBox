@@ -325,6 +325,10 @@ describe("next() on a pull request", () => {
 
     const human = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, humanRule: "human-review" } }));
     assert.ok(human.type === "ask" && human.ask.kind === "cannot");
+    // A repin-failed refusal stored before the rename to "landing queue" still asks, in the new name.
+    const oldRepin = { reason: "the merge train could not repin dep to 12345678 for its car: lockfile", canClear: false, at: NOW };
+    const repin = decide(pr({ row: approved(), review: covered, merge: { ...pr().merge, refused: oldRepin, humanRule: "repin-failed" } }));
+    assert.ok(repin.type === "ask" && repin.ask.kind === "cannot" && repin.ask.text.includes("landing queue could not repin dep") && !repin.ask.text.includes("merge train"));
 
     // Two failed tries of ci-fix at this head: a question, never a third try.
     const red = { ...pr().ci, state: "red" as const, failing: [{ id: "t1" }], noNewFailures: false as const };

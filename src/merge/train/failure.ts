@@ -640,7 +640,7 @@ async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions):
   if (idx < 0) return null;
   // The wait note on the red car (applyVerdict, carFixed) goes with it (outside.ts carryOf).
   const onTop = await movedOnTop(ctx, car);
-  const reason = `its CI failed, and its PRs move to the top of the train while the failure is diagnosed; the other PRs are rebuilt on its base`;
+  const reason = `its CI failed, and its PRs move to the top of the landing queue while the failure is diagnosed; the other PRs are rebuilt on its base`;
   ctx.log(`  ${car.branch}: ${reason}`);
   const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "below" }, { ...o.rebuild, pack: true, onTop });
   const top = stackOf(after).at(-1);

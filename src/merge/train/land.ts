@@ -185,7 +185,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       return train;
     }
     if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return train;
-    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
+    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the landing queue: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
@@ -229,7 +229,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
       // above the landing that waits for its triage, the car is left as it is until the triage ends.
       if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
-      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
+      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the landing queue: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing
@@ -240,7 +240,7 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // and the push, leaves the success to the status pass (src/merge/check.ts wantedCheck) and to the next pass's landedAlready.
     const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     if (checked) {
-      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });
+      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's landing queue lands this commit"), details: { car: topCar.branch } });
       if (!posted.ok) {
         const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
         ctx.log(`  ${topCar.branch}: not landed: ${why}`);

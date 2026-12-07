@@ -256,7 +256,7 @@ export const TOOLS = [
   },
   {
     name: "list_merge_queue",
-    description: "The merge queue as on the dashboard's Merge train page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, when each is expected to land (`lands`: the estimate, the late case, the check that ends last and the cars it comes from; null for a red car and the cars built on it), its checks (name, state, required or optional, link) and its timeline; and `nextCars`, for each repo the PRs in no car wait in, when the next car leaves and lands.",
+    description: "The landing queue as on the dashboard's Landing queue page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the landing queue (car n of m), who approved it and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, when each is expected to land (`lands`: the estimate, the late case, the check that ends last and the cars it comes from; null for a red car and the cars built on it), its checks (name, state, required or optional, link) and its timeline; and `nextCars`, for each repo the PRs in no car wait in, when the next car leaves and lands.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -275,13 +275,13 @@ export const TOOLS = [
   },
   {
     name: "overview",
-    description: "Whether AutoCraft is healthy or stuck, as on the dashboard's Overview page, over the repositories you can see: capacity (connected Task Runners, call slots in total, in use now and on average over the last hour and day, per model family, staff only; model calls waiting for a slot and the oldest wait), the flow of work (items working, waiting by wait kind, needing an answer and held, the oldest of each and how many did not move for 2 hours), the last 24 hours' throughput (PRs merged by AutoCraft and by others per hour and repo, approval-to-merge p50 and p90 in minutes, reviews, fix-ups and implementations finished), each merge train (PRs queued, cars in CI and minutes left, cars rebuilt by reason, car CI jobs waiting for a runner over 10 minutes), AutoCraft's queues (tasks, jobs against the job ceiling, pending GitHub writes, the write budget per owner (staff only), failed jobs of the last hour by step, tripped breakers) and, for staff, the service (runner copies, database connections, writer-lock wait, build and workspace pods, when the runner started). Each count comes with the dashboard link of the list behind it.",
+    description: "Whether AutoCraft is healthy or stuck, as on the dashboard's Overview page, over the repositories you can see: capacity (connected Task Runners, call slots in total, in use now and on average over the last hour and day, per model family, staff only; model calls waiting for a slot and the oldest wait), the flow of work (items working, waiting by wait kind, needing an answer and held, the oldest of each and how many did not move for 2 hours), the last 24 hours' throughput (PRs merged by AutoCraft and by others per hour and repo, approval-to-merge p50 and p90 in minutes, reviews, fix-ups and implementations finished), each landing queue (PRs queued, cars in CI and minutes left, cars rebuilt by reason, car CI jobs waiting for a runner over 10 minutes), AutoCraft's queues (tasks, jobs against the job ceiling, pending GitHub writes, the write budget per owner (staff only), failed jobs of the last hour by step, tripped breakers) and, for staff, the service (runner copies, database connections, writer-lock wait, build and workspace pods, when the runner started). Each count comes with the dashboard link of the list behind it.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
   {
     name: "monitor",
-    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and merge train cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each merge train's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
+    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -460,7 +460,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_merge_settings",
-    description: "Sets a repository's merge train settings. quiet_minutes (0 to 30, default 2): a car closes once no PR was approved for this long. hold_minutes (1 to 120), or hold_auto true for the default of its CI time / 6 clamped to 5 to 15 minutes: the oldest waiting PR waits at most this long. runs (1 to 8, default 4): the most car CI runs in flight. beta (0 to 10, default 1): how readily a car stacks on a running one. takeover_hours (0 to 2160, default 24): the hours a maintainer's changes-requested review stands with no activity of the author before AutoCraft makes the requested changes, proves them and dismisses the review; 0 turns that off. Operators, and maintainers with write access to the repository. list_repos shows the settings.",
+    description: "Sets a repository's landing queue settings. quiet_minutes (0 to 30, default 2): a car closes once no PR was approved for this long. hold_minutes (1 to 120), or hold_auto true for the default of its CI time / 6 clamped to 5 to 15 minutes: the oldest waiting PR waits at most this long. runs (1 to 8, default 4): the most car CI runs in flight. beta (0 to 10, default 1): how readily a car stacks on a running one. takeover_hours (0 to 2160, default 24): the hours a maintainer's changes-requested review stands with no activity of the author before AutoCraft makes the requested changes, proves them and dismisses the review; 0 turns that off. Operators, and maintainers with write access to the repository. list_repos shows the settings.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
@@ -475,7 +475,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "set_merge_dry_run",
-    description: "Puts a repository's merge queue in dry run, or back to live. In dry run the train works out what it would do and records it on each item, and pushes, opens and merges nothing. Operators, and maintainers with write access to the repository. list_repos shows it.",
+    description: "Puts a repository's landing queue in dry run, or back to live. In dry run the landing queue works out what it would do and records it on each item, and pushes, opens and merges nothing. Operators, and maintainers with write access to the repository. list_repos shows it.",
     inputSchema: { type: "object", additionalProperties: false, required: ["repo", "on"], properties: { repo: { type: "string", description: REPO_HELP }, on: { type: "boolean", description: "true: dry run; false: live." } } },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -525,7 +525,7 @@ export const REPO_CONTROL_TOOLS = [
 export const MERGE_REPORT_TOOLS = [
   {
     name: "get_merge_report",
-    description: "A repository's merge report per UTC day and for the window, as `merge report` prints it: merges and AutoCraft's share, merge latency by stretch, red time of the default branch, cars started, superseded and landed, the cars' CI minutes and runner queue time, PRs ejected from red cars; the train's measures now (CI time C, approval rate, ejection share, runner queue time, CI minutes), each culprit source's accuracy and the known flakes.",
+    description: "A repository's merge report per UTC day and for the window, as `merge report` prints it: merges and AutoCraft's share, merge latency by stretch, red time of the default branch, cars started, superseded and landed, the cars' CI minutes and runner queue time, PRs ejected from red cars; the landing queue's measures now (CI time C, approval rate, ejection share, runner queue time, CI minutes), each culprit source's accuracy and the known flakes.",
     inputSchema: { type: "object", additionalProperties: false, required: ["repo"], properties: { repo: { type: "string", description: REPO_HELP }, days: { type: "integer", minimum: 1, maximum: 90, description: "Days back from now (default 14)." } } },
     annotations: { readOnlyHint: true },
   },
@@ -918,7 +918,7 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
       ...(trip && { mergeBreaker: { breaker: trip.stage, reason: trip.reason, trippedAt: trip.trippedAt } }),
     };
   });
-  return show(`${rows.length} repositories with their settings (merge: the merge train's settings, dry run and merge check). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker).`, "repositories", rows);
+  return show(`${rows.length} repositories with their settings (merge: the landing queue's settings, dry run and merge check). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker).`, "repositories", rows);
 }
 
 const NO_ANSWER = "this credential cannot send commands: on the dashboard's Connect page, make a token that sends commands, or allow commands for this Task Runner";
@@ -1809,7 +1809,7 @@ async function setMergeSettingsTool(env: McpEnv, raw: unknown): Promise<ToolResu
   };
   const r = await adm.setMergeSettings(env.db, reqOf(user, { method: "POST", json }));
   const text = (x: typeof r.now) => `quiet ${x.quietMinutes} min, hold ${x.holdMinutes === null ? "auto" : `${x.holdMinutes} min`}, runs ${x.runs}, beta ${x.beta}, review takeover ${takeoverHoursText(x.takeoverHours)}`;
-  return { text: `The merge train of ${repo}: ${text(r.now)} (was ${text(r.was)}).` };
+  return { text: `The landing queue of ${repo}: ${text(r.now)} (was ${text(r.was)}).` };
 }
 
 /** set_merge_dry_run: POST /api/repos/merge-dry-run. */

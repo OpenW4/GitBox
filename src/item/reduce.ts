@@ -590,7 +590,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
         case "needs-resolution": {
           const resolution = f?.kind === "pr" && f.github.head === m.head ? f.landing.resolution : null;
           row.mergeRefused = {
-            head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the merge train`, canClear: true,
+            head: m.head, at: event.at, reason: `does not merge onto ${m.base.slice(0, 7)} in the landing queue`, canClear: true,
             conflict: { main: m.base, commit: resolution?.commit ?? null },
           };
           break;

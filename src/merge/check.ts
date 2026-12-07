@@ -123,11 +123,11 @@ export function queueText(v: Pick<View, "public" | "label"> & { queue: View["que
   // The check run is public on GitHub: the state's public form, never its runner or infrastructure detail.
   if (!q) return clip(v.public || v.label);
   if (q.car) {
-    const car = t("Car {index} in the merge train", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+    const car = t("Car {index} in the landing queue", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
     if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
     return q.car.minutesLeft > 0 ? t("{car}: about {minutes} minutes of CI left", { car, minutes: q.car.minutesLeft }) : t("{car}: CI ends soon", { car });
   }
-  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the merge queue");
+  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the landing queue");
 }
 
 /**

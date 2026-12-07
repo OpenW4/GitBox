@@ -109,7 +109,7 @@ export async function detectNow(db: Db, s: MonitorSources, nowMs: number, log: (
 
 type Ref = { repo: string; number: number };
 const refKey = (r: Ref): string => `${r.repo}#${r.number}`;
-const trainPath = (repo: string): string => `/merge-train?repo=${encodeURIComponent(repo)}`;
+const trainPath = (repo: string): string => `/landing-queue?repo=${encodeURIComponent(repo)}`;
 const EVIDENCE_SHOWN = 10;
 const BLOCKED_SHOWN = 50;
 /** Detectors shown to staff only: rates over many runs, and notes with Task Runners' logins, counts and free slots. */
@@ -119,7 +119,7 @@ const STAFF_ONLY: ReadonlySet<string> = new Set<Detector>(["rate-drop", "task-wa
 function linkOf(e: EvalEvidence): string | null {
   const kind = e.id.slice(0, e.id.indexOf(":"));
   if (e.ref && ["item", "run", "question", "task"].includes(kind)) return itemPath(e.ref.repo, e.ref.number);
-  if (kind === "car") return e.repo ? trainPath(e.repo) : "/merge-train";
+  if (kind === "car") return e.repo ? trainPath(e.repo) : "/landing-queue";
   if (kind === "job") return "/pipeline";
   if (kind === "call" || kind === "agent-run") return "/agents";
   if (kind === "build") return "/envs";
@@ -234,7 +234,7 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
   });
 }
 
-const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and train records", health: "health checks", "runner-waits": "Task Runner waits" };
+const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits" };
 
 /** Item references as `repo#n, …`, with how many more there are beyond those listed. */
 const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
@@ -273,6 +273,6 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
       lines.push(`  folded: ${head(x)}${own.length || more > 0 ? `  also blocks ${refList(own, more)}` : ""}`);
     }
   }
-  for (const t of r.trains) lines.push(`train ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
+  for (const t of r.trains) lines.push(`landing queue ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
   return lines;
 }
