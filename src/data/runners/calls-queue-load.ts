@@ -29,8 +29,9 @@ export async function loadQueueFor(db: Db, now: number, signature?: string): Pro
       "released_by", "released_token", "released_at", "release_wait_ms", "picked_by", "picked_at", "pick_until", "asked_model", "queued_ms", "queued_since", "error", "job_id", "for_login", "bound_slot", "fallback_login", "lane", "timeout_ms", "refused_token"])
       // The texts that never change, only for calls not parsed before.
       .select((eb) => [eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("items")).end().as("items"), eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.ref("repos")).end().as("repos"),
-        // A workspace session's call: the workspace it uses is bound to it in the transaction that queued it (src/build/workspace-call.ts).
-        eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.case().when(eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))).then(1).else(0).end()).end().as("workspace")])
+        // A workspace session's call: it names its workspace (a read-only sibling too), or the workspace bound to it in the transaction
+        // that queued it names the call (src/build/workspace-call.ts).
+        eb.case().when(inList(db, "id", seenIds, "bigint", true)).then(eb.case().when(eb.or([eb("c.workspace_id", "is not", null), eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))])).then(1).else(0).end()).end().as("workspace")])
       .where("state", "=", literal("queued"))),
     loadRunningCounts(db, now),
   ]));
