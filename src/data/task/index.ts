@@ -272,7 +272,8 @@ const OWN_CHAIN_MAX = 5;
  * bound counts those ends since the newest outcome or stop that went on (`infraBound`) and the newest same-error streak of one
  * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
  * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
- * is still pending does not reset it either. Not counted:
+ * is still pending does not reset it either, unless a run had gone on from it before it was dropped (StoppedData.wentOnBefore).
+ * Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
  * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
  * that went on already) was a failed work try.
@@ -386,9 +387,11 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
       }
     } else if (r.end_kind === "infra" && unread && !givenBack && inWindow) e.unread = (e.unread ?? 0) + 1;
-    // Only an outcome or a stop the next run went on from ends the bound: a dropped stop started over at the seed, and a pending
-    // one may still be dropped.
-    else if ((r.end_kind === "outcome" || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
+    // Only an outcome or a stop a run went on from ends the bound: a dropped stop started over at the seed, and a pending one may
+    // still be dropped. A stop dropped after a run had gone on from it (StoppedData.wentOnBefore) still ends it, though it no
+    // longer counts among the task's stops that went on.
+    else if ((r.end_kind === "outcome" || (stopped && (wentOnOfLayer(r.layer as string) === true
+      || (r.layer === STOP_LAYERS.dropped && parse<StoppedData | null>(r.end_data as string | null, null)?.wentOnBefore === true)))) && boundWindow) {
       delete e.sameInfra;
       delete e.infraBound;
     }
@@ -513,7 +516,11 @@ const movedEnd = (r: { end_kind: string | null; end_data: string | null }): bool
   r.end_kind === "infra" && typeof parse<InfraData>(r.end_data, {}).movedTo === "string";
 
 /** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
-type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
+type StoppedData = {
+  limit: SessionLimit; note: string; fromStop?: true;
+  /** A stop a run went on from and a later run dropped, its workspace or session gone (markStop); endRun never sets it. */
+  wentOnBefore?: true;
+};
 
 /**
  * Whether a run failed on AutoCraft's own fault: fault `own`, or layer `harness`, the only mark of a release before the fault
@@ -685,13 +692,31 @@ export async function taskStops(db: Db, taskId: number, exclude: number | null =
 }
 
 /**
- * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). A stop that went on stays so: the run
- * after an infra end looks at the same pending stop again, and its workspace may be gone by then. 1 statement.
+ * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). The run after an infra end looks at
+ * the same pending stop again: when it finds the workspace or session gone, it starts at the kind's seed and the stop counts
+ * as dropped (not pending, not among the stops that went on), and a stop that had gone on keeps that in its end_data
+ * (StoppedData.wentOnBefore), so triesAt still ends the infra bound at it. A stop already dropped stays as it is. Marking
+ * went on: 1 statement; marking dropped: 2 statements.
  */
 export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
-    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
+  if (wentOn) {
+    await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: STOP_LAYERS.wentOn })
+      .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
+    return;
+  }
+  await db.write(async () => {
+    const r = await q.get(q.k.selectFrom("task_runs").select(["layer", "end_data"]).where("id", "=", runId).where("end_kind", "=", "infra"));
+    if (r?.layer === STOP_LAYERS.stopped) {
+      await q.run(q.k.updateTable("task_runs").set({ layer: STOP_LAYERS.dropped })
+        .where("id", "=", runId).where("end_kind", "=", "infra").where("layer", "=", STOP_LAYERS.stopped));
+    } else if (r?.layer === STOP_LAYERS.wentOn) {
+      // The layer guard keeps a mark made since the read from being overwritten with stale end_data.
+      const d = parse<StoppedData>(r.end_data as string | null, { limit: "cap", note: "" });
+      await q.run(q.k.updateTable("task_runs").set({ layer: STOP_LAYERS.dropped, end_data: json({ ...d, wentOnBefore: true as const } satisfies StoppedData) })
+        .where("id", "=", runId).where("end_kind", "=", "infra").where("layer", "=", STOP_LAYERS.wentOn));
+    }
+  });
 }
 
 /** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
