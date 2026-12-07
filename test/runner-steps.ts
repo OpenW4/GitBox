@@ -206,4 +206,31 @@ export const steps: StepDef[] = [
       return `${failed} failed`;
     },
   },
+  {
+    name: "test-after-commit",
+    title: "After-commit work",
+    description:
+      "Test step: returns at once from a write whose after-commit work runs in the background. `lands`: that work waits for a token_usage row `go-<job>`, then writes `after-commit-<job>`; `never`: it never ends.",
+    stage: 2,
+    requires: "operator",
+    params: [{ name: "mode", label: "Mode", kind: "enum", options: ["lands", "never"], default: "lands" }],
+    run: async (ctx) => {
+      const id = ctx.job.id;
+      const q = queryDb(ctx.db);
+      await ctx.db.write(async () => {
+        await q.prepare("UPDATE jobs SET progress = 'after-commit queued' WHERE id = ?").run(id);
+        ctx.db.afterCommit(async () => {
+          if (ctx.params.mode === "never") return await new Promise<never>(() => {});
+          for (let end = Date.now() + 60_000; Date.now() < end; await sleep(50)) {
+            if (!await q.prepare("SELECT 1 AS one FROM token_usage WHERE agent = ?").get(`go-${id}`)) continue;
+            const t = new Date().toISOString();
+            await q.prepare(`INSERT INTO token_usage (run_id, agent, stage, model, items, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, started_at, ended_at, cost_usd)
+              VALUES ('test-run', ?, 'test', 'fake', 1, 0, 0, 0, 0, ?, ?, 0)`).run(`after-commit-${id}`, t, t);
+            return;
+          }
+        });
+      }, { afterCommit: "background" });
+      return "after-commit work left running";
+    },
+  },
 ];
