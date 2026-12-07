@@ -249,7 +249,7 @@ export const TOOLS = [
   },
   {
     name: "list_merge_queue",
-    description: "The merge queue as on the dashboard's Merge train page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it (staff only) and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, when each is expected to land (`lands`: the estimate, the late case, the check that ends last and the cars it comes from; null for a red car and the cars built on it), its checks (name, state, required or optional, link) and its timeline; and `nextCars`, for each repo the PRs in no car wait in, when the next car leaves and lands.",
+    description: "The merge queue as on the dashboard's Merge train page: each queued PR in merge order per repo, with its place, state and state line (why it does not merge yet), weight, its car in the merge train (car n of m), who approved it and the reason a merge was refused, if any; and each repo's cars bottom first, with their integration PR, members, about how many minutes of CI they have left, what each waits on now, when each is expected to land (`lands`: the estimate, the late case, the check that ends last and the cars it comes from; null for a red car and the cars built on it), its checks (name, state, required or optional, link) and its timeline; and `nextCars`, for each repo the PRs in no car wait in, when the next car leaves and lands.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -1297,10 +1297,9 @@ async function listMergeQueue(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const all = queue.repos.flatMap((r) => r.entries.map((e) => ({ repo: r.repo, ...e, car: r.cars.find((c) => c.members.includes(e.item.number)) ?? null })));
   const page = all.slice(offset, offset + limit);
   const next = offset + limit < all.length ? String(offset + limit) : null;
-  const staff = user.role !== "viewer";
   const prs = page.map((e) => ({
     item: `${e.item.repo}#${e.item.number}`, title: e.title, author: e.author, state: e.label, line: e.line, place: e.place, weight: e.weight,
-    car: e.car ? e.car.index : null, carPr: e.car?.pr ?? null, approvedBy: staff ? e.approver : null, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
+    car: e.car ? e.car.index : null, carPr: e.car?.pr ?? null, approvedBy: e.approver, refused: e.refused, link: link(env, itemPath(e.item.repo, e.item.number)),
   }));
   const cars = queue.repos.flatMap((r) => r.cars.map((c) => ({ repo: r.repo, car: c.index, state: c.state, pr: c.pr, members: c.members.map((n) => `${r.repo}#${n}`), minutesLeft: c.minutesLeft,
     waitsOn: c.waitText, checks: c.checks.map((k) => ({ name: k.name, state: k.state, role: k.role, url: k.url })), openedAt: c.openedAt, ciStartedAt: c.ciStartedAt, ciEndsAt: c.ciEndsAt,
