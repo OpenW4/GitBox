@@ -1018,8 +1018,9 @@ export type MergeFacts = {
   /**
    * The newest car the train ejected the PR from at its current head as a culprit of the car's failure (merge_ejections; a
    * batch-era failed-alone batch counts the same): the car's tip whose CI failed, the tests that failed there (from its `ejected`
-   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's), or once the
-   * train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. `onMain`: once a CI fix of
+   * event), and the reason. Null once set aside (`batch-again`, or a CI fix that found the failure is not the PR's) at or after the
+   * ejection, or once the train found the failure was not the PR's (outcome `wrong`): the head joins no car while it holds. A later
+   * ejection at the same head shows again, whatever was set aside before it. `onMain`: once a CI fix of
    * the car ended at this head and the default branch moved past the car's base, that branch's head, which the next CI fix merges
    * the PR with in place of the base (TaskTrigger.onMain); null before then.
    */

@@ -502,6 +502,45 @@ describe("next() on a pull request", () => {
     assert.equal((await ejected())?.onMain, null, "a CI fix at another head");
   });
 
+  test("a head ejected again after its CI fix on the moved default branch set the first ejection aside is held again, in the facts and the merge guard", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { openBatch, recordEjections, releaseEjection } = await import("../src/data/merge/index.ts");
+    const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+    const { guardQueuedMerge } = await import("../src/github/guard.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), TIP2 = "f".repeat(40);
+    const T2 = "2026-11-29T11:00:00.000Z", T3 = "2026-11-29T12:00:00.000Z";
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+    const item = { repo: "app", number: 5 };
+    await ensureItemRow(db, item, "pr", NOW);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA, mergeQueued: { head: H, at: NOW } }, r.version);
+    const members = [{ number: 5, head_oid: H }];
+    const { id: car7 } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP, parentId: null, taskId: null, members, at: NOW, build: null, runId: "1", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car: car7, at: NOW, source: "trace", reason: "its change breaks a test" }]);
+    const ejected = async () => { const f = await loadFacts(db, item, T3); assert.ok(f?.kind === "pr"); return f.merge.ejected; };
+    const live = async () => ({ state: "OPEN" as const, head: H, draft: false, mergeable: "MERGEABLE" });
+    const refused = async () => { const g = await guardQueuedMerge(db, item, H, live); return "refused" in g ? g.refused : null; };
+    assert.equal((await ejected())?.car, car7);
+    assert.match((await refused()) ?? "", /ejected from a merge car/);
+
+    // The CI fix on the moved default branch (`ci-fix:main`) ended nothing-to-do: the core's step sets the ejection aside at its time.
+    await releaseEjection(db, "core", { ...item, head: H }, car7, "the CI fix found the failure is not the PR's", T2);
+    assert.equal(await ejected(), null, "the set-aside clears the ejection");
+    assert.equal(await refused(), null, "the guard lets the set-aside head through");
+
+    // The head goes into a new car and is ejected again from it: the earlier set-aside does not cover the new ejection.
+    const { id: car9 } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP2, parentId: null, taskId: null, members, at: T2, build: null, runId: "2", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car: car9, at: T3, source: "trace", reason: "its change breaks a test again" }]);
+    assert.equal((await ejected())?.car, car9, "the new ejection holds the head");
+    assert.match((await refused()) ?? "", /ejected from a merge car/);
+  });
+
   test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {
     // Counting: two not-ours ends at one head are no work tries (triesAt), and the update next() started is recorded per main head.
     const { connectDb } = await import("./helpers/raw-db.ts");
