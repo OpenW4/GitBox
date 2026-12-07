@@ -18,14 +18,16 @@ const refsOf = (s: string | null): { repo: string; number: number }[] => {
 /**
  * Everything the detectors read, in two waves. First: queued calls and the Task Runners, queued and running jobs, jobs that
  * ended since `sinceMs`, audit rows since then (only the error of their details), PRs merged since `mergedSinceMs`
- * with their Claude calls by prompt, build tasks that ended since `buildsSinceMs` or run now (their step times only when they
- * ended since `sinceMs`), and the item core's task runs claimed since `sinceMs`. Then: the runs' first model calls and the
+ * with their Claude calls by prompt, build tasks that ended since `buildsSinceMs` or run now (their planned step names, and their
+ * step times only when they ended since `sinceMs`), and the item core's task runs claimed since `sinceMs`. Then: the runs' first model calls and the
  * pod phase times of the builds and of the runs' workspaces.
  */
 export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs: number; buildsSinceMs: number }): Promise<EvalFacts> {
   const q = queryDb(db);
   const since = iso(o.sinceMs);
-  const [calls, runners, live, ended, audit, merged, builds, runs] = await db.together(() => Promise.all([
+  const buildsWhere = (eb: kx.AnyEb) => eb.or([eb.and([eb("ended_at", ">=", iso(o.buildsSinceMs)), eb("state", "in", ["done", "failed"])]), eb("state", "in", ["claimed", "running"])]);
+  const planName = kx.jsonEachField(db, "b.plan", "name", "p");
+  const [calls, runners, live, ended, audit, merged, builds, planned, runs] = await db.together(() => Promise.all([
     q.all(q.k.selectFrom("remote_calls").select(["id", "job_id", "step", "prompt_id", "repo", "queued_since", "no_taker_since", "items"]).where("state", "=", "queued")),
     q.all(q.k.selectFrom("remote_helpers").select(["readiness", "reported_at", "slots", "busy"])),
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "state", "requested_at", "started_at"]).where(kx.inList(db, "state", ["queued", "running"]))),
@@ -38,7 +40,8 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
       .groupBy(["i.repo", "i.number", "i.merged_at", "ar.prompt_id"])),
     q.all(q.k.selectFrom("build_tasks").select((eb) => ["id", "step", "repo", "number", "state", "queued_at", "claimed_at", "ended_at",
       eb.case().when("ended_at", ">=", since).then(eb.ref("results")).else(eb.lit(null)).end().as("results")])
-      .where((eb) => eb.or([eb.and([eb("ended_at", ">=", iso(o.buildsSinceMs)), eb("state", "in", ["done", "failed"])]), eb("state", "in", ["claimed", "running"])]))),
+      .where(buildsWhere)),
+    q.all(q.k.selectFrom("build_tasks as b").crossJoin(planName.from).select(["b.id", planName.value.as("name")]).where(buildsWhere)),
     q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
       .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id", "t.state"])
       .where("r.claimed_at", ">=", since)),
@@ -52,6 +55,8 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     loadPodPhases(db, "build", recent),
     loadPodPhases(db, "workspace", wsIds),
   ]));
+  const plans = new Map<number, string[]>();
+  for (const r of planned) if (r.name !== null) (plans.get(Number(r.id)) ?? plans.set(Number(r.id), []).get(Number(r.id))!).push(r.name);
   const byPr = new Map<string, EvalFacts["merged"][number]>();
   for (const r of merged) {
     const k = `${r.repo}#${r.number}`;
@@ -67,7 +72,7 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     merged: [...byPr.values()],
     builds: builds.map((b) => ({
       id: Number(b.id), step: b.step, repo: b.repo, number: b.number === null ? null : Number(b.number), state: b.state, queuedAt: b.queued_at, claimedAt: b.claimed_at, endedAt: b.ended_at,
-      steps: b.results === null ? null : stepTimes(b.results),
+      plan: (plans.get(Number(b.id)) ?? []).sort(), steps: b.results === null ? null : stepTimes(b.results),
     })),
     taskRuns: runs.map((r) => ({
       id: Number(r.id), taskId: Number(r.task_id), kind: r.kind, repo: r.repo, number: Number(r.number), try: Number(r.try), claimedAt: r.claimed_at, endedAt: r.ended_at, endKind: r.end_kind, outcome: r.outcome,

@@ -24,6 +24,14 @@ let whole: Held | null = null;
 /** The longest time since the last turn seen at a section's start or end, with the path that saw it. */
 let seen: Held | null = null;
 
+/** Told the path of each section as it starts, while sections are on: the runner's watchdog (src/runner/watchdog.ts). */
+let enterHook: ((path: string) => void) | null = null;
+
+/** Sets (or with null clears) the function told each section's path as the section starts. */
+export function onSectionEnter(fn: ((path: string) => void) | null): void {
+  enterHook = fn;
+}
+
 export function sectionsOn(v: boolean): void {
   on = v;
   lastTurn = performance.now();
@@ -81,6 +89,7 @@ function run<T>(label: string, fn: () => T, root: boolean): T {
   if (!on) return fn();
   const parent = scope.getStore();
   const path = parent && !root ? `${parent}/${label}` : label;
+  enterHook?.(path);
   const t0 = performance.now(), turn0 = turns;
   // What ran before this section began belongs to the one it runs in.
   look(parent ?? "", t0);

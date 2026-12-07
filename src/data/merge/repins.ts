@@ -41,11 +41,11 @@ export async function loadCarRepin(db: Db, repo: string, from: string): Promise<
   return rows[0] ? repinOf(rows[0] as Row) : null;
 }
 
-/** The failed repin tries of `repo` since `since`, newest first. 1 statement. */
-export async function loadFailedRepins(db: Db, repo: string, since: string): Promise<CarRepin[]> {
+/** The ended (failed or done) repin tries of `repo` updated since `since`, newest update first. 1 statement. */
+export async function loadEndedRepins(db: Db, repo: string, since: string): Promise<CarRepin[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_car_repins").select([...COLUMNS]).where("repo", "=", repo).where("state", "=", "failed")
-    .where("updated_at", ">=", since).orderBy("id", "desc"), { label: "merge.failedRepins" });
+  const rows = await q.all(q.k.selectFrom("merge_car_repins").select([...COLUMNS]).where("repo", "=", repo).where("state", "in", ["failed", "done"])
+    .where("updated_at", ">=", since).orderBy("updated_at", "desc").orderBy("id", "desc"), { label: "merge.endedRepins" });
   return rows.map((r) => repinOf(r as Row));
 }
 
