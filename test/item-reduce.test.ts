@@ -121,7 +121,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     answer: async () => null,
     enqueue: async (_db, effects) => { s.effects.push(...effects); return effects.map(() => 0); },
     followUpEffects: async () => [],
-    postMergeReviewDue: async () => false,
+    postMergeReviewDue: async () => null,
     onMainCi: async () => null,
     emit: async () => {},
     prefetchSensitive: async () => {},
@@ -795,6 +795,73 @@ test("an approved item's full review plans the findings its recommendation fixes
   assert.equal(fix([1, 4], cannot).asks.length, 0, "a blocker beside it is tried alone first before the protected file is asked about");
 });
 
+test("a pre-merge review plans its blocking and in-file findings, and a failed fix-up check sends one more fix before it asks", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const task = (scope: Task["scope"], trigger: Task["trigger"] = {}): Task => ({
+    id: 9, item: key(1), kind: "review", scope, pushes: false, instruction: null, trigger, requestedBy: null, headAtStart: "h2",
+    state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+  });
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const states = (row: ItemRow) => row.parts.map((p) => `${p.n}:${p.state}${p.recommended ? ":recommended" : ""}`);
+  const approved = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h2" });
+
+  // Blocking: planned; small and in a file the PR changes: planned as recommended (one fix-up before the merge); elsewhere: listed.
+  const pre: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [
+    { n: 1, title: "Drops the last row", detail: "", blocking: true, class: "regression", file: "src/table.rs", line: 3 },
+    { n: 2, title: "Unclear name", detail: "", blocking: false, file: "src/table.rs", line: 9, inPr: true },
+    { n: 3, title: "Old helper elsewhere", detail: "", blocking: false, file: "src/other.rs", line: 1 },
+  ] } };
+  const reviewed = applyIntent(approved, ended, { facts: null, task: task("pre-merge"), end: pre }).row;
+  assert.deepEqual(states(reviewed), ["1:planned", "2:planned:recommended", "3:listed"]);
+
+  // The fix-up made them; its check found part 1 not made: planned again, once, for one more fix.
+  const made = { ...reviewed, parts: reviewed.parts.map((p) => (p.n !== 3 ? { ...p, state: "fixed" as const } : p)) };
+  const check = task("fix-check", { fixTask: 12, parts: [1, 2] });
+  const failing = (part: number): RunEnd => ({ end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ n: 4, title: "Still drops the row", detail: "", blocking: true, file: "src/table.rs", line: 3, part }] } });
+  const once = applyIntent(made, ended, { facts: null, task: check, end: failing(1) });
+  assert.deepEqual(states(once.row), ["1:planned", "2:fixed:recommended", "3:listed"]);
+  assert.ok(!once.failedTwice && !once.asks.length, "a first failure sends one more fix and asks nobody");
+  // A clean check changes nothing.
+  assert.deepEqual(states(applyIntent(made, ended, { facts: null, task: check, end: { end: "outcome", outcome: "replied", result: { summary: "fine" } } }).row), states(made));
+  // A defect of the fix-up's own diff that names no part becomes a new blocking part, planned.
+  const loose: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ n: 4, title: "Breaks the build", detail: "", blocking: true, file: "src/table.rs", line: 5 }] } };
+  assert.deepEqual(states(applyIntent(made, ended, { facts: null, task: check, end: loose }).row), ["1:fixed", "2:fixed:recommended", "3:listed", "4:planned"]);
+
+  // The second failure of the same part: a blocking part asks failed-twice about the fix; a recommended one is listed again.
+  const again = { ...once.row, parts: once.row.parts.map((p) => (p.n === 1 ? { ...p, state: "fixed" as const } : p)) };
+  const twice = applyIntent(again, ended, { facts: null, task: check, end: failing(1) });
+  assert.equal(twice.failedTwice?.ask.kind, "failed-twice");
+  assert.equal(twice.failedTwice?.ask.cause.kind === "failed-twice" && twice.failedTwice.ask.cause.task, "fix");
+  const smallTwice = { ...made, parts: made.parts.map((p) => (p.n === 2 ? { ...p, checkFailed: 1 } : p)) };
+  const listed = applyIntent(smallTwice, ended, { facts: null, task: check, end: failing(2) });
+  assert.deepEqual(states(listed.row), ["1:fixed", "2:listed", "3:listed"]);
+  assert.ok(!listed.failedTwice, "a recommended part that fails twice goes to the follow-ups, and the merge goes on");
+
+  // A finding that restates a targeted part in its own words, with no `part`, still plans that part again, and what the check found
+  // missing stays with the part.
+  const restated: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Drops the last row", detail: "the row is still dropped", blocking: true, file: "src/table.rs", line: 3 }] } };
+  const replanned = applyIntent(made, ended, { facts: null, task: check, end: restated }).row;
+  assert.deepEqual([replanned.parts[0]?.state, replanned.parts.length, replanned.parts[0]?.checkFailed], ["planned", made.parts.length, 1]);
+  assert.match(replanned.parts[0]?.notMade ?? "", /still dropped/);
+  // A non-blocking finding that names a part is kept as well (a recommended part not made does not block).
+  const soft: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Unclear name", detail: "", blocking: false, file: "src/table.rs", line: 9, part: 2 }] } };
+  assert.equal(applyIntent(made, ended, { facts: null, task: check, end: soft }).row.parts[1]?.state, "planned");
+
+  // A chain of check findings that name no part is bounded: the part the first one added is checked once it is made, and a finding
+  // of that check stops the fix as a part found not made twice does.
+  const first = applyIntent(made, ended, { facts: null, task: check, end: loose });
+  assert.ok(!first.failedTwice);
+  const madeAgain = { ...first.row, parts: first.row.parts.map((p) => (p.n === 4 ? { ...p, state: "fixed" as const } : p)) };
+  const next: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Breaks the tests", detail: "", blocking: true, file: "src/table.rs", line: 6 }] } };
+  assert.equal(applyIntent(madeAgain, ended, { facts: null, task: task("fix-check", { fixTask: 13, parts: [4] }), end: next }).failedTwice?.ask.kind, "failed-twice");
+
+  // A retry that answers "already made" with no push for a part its check found not made is no cover: the part stays planned.
+  const claim: RunEnd = { end: "outcome", outcome: "nothing-to-do", result: { summary: "made", fixedParts: [1] } };
+  const retry = applyIntent(once.row, ended, { facts: null, task: { ...task(null, { parts: [1] }), kind: "fix", pushes: true }, end: claim });
+  assert.equal(retry.row.parts[0]?.state, "planned");
+  assert.equal(retry.failedTwice?.ask.kind, "failed-twice");
+});
+
 test("a fix-up and a review and implement sent before the review carry on from its end without asking, and never approve the merge", () => {
   const by = { login: "mira", at: T0, via: "github" as const };
   const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 7, runId: 1 };
@@ -951,6 +1018,45 @@ test("a hold of a queued PR wakes the merge pass, which takes it out of its car;
     await reduceItem(db, { item: key(2), at: at(3), kind: "merge-event", event: { kind: "merged", item: key(2), head: "h1", sha: "m1", by: null } }, deps);
     assert.equal(s.rows.get(itemId(key(2)))!.mergeQueued, null, "the landed PR left the queue");
     assert.equal(leaves().length, 1, "neither a PR that stays queued nor one the train landed wakes the pass again");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a merge pause keeps a queued PR's car: no leave-merge, a mark at its queued head, cleared when it is queued again or held", async () => {
+  const db = await testDb();
+  try {
+    const mira = { login: "mira", at: T0, via: "github" as const };
+    const row = rowOf(1, { state: "waiting", goal: "merge", approved: mira, started: mira, acceptedHead: "h1", wait: runnerWait("mira"), mergeQueued: { head: "h1", at: T0 } });
+    const pausedWait = { kind: "paused", ref: `switch:${REPO}`, since: T0, detail: { by: "switch", step: "merge" } } as Wait;
+    let mode: "paused" | "merge" = "paused";
+    const { s, deps } = world([row], (f) => (f.row.parked ? { type: "done", state: "parked", why: "held" }
+      : mode === "paused" ? { type: "wait", wait: pausedWait, effects: [], why: "merging is paused" }
+      : { type: "merge", head: "h1", hold: runnerWait("mira"), why: "every merge rule holds" }));
+    deps.applyCommands = (r, commands, by) => {
+      const hold = commands.some((c) => c.word === "hold");
+      return { row: hold ? { ...r, parked: { kind: "hold", by: by.login, at: at(5) } } : r, tasks: [], effects: [], cancel: [], queuedBehind: null, line: hold ? "held" : "nothing" };
+    };
+    const stored = () => s.rows.get(itemId(key(1)))!;
+    const effects = (kind: Effect["kind"]) => s.effects.filter((e) => e.kind === kind);
+
+    await recheckItem(db, key(1), at(1), "recheck", { deps });
+    assert.equal(stored().mergeQueued, null, "the paused PR is out of the queue");
+    assert.deepEqual(stored().mergePaused, { head: "h1", at: T0 }, "marked paused at the head it was queued at");
+    assert.equal(effects("leave-merge").length, 0, "the pause does not wake the pass to take it out of its car");
+
+    mode = "merge";
+    await recheckItem(db, key(1), at(2), "recheck", { deps });
+    assert.equal(stored().mergeQueued?.head, "h1", "queued again once the pause lifts");
+    assert.equal(stored().mergePaused ?? null, null, "and the mark is gone");
+    assert.equal(effects("request-merge").length, 1, "the pass is woken for it");
+
+    mode = "paused";
+    await recheckItem(db, key(1), at(3), "recheck", { deps });
+    assert.deepEqual(stored().mergePaused?.head, "h1");
+    await reduceItem(db, { item: key(1), at: at(5), key: "comment:h1", kind: "command", by: { login: "mira", at: at(5), via: "github" }, commands: [{ word: "hold" }], text: "hold" }, deps);
+    assert.equal(stored().mergePaused ?? null, null, "a hold clears the mark");
+    assert.deepEqual(effects("leave-merge").map((e) => e.kind === "leave-merge" ? e.head : null), ["h1"], "and wakes the pass once to take the PR out of its car");
   } finally {
     await db.close();
   }

@@ -41,7 +41,7 @@ type StateDbRow = {
   merge_started_head: string | null; merge_started_at: string | null; merge_started_call: string | null; merge_refused: string | null; merge_held: string | null; update_first: string | null; dropped_work: string | null;
   tries_since: string | null; wait_kind: string | null; wait_ref: string | null; wait_since: string | null; wait_until: string | null;
   wait_detail: string | null; parked_kind: string | null; parked_by: string | null; parked_at: string | null;
-  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; review_asked_at?: string | null; version: number | string; updated_at: string;
+  pr_number: number | string | null; red_main: string | null; ignored: string | null; after_items?: string | null; carry: string | null; carried_from: string | null; head_left?: string | null; merge_paused?: string | null; review_asked_at?: string | null; version: number | string; updated_at: string;
 };
 
 /** ItemRow.after as stored: absent when it names nothing. */
@@ -80,6 +80,7 @@ function itemRowOf(r: StateDbRow): ItemRow {
     authorAsk: askBy === null ? null : { by: askBy, at: r.author_ask_at as string, ...(r.author_ask_text === null ? {} : { text: r.author_ask_text }) },
     requests: parse<TaskSpec[]>(r.requests, []),
     mergeQueued: queued,
+    mergePaused: parse<MergeQueued | null>(r.merge_paused ?? null, null),
     mergeStarted: started,
     mergeRefused: parse<MergeRefused | null>(r.merge_refused, null),
     updateFirst: parse<UpdateFirst | null>(r.update_first, null),
@@ -113,6 +114,7 @@ function stateCols(row: ItemRow) {
     requests: json(row.requests),
     // merge_mode and merge_held stay until their columns are dropped: every queued merge goes through the train.
     merge_head: row.mergeQueued?.head ?? null, merge_mode: row.mergeQueued ? "batch" : null, merge_queued_at: row.mergeQueued?.at ?? null,
+    merge_paused: jsonOrNull(row.mergePaused ?? null),
     merge_started_head: row.mergeStarted?.head ?? null, merge_started_at: row.mergeStarted?.at ?? null,
     merge_started_call: row.mergeStarted ? json(row.mergeStarted.call) : null,
     merge_refused: jsonOrNull(row.mergeRefused),
@@ -140,6 +142,21 @@ export async function mergeQueueRows(db: Db, repo: string): Promise<ItemRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("repo", "=", repo).where("merge_head", "is not", null));
   return rows.map((r) => itemRowOf(r as StateDbRow));
+}
+
+/**
+ * The repo's rows held out of the merge queue only by a merge pause or unread pins (merge_paused set, ItemRow.mergePaused), as each
+ * PR number with the head it was queued at: the merge pass keeps them in their cars.
+ */
+export async function mergePausedRows(db: Db, repo: string): Promise<Map<number, string>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(["number", "merge_paused"]).where("repo", "=", repo).where("merge_paused", "is not", null));
+  const out = new Map<number, string>();
+  for (const r of rows) {
+    const p = parse<MergeQueued | null>(r.merge_paused as string | null, null);
+    if (p) out.set(Number(r.number), p.head);
+  }
+  return out;
 }
 
 /** The repos with rows in the merge queue (merge_head set, index item_state_queue). */

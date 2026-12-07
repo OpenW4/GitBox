@@ -281,7 +281,7 @@ test("an outcome end or a stop the next run went on from still resets a live tas
   }
 });
 
-test("a stop that went on stays so when a later run marks the same stop dropped", async () => {
+test("a stop that went on and is then dropped still resets the infra bound", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);

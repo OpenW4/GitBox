@@ -1,6 +1,6 @@
 // Landing: the default branch moves only by fast-forward to a car tip whose own run is green (or has no new failures against its
-// base), with a compare-and-swap on the expected head; every car below lands with it. A lone PR whose green head already descends
-// from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
+// base), with a compare-and-swap on the expected head; every car below lands with it, so none of them may have failed. A lone PR
+// whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
 // before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
@@ -13,7 +13,7 @@ import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
-import { rebuildUnder, stackOf } from "./outside.ts";
+import { pausedMembers, rebuildUnder, stackOf } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
@@ -44,11 +44,17 @@ function landable(train: Train, mainHead: string): Car[] {
   return out;
 }
 
-/** The next landing: the highest car in `green` (ids whose run counts green), or none. Pure. */
-export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: string): LandPlan {
+/**
+ * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
+ * failed and does not count green) below it, or none. A failed car is ejected or rebuilt, never carried in under a green car. Pure.
+ */
+export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: string, failed: ReadonlySet<number> = new Set()): LandPlan {
   const stack = landable(train, mainHead);
   let top = -1;
-  for (const [i, c] of stack.entries()) if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
+  for (const [i, c] of stack.entries()) {
+    if (failed.has(c.id) && !green.has(c.id)) break;
+    if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
+  }
   if (top < 0) return { kind: "none" };
   return { kind: "car", car: stack[top]!.id, tip: stack[top]!.tip, expected: mainHead, carried: stack.slice(0, top).map((c) => c.id) };
 }
@@ -114,9 +120,14 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it; under a
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
     // as when the next pass finds the member gone (pass.ts leftQueue).
+    // One held out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: the landing waits for it.
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
+    if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; the landing waits until it is back in the merge queue`);
+      return train;
+    }
     return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 

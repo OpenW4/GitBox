@@ -70,7 +70,7 @@ const questions = [
 ];
 
 const task = (kind: Task["kind"], scope: string | null = null): Task => ({ kind, scope } as unknown as Task);
-const tasks = [task("review"), task("review", "delta"), task("review", "final"), task("review", "post-merge"), task("review", "issue"), task("fix"), task("ci-fix"),
+const tasks = [task("review"), task("review", "delta"), task("review", "final"), task("review", "post-merge"), task("review", "pre-merge"), task("review", "fix-check"), task("review", "issue"), task("fix"), task("ci-fix"),
   task("conflict"), task("update"), task("implement"), task("do", "push"), task("do", "read-only")];
 
 const row = (r: Partial<ItemRow>): ItemRow => ({ state: "idle", goal: null, wait: null, parked: null, mergeStarted: null, ...r } as unknown as ItemRow);
