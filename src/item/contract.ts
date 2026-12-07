@@ -966,10 +966,12 @@ export type ReviewFacts = {
   finalCovered: boolean;
   /** Goal review: the review is done and its recommendation is ready to ask. */
   reviewDone: boolean;
-  /** The newest review task's result, for the recommendation. */
+  /** The newest review task of any scope: the recommendation question's cause, so a newer review replaces the question. */
   lastReviewTaskId: number | null;
-  /** That review's recommendation; null while none is ready. */
+  /** The recommendation of the newest full review that gave one (a delta review gives none); null while none is ready. */
   recommendation: Recommendation | null;
+  /** The full review `recommendation` comes from; null with it. */
+  recommendationTaskId: number | null;
   /** The changed files that review says it did not read (TaskResult.uncovered); absent when it read them all. */
   uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */

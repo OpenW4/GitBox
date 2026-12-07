@@ -468,6 +468,8 @@ const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done"
  * our own pushes or author commits a delta review accepted (else check 8 comes first). `finalCovered`: a final, full or
  * accepted delta review at a head the current head is reached from by our own pushes alone: our fix-up after it owes no
  * new review (owner, 11-26). `reviewDone`: goal review, a full review done since the goal started gave its recommendation.
+ * `recommendation` comes from the newest full review that gave one, since a delta review gives none; `lastReviewTaskId` is the
+ * newest review of any scope, so a newer delta review still replaces the question it asked.
  * `aheadOfMirror`: the accepted head is our push the mirror has not seen yet (next() waits for the mirror). `readAt` is the start
  * of the mirror's last read of the item: once it is after our push and the head is still under it, someone removed the push.
  * `headLeft`: a run found the live head elsewhere while the mirror shows `head` and has not read the PR since (ItemRow.headLeft).
@@ -478,6 +480,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const full = reviews.filter((t) => t.scope === "full");
   const covers = (t: Task) => { const h = coveredHead(t); return h !== null && reachedByOwn(edges, h, head); };
   const final = reviews.filter((t) => (t.scope === "final" || t.scope === "full" || (t.scope === "delta" && t.result?.accepted === true)) && covers(t));
+  const recommended = full.find((t) => t.result?.recommendation);
   return {
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
@@ -488,7 +491,8 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     finalCovered: final.length > 0,
     reviewDone: row.goal === "review" && full.some((t) => t.outcome === "replied"),
     lastReviewTaskId: reviews[0]?.id ?? null,
-    recommendation: reviews[0]?.result?.recommendation ?? null,
+    recommendation: recommended?.result?.recommendation ?? null,
+    recommendationTaskId: recommended?.id ?? null,
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
 }

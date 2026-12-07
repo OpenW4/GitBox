@@ -1055,7 +1055,7 @@ test("instructions sent while the implementation runs hold its PR's merge until 
     github: { state: "open", draft: false, head: "abc0001", base: "main", defaultBranch: "main", defaultHead: null, author: "autocraft", authorActiveAt: null, fork: false, maintainerCanModify: true },
     landing: { to: "branch", why: null, resolution: null }, redMain: null,
     ci: { head: "abc0001", state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
-    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: null },
+    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null },
     merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   });
   const fixing = next(prFacts(pr));

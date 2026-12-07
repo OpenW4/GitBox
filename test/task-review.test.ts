@@ -131,9 +131,23 @@ test("an issue review whose recommendation does not read fails the try instead o
   assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
   const none = reviewKind.end(issueTask, report());
   assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
-  // A pull request's full review without a recommendation still replies (it closes on the merge line).
-  const full = reviewKind.end({ ...task, scope: "full", trigger: {} }, report());
-  assert.ok(full.end === "outcome" && full.outcome === "replied");
+});
+
+test("a full review whose recommendation does not read fails the try instead of coming back as a plain merge", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const report = (o: Record<string, unknown>) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "One small finding.", ...o })) as SessionReport;
+  const fix = reviewKind.end(fullTask, report({ recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" } }));
+  assert.ok(fix.end === "outcome" && fix.outcome === "replied");
+  assert.deepEqual(fix.result?.recommendation?.commands.map((c) => c.word), ["fix", "merge"]);
+  const none = reviewKind.end(fullTask, report({}));
+  assert.ok(none.end === "outcome" && none.outcome === "failed", "a full review with no recommendation runs again");
+  const unread = reviewKind.end(fullTask, report({ recommendation: { text: "Fix it.", commands: "fix it, maybe later" } }));
+  assert.ok(unread.end === "outcome" && unread.outcome === "failed");
+  assert.match(unread.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
+  const asks = reviewKind.end(fullTask, JSON.parse(JSON.stringify({
+    outcome: "needs-decision", summary: "The PR changes the file format.", question: { text: "Keep the new format?", options: [{ label: "Keep it", commands: "merge" }, { label: "Close", commands: "close" }] },
+  })) as SessionReport);
+  assert.ok(asks.end === "outcome" && asks.outcome === "needs-decision", "a decision needs no recommendation");
 });
 
 test("an issue review's implement instructions longer than the display limits reach the plan and implement prompts whole", () => {

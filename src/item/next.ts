@@ -1303,12 +1303,13 @@ function recommendationCause(head: string | null, taskId: number | null, pr?: nu
  * A review that finds the PR incomplete or wrong, so that only its author can finish it, recommends `ask author`: AutoCraft
  * asks the author at once with the review's words, and the item waits for their push (owner, 11-28, AUTO-162), which check 8
  * reviews. A reply from the author instead sends the recommendation to the maintainers as the question. Only for a review a
- * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question.
+ * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question. Once
+ * a newer review follows the recommendation (a delta review that accepted the author's push), it goes to the maintainers too.
  */
 function authorRoute(f: PrFacts): Next | null {
   const rec = f.review.recommendation;
   const c = rec?.commands.length === 1 ? rec.commands[0]! : null;
-  if (!rec || c?.word !== "ask-author" || !f.row.started || f.row.started.login === AUTO_RULE) return null;
+  if (!rec || c?.word !== "ask-author" || f.review.recommendationTaskId !== f.review.lastReviewTaskId || !f.row.started || f.row.started.login === AUTO_RULE) return null;
   const author = f.github.author;
   if (!author || isBotLogin(author)) return null;
   const ref = refs.login(author);
