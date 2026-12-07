@@ -237,7 +237,7 @@ const fixedWhy = (error: string): string => (error === MEMBER_LEFT || error === 
  * start step: the triaged PR is out of the queue while its CI fix task runs, and the triage's verdict, the paused cars' resumption or
  * the landing's guard handles them. So is a car below it that lost a member, until the triage ends, since rebuilding it would close
  * the car above it with the triage waiting; the landing leaves such a car alone too (land.ts land), when its guard or a review refuses
- * a member of it; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
+ * a member of it and it would not carry the triage car; apart from one case. When that lowest car is an unstarted moved car whose triage, asked
  * for the red car it moved from, still runs (outside.ts triageMoved), a car below it that lost a member is rebuilt without it all
  * the same: the cars from it up, the moved car and the cars above it included, are repacked, and the moved car is rebuilt on top of
  * them with its triage kept (outside.ts rebuildUnder), so no PR waits in a car with one that left. Cars of one are the landing's own.
