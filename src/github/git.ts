@@ -259,6 +259,21 @@ export class Git {
     return (await this.must(["write-tree"], { env })).trim();
   }
 
+  /**
+   * The first-parent commits of `head` committed since `sinceIso`, newest first and at most `max`: each one's id, commit time,
+   * subject and the paths it changed against its first parent.
+   */
+  async logSince(head: string, sinceIso: string, max: number): Promise<{ sha: string; at: string; subject: string; files: string[] }[]> {
+    const out = await this.must(["log", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x1e%H%x1f%cI%x1f%s", `--since=${sinceIso}`, "-n", String(max), head, "--"]);
+    return out.split("\x1e").slice(1).flatMap((rec) => {
+      const [line = "", ...rest] = rec.split("\n");
+      const [sha = "", at = "", subject = ""] = line.split("\x1f");
+      const ms = Date.parse(at);
+      if (!/^[0-9a-f]{40,64}$/.test(sha) || Number.isNaN(ms)) return [];
+      return [{ sha, at: new Date(ms).toISOString(), subject, files: rest.map((f) => f.trim()).filter(Boolean) }];
+    });
+  }
+
   /** The unified diff from commit `from` to commit `to`, without external diff drivers or text conversion. */
   async diffText(from: string, to: string): Promise<string> {
     return this.must(["diff-tree", "-p", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", from, to]);

@@ -24,7 +24,7 @@ import { loadRepos } from "../data/mirror/index.ts";
 import { loadReleases } from "../runner/core-health.ts";
 import { ISSUE_TITLE_MAX, issueTitle } from "../effects/followup-template.ts";
 import { DETECTOR_RULES, HOUR, type Detector } from "./detect.ts";
-import { ACTOR, draftCtx, evalTarget, FILE_MAX_ATTEMPTS, previousOf, type DraftCtx, type FileDeps } from "./file.ts";
+import { ACTOR, detectorHolds, draftCtx, evalTarget, FILE_MAX_ATTEMPTS, filedIssues, holdOf, isDetectorKey, previousOf, type DraftCtx, type FileDeps } from "./file.ts";
 import { GROOM_FIXED_WAIT_HOURS, GROOM_QUIET_DAYS, type GroomAction, type GroomInput } from "./groom-prompt.ts";
 import { findingOf, type EvalFinding } from "./prompt.ts";
 import { loadScrubber, masker, scrubFinding } from "./public.ts";
@@ -65,23 +65,29 @@ export type GroomDeps = FileDeps & {
 export const lastEvidenceOf = (c: EvalCause): string | null => c.evidence.reduce<string | null>((m, e) => (m === null || e.at > m ? e.at : m), null);
 const newest = (xs: readonly (string | null)[]): string | null => xs.reduce<string | null>((m, x) => (x !== null && (m === null || x > m) ? x : m), null);
 
-/** A cause the filing would file as a new issue now: a real defect with no issue that did not come back after an issue closed. */
+/**
+ * A cause the filing would file as a new issue now: a real defect with no issue that did not come back after an issue closed.
+ * A detector's `detector:<name>` row is never one, and whether its detector's issue holds the cause back is checked apart (holdOf).
+ */
 export function isNewCause(c: EvalCause): boolean {
-  return c.state === "investigated" && c.issueNumber === null && c.verdict === "defect" && c.attempts < FILE_MAX_ATTEMPTS && previousOf(c.note) === null && findingOf(c.finding) !== null;
+  return !isDetectorKey(c.key) && c.state === "investigated" && c.issueNumber === null && c.verdict === "defect" && c.attempts < FILE_MAX_ATTEMPTS && previousOf(c.note) === null && findingOf(c.finding) !== null;
 }
 
 /**
  * The facts of `repo`'s open eval issues: those labelled `autocraft-eval` that AutoCraft filed (a create's audit row, or one of
  * its own logins as author) with their linked causes from `causes`, whether a person commented, and the merged PRs that close or
- * mention them; the new and grown causes; and the recorded deploys.
+ * mention them; the new and grown causes (leaving out those their detector's misreadings issue holds back, src/eval/file.ts); and
+ * the recorded deploys.
  */
 export async function loadGroomFacts(db: Db, repo: string, causes: readonly EvalCause[]): Promise<GroomFacts> {
-  const [rows, audit, own, releases] = await Promise.all([
+  const [rows, audit, own, releases, filed] = await Promise.all([
     loadEvalIssues(db, repo, EVAL_LABEL.name),
     listAudit(db, { actions: ["eval-issue"], targets: [evalTarget(repo)] }),
     ownLoginTest(db, repo),
     loadReleases(db),
+    filedIssues(db, repo, causes),
   ]);
+  const holds = detectorHolds(causes, filed, releases.map((r) => r.at));
   const filedFor = new Map<number, string>();
   for (const a of audit) {
     const m = a.details?.state === "done" ? /\/issues\/(\d+)$/.exec(String(a.details.url ?? "")) : null;
@@ -101,7 +107,7 @@ export async function loadGroomFacts(db: Db, repo: string, causes: readonly Eval
   }
   return {
     issues,
-    newCauses: new Map(causes.filter(isNewCause).map((c) => [c.key, c])),
+    newCauses: new Map(causes.filter((c) => isNewCause(c) && holdOf(c, holds) === null).map((c) => [c.key, c])),
     grown: causes.filter((c) => c.state === "filed" && c.issueNumber !== null && issues.has(c.issueNumber) && c.seen > c.reportedSeen),
     deploys: releases.map((r) => r.at),
   };

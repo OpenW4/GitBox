@@ -2,6 +2,9 @@
 // counting what it saw before; filing makes one issue per cause and puts new evidence in one comment a day; grooming keeps the
 // open list to one issue per live problem.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, test } from "node:test";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadEvalCauses, saveEvalCauses, type EvalCause, type EvalFacts } from "../src/data/eval/index.ts";
@@ -11,10 +14,11 @@ import type { GroomAction } from "../src/eval/groom-prompt.ts";
 import type { EvalFinding } from "../src/eval/prompt.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
-import type { Exec } from "../src/github/git.ts";
+import { exec as realExec, Git, type Exec } from "../src/github/git.ts";
 import type { Querier } from "../src/mirror.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { SCRATCH } from "./scratch.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -280,4 +284,110 @@ test("a task waiting 5 minutes for a Task Runner that may take it and reports fr
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps(NOW + 30_000));
   const cause = (await loadEvalCauses(w.db)).get("runner-wait:reserved");
   assert.deepEqual([cause?.seen, cause?.evidence.map((e) => e.id)], [1, ["task:1:0"]]);
+});
+
+/** A cause of the task-start-gap detector with two pieces of evidence, the newest at `at`; `verdict` detector-wrong carries a finding that blames the detector. */
+const startGap = (kind: string, at: number, verdict: "detector-wrong" | "defect"): EvalCause => ({
+  key: `task-start-gap:${kind}`, detector: "task-start-gap", summary: `${kind} tasks start late`, state: "investigated", firstSeen: iso(at - H), lastSeen: iso(at), seen: 2,
+  evidence: [{ id: `run:${kind}-1`, at: iso(at), note: "first call 4 min after ready" }, { id: `run:${kind}-2`, at: iso(at - 30 * 60_000), note: "first call 3 min after ready" }],
+  investigatedAt: iso(at), investigatedSeen: 2, verdict, failures: 0,
+  finding: verdict === "detector-wrong"
+    ? { real_defect: false, detector_wrong: true, severity: "medium", title: "The start-gap detector measures from the wrong pod phase", cause: "It counts the seeding of the tree as the gap.", evidence: [{ where: "src/eval/detect.ts:300", what: "starts the gap at ready, not at seeded" }], fix: "Start the gap at the seeded phase." }
+    : { real_defect: true, severity: "medium", title: `${kind} tasks wait for their first call`, cause: "The first call waits for the session lock.", evidence: [{ where: "src/task/session.ts:40", what: "waits for the lock" }], fix: "Take the lock earlier." },
+  model: "claude-opus-5-5", runId: "r", issueNumber: null, filedAt: null, reportedSeen: 0, commentedAt: null, attempts: 0, note: null,
+});
+
+test("causes whose detector misreads its records file one issue per detector, and hold its other causes back until a deploy after that issue closes", async () => {
+  const w = current = await (await world()).repo();
+  const db = w.db;
+  await setEvalRepo(db, "app", OPERATOR);
+  await saveEvalCauses(db, [startGap("fix", NOW - H, "detector-wrong"), startGap("review", NOW - 2 * H, "detector-wrong")]);
+  const created: string[] = [];
+  const exec: Exec = async (_cmd, args, o) => {
+    if (args[0] === "issue" && args[1] === "create") { created.push(String((o as { input?: string } | undefined)?.input ?? "")); return { code: 0, stdout: `https://github.com/storytold/app/issues/${600 + created.length}\n`, stderr: "" }; }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const file = (now: number) => runEvalFiling(db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { exec, now: () => new Date(now) });
+
+  assert.deepEqual((await file(NOW)).filed, [601]);
+  assert.equal(created.length, 1);
+  for (const named of ["detector:task-start-gap", "task-start-gap:fix", "task-start-gap:review", "src/eval/detect.ts:300"]) assert.ok(created[0]!.includes(named), `the issue names ${named}`);
+  let causes = await loadEvalCauses(db);
+  assert.deepEqual([causes.get("detector:task-start-gap")?.state, causes.get("detector:task-start-gap")?.issueNumber], ["filed", 601]);
+  assert.deepEqual(["fix", "review"].map((k) => causes.get(`task-start-gap:${k}`)?.issueNumber), [null, null]);
+  await file(NOW + H);
+  assert.equal(created.length, 1, "the misreadings are filed once");
+
+  // A real defect of the same detector waits while the detector's issue is open.
+  await saveEvalCauses(db, [startGap("implement", NOW + H, "defect")]);
+  await db.run(db.k.insertInto("items").values({ repo: "app", number: 601, kind: "issue", state: "OPEN", title: "t", body: "b", author: "craft-bot", created_at: iso(NOW), updated_at: iso(NOW), labels: JSON.stringify(["autocraft-eval"]) }));
+  await file(NOW + 2 * H);
+  assert.equal(created.length, 1, "held back while the detector's issue is open");
+
+  // Closed as completed with no deploy after the close: still held back.
+  await db.run(db.k.updateTable("items").set({ state: "CLOSED", state_reason: "COMPLETED", closed_at: iso(NOW + 3 * H) }).where("number", "=", 601));
+  await file(NOW + 4 * H);
+  assert.equal(created.length, 1, "held back until a deploy follows the close");
+
+  // A deploy after the close lifts the hold for evidence newer than it.
+  await writeSetting(db, "core_health", JSON.stringify({ releasedFor: ["a"], layers: {}, releases: [{ version: "a", at: iso(NOW + 5 * H) }] }));
+  await file(NOW + 6 * H);
+  assert.equal(created.length, 1, "evidence from before the deploy is not filed");
+  await saveEvalCauses(db, [startGap("implement", NOW + 6 * H, "defect")]);
+  assert.deepEqual((await file(NOW + 7 * H)).filed, [602]);
+  assert.ok(created[1]!.includes("task-start-gap:implement") && !created[1]!.includes("detector:task-start-gap"));
+  causes = await loadEvalCauses(db);
+  assert.equal(causes.get("detector:task-start-gap")?.issueNumber, 601, "old misreadings bring no new detector issue");
+});
+
+test("an investigation gets the head and the commits since the cause was first seen, and a cause a later commit fixed is not filed", async () => {
+  const w = current = await (await world()).repo();
+  await setEvalRepo(w.db, "app", OPERATOR);
+  await w.db.run(w.db.k.insertInto("remote_helpers").values({ token_id: 1, login: "maintainer", readiness: "ready", harness: "claude", models: "{}", reserve: "{}", reported_at: NOW, slots: 2, busy: 0 }));
+  await queueCall(w, 41, NOW - 45 * 60_000);
+  const head = "c0ffee".padEnd(40, "0");
+  const fix = { sha: head, at: iso(NOW - 10 * 60_000), subject: "Refresh the login before a claim is refused", files: ["src/remote/calls.ts"] };
+  const read: { repo: string; head: string; since: string }[] = [];
+  let created = 0;
+  const exec: Exec = async (_cmd, args) => {
+    if (args[0] === "issue" && args[1] === "create") { created++; return { code: 0, stdout: "https://github.com/storytold/app/issues/700\n", stderr: "" }; }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const deps: EvalDeps = {
+    now: () => NOW, runnerFreshMs: 10 * 60_000, checks: async () => [],
+    checkout: async () => ({ dir: "/tmp/checkout", head }),
+    commits: async (repo, h, since) => { read.push({ repo, head: h, since }); return [fix]; },
+    ask: async (input) => {
+      assert.equal(input.head, head);
+      assert.deepEqual(input.commits.map((c) => c.sha), [head]);
+      assert.ok(input.commits[0]!.at > input.evidence.reduce((m, e) => (e.at > m ? e.at : m), ""), "the commit came after the last evidence");
+      return { value: { real_defect: false, severity: "medium", title: "Fixed by a later commit", cause: `Commit ${head.slice(0, 12)} refreshes the login before the claim is refused.`, evidence: [], fix: "" }, model: "opus" };
+    },
+    file: { exec, now: () => new Date(NOW) },
+  };
+  await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps);
+  assert.deepEqual(read.map((r) => [r.repo, r.head]), [["app", head]]);
+  assert.ok(read[0]!.since <= iso(NOW - 45 * 60_000), "the commits reach back to the oldest evidence");
+  const cause = (await loadEvalCauses(w.db)).get("queued-call:fixup");
+  assert.deepEqual([cause?.verdict, cause?.issueNumber, created], ["not-defect", null, 0]);
+});
+
+test("the commits an investigation reads are the default branch's own since a time, a merge with the files it brought in", async () => {
+  const work = join(SCRATCH, "eval-log-work");
+  mkdirSync(work, { recursive: true });
+  const git = (at: string, ...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: work, encoding: "utf8", env: { ...process.env, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at } }).trim();
+  const commit = (at: string, file: string, subject: string) => { writeFileSync(join(work, file), subject); git(at, "add", "-A"); git(at, "commit", "-q", "-m", subject); };
+  git("2026-11-01T00:00:00Z", "init", "-q", "-b", "main");
+  commit("2026-11-01T00:00:00Z", "old.ts", "Before the cause");
+  commit("2026-11-20T00:00:00Z", "a.ts", "Change a");
+  git("2026-11-21T00:00:00Z", "checkout", "-q", "-b", "side");
+  commit("2026-11-21T00:00:00Z", "b.ts", "Side change");
+  git("2026-11-22T00:00:00Z", "checkout", "-q", "main");
+  git("2026-11-22T00:00:00Z", "merge", "-q", "--no-ff", "-m", "Merge side", "side");
+  git("2026-11-22T00:00:00Z", "clone", "-q", "--bare", work, join(SCRATCH, "eval-log-mirror", "app"));
+  const head = git("2026-11-22T00:00:00Z", "rev-parse", "HEAD");
+  const got = await new Git(realExec, join(SCRATCH, "eval-log-mirror"), "app").logSince(head, "2026-11-10T00:00:00.000Z", 10);
+  assert.deepEqual(got.map((c) => [c.subject, c.files]), [["Merge side", ["b.ts"]], ["Change a", ["a.ts"]]]);
+  assert.equal(got[0]!.sha, head);
+  assert.ok(got.every((c) => c.at >= "2026-11-10T00:00:00.000Z"));
 });

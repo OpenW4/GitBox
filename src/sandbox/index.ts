@@ -54,6 +54,19 @@ export async function checkoutForCommit(repo: string, branch: string, sha: strin
   return checkoutOf(repo, sha, `${repo}@${sha.slice(0, 7)}`, log, async (g) => ((await g.fetchBranch(ownerOf(repo), repo, branch, sha)) ? null : "commit not found"));
 }
 
+/**
+ * The first-parent commits of `head` since `sinceIso` (newest first, at most `max`) from the cached clone of `repo` that
+ * `checkoutForCommit` fetched into; empty when the repo name is not a plain one or the clone does not hold `head`.
+ */
+export async function commitsSince(repo: string, head: string, sinceIso: string, max: number): Promise<{ sha: string; at: string; subject: string; files: string[] }[]> {
+  if (!SHARED_NAME.test(repo)) return [];
+  try {
+    return await new Git(exec, fixupDir(), repo).logSince(head, sinceIso, max);
+  } catch {
+    return [];
+  }
+}
+
 async function checkoutOf(repo: string, sha: string, label: string, log: (line: string) => void, fetch: (g: Git) => Promise<string | null>): Promise<string | null> {
   if (!SHARED_NAME.test(repo)) return null;
   try {
