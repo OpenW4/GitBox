@@ -6859,4 +6859,4 @@ export async function main(argv) {
 const self = fileURLToPath(import.meta.url);
 let direct = false;
 try { direct = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(self); } catch { /* imported */ }
-if (direct) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+if (direct) void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });

@@ -56,11 +56,11 @@ export const steps: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { jobItem } = await import("../src/runner/job-items.ts");
-      await ctx.handled(1);
+      ctx.handled(1);
       await sleep(300);
       // The first count was written at once; these wait in memory.
-      await ctx.handled(3);
-      await ctx.acted(2);
+      ctx.handled(3);
+      ctx.acted(2);
       await jobItem(ctx.db, "app", 3, "handled before the stop", ctx.log);
       await sleep(600_000);
       return "slept";
@@ -78,7 +78,7 @@ export const steps: StepDef[] = [
       let done = 0;
       while (done < units && !await ctx.timeUp()) {
         await sleep(50);
-        await ctx.handled(++done);
+        ctx.handled(++done);
       }
       return `${done} of ${units} units, ${units - done} left`;
     },

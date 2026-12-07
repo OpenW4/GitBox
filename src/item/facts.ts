@@ -24,7 +24,7 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, loadStageLimits, loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { countMerges, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { countMerges, ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadOwnLogins, loadPermissions, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, loadCiRunsAt, loadEnvs, loadTasks, loadStepTasks, loadWorkspaces, POD_STATES, type EnvRecord, type TaskRecord, type WorkspaceStateName } from "../data/build/index.ts";
@@ -1490,13 +1490,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     prKeys.length ? loadOwnLogins(db) : Promise.resolve(new Set<string>()),
   ]));
   const ours = new Set([...selfLogins].map(plainLogin));
-  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`).
+  // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a
+  // set-aside covers only the ejections made before it, so a second ejection at the same head holds the PR again.
   const aloneOf = new Map<string, { car: number; reason: string | null }>();
   for (const k of prKeys) {
     const head = headOfItem(k);
     if (!head) continue;
     const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
-    if (e && !released.has(ref)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
+    if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { car: e.car, reason: e.reason });
   }
   const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
   // The ejected head joins no car again: it stays out until a new head, a set-aside or a carry. Once a ci-fix of this car ended at

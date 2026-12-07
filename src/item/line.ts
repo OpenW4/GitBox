@@ -427,6 +427,13 @@ function waitDraft(wait: Wait): Draft {
         return said(t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars),
           t("Paused by the source size limit ({setting})", vars), t("Paused by the source size limit"));
       }
+      if (wait.detail.by === "clone-incomplete") {
+        // Publicly without the object ids: they are AutoCraft's own storage, as the setting of a size limit is.
+        const d = wait.detail;
+        const vars = { head: d.head.slice(0, 7), n: String(d.lacks), ids: d.missing.slice(0, 3).map((m) => m.slice(0, 12)).join(", ") + (d.lacks > 3 ? ", …" : "") };
+        return said(t("Paused: AutoCraft's clone of the repo lacks {n} objects of {head} ({ids}) that a fresh fetch did not bring; ends when the head moves.", vars),
+          t("Paused: AutoCraft's clone lacks objects of {head}", vars), t("Paused: AutoCraft's copy of the source is incomplete"));
+      }
       if (wait.detail.by === "dry-run") {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));

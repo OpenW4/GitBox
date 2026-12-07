@@ -18,6 +18,7 @@ import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
 import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
+import { editedBody } from "./edited-body.ts";
 import { knownOwner, ownerOf, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
@@ -681,47 +682,11 @@ export async function ghEditIssue(w: Writer, g: Grant, exec: Exec, action: strin
     ["issue", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
 }
 
-/** A PR description's text as compared: line ends as `\n`. */
-const lf = (s: string): string => s.replace(/\r\n?/g, "\n");
-
-/** Where `text` (whatever line ends it has) is in `body`, as far as the second place: none, one, or more than one. */
-function placesOf(body: string, text: string): { at: number; len: number }[] {
-  const re = new RegExp(lf(text).split("\n").map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(?:\\r\\n|\\r|\\n)"), "g");
-  const first = re.exec(body);
-  if (!first) return [];
-  const at = { at: first.index, len: first[0].length };
-  re.lastIndex = first.index + 1;
-  const second = re.exec(body);
-  return second ? [at, { at: second.index, len: second[0].length }] : [at];
-}
-
-/**
- * The body after `edits`, spliced into the body as it is (its line ends and every text no edit touches stay): each edit's `old`
- * found exactly once is replaced, its new text written with the body's line ends. An edit already made counts as made: its new
- * text is there and its `old` is gone or inside it (a resend after the edit), or it deletes text that is no longer there. An
- * edit that cannot be placed is left out and named in `skipped` (its number and why); the others are made.
- */
-export function editedBody(body: string, edits: readonly { old: string; new: string }[]): { body: string; skipped: string[] } {
-  const eol = body.includes("\r\n") ? "\r\n" : "\n";
-  const skipped: string[] = [];
-  let out = body;
-  for (const [i, e] of edits.entries()) {
-    const now = lf(e.new);
-    if (!e.old) { skipped.push(`edit ${i + 1}: it has no text to replace`); continue; }
-    const olds = placesOf(out, e.old);
-    if (now && placesOf(out, now).length && (!olds.length || now.includes(lf(e.old)))) continue;
-    if (olds.length === 1) { out = `${out.slice(0, olds[0]!.at)}${now.replace(/\n/g, eol)}${out.slice(olds[0]!.at + olds[0]!.len)}`; continue; }
-    if (!olds.length && !now) continue;
-    skipped.push(`edit ${i + 1}: its text is ${olds.length ? "in the description more than once" : "not in the description"}`);
-  }
-  return { body: out, skipped };
-}
-
 /**
  * Edits the title and description of one of AutoCraft's own PRs (a fix's description-only parts, effect `pr-description`). The PR
  * is read live first: one whose author is not AutoCraft's is refused. An edit whose text is not in the body once is left out
- * (editedBody) and named in `left`; the other edits and the title are still made, and when none can be made the call is refused.
- * The rest of the body, its note line and line ends included, stays as it is, and only the new texts are scrubbed; an edit
+ * (editedBody, src/github/edited-body.ts) and named in `left`; the other edits and the title are still made, and when none can
+ * be made the call is refused. The rest of the body, its note line and line ends included, stays as it is, and only the new texts are scrubbed; an edit
  * already made is not made again, and with nothing left to change nothing is sent. Audited as `core-pr-description`.
  */
 export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { repo: string; number: number; title?: string; edits: readonly { old: string; new: string }[] }, details: Details = {}): Promise<(ExecResult & { left?: string[] }) | { refused: string } | { unchanged: string }> {
