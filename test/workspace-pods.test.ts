@@ -11,7 +11,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { computeCapacity } from "../src/build/capacity.ts";
+import { computeCapacity, poolRoom, toCapNode, type CapNode } from "../src/build/capacity.ts";
 import { createEnv, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
 import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
@@ -620,6 +620,37 @@ test("under cluster capacity the pool is what fits below its ceiling, and holds 
     state.capacity = null;
     await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "roomy"));
+  }
+});
+
+test("under cluster capacity the pool counts no room on a node whose taint keeps workspace pods off", async () => {
+  await createEnv(db, {
+    id: "tainted", label: "Tainted", kind: "kubernetes", slots: 1,
+    settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, capacity: "cluster", workspaceSlots: 4, workspaceCpuRequest: "1", workspaceMemoryRequest: "1Gi" },
+  }, "op");
+  const knode = (name: string, cpu: string, taints?: { key: string; effect: string }[]): KNode => ({
+    metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, spec: taints ? { taints } : undefined,
+    status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "8Gi" } },
+  });
+  // Room for one workspace on the node that takes them, for several on the one whose taint refuses them.
+  const open = toCapNode(knode("node-open", "1500m")), refusing = toCapNode(knode("node-tainted", "8", [{ key: "dedicated", effect: "NoSchedule" }]));
+  const view = (nodes: CapNode[]) => computeCapacity({ nodes, pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } });
+  state.capacity = async () => ({ cap: view([open, refusing]), tooLarge: () => null, capped: (want) => want, hard: null, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set() });
+  await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
+  try {
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push(await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "tainted", owner: "cli" }, clock));
+    await pass();
+    const states = await Promise.all(ids.map(async (id) => (await getWorkspace(db, id))!.state));
+    assert.equal(states.filter((s) => s === "starting").length, 1, "only what the untainted node holds starts");
+    assert.equal(states.filter((s) => s === "requested").length, 2, "the rest wait");
+    const env = (await loadEnvs(db, { ids: ["tainted"] }))[0]!;
+    const untaintedOnly = poolRoom(4, 0, view([open]), { cpu: 1000, mem: 1024 ** 3 }, false);
+    assert.ok(workspaceSlotsOf(env) <= untaintedOnly, "the pool is sized to the untainted node's room alone");
+  } finally {
+    state.capacity = null;
+    await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "tainted"));
   }
 });
 
