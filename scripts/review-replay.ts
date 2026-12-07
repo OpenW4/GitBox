@@ -288,7 +288,7 @@ let fetched = "";
 // ---- the MCP servers the session's harness reaches, as the dashboard serves them for a lease ------------------------------
 
 const secret = randomBytes(24).toString("hex");
-let lease: { id: number; runId: number | null; login: string; servers: string[]; mounts: []; referenceRepo: null } | null = null;
+let lease: { id: number; runId: number | null; login: string; servers: string[]; mounts: []; referenceRepo: null; repo: string | null } | null = null;
 const TICK_MS = 15_000;
 
 async function workCall(tool: unknown, args: unknown, opts: { signal: AbortSignal; tick: () => void }): Promise<WorkspaceToolResult> {
@@ -373,7 +373,7 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const taskDir = mkdtempSync(join(RUN, "task", `call-${b.callId}-`));
   const mcpFile = join(taskDir, "mcp.json");
   writeFileSync(mcpFile, JSON.stringify(helper.mcpConfig(mcpUrl, b.mcpServers, secret)), { mode: 0o600 });
-  lease = { id: b.callId, runId: o.run.id, login: o.run.runner!.login, servers: b.mcpServers, mounts: [], referenceRepo: null };
+  lease = { id: b.callId, runId: o.run.id, login: o.run.runner!.login, servers: b.mcpServers, mounts: [], referenceRepo: null, repo: o.task.item.repo };
   const c = adapter.command({ bundle: b, model, bin, token: tok.token, mounts: [], taskDir, mcpFile, sessionDir, ...(parent && { resumeId: parent.sessionId }), lease: { server: mcpUrl, secret } });
   const started = Date.now();
   log(`turn ${b.callId}: ${model}, effort ${p.effort}${parent ? `, resuming call ${b.resume!.parentCallId}` : ""}`);
@@ -425,6 +425,7 @@ const deps: import("../src/task/session.ts").SessionDeps = {
   },
 };
 gaps.push(
+  "The replay has no downstream consumers: its scratch database has no repo_deps rows, so the review gets no Downstream consumers section and no consumer_uses tool, and cannot report `breaks`, though production's review of a repo that other tracked repos depend on does.",
   "The workspace is a container on this machine (same toolchain image, user, environment, read-only root and no network) in place of a pod: the tree sits at /work/src (production's CI layout and its warm target, compile cache and opt-level config for the repo's own crates are not set up), the target and cargo home persist per repo across replays, crates are fetched at seed with network instead of through the crate mirror, the fetch_dependencies tool cannot run, and CPU and memory are this run's limits.",
   "The harness is the Task Runner's Claude Code with its sandbox and login, started directly: no claim, lease or heartbeats, and only the cap and idle limits apply (the dashboard's call deadlines and give-back rules do not).",
 );

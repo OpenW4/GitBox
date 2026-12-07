@@ -3,7 +3,8 @@
 // are written, one by one, under validated paths: no symlinks, submodules,
 // devices or `.git` entries exist in the copy, and nothing in it is executed.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { GIT_ENV, HARDENING, gitDirEnv } from "../github/git.ts";
@@ -173,6 +174,7 @@ export async function buildCheckout(gitDir: string, sha: string, dest: string, c
       }
       mkdirSync(dirname(dest), { recursive: true });
       renameSync(tmp, dest);
+      await writeFile(bytesFile(dest), String(bytes)).catch(() => {});
     } catch (e) {
       rmSync(tmp, { recursive: true, force: true });
       if (existsSync(dest)) return { ok: true, dir: dest, files: entries.length, bytes };
@@ -214,23 +216,31 @@ function touch(dir: string): void {
 /** Bytes of the files of finished checkouts, by resolved path: written once and never changed, so measured once per process. */
 const sizes = new Map<string, number>();
 
-function dirBytes(dir: string): number {
+/** The byte count of checkout `dir`, written beside it when it is built, so pruning never walks a checkout on a network volume. */
+const bytesFile = (dir: string): string => `${dir}.bytes`;
+const BYTES_SUFFIX = ".bytes";
+
+async function dirBytes(dir: string): Promise<number> {
   let n = 0;
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
+  for (const e of await readdir(dir, { withFileTypes: true })) {
     const p = join(dir, e.name);
-    if (e.isDirectory()) n += dirBytes(p);
-    else if (e.isFile()) n += statSync(p).size;
+    if (e.isDirectory()) n += await dirBytes(p);
+    else if (e.isFile()) n += (await stat(p)).size;
   }
   return n;
 }
 
-function sizeOf(dir: string): number {
+async function sizeOf(dir: string): Promise<number> {
   const key = resolve(dir);
   let n = sizes.get(key);
-  if (n === undefined) {
-    try { n = dirBytes(dir); } catch { n = 0; }
-    sizes.set(key, n);
+  if (n !== undefined) return n;
+  n = Number(await readFile(bytesFile(dir), "utf8").catch(() => ""));
+  if (!Number.isFinite(n) || n <= 0) {
+    // A checkout built before the byte count was kept: measured once, and the count written for every later process.
+    n = await dirBytes(dir).catch(() => 0);
+    if (n > 0) await writeFile(bytesFile(dir), String(n)).catch(() => {});
   }
+  sizes.set(key, n);
   return n;
 }
 
@@ -242,30 +252,56 @@ export function checkoutCapBytes(): number {
 
 /**
  * Removes checkouts under `root/<repo>/<sha>` not used for `maxAgeMs`, and unfinished ones; then, while the rest hold more
- * than `maxBytes`, the least recently used. Checkouts held with `holdCheckouts` (by a running scan, for example) stay.
+ * than `maxBytes`, the least recently used. Checkouts held with `holdCheckouts` (by a running scan, for example) stay, and so
+ * does one used again while pruning runs. Every file system call is asynchronous: the root is a network volume in a cluster.
  */
-export function pruneCheckouts(root: string, maxAgeMs: number, now = Date.now(), maxBytes = checkoutCapBytes()): number {
+export async function pruneCheckouts(root: string, maxAgeMs: number, now = Date.now(), maxBytes = checkoutCapBytes()): Promise<number> {
   let n = 0;
-  if (!existsSync(root)) return 0;
+  const repos = await readdir(root).catch(() => null);
+  if (!repos) return 0;
   const kept: { p: string; at: number }[] = [];
-  const remove = (p: string): void => { rmSync(p, { recursive: true, force: true }); sizes.delete(resolve(p)); n++; };
-  for (const repo of readdirSync(root)) {
+  const remove = async (p: string): Promise<void> => {
+    await rm(p, { recursive: true, force: true });
+    await rm(bytesFile(p), { force: true });
+    sizes.delete(resolve(p));
+    n++;
+  };
+  const mtime = (p: string): Promise<number | null> => stat(p).then((s) => s.mtimeMs, () => null);
+  for (const repo of repos) {
     const rd = join(root, repo);
-    for (const d of readdirSync(rd)) {
+    const names = await readdir(rd).catch(() => [] as string[]);
+    const dirs = new Set(names.filter((d) => !d.endsWith(BYTES_SUFFIX)));
+    for (const d of names) if (d.endsWith(BYTES_SUFFIX) && !dirs.has(d.slice(0, -BYTES_SUFFIX.length))) await rm(join(rd, d), { force: true }).catch(() => {});
+    for (const d of dirs) {
       const p = join(rd, d);
-      let at: number;
-      try { at = statSync(p).mtimeMs; } catch { continue; }
+      const at = await mtime(p);
+      if (at === null) continue;
       const unfinished = d.includes(".tmp-");
-      if (now - at > (unfinished ? 3600_000 : maxAgeMs)) { if (!checkoutHeld(p)) remove(p); continue; }
+      if (now - at > (unfinished ? 3600_000 : maxAgeMs)) { if (!checkoutHeld(p)) await remove(p).catch(() => {}); continue; }
       if (!unfinished) kept.push({ p, at });
     }
   }
-  let total = kept.reduce((a, k) => a + sizeOf(k.p), 0);
+  let total = 0;
+  for (const k of kept) total += await sizeOf(k.p);
   for (const k of kept.sort((x, y) => x.at - y.at)) {
     if (total <= maxBytes) break;
-    if (checkoutHeld(k.p)) continue;
-    total -= sizeOf(k.p);
-    remove(k.p);
+    if (checkoutHeld(k.p) || ((await mtime(k.p)) ?? Infinity) > k.at) continue;
+    total -= await sizeOf(k.p);
+    await remove(k.p).catch(() => {});
   }
   return n;
+}
+
+const pruning = new Map<string, Promise<number>>();
+const prunedAt = new Map<string, number>();
+const PRUNE_EVERY_MS = 60_000;
+
+/** Starts `pruneCheckouts` on `root` unless one runs or ran in the last minute; callers do not wait for it. */
+export function pruneCheckoutsSoon(root: string, maxAgeMs: number): void {
+  const key = resolve(root);
+  if (pruning.has(key) || Date.now() - (prunedAt.get(key) ?? 0) < PRUNE_EVERY_MS) return;
+  const run = pruneCheckouts(root, maxAgeMs)
+    .catch((e: Error) => (console.log(`  checkout pruning ${root}: ${String(e.message).slice(0, 150)}`), 0))
+    .finally(() => { pruning.delete(key); prunedAt.set(key, Date.now()); });
+  pruning.set(key, run);
 }
