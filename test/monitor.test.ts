@@ -11,6 +11,7 @@ import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { MonitorFinding } from "../src/dash/api/v2/shapes.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { listQuietPrs } from "../src/data/security/quiet.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -159,6 +160,23 @@ test("a reader's findings count only the repos they may see: another repo's reco
   const asks = seen.find((f) => f.detector === "repeated-asks")!;
   assert.ok(asks.count === 3 && asks.evidence.every((e) => /3 such questions on 3 items/.test(e.note)));
   assert.ok(seen.every((f) => f.summary.startsWith(`${f.count} piece`) && f.firstSeen >= iso(NOW - 40 * M)), "no summary or age from the other repo");
+});
+
+test("a quiet PR's records reach no finding of a reader without internals: no evidence, note, blocked item or count of it", async () => {
+  const w = await newWorld();
+  for (const n of [21, 22, 23, 24]) await parkedUpdate(w, n, 80 + n);
+  await w.db.run(w.db.k.insertInto("security_findings").values({ repo: "app", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", fix_pr: 22, created_at: "t", updated_at: "t" }));
+  const quiet = await listQuietPrs(w.db);
+  assert.ok(quiet.has("app#22"));
+  const staff = flat((await find(w)).findings);
+  const staffAsks = staff.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(staffAsks.evidence.some((e) => e.ref?.number === 22 && e.note.includes("app#22")), "staff see the quiet PR");
+
+  const other = flat((await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, quiet, sources })).findings);
+  assert.ok(!other.some((f) => f.evidence.some((e) => (e.ref?.repo === "app" && e.ref.number === 22) || e.note.includes("app#22"))), "no evidence names it");
+  assert.ok(!other.some((f) => f.blocked.some((r) => r.repo === "app" && r.number === 22)), "it blocks nothing they see");
+  const asks = other.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(asks.count < staffAsks.count && asks.evidence.every((e) => /3 such questions on 3 items/.test(e.note)), "it adds to no count");
 });
 
 test("a task that waits for a Task Runner with free slots is shown to staff only", async () => {
