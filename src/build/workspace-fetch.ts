@@ -70,9 +70,11 @@ export type FetchResult = { text: string; isError?: boolean; infra?: { layer: In
 /**
  * `stable`: a name suffix the pod has instead of its call row's, one pod per workspace: a pod with that suffix from an earlier
  * call (a job that restarted, an earlier pod of the workspace) is deleted, and gone, before the new one starts.
+ * `readOnly`: the session may not change the tree, so a Node fetch takes pnpm-lock.yaml as it is: no resolve, nothing written back.
+ * `limitMs`: the most the wait for the pod may take, counted from before an earlier pod is removed (FETCH_CALL_MS when unset); past
+ * it the pod is deleted and the call fails.
  */
-/** `readOnly`: the session may not change the tree, so a Node fetch takes pnpm-lock.yaml as it is: no resolve, nothing written back. */
-export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch"; readOnly?: boolean };
+export type FetchOptions = { pollMs?: number; now?: () => number; defaultImage?: string | null; stable?: string; network?: "mirror" | "fetch"; readOnly?: boolean; limitMs?: number };
 
 const refused = (text: string): FetchResult => ({ text: `refused: ${text}`, isError: true });
 const failed = (text: string): FetchResult => ({ text: `failed: ${text}`, isError: true });
@@ -217,7 +219,7 @@ export async function runMirrorPod(db: Db, api: KubeApi, workspaceId: number, ro
     return infraFailed("pod", `the fetch pod could not be started: ${cleanOutput(Buffer.from((e as Error).message ?? String(e))).slice(0, 300)}`);
   }
   try {
-    const pod = await finished(db, api, w, ns, name, started, o.pollMs ?? POLL_MS, now);
+    const pod = await finished(db, api, w, ns, name, started, o.limitMs ?? FETCH_CALL_MS, o.pollMs ?? POLL_MS, now);
     if (!("metadata" in pod)) return pod;
     const log = cleanOutput(Buffer.from(await api.podLog(ns, name, FETCH_CONTAINER, FETCH_LOG_TAIL + 1024).catch(() => "")));
     return { pod, log, ms: now() - started, w };
@@ -248,16 +250,22 @@ export const mirrorDown = (p: KPod): boolean => {
   return !!wait && wait.exitCode !== 0;
 };
 
-/** Waits until the fetch pod has ended; a failure says why it will not, all of them AutoCraft's layers. */
-async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, pollMs: number, now: () => number): Promise<KPod | FetchResult> {
+/** A time limit as a fetch failure names it: whole minutes in min, anything else in seconds. */
+const limitText = (ms: number): string => (ms % 60_000 === 0 ? `${ms / 60_000} min` : seconds(ms));
+
+/**
+ * Waits until the fetch pod has ended, at most `limitMs` after `started`; a failure says why it will not, all of them AutoCraft's
+ * layers.
+ */
+async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name: string, started: number, limitMs: number, pollMs: number, now: () => number): Promise<KPod | FetchResult> {
   const pause = () => new Promise((r) => setTimeout(r, pollMs));
   for (;;) {
     let pods: KPod[];
-    // A failed read (the API server busy or restarting) is read again until the call's deadline; the pod keeps running.
+    // A failed read (the API server busy or restarting) is read again until the call's limit; the pod keeps running.
     try {
       pods = await api.listPods(ns, fetchSelector(w.id));
     } catch (e) {
-      if (now() - started > FETCH_CALL_MS) return infraFailed("cluster", `the fetch pod could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
+      if (now() - started > limitMs) return infraFailed("cluster", `the fetch pod could not be read: ${cleanOutput(Buffer.from((e as Error).message)).slice(0, 300)}`);
       await pause();
       continue;
     }
@@ -273,7 +281,7 @@ async function finished(db: Db, api: KubeApi, w: WorkspaceRow, ns: string, name:
       const sched = p.status?.conditions?.find((c) => c.type === "PodScheduled" && c.status === "False");
       return infraFailed("pod", `the fetch pod did not start within ${FETCH_START_MS / 60_000} min${sched ? `: ${cleanOutput(Buffer.from(sched.message ?? sched.reason ?? "")).slice(0, 300)}` : ""}`);
     }
-    if (at - started > FETCH_CALL_MS) return infraFailed("network", `the fetch did not end within ${Math.round(FETCH_CALL_MS / 60_000)} min`);
+    if (at - started > limitMs) return infraFailed("network", `the fetch did not end within ${limitText(limitMs)}`);
     const cur = await getWorkspace(db, w.id).catch(() => w);
     if (cur?.state !== "ready" || cur.pod !== w.pod) return infraFailed("workspace", `the workspace was ${cur?.state ?? "removed"} during the fetch`);
     await pause();

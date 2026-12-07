@@ -6,8 +6,8 @@ import { queryDb } from "../../src/db/query-db.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import {
-  addArtifact, appendTaskLogs, claimRun, claimTasks, createTasks, finishTask, hasWarmBuild, insertCiRun, loadArtifactFiles, loadArtifacts, loadCiStop, loadEnvPass, loadLogTails, loadOpenTasks,
-  loadQueuedStats, loadStandaloneTasks, loadTasks, loadTaskStates, loseTasks, MAX_QUEUED, QueueFullError, reapStaleTasks, releaseClaims, savePodRuns, TaskAccessError, updateCiRun,
+  addArtifact, appendTaskLogs, claimRun, claimTasks, createTasks, finishTask, hasWarmBuild, insertCiRun, loadArtifactFiles, loadArtifacts, loadCiStop, loadEnvPass, loadEnvs, loadLogTails, loadOpenTasks,
+  loadQueuedStats, loadStandaloneTasks, loadTaskDetail, loadTasks, loadTaskStates, loseTasks, MAX_QUEUED, QueueFullError, reapStaleTasks, releaseClaims, savePodRuns, TaskAccessError, updateCiRun,
 } from "../../src/data/build/index.ts";
 
 const T0 = "2026-01-01T00:00:00.000Z";
@@ -269,6 +269,52 @@ both("hasWarmBuild finds a warm producer of the head or one queued since, and no
   const got = [await hasWarmBuild(db, "app", SHA, later), await hasWarmBuild(db, "app", "b".repeat(40), later), await hasWarmBuild(db, "app", "b".repeat(40), "2025-12-31T00:00:00.000Z"), await hasWarmBuild(db, "other", SHA, later)];
   assert.deepEqual(got, [true, false, true, false]);
   return got;
+});
+
+const step = (name: string, over: Record<string, unknown> = {}) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60, ...over });
+/** fetch deps, then three steps that run at the same time. */
+const PARALLEL_PLAN = [step("fetch deps", { network: "fetch" }), ...["check", "test", "test:pg"].map((n) => step(n, { parallel: "ci" }))];
+/** One offline stage whose steps run one after another. */
+const SEQUENTIAL_PLAN = ["build", "test", "screenshot"].map((n) => step(n));
+const setResults = async (db: Db, id: number, steps: string[]) =>
+  await queryDb(db).run(k(db).updateTable("build_tasks").set({ results: JSON.stringify(steps.map((s) => ({ step: s, exitCode: 0, durationMs: 1, timedOut: false }))) }).where("id", "=", id));
+
+both("the environments and the task detail list every running step of a parallel run on pods and only the log's step of a sequential stage or a runtime without pods", async (db) => {
+  await env(db, "w1");
+  const [par, seq, alone] = await createTasks(db, [newTask(1, { plan: PARALLEL_PLAN }), newTask(2, { plan: SEQUENTIAL_PLAN }), newTask(3, { plan: PARALLEL_PLAN })]);
+  await claimTasks(db, "w1", [{ id: par! }, { id: seq! }], T0);
+  await setResults(db, par!, ["fetch deps"]);
+  await appendTaskLogs(db, "w1", par!, "test", ["a\n"]);
+  // The pod records results when its stage ends: the log is on `test` while `build` has no result yet.
+  await appendTaskLogs(db, "w1", seq!, "build", ["b\n"]);
+  await appendTaskLogs(db, "w1", seq!, "test", ["c\n"]);
+  // A remote environment runs a parallel run's steps one after another, so only the step its log is on runs.
+  await env(db, "r1", "remote");
+  await claimTasks(db, "r1", [{ id: alone! }], T0);
+  await appendTaskLogs(db, "r1", alone!, "check", ["e\n"]);
+  const fromEnvs = async () => new Map((await loadEnvs(db, { ids: ["w1"] }))[0]!.tasks.map((t) => [t.id, t.runningSteps]));
+  const fromDetail = async (id: number, staff: boolean) => (await loadTaskDetail(db, id, { hiddenRepos: [], staff }))!.runningSteps;
+  const envs = await fromEnvs();
+  assert.deepEqual(envs.get(par!), ["check", "test", "test:pg"]);
+  assert.deepEqual(envs.get(seq!), ["test"]);
+  for (const staff of [true, false]) {
+    assert.deepEqual(await fromDetail(par!, staff), envs.get(par!));
+    assert.deepEqual(await fromDetail(seq!, staff), envs.get(seq!));
+  }
+  assert.deepEqual((await loadEnvs(db, { ids: ["r1"] }))[0]!.tasks.map((t) => t.runningSteps), [["check"]]);
+  assert.deepEqual(await fromDetail(alone!, false), ["check"]);
+  await setResults(db, par!, ["fetch deps", "test"]);
+  assert.deepEqual((await fromEnvs()).get(par!), ["check", "test:pg"], "a run step with a result no longer runs");
+  await finishTask(db, "w1", seq!, { results: [], summary: null, sandbox: null, failed: false });
+  assert.deepEqual(await fromDetail(seq!, true), [], "an ended task runs nothing");
+
+  await env(db);
+  const [pod] = await createTasks(db, [newTask(4, { plan: PARALLEL_PLAN })]);
+  await claimRun(db, { envId: "pods", taskId: pod!, keyHash: "h", pvc: "pvc", stage: 2, at: T0 });
+  await setResults(db, pod!, ["fetch deps"]);
+  const pass = (await loadEnvPass(db, "kubernetes")).envs.find((e) => e.id === "pods")!;
+  assert.deepEqual(pass.tasks.map((t) => t.runningSteps), [["check", "test", "test:pg"]]);
+  return [[...envs.values()], pass.tasks.map((t) => t.runningSteps)];
 });
 
 test("statement counts of the loaders and writers do not grow with the number of tasks", async () => {

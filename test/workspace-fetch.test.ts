@@ -14,7 +14,7 @@ import { createEnv } from "../src/build/envs.ts";
 import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-api.ts";
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
-import { adoptLauncherFetches, adoptSeedFetches, dropSeedFetch, NO_MIRROR_NOTE, recordNoFetch, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { adoptLauncherFetches, adoptSeedFetches, dropSeedFetch, FETCH_CALL_MS, NO_MIRROR_NOTE, recordNoFetch, recordNoMirror, recordSeedFetch, runMirrorPod, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
 import { holderId } from "../src/build/holder.ts";
 import { markCalls } from "../src/data/build/index.ts";
 import { FencedError, isFenced } from "../src/db/fence.ts";
@@ -139,6 +139,29 @@ test("a fetch the crate mirror failed is marked as the network's failure on its 
     const refused = await callRow(ws, {});
     assert.ok(refused.r.isError && /cargo fetch exited 101/.test(refused.r.text), refused.r.text);
     assert.equal(refused.stored.infra, undefined, "cargo's own failure is the change's");
+  } finally {
+    kube.fetchStatus = ok;
+  }
+});
+
+test("a mirror pod that never ends is given up on and deleted once its limitMs passes, well before FETCH_CALL_MS", async () => {
+  const ws = await workspace("mirrored");
+  const ok = kube.fetchStatus;
+  try {
+    kube.fetchStatus = { phase: "Running", startTime: new Date(0).toISOString() };
+    const row = Number((await db.get(db.k.insertInto("workspace_calls")
+      .values({ workspace_id: ws, tool: "upstream_clone", args: "{}", state: "running", created_at: new Date().toISOString() }).returning("id")))!.id);
+    const created = kube.created.length;
+    let clock = 0;
+    const now = () => (clock += 15_000);
+    const limitMs = 270_000;
+    const r = await runMirrorPod(db, api, ws, row, ["true"], { pollMs: 1, limitMs, now });
+    assert.ok("text" in r && r.isError, JSON.stringify(r));
+    assert.match(r.text, /did not end within 270 s/);
+    assert.equal(kube.created.length, created + 1, "the pod was made");
+    assert.equal(kube.live.size, 0, "the pod that never ended is deleted");
+    assert.ok(clock > limitMs, "it waited out its limit");
+    assert.ok(clock < FETCH_CALL_MS / 2, "it gave up well before the dependency fetch's limit");
   } finally {
     kube.fetchStatus = ok;
   }

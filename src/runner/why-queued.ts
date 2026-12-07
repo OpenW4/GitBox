@@ -116,7 +116,7 @@ async function jobWaits(db: Db, x: Reads, jobs: readonly LiveJob[]): Promise<Map
       const calls = jobCalls(q.step, q.repo, q.params);
       const none = await untaken({ step: q.step, repo: q.repo, params: q.params, ...(calls.refs && { refs: calls.refs }) });
       if (none) return none;
-      if (!roomGated(adm, q.step === "task")) return null;
+      if (!roomGated(adm, q.step === "task", q.resumes > 0)) return null;
       // With no job of its step running, a job starts without room (startJobs).
       if (!running.some((j) => j.step === step.name)) return null;
       rooms ??= startRooms(roomStateOf(v, orderedOf(x.snapshot, v.now)), adm);

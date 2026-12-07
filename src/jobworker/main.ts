@@ -74,7 +74,10 @@ export type JobWorkerOptions = {
   killAfterMs?: number;
   /** How long an ended job's leftover work may run on before the worker drains (default SETTLE_MS). */
   settleMs?: number;
-  /** Jobs another host of this process runs under the same holder (the runner's, in-process mode): the take-back of expired leases leaves them alone. */
+  /**
+   * Jobs another host of this process runs, or has not yet recorded the end of, under the same holder (the runner's, in-process
+   * mode): the take-back of expired leases leaves them alone, and the worker does not claim them.
+   */
   alsoMine?: (id: number) => boolean;
   log?: (line: string) => void;
 };
@@ -202,8 +205,9 @@ export class JobWorker {
       holder: this.holder, limit: free,
       rules: (job) => {
         const step = steps.get(job.step);
-        // An unknown step is the runner's to fail; a job woken right after it parked here waits until its end is recorded.
-        if (!step || host.mine(job.id) || (job.requested_by === AUTOPILOT_USER && !cfg.pipelineEnabled)) return null;
+        // An unknown step is the runner's to fail. A job woken right after it parked here, or in the other host of this process
+        // (the runner's, alsoMine) before that host recorded its end, waits until its end is recorded.
+        if (!step || host.mine(job.id) || this.alsoMine(job.id) || (job.requested_by === AUTOPILOT_USER && !cfg.pipelineEnabled)) return null;
         return claimRulesOf(job, step, steps, cfg.stepParallel, host.logPath(job.id));
       },
     });

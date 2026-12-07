@@ -17,6 +17,8 @@ const RATE_LIMITED = /rate limit|abuse detection|^secondary$/i;
 
 /** Whether the text of a failed write says that GitHub's rate limits refused it: nothing was made, and a later try may go through. */
 export const rateLimited = (error: string): boolean => RATE_LIMITED.test(error);
+/** Whether `e` is an error that reads as a rate limit (`rateLimited`): a caller that would turn a failure into a refusal or a count lets it through. */
+export const isRateLimited = (e: unknown): boolean => e instanceof Error && rateLimited(e.message);
 /** Whether the text of a failed write says that GitHub refused it, so nothing was made. */
 export const refusedWrite = (error: string): boolean => REFUSED.test(error) || rateLimited(error);
 

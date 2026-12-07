@@ -44,7 +44,7 @@ const ACTOR = "batch";
  */
 export const FINAL_RERUN_REFUSAL = /cannot be re-?tried|over a month|too old|workflow file .*(deleted|not found)|workflow is disabled/i;
 /**
- * How long, from a red car's first failure, a rerun GitHub refused without a final refusal is asked again, pass after pass. Past it
+ * How long, from a red car's first refused try, a rerun GitHub refused without a final refusal is asked again, pass after pass. Past it
  * the refusal counts as the rerun used, so the car is split or ejected instead of waiting on a refusal that does not clear.
  */
 export const RERUN_REFUSED_MAX_MS = 30 * 60_000;
@@ -57,7 +57,10 @@ export const MEMBER_LEFT = "a PR in the car was closed, merged, pushed to or tur
 export const CAR_ENDED = "the car ended while its PR was opened";
 /** start() refuses with this when a member is no longer in the merge queue at its car head, or the repo's writes are refused. */
 export const NOT_GRANTED = "not every PR in the car is in the merge queue at its car head";
-/** start() refuses with this when the car's tip is not in the git cache: the car is rebuilt (the same tip), not retried. */
+/**
+ * start() refuses with this when the car's tip is not in the git cache: the car is built again on its base (the same tip) and started
+ * once more, and rebuilt only when that cannot be done or still misses the tip (pass.ts startPending).
+ */
 export const TIP_MISSING = "the car's tip is not in the git cache";
 /** The summary start of a red car whose failure went to the triage session (src/merge/train/failure.ts case 5); the queue view reads it. */
 export const CAR_FIX_NOTE = "its CI failed and the log traces to no PR; a model session triages it in a workspace";
@@ -584,17 +587,19 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         return "used";
       }
       const stamp = at();
-      // Recorded before the calls: one rerun per tip, also when this process dies in the middle of them.
-      await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, firstFailedAt: null, failedJob: null } }]);
+      // Recorded before the calls: one rerun per tip, also when this process dies in the middle of them. A rerun that starts or
+      // counts as used ends the car's refusals, so the stamp clears their start.
+      await updateCars(db, car.repo, [{ id: car.id, at: stamp, set: { ciReruns: car.ciReruns + 1, ciRerunAt: stamp, rerunRefusedAt: null, firstFailedAt: null, failedJob: null } }]);
       // A rerun surely not started for some run is no rerun of it: the stamp is taken back, so the next pass asks again (for every
       // failed run, also when others started). A request that may have gone out (no `sent: false`, no refusal, not the run read
       // before it) keeps the stamp, and the car waits for the rerun. A refusal GitHub keeps (FINAL_RERUN_REFUSAL) is the rerun used,
-      // and so is a refusal that went on for RERUN_REFUSED_MAX_MS since the car's first failure: a refusal that never clears (a
-      // deleted run, a missing permission) must not hold the car for good. The first failure's time stays across the takes-back
-      // (the car's `firstFailedAt`, set at the take-back when the car had none).
-      const firstAt = car.firstFailedAt ?? stamp;
-      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, firstFailedAt: firstAt, failedJob: car.failedJob } }]);
-      const expired = Date.parse(stamp) - Date.parse(firstAt) >= RERUN_REFUSED_MAX_MS;
+      // and so is a refusal that went on for RERUN_REFUSED_MAX_MS since the car's first refused try: a refusal that never clears (a
+      // deleted run, a missing permission) must not hold the car for good. The bound counts from the first refusal, not the first
+      // failure, so a car that waited on other things before its first try still gets its tries. The take-back records that first
+      // refusal (the car's `rerunRefusedAt`, set to this try's stamp when the car had none) and restores the first failure.
+      const refusedAt = car.rerunRefusedAt ?? stamp;
+      const back = () => updateCars(db, car.repo, [{ id: car.id, at: at(), set: { ciReruns: car.ciReruns, ciRerunAt: car.ciRerunAt, rerunRefusedAt: refusedAt, firstFailedAt: car.firstFailedAt ?? stamp, failedJob: car.failedJob } }]);
+      const expired = Date.parse(stamp) - Date.parse(refusedAt) >= RERUN_REFUSED_MAX_MS;
       if (car.buildState === "failed" && car.taskId !== null) {
         try {
           const id = await cloneTask(db, car.taskId);

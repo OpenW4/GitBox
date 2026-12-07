@@ -36,6 +36,17 @@ export const MIX = [
   { id: "lint.reference.haiku", tier: "small", share: 0.20, secs: [2, 8], model: "haiku", gating: true },
 ];
 
+/**
+ * Stores a runner credential's Max calls at once (remote_helpers.max_calls) on the rig's synchronous handle, as saveRunnerMaxCalls
+ * (src/data/runners/helpers.ts) does: a credential with no status row gets one with no status (reported_at 0), and one that has
+ * reported keeps its status; only max_calls changes.
+ */
+export function setRunnerMaxCalls(db, tokenId, login, max) {
+  db.prepare(`INSERT INTO main.remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, max_calls)
+    VALUES (?, ?, 'paused', 'claude', '{}', '{"fiveHour":20,"weekly":20}', 0, ?)
+    ON CONFLICT(token_id) DO UPDATE SET max_calls = excluded.max_calls`).run(tokenId, login, max);
+}
+
 export class Rig {
   /**
    * @param {{ name: string, dir: string, users: number, parallel: number, timeFactor: number, timeScale?: number, dbFrom?: string, faults?: object, repos?: number, helpersFile?: string }} o
@@ -169,8 +180,8 @@ export class Rig {
       PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: cfg, XDG_CACHE_HOME: cache, AUTOCRAFT_RUNNER_CLAUDE_BIN: harness, ...this.scaleEnv(),
       NODE_OPTIONS: `--import=${join(here, "preload.mjs")}`,
     };
-    // Each helper is its own user, so the user's Max calls at once is the helper's slots.
-    this.db.prepare("INSERT OR REPLACE INTO main.user_settings (login, key, value, updated_at) VALUES (?, 'max_calls', ?, ?)").run(u.login, String(parallel), new Date().toISOString());
+    // Each helper's runner credential gets the scenario's Max calls at once, so its slots are `parallel`.
+    setRunnerMaxCalls(this.db, u.tokenId, u.login, parallel);
     const h = { i, login: u.login, tokenId: u.tokenId, dir: hd, failing, parallel, env, proc: null, log: join(hd, "helper.log"), stopped: false, restarts: 0 };
     this.helpers[i] = h;
     this.spawnHelper(h);

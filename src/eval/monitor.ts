@@ -80,7 +80,8 @@ function recordsFor(a: Audience, x: Records): Records {
 
 /**
  * Every detector's groups at `nowMs` over all records, or those `audience` may count, with the monitor's facts they read. A read
- * of the monitor's records, the health checks or the runner waits that fails is logged, named in `unread` and left out.
+ * of the monitor's records, the health checks or the runner waits that fails is logged, named in `unread` and left out. For an
+ * `audience` that is not staff the health checks and the runner waits are not read at all.
  */
 export async function detectNow(db: Db, s: MonitorSources, nowMs: number, log: (l: string) => void = () => {}, audience?: Audience): Promise<{ groups: Group[]; monitor: MonitorFacts | undefined; unread: MonitorUnread[] }> {
   const failed = new Set<MonitorUnread>();
@@ -89,11 +90,13 @@ export async function detectNow(db: Db, s: MonitorSources, nowMs: number, log: (
     log(`eval: ${name} not read: ${String((e as Error).message ?? e).slice(0, 200)}`);
     return instead;
   };
+  // The health checks and the runner waits give staff findings only: a reader who is not staff gets neither read.
+  const staff = !audience || audience.staff;
   const [facts, monitor, checks, runnerWaits] = await Promise.all([
     loadEvalFacts(db, { sinceMs: nowMs - 24 * HOUR, mergedSinceMs: nowMs - 7 * 24 * HOUR, buildsSinceMs: nowMs - 7 * 24 * HOUR }),
     loadMonitorFacts(db, { nowMs }).catch(left("records", "monitor records", undefined)),
-    s.checks(db, nowMs).catch(left("health", "health checks", [] as HealthCheck[])),
-    (s.runnerWaits?.(db, nowMs) ?? Promise.resolve([])).catch(left("runner-waits", "runner waits", [] as RunnerWaitFact[])),
+    staff ? s.checks(db, nowMs).catch(left("health", "health checks", [] as HealthCheck[])) : Promise.resolve([] as HealthCheck[]),
+    staff ? (s.runnerWaits?.(db, nowMs) ?? Promise.resolve([])).catch(left("runner-waits", "runner waits", [] as RunnerWaitFact[])) : Promise.resolve([] as RunnerWaitFact[]),
   ]);
   const all: Records = { facts, monitor, runnerWaits };
   const x = audience ? recordsFor(audience, all) : all;
@@ -106,7 +109,7 @@ export async function detectNow(db: Db, s: MonitorSources, nowMs: number, log: (
 
 type Ref = { repo: string; number: number };
 const refKey = (r: Ref): string => `${r.repo}#${r.number}`;
-const trainPath = (repo: string): string => `/merge-train?repo=${encodeURIComponent(repo)}`;
+const trainPath = (repo: string): string => `/landing-queue?repo=${encodeURIComponent(repo)}`;
 const EVIDENCE_SHOWN = 10;
 const BLOCKED_SHOWN = 50;
 /** Detectors shown to staff only: rates over many runs, and notes with Task Runners' logins, counts and free slots. */
@@ -116,7 +119,7 @@ const STAFF_ONLY: ReadonlySet<string> = new Set<Detector>(["rate-drop", "task-wa
 function linkOf(e: EvalEvidence): string | null {
   const kind = e.id.slice(0, e.id.indexOf(":"));
   if (e.ref && ["item", "run", "question", "task"].includes(kind)) return itemPath(e.ref.repo, e.ref.number);
-  if (kind === "car") return e.repo ? trainPath(e.repo) : "/merge-train";
+  if (kind === "car") return e.repo ? trainPath(e.repo) : "/landing-queue";
   if (kind === "job") return "/pipeline";
   if (kind === "call" || kind === "agent-run") return "/agents";
   if (kind === "build") return "/envs";
@@ -203,8 +206,9 @@ export async function findProblems(db: Db, o: MonitorOptions, log: (l: string) =
   }
   const reach = (f: MonitorFinding): number => Math.max(f.impact, ...f.folded.map(reach));
   top.sort((a, b) => reach(b) - reach(a) || a.key.localeCompare(b.key));
-  // Health checks and runner waits only give staff findings: other readers miss nothing when those reads fail.
-  return { findings: top.map((f) => strip(f)), trains: monitor ? trainLines(monitor, o.nowMs, visible) : [], unread: unread.filter((u) => o.staff || u === "records") };
+  // Health checks and runner waits only give staff findings, so detectNow reads them for staff only: a reader who is not staff
+  // can find only the monitor's records in `unread`.
+  return { findings: top.map((f) => strip(f)), trains: monitor ? trainLines(monitor, o.nowMs, visible) : [], unread };
 }
 
 /** A finding as the reader gets it: without what folding read, its folded ones the same, ranked. */
@@ -230,7 +234,7 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
   });
 }
 
-const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and train records", health: "health checks", "runner-waits": "Task Runner waits" };
+const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits" };
 
 /** Item references as `repo#n, …`, with how many more there are beyond those listed. */
 const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
@@ -269,6 +273,6 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
       lines.push(`  folded: ${head(x)}${own.length || more > 0 ? `  also blocks ${refList(own, more)}` : ""}`);
     }
   }
-  for (const t of r.trains) lines.push(`train ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
+  for (const t of r.trains) lines.push(`landing queue ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
   return lines;
 }

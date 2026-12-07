@@ -1,4 +1,4 @@
-// The Merge train page's paste box (web/src/lib/pastedPrs.ts): every PR a pasted text names, each once, in any layout, and what it
+// The Landing queue page's paste box (web/src/lib/pastedPrs.ts): every PR a pasted text names, each once, in any layout, and what it
 // could not read or may not merge set apart. Repos are bare names with their owners apart, as /api/me and /api/repos/owners give them.
 import assert from "node:assert/strict";
 import { test } from "node:test";

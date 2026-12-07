@@ -1218,6 +1218,8 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   node TEXT,                          -- the node the run was placed on; its volume binds there
   reserved_cpu_m INTEGER,             -- the run's largest stage request, held on that node for the run's life
   reserved_mem_bytes INTEGER,
+  reserved_lim_cpu_m INTEGER,         -- the run's reserved CPU and memory limits, counted against a quota on limits; null on runs of before them
+  reserved_lim_mem_bytes INTEGER,
   disruptions INTEGER NOT NULL DEFAULT 0, -- stage pods the cluster took away (preemption, eviction) and that were recreated
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
   log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log

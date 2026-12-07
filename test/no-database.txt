@@ -60,6 +60,7 @@ warm-copy.test.ts
 warm-manifest.test.ts
 warm-sync.test.ts
 warm-trim.test.ts
+worker-artifacts.test.ts
 worker-image.test.ts
 worker-patch.test.ts
 worker-sec3.test.ts

@@ -1,8 +1,9 @@
 // The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, after the build-task pass.
 //
-//   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first; any other
-//                          one also leaves free the slots that claims promised to runs whose workspace is not requested yet
-//                          (src/build/slot-promises.ts)
+//   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first, each group
+//                          in the order they were requested (state_at, then id: a resumed parked row queues behind a
+//                          workspace requested before it); any other one also leaves free the slots that claims promised
+//                          to runs whose workspace is not requested yet (src/build/slot-promises.ts)
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
@@ -13,10 +14,12 @@
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
 //                          an item session's workspace whose run waits on something that does not use it (waitParks).
 //   ready      → parked    a requested workspace waits for a slot and this one is idle (src/build/workspace-idle.ts holdsSlot):
-//                          as many as wait, least recently used first, the same way
+//                          as many as wait, less the parks already in flight in that environment (whatever started
+//                          them), least recently used first, the same way
 //   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). With
 //                          workspace_wait_park, an item session's workspace whose call is only queued waits while the pool has
-//                          requests waiting (waitHolds), and comes back when the call is leased. The new
+//                          requests waiting (waitHolds), and comes back when the call is leased. The claim's slot count
+//                          counts a parked row this rule resumes as holding a slot (resumePending). The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint, and when the tree needs its
 //                          dependencies fetched (the new volume holds none), records that fetch before ready and starts it
@@ -83,7 +86,7 @@ import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
-import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
+import { backgroundRunning, boundCall, callRunning, idleReady, jobKeepsWorkspace, lastActive, resumePending, resumesFor } from "./workspace-idle.ts";
 import { syncAgentBuildSlots } from "./agent-build-slots.ts";
 import { sourceLimit, SourceTooLargeError, type SourceLimit } from "./source-limit.ts";
 import { loadPromisedSlots, sessionEnvs } from "./slot-promises.ts";
@@ -148,6 +151,7 @@ const CHECKPOINT_SH = diffScript("checkpoint");
  * What is in flight between passes. One state is shared by every environment's pass: each per-workspace entry swept at the end
  * of a pass carries the environment it belongs to, so a pass drops only its own environment's entries (sweepOwn), also when the
  * pass fails; the entries of an environment that gets no pass (deleted, or a warm writer) are dropped by workspacePass (sweepUnpassed).
+ * `parking` is not swept by sweepOwn: park() removes its own entry when it ends, on every way out, so no sweep drops it.
  */
 export class WorkspaceState {
   busy = new Map<number, Promise<void>>();
@@ -161,8 +165,13 @@ export class WorkspaceState {
   prepareTries = new Map<number, { tries: number; next: number; env: string }>();
   /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
   seedTries = new Map<number, { tries: number; next: number; env: string }>();
-  /** The idle ready workspaces being parked for a requested one that waits for their slot. */
-  yielding = new Set<number>();
+  /** The parked workspaces with resumes left whose bound call was gone when the launcher saw them, and their environment: it sent the capacity re-check for each once per bound call (remote_call_id). */
+  parkedFree = new Map<number, { env: string; call: WorkspaceRow["remote_call_id"] }>();
+  /**
+   * Every park in flight, whatever started it (a yield, a wait park, a session release, the idle time), with its workspace's
+   * environment. Set and cleared by park() itself, so a checkpoint or seed that runs on the same workspace later is not counted.
+   */
+  parking = new Map<number, { env: string }>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has, and its environment. */
   resizeNoted = new Map<number, { pending: string; env: string }>();
   /** Per workspace, the last failure of lowering its CPU request that the log has, and its environment. */
@@ -275,6 +284,19 @@ async function envPass(c: Ctx): Promise<void> {
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
+  // A parked workspace with resumes left and no live call: the claim counted it while a call was bound (src/item/facts.ts
+  // resumingParked), and the call was withdrawn or expired since, which no event tells. The items the claim refused check again, once per row
+  // and bound call: noted with the row's remote_call_id, so a call bound after the note sends its own re-check.
+  const lapsed: WorkspaceRow[] = [];
+  for (const w of c.pass.rows) {
+    if (w.state === "parked" && w.resume_tries < RESUME_TRIES && !resumesOf(c, w)) {
+      // A call bound since the row was noted (remote_call_id moved on) lapsed too, whether or not a pass saw it live.
+      const noted = c.state.parkedFree.get(w.id);
+      if (!noted || noted.call !== w.remote_call_id) lapsed.push(w);
+    } else c.state.parkedFree.delete(w.id);
+  }
+  for (const w of lapsed) c.state.parkedFree.set(w.id, { env: c.env.id, call: w.remote_call_id });
+  if (lapsed.length) await workspaceFreed(c.d.db);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
   // The seed fetches a launcher that restarted left running, on this machine or another: fetched again on the same rows.
   const adopt = c.pass.rows.filter((w) => w.state === "ready" && !c.state.busy.has(w.id)).map((w) => w.id);
@@ -292,7 +314,7 @@ async function envPass(c: Ctx): Promise<void> {
     const pool = await clusterPool(c, rows, pods);
     if (pool) live = poolRoom(s.workspaceSlots, active, pool.cap, pool.request, pool.stalled);
     const size = live ?? s.workspaceSlots;
-    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
+    const order = launchOrder(rows, (w) => w.state_at, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
     // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
     let waiting = 0;
     // The item sessions' requested workspaces this pass leaves requested, which keep their slots from the other rows.
@@ -382,14 +404,14 @@ async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly
 function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
   const live = new Set(owned.map((w) => w.id));
   const { state } = c;
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (t.env === c.env.id && !live.has(id)) m.delete(id);
   }
 }
 
 /** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
 function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
@@ -422,19 +444,19 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
 
 /**
  * Parks idle ready workspaces (workspace-idle.ts) for the `waiting` requested ones that found no free slot, least recently used
- * first, less those already being parked for them. Each park checks again, after its checkpoint, that the workspace is still idle:
+ * first, less the parks already in flight in this environment, whatever started them (a yield, a wait park, a session release,
+ * the idle time): each frees a slot once it parks. Each park checks again, after its checkpoint, that the workspace is still idle:
  * one that got a call or a running task meanwhile keeps its pod. Its capacity-freed re-check lets the next pass start a waiting one.
  */
 async function yieldSlots(c: Ctx, rows: readonly WorkspaceRow[], waiting: number): Promise<void> {
-  for (const id of c.state.yielding) if (!c.state.busy.has(id)) c.state.yielding.delete(id);
-  const need = waiting - c.state.yielding.size;
-  if (need <= 0) return;
   // Ready by the rows read after this pass's moves, not only by the pass's own read.
   const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => w.id));
+  // A park whose row has left `ready` has already freed its slot, so it no longer counts.
+  const need = waiting - [...c.state.parking].filter(([id, p]) => p.env === c.env.id && ready.has(id)).length;
+  if (need <= 0) return;
   const idle = await idleReady(c.d.db, c.env.id, c.now(), c.pass);
   const take = c.pass.rows.filter((w) => ready.has(w.id) && idle.has(w.id) && !c.state.busy.has(w.id)).sort((a, b) => lastActive(a) - lastActive(b)).slice(0, need);
   for (const w of take) {
-    c.state.yielding.add(w.id);
     background(c, w.id, () => park(c, w.id, "another workspace waits for its slot", async () => (await idleReady(c.d.db, c.env.id, c.now())).has(w.id)));
   }
 }
@@ -501,12 +523,6 @@ function waitParks(c: Ctx, w: WorkspaceRow, now: number, bound: "queued" | "leas
   if (wp.when === "pool-or-long" && gate.queued) return "its run waits for a gate build task that is still queued";
   return null;
 }
-
-/**
- * Whether a parked workspace stays parked though its bound call is queued: an item session's, while the pool has requests waiting
- * (workspace_wait_park). It comes back once a Task Runner leases the call (here, or the call's first tool call), or a session asks.
- */
-const waitHolds = (c: Ctx, w: WorkspaceRow): boolean => !!c.waitPark?.pressure && itemSessionOf(w) !== null;
 
 /** The re-check for a workspace that left its slot; nothing for one that held none (requested, parked). */
 async function freed(c: Ctx, from: string): Promise<void> {
@@ -826,9 +842,9 @@ function podFailure(pod: KPod): string {
 async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | null> {
   const job = reviewWorkspaceJob(w);
   if (job === undefined) return null;
-  if (job === null) return w.state === "parked" && !resumesFor(c, w) ? "idle" : null;
+  if (job === null) return w.state === "parked" && !resumesOf(c, w) ? "idle" : null;
   const j = (await loadJobs(c.d.db, [job])).get(job);
-  return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
+  return jobKeepsWorkspace(j) ? null : "its job is gone";
 }
 
 async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Promise<void> {
@@ -845,8 +861,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     return;
   }
   if (w.state === "parked") {
-    const bound = resumesFor(c, w);
-    if (bound === "queued" && waitHolds(c, w)) return;
+    const bound = resumesOf(c, w);
+    // Held while only queued (waitHolds): the claim's slot count leaves it out by the same rule (resumePending).
+    if (bound && !resumePending(w, bound, !!c.waitPark?.pressure)) return;
     if (bound) {
       if (await resumeWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
       return;
@@ -968,7 +985,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
 }
 
 /** The state of the call a parked workspace resumes for, while it has resumes left, or null. */
-const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c.pass, w) : null;
+const resumesOf = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => resumesFor(w, boundCall(c.pass, w));
 
 /**
  * The CPU request of a ready workspace's pod (workspace-cpu.ts). Logs once a resize the kubelet reports it cannot apply now.
@@ -1520,14 +1537,23 @@ async function checkpoint(c: Ctx, id: number): Promise<boolean> {
   }
 }
 
+/**
+ * Checkpoints and parks a ready workspace. It counts as a park in flight (WorkspaceState.parking) from its call, before its first
+ * await, so the pass that started it sees it, until it ends, parked or not.
+ */
 async function park(c: Ctx, id: number, why: string, still?: () => Promise<boolean>): Promise<void> {
-  const saved = await checkpoint(c, id);
-  if (still && !await still()) return;
-  if (!saved) c.d.log(`workspace launcher: workspace ${id}: parking without a new checkpoint; its volume is kept until one succeeds`);
-  const w = await getWorkspace(c.d.db, id);
-  if (w?.state !== "ready") return;
-  if (!await moveWorkspace(c.d.db, id, ["ready"], "parked", { pod: null }, c.now())) return;
-  if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${w.pod}: ${e.message}`));
-  c.d.log(`workspace launcher: workspace ${id} parked: ${why}`);
-  await freed(c, "ready");
+  c.state.parking.set(id, { env: c.env.id });
+  try {
+    const saved = await checkpoint(c, id);
+    if (still && !await still()) return;
+    if (!saved) c.d.log(`workspace launcher: workspace ${id}: parking without a new checkpoint; its volume is kept until one succeeds`);
+    const w = await getWorkspace(c.d.db, id);
+    if (w?.state !== "ready") return;
+    if (!await moveWorkspace(c.d.db, id, ["ready"], "parked", { pod: null }, c.now())) return;
+    if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${w.pod}: ${e.message}`));
+    c.d.log(`workspace launcher: workspace ${id} parked: ${why}`);
+    await freed(c, "ready");
+  } finally {
+    c.state.parking.delete(id);
+  }
 }

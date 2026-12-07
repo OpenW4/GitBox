@@ -12,6 +12,7 @@ import { loadArtifacts, loadLogTails } from "./artifacts.ts";
 import { privateStepExpr } from "./fragments.ts";
 import { byteLen, hasPatchExpr, idsIn, lastLogSteps, parseJson, refKey, TASK_COLUMNS, toTask, type TaskDbRow } from "./rows.ts";
 import { loadConfidentialReadyAt } from "./tasks-load.ts";
+import { runningSteps } from "../../build/plan-runs.ts"; // value import of a pure function, as sizes.ts does for warm-mount.ts
 import { CONFIDENTIAL_WAIT, LOG_TAIL_BYTES, PRIVATE_STEPS, StatusError, TERMINAL } from "./types.ts";
 import type {
   BuildSummary, BuildTask, BuildTaskDetail, EnvTasks, IdSource, ItemShown, MemRow, PodRun, RefSource, Requires, SandboxEnv, TaskCard, TaskEvent, TaskFilter, TaskHistoryStat, TaskPage, TaskResult,
@@ -28,10 +29,10 @@ function visible(db: Db, eb: kx.Eb, scope: ViewScope, repo: string, step: string
   return [...(scope.staff ? [] : [eb.not(privateStepExpr(eb, step))]), ...(filtered(scope.hiddenRepos) ? [hiddenRepos(db, repo, scope.hiddenRepos)] : [])];
 }
 
-type PageRow = TaskDbRow & { env_label: string | null; patch_bytes: number | null };
+type PageRow = TaskDbRow & { env_label: string | null; env_kind: string | null; patch_bytes: number | null };
 
 const pageSelect = (db: Db) => queryDb(db).k.selectFrom("build_tasks as t").leftJoin("build_envs as e", "e.id", "t.env_id")
-  .select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb), "e.label as env_label", eb.case().when("t.patch", "is", null).then(null).else(byteLen(db, "t.patch")).end().as("patch_bytes")]);
+  .select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb), "e.label as env_label", "e.kind as env_kind", eb.case().when("t.patch", "is", null).then(null).else(byteLen(db, "t.patch")).end().as("patch_bytes")]);
 
 /** The rows as `BuildTask`s: artifacts, batches, shown items, default branches and the confidential clock come in one wave (a second only for the members of listed batches). */
 async function decorate<X = undefined>(db: Db, rows: PageRow[], extra?: () => Promise<X>): Promise<{ tasks: BuildTask[]; extra: X }> {
@@ -84,19 +85,25 @@ export async function loadTaskPage(db: Db, filter: TaskFilter, scope: ViewScope)
   return { tasks: (await decorate(db, page)).tasks, next: rows.length > limit ? String(page[page.length - 1]!.id) : null };
 }
 
-/** One task with artifacts, batch, shown item, and for staff the log tail and patch; null when it is missing, of a hidden repo or private to staff. */
+/** One task with artifacts, batch, shown item, the steps it runs now, and for staff the log tail and patch; null when it is missing, of a hidden repo or private to staff. */
 export async function loadTaskDetail(db: Db, id: number, scope: ViewScope): Promise<BuildTaskDetail | null> {
   const q = queryDb(db);
   const row = await q.get(pageSelect(db).where("t.id", "=", id).where((eb) => eb.and(visible(db, eb, scope, "t.repo", "t.step"))), { label: "build.loadTaskDetail" }) as PageRow | undefined;
   if (!row) return null;
-  const { tasks, extra } = await decorate(db, [row], scope.staff ? async () => ({
+  const open = OPEN.includes(row.state);
+  const staff = async () => ({
     tail: (await loadLogTails(db, [{ id }], { maxBytes: LOG_TAIL_BYTES })).get(id) ?? null,
     patch: (await q.get(q.k.selectFrom("build_tasks").select("patch").where("id", "=", id), { label: "build.loadTaskDetail" }))?.patch ?? null,
-  }) : undefined);
+  });
+  const { tasks, extra } = await decorate(db, [row], async () => {
+    const [logStep, more] = await Promise.all([open ? lastLogSteps(db, [id]).then((m) => m.get(id) ?? null) : Promise.resolve(null), scope.staff ? staff() : Promise.resolve(null)]);
+    return { logStep, staff: more };
+  });
   const t = tasks[0]!;
-  return scope.staff && extra
-    ? { ...t, logTail: extra.tail?.text ?? "", logBytes: extra.tail?.bytes ?? 0, logTruncated: extra.tail?.truncated ?? false, patch: extra.patch, canCancel: false }
-    : { ...t, logTail: null, logBytes: 0, logTruncated: false, patch: null, canCancel: false };
+  const running = open ? runningSteps(t.plan, t.results, extra.logStep, row.env_kind === "kubernetes").map((i) => t.plan[i]!.name) : [];
+  return extra.staff
+    ? { ...t, logTail: extra.staff.tail?.text ?? "", logBytes: extra.staff.tail?.bytes ?? 0, logTruncated: extra.staff.tail?.truncated ?? false, patch: extra.staff.patch, canCancel: false, runningSteps: running }
+    : { ...t, logTail: null, logBytes: 0, logTruncated: false, patch: null, canCancel: false, runningSteps: running };
 }
 
 /** Queued and running tasks and the slots left over all online enabled environments. 3 statements in one wave. */

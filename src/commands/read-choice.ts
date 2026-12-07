@@ -54,8 +54,9 @@ function offered(e: RegistryEntry, items: readonly ChoiceItem[]): boolean {
   if (of.includes("implement") && !items.every((i) => !i.live || i.planned === true)) return false;
   if (of.includes("merge") && e.kind === "skill" && items.every((i) => i.live && i.approved && !i.rec)) return false;
   if (e.id === "hold") return !items.every((i) => i.held);
-  // Started by the message's own words or a part number below; the rest need an argument the choice has none of.
-  return !["take", "release", "autorepin", "ignore", "fix", "drop", "weight", "ask", "do"].includes(e.id);
+  // Started by the message's own words or a part number below; the rest need an argument the choice has none of (after also needs
+  // goal work beside it).
+  return !["take", "release", "autorepin", "ignore", "after", "fix", "drop", "weight", "ask", "do"].includes(e.id);
 }
 
 /**

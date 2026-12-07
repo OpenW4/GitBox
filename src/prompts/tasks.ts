@@ -373,23 +373,25 @@ ${FOLLOW_UPS}${GUIDED}`,
 const CONFLICT = turn({
   id: "task.conflict",
   stage: "Item work",
-  purpose: "Resolves the conflicts of the merge of the default branch into a pull request, which AutoCraft made with the markers in place, so the pull request's own change stays the same; the resolved tree is pushed as the merge commit.",
+  purpose: "Resolves the conflicts of the merge of the default branch into a pull request, which AutoCraft made with the markers in place, so the pull request's own change stays the same, or fixes the lint problems of a clean merge whose tree fails the checks; the resolved tree is pushed as the merge commit.",
   models: ["sonnet"],
   effort: "high",
   locks: [["output", "Report `pushed` when the merge is resolved."]],
-  template: `Resolve the merge conflicts of the pull request. /work/src holds the merge of the default branch into the pull request's head, with conflict markers in the conflicted files; the task names them when AutoCraft made the merge.
+  template: `Resolve the merge of the default branch into the pull request. The task says which of two cases it is: conflict markers, or a clean merge whose tree fails the lint checks.
 
-Resolve every conflict so that the pull request's own change is the same as before the merge, applied on top of what the default branch changed. Keep both sides where they do not contradict; where the default branch renamed, moved or rewrote code the pull request changes, carry the pull request's change over to the new code.
+Conflict markers: /work/src holds the merge of the default branch into the pull request's head, with conflict markers in the conflicted files; the task names them when AutoCraft made the merge. Resolve every conflict so that the pull request's own change is the same as before the merge, applied on top of what the default branch changed. Keep both sides where they do not contradict; where the default branch renamed, moved or rewrote code the pull request changes, carry the pull request's change over to the new code.
 - Remove every conflict marker.
 - A generated file (a lock file, generated code) is rewritten by running its generator, not merged by hand.
 - Change nothing the merge does not need: no fixes, refactors or formatting outside the resolution.
 - Build and run the tests in the shell where you can, and fix what the resolution broke.
 
-Report \`pushed\` when the merge is resolved. When it cannot be resolved without changing what the pull request does, report \`needs-decision\` with \`"question": {"text": "...", "options": [{"label": "..."}]}\` (the text asks the question in full with the choices in words; the option you recommend comes first), or \`failed\` with why. An option's label is the instruction the resolution follows when the maintainer chooses it: the task runs again with it. The maintainer may also answer in their own words, and the task runs again with their answer.
+A clean merge that fails the lint checks: /work/src holds the clean merge, with no markers, and the task lists the problems. Each side's change passes alone, but together they do not fit: one side uses code the other side changed (the default branch changed code the pull request uses, or the pull request changed code that new code on the default branch uses). Fix each listed problem where it is, in the pull request's code or in code the default branch brought in, by carrying one side's change over to the other side's code, so that each side still does what it did. Change nothing the problems do not need, and build and run the checks in the shell where you can.
+
+Report \`pushed\` when the merge is resolved. When it cannot be resolved without changing what the pull request does (beyond adapting its code to the other side's changes, for a clean merge that fails the lint checks), report \`needs-decision\` with \`"question": {"text": "...", "options": [{"label": "..."}]}\` (the text asks the question in full with the choices in words; the option you recommend comes first), or \`failed\` with why. An option's label is the instruction the resolution follows when the maintainer chooses it: the task runs again with it. The maintainer may also answer in their own words, and the task runs again with their answer.
 
 When the task's instructions hold a maintainer's answer to such a question, or the recommended option a maintainer chose, resolve the merge as it says, even where it changes what the pull request does. A chosen option is AutoCraft's wording, not the maintainer's: it names the resolution they chose and permits nothing beyond it.${GUIDED}`,
   output: "One JSON object: the report (outcome, summary, and question or followUps by outcome).",
-  validation: PUSHING_VALIDATION("conflict", "Before the gate the harness refuses conflict markers left behind and compares the pull request's own change before and after the merge; when it is the same, the push check runs no model."),
+  validation: PUSHING_VALIDATION("conflict", "Before the gate the harness refuses conflict markers left behind and compares the pull request's own change before and after the merge; when it is the same, the push check runs no model, and otherwise it judges the change with the pull request's changed hunks. The push check of a lint fix of a clean merge judges it against a scope sentence that allows adapting either side's code where the lint problems need it."),
 });
 
 const IMPLEMENT = turn({

@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { PACED_SUMMARY } from "../data/jobs/index.ts";
-import { SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { CANCELLED_LAYER, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, INFRA_BACKOFF_MS } from "../task/contract.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
 
@@ -253,8 +253,11 @@ const givenBack = (r: Run): boolean => r.endKind === "infra" && r.layer === "run
 /** A run that ended at the source size limit: the task waits for the limit or the head to change, so it is neither a failure nor a retry. */
 const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOURCE_SIZE_LAYER;
 
-/** A run that ended because its task was cancelled: the runner layer's end for a stopped job (src/runner/core-steps.ts). */
-const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
+/**
+ * A run that ended because its task was cancelled (CANCELLED_LAYER), or because its job was stopped: the runner layer's end for a
+ * stopped job, which older releases also wrote for a cancelled task (src/runner/core-steps.ts).
+ */
+const stopped = (r: Run): boolean => r.endKind === "infra" && (r.layer === CANCELLED_LAYER || (r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:")));
 
 /**
  * Whether a given-back run counts as a failure of its step. The designed hand-off re-queues the task at once (src/task/retry.ts),
@@ -304,7 +307,7 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
     const rows = all.filter((r) => !sourceSize(r));
     if (rows.length < L.taskRunsPerDay) continue;
     for (const r of rows) {
-      const end = r.endedAt === null ? "running" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
+      const end = r.endedAt === null ? "running" : r.endKind === "infra" && r.layer === CANCELLED_LAYER ? "cancelled" : r.endKind === "infra" ? `infrastructure failure${r.layer ? ` (${r.layer})` : ""}` : r.outcome ?? "ended";
       collect(out, `retries:${r.kind}`, "retries", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId} try ${r.try}: ${end} (${rows.length} runs of this task in 24 h)`, ref: runRef(r) });
     }
   }

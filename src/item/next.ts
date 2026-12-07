@@ -360,6 +360,11 @@ export function nextPr(f: PrFacts): Next {
     // When GitHub calls the PR conflicting, any unclean update starts the fix, whatever default head it fetched (the poll may not
     // have read it yet); the base check applies only when GitHub does not say conflicting.
     const uncleanUpdate = f.merge.mergeable === "conflicting" ? !!f.tries.update?.unclean : unclean;
+    // A clean merge the gate refused at lint: the conflict task gets the lint problems in its trigger, never in its instruction
+    // (the gate reads that as a person's words, and the problems are the merged tree's untrusted output). When GitHub calls the PR
+    // conflicting, git no longer merges it cleanly: that is a conflict of files, whatever lint refused before.
+    const lint = uncleanUpdate && f.merge.mergeable !== "conflicting" ? f.tries.update?.unclean : undefined;
+    if (lint?.problems?.length) return start(f, "conflict", null, { lintRefused: { base: lint.base, problems: lint.problems } }, "The default branch merges cleanly, but the merged tree fails the lint checks");
     if ((f.tries.update?.work ?? 0) > 0 || uncleanUpdate) return start(f, "conflict", null, {}, "The default branch does not merge cleanly");
     return start(f, "update", null, {}, "The branch conflicts with the default branch");
   }
@@ -954,12 +959,13 @@ export function carDetail(head: string, batch: CarFacts, held: { held?: string; 
 
 /**
  * Whether an infra-repeats question ends without an answer: new code was released after it was asked, or the layer the task
- * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
- * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
- * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
- * A recovery gives that try only while the streak's counts are not past the bound: a question asked past it (Cause `retried`)
- * ends only on a release, a person's answer or command, or a new head, so a check flipping between failing and passing does not
- * ask and withdraw it again on every flip.
+ * failed on flipped back to a passing check after it. The step then runs again as a new task with its own backoff series and
+ * overall bound (triesAt), which goes on with the same-error streak (Tries.sameInfra): it asks again once that streak reaches
+ * INFRA_SAME_MAX. A check that merely passes again does not count: checks pass every few minutes while anything waits on the
+ * layer, which would re-run the task as often. Layers without a check never recover this way.
+ * A recovery ends the question only while the streak's counts are not past the bound: a question asked past it (Cause
+ * `retried`) ends only on a release, a person's answer or command, or a new head, so a check flipping between failing and
+ * passing does not ask and withdraw it again on every flip.
  */
 function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
   if (f.released !== undefined && f.released > askedAt) return true;
@@ -1426,7 +1432,7 @@ function resolutionHolds(f: PrFacts): boolean {
 function ownSideConflict(f: PrFacts, onto: string | null): Next {
   const t = f.tries.conflict;
   if (workTries(t) >= WORK_TRIES_MAX && (t?.own ?? 0) < workTries(t)) return ownSideConflictRoute(f);
-  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the merge train: it is resolved onto it`
+  const why = onto ? `${f.landing.resolution ? "The conflict's resolution" : "The branch"} does not merge onto ${short(onto)} in the landing queue: it is resolved onto it`
     : "The branch conflicts with the default branch and cannot take its merge from AutoCraft: the conflict is resolved for a merge car";
   return start(f, "conflict", null, { batchResolve: true, ...(onto ? { base: onto } : {}) }, why);
 }
@@ -1489,7 +1495,10 @@ function recommendationAsk(f: PrFacts): Ask {
 
 /**
  * An issue review's recommendation comes back. When the merge is approved already (`review, implement and merge`), a yes and an
- * implement it recommends keep the merge, as planAsk's do.
+ * implement it recommends keep the merge, as planAsk's do. The merge flag of an implement, plan or merge it recommends follows
+ * the issue's approval, never the review's words: a bare merge becomes an implement, and on an issue nobody approved for merging
+ * a yes implements only, so it never sets a merge approval. A question built here from a review stored before this rule follows
+ * it too, but a question already open is not rebuilt: it keeps its stored commands and their merge flag.
  */
 function issueRecommendationAsk(f: IssueFacts): Ask {
   const review = f.review;
@@ -1497,10 +1506,21 @@ function issueRecommendationAsk(f: IssueFacts): Ask {
   const implement: Command = { word: "implement", thenMerge: false };
   const merge: Command = { word: "implement", thenMerge: true };
   const both = [{ label: "Implement", commands: [implement] }, { label: "Implement and merge", commands: [merge] }];
-  const recommended = review?.recommendation?.commands.map((c): Command => (approved && c.word === "implement" ? { ...c, thenMerge: true } : c));
+  const recommended = review?.recommendation?.commands.map((c): Command => {
+    if (c.word === "implement") return { ...c, thenMerge: approved };
+    if (c.word === "plan") {
+      const { thenMerge: _, ...rest } = c;
+      return approved ? { ...rest, thenMerge: true } : rest;
+    }
+    if (c.word === "merge") return { word: "implement", thenMerge: approved };
+    return c;
+  });
+  // The review's text may still say to merge: it is told apart from what a yes does.
+  const unapprovedMerge = !approved && review?.recommendation?.commands.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge));
+  const note = unapprovedMerge ? " The merge is not approved: a yes does not merge it." : "";
   return {
     kind: "recommendation",
-    text: review?.recommendation?.text ?? (approved ? "The issue review is done. Implement it and merge it?" : "The issue review is done. Implement it?"),
+    text: review?.recommendation ? `${review.recommendation.text}${note}` : approved ? "The issue review is done. Implement it and merge it?" : "The issue review is done. Implement it?",
     recommendation: recommended ?? [approved ? merge : implement],
     options: [...(approved ? both.reverse() : [both[0]!]), { label: "Ask the reporter", commands: [{ word: "ask-author" }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: recommendationCause(null, review?.taskId ?? null),
@@ -1564,12 +1584,19 @@ function cannotAsk(f: PrFacts, rule: CannotRule, text: string, recommendation: C
   return { kind: "cannot", text, recommendation, cause: { kind: "cannot", head: f.github.head, rule, detail } };
 }
 
+/**
+ * How repin-failed refusals stored before the rename to "landing queue" open (src/merge/train/repin.ts REPIN_ASK now says
+ * "the landing queue could not repin"); the question reads them with the new name. The rule itself comes from the refusal's `repin`.
+ */
+const REPIN_ASK_BEFORE = /^the merge train could not repin\b/;
+
 /** The phrase where the train puts it, right after the upstreams: the reason goes on to quote the build log, which may hold it too. */
 const MANY_TARGETS = new RegExp(`^[^:]* for its car: the lockfile rebuild of [^:;]+ ${REPIN_MANY_TARGETS}: `);
 
-function humanRuleText(rule: CannotRule, reason: string | undefined): string {
+function humanRuleText(rule: CannotRule, stored: string | undefined): string {
+  const reason = rule === "repin-failed" ? stored?.replace(REPIN_ASK_BEFORE, "the landing queue could not repin") : stored;
   if (rule === "repin-failed") {
-    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The merge train could not repin this PR's dependency pins with the rest of its car";
+    const what = reason ? reason.charAt(0).toUpperCase() + reason.slice(1) : "The landing queue could not repin this PR's dependency pins with the rest of its car";
     if (reason && MANY_TARGETS.test(reason)) {
       return `${what}. The lockfile rebuild of this upstream fails the same way for more than one target commit, not only for this PR's, so the PR left its car. The fix is the lock command or its environment, not this PR or the other PRs that move the pin; once that is fixed, a yes tries again.`;
     }
@@ -1885,9 +1912,10 @@ function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, err
  *
  * A seed at the task's own head (`on: "pr"`) is held while that head, `task.headAtStart` (the item's head when none is set), is the
  * one refused: a post-merge review seeds at the merge commit and a read-only task a push did not cancel at its old head, neither
- * of them the PR's head now. A seed at the default branch's head (`on: "default"`) is the head the run read live, while the facts
- * hold the mirror's last read: it is held while the mirror has no head, shows the refused one, or has not moved since the task was
- * queued (it may lag), and ends when the mirror shows another head. The setting named is the one in force now when it is known
+ * of them the PR's head now. A commit on the default branch's side (`on: "default"`: a seed at its head, or a merge build's
+ * default-branch parent) is one the run read live, while the facts hold the mirror's last read: it is held while the mirror has no
+ * head, shows the refused one, or has not moved since the task or the refused build (`seen`) was queued (it may lag), and ends
+ * when the mirror shows another head. The setting named is the one in force now when it is known
  * (`setting`, from the repo's override or the instance value), else the one the run ended under.
  */
 function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): PausedWait | null {
@@ -1895,17 +1923,17 @@ function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): 
   if (!s || f.sourceMaxBytes === undefined || s.bytes <= f.sourceMaxBytes) return null;
   if (!seedsAt(task, s, f)) return null;
   const ref = refs.sourceSize(f.item.repo);
-  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting } };
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting, ...(s.atLeast && { atLeast: s.atLeast }) } };
 }
 
 /**
  * Whether the task still seeds at the commit a run refused (`head`, `on` as in Tries.lastSource): sourceHeld's head rule, which
  * cloneHeld shares.
  */
-function seedsAt(task: Task | TaskSpec, s: { head: string; on: "pr" | "default" }, f: Facts): boolean {
+function seedsAt(task: Task | TaskSpec, s: { head: string; on: "pr" | "default"; seen?: string }, f: Facts): boolean {
   if (s.on === "pr") return (task.headAtStart ?? (f.kind === "pr" ? f.github.head : f.github.defaultHead)) === s.head;
   const mirror = f.github.defaultHead;
-  return mirror === null || mirror === s.head || mirror === task.headAtStart;
+  return mirror === null || mirror === s.head || mirror === task.headAtStart || mirror === s.seen;
 }
 
 /**
