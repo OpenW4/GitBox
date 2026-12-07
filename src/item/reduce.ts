@@ -160,7 +160,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
     items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   }
-  // A layer whose check passes again ends the infra-repeats questions on it: the task gets one more try.
+  // A layer whose check passes again ends the infra-repeats questions on it, except one marked `retried`: the task gets one more try.
   if (event.kind === "health-changed" && event.recovered) items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   const seen = new Set<string>();
   const out: Reduced[] = [];
@@ -717,7 +717,7 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * sources are the default branch's, so its next head ends the question too.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
@@ -929,7 +929,7 @@ function cannotText(c: CannotBlock): string {
   if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. A person must push this change: the author, or a maintainer on GitHub; AutoCraft goes on at the new head.`;
   if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
   if (c.rule === "diff-unread") return `${c.detail}. AutoCraft tried ${DIFF_UNREAD_MAX} times at this head. Answer yes to try again, or review the pull request on GitHub yourself; AutoCraft goes on at a new head.`;
-  if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released or once the failing layer recovers, and goes on at a new head.`;
+  if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released${c.retried ? "" : " or once the failing layer recovers"}, and goes on at a new head.`;
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
   if (c.rule !== "protected-file") return c.detail;

@@ -99,6 +99,19 @@ test("ends that found no room never end the task, and the infra-repeats question
   const streak: Tries = { head: HEAD, since: null, work: 0, infra: INFRA_SAME_MAX, infraBound: INFRA_SAME_MAX, sameInfra: { key: "boom", n: INFRA_SAME_MAX, taskId: fix.id, carries: true } };
   assert.equal(retryRule(streak, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id + 1).type, "cannot", "the same end after the extra try asks again");
   assert.equal(retryRule({ ...streak, sameInfra: { ...streak.sameInfra!, carries: undefined } }, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id + 1).type, "infra", "another task starts its own streak");
+
+  // The ask after the extra try is marked, so a layer whose check keeps flipping does not ask and withdraw it again and again.
+  const again = retryRule(streak, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id + 1);
+  assert.ok(again.type === "cannot" && again.block.retried, "the ask past the bound is marked as the one after a cleared question");
+  const below: Tries = { ...streak, infra: INFRA_SAME_MAX - 1, infraBound: INFRA_SAME_MAX - 1, sameInfra: { ...streak.sameInfra!, n: INFRA_SAME_MAX - 1 } };
+  const firstAsk = retryRule(below, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id);
+  assert.ok(firstAsk.type === "cannot" && !firstAsk.block.retried, "the first ask, at the bound, is not marked");
+  const retried = { ...question, cause: { ...question.cause, retried: true } } as Question;
+  assert.ok(causeHolds(retried, facts({ layerChecks: { github: { healthy: true, at: later, since: later } } })), "a flip back to passing does not end the question asked after the extra try");
+  assert.ok(!causeHolds(retried, facts({ released: later })), "new code released after it still ends it");
+  const reduced = lost({ ...fix, id: fix.id + 1 }, 1, "boom", streak, "github");
+  const ask = reduced.asks[0];
+  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "infra-repeats" && ask.cause.retried, "the question's cause keeps the mark");
 });
 
 test("infra ends before the newest outcome do not count toward the overall cap, at a head and for an issue", async () => {
