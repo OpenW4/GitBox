@@ -67,7 +67,7 @@ import type { DepPin } from "../deps/reader.ts";
 import { layerHealthy } from "../effects/infra.ts";
 import { coreHealthOf } from "../runner/core-health.ts";
 import { loadPassFaults } from "../runner/core-pass-faults.ts";
-import { cachedAhead, loadRouteView, ownRunner, runnerRoute, viewFor, type AheadView } from "../runner/core-route.ts";
+import { cachedAhead, loadRouteView, ownRunner, runnerRoute, viewFor, type AheadView, type RouteView } from "../runner/core-route.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { ownerOf } from "../owners.ts";
 import { isFork } from "../github/pushable.ts";
@@ -108,6 +108,11 @@ export type FactsDeps = {
   reviewIds: (db: Db, repo: string, number: number) => Promise<void>;
   /** The PR head logs the reducer read before this step's transaction (`prefetchReads`), by `headReadKey`. */
   headRead?: ReadonlyMap<string, Reading>;
+  /**
+   * The routing view, environments and workspace pool the step's load before its transaction read (`preloadFacts`), used in
+   * place of reading them again; `view`: a routing view the caller read just now, in place of the kept one (`ahead` unset).
+   */
+  kept?: Partial<KeptReads> & { view?: RouteView };
   /**
    * Set by the reducer: inside a transaction the loader reads no GitHub or git (a head's failed logs, the diffs of unseen
    * commits) it does not hold already. It answers as for a read not yet made and hands the read here, by key, to run after
@@ -205,8 +210,10 @@ const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.go
  * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
  * unread, and the next step reads again.
  */
-export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string } = {}): Promise<void> {
-  const [rows, prs] = await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null } = {}): Promise<void> {
+  // The item's row and PR head from the step's load before its transaction, when it found the item tracked; else read here.
+  const g = o.pre?.g;
+  const [rows, prs] = g ? [g.rows, g.prs] : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
   const pr = prs.get(keyOf(item))?.item;
@@ -249,7 +256,9 @@ function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): No
  * default-branch head holds, whether CI tested that head (`fromDefault`). Failures, diffs and containment land in the
  * loader's caches; every head reading is returned, by `headReadKey`, for the step's loader (`FactsDeps.headRead`).
  */
-export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<FactsDeps> } = {}): Promise<Map<string, Reading>> {
+export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<FactsDeps>; pre?: Preload | null } = {}): Promise<Map<string, Reading>> {
+  // The step's load before its transaction made these reads itself, outside any transaction (preloadFacts).
+  if (o.pre) return o.pre.headRead;
   const out = new Map<string, Reading>();
   if (db.inTransaction()) return out;
   const deps: FactsDeps = { ...realDeps(), ...o.deps };
@@ -280,6 +289,51 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
     }
   }
   return out;
+}
+
+/** The reads of a facts load that no item's lock covers, which a step's load before its transaction hands to the loads inside it. */
+export type KeptReads = { ahead: AheadView; envs: EnvRecord[]; pool: Awaited<ReturnType<typeof workspacePool>> };
+
+/** A step's facts load before its transaction (`preloadFacts`). */
+export type Preload = {
+  /** What the load read; null when the item has no row or its repo is not tracked. */
+  g: Gathered | null;
+  /** The routing view, environments and pool it read, for the step's loads in its transaction (FactsDeps.kept). */
+  kept: KeptReads | null;
+  /** The head readings it made, by `headReadKey` (FactsDeps.headRead). */
+  headRead: Map<string, Reading>;
+};
+
+/**
+ * With the facts statement (FactsDeps.oneQuery), one item's facts loaded before the reducer's transaction, in place of the
+ * prefetches' own reads: it reads outside any transaction, so its conditional reads read GitHub and git in place (a red head's
+ * failed logs, unseen workflow diffs, a no-CI head's build, what CI tested at a head) into the loader's caches, and it keeps the
+ * head readings for the step's loader. Null without the facts statement, and inside a transaction.
+ */
+export async function preloadFacts(db: Db, item: ItemKey, now: string, o: PreloadOptions = {}): Promise<Preload | null> {
+  return (await preloadFactsMany(db, [item], now, o))?.pre ?? null;
+}
+
+type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">> };
+
+/**
+ * preloadFacts for many items at once (the task routing's facts): their facts, and the load as the Preload of a step of any of
+ * them. Null without the facts statement, and inside a transaction.
+ */
+export async function preloadFactsMany(db: Db, items: ItemKey[], now: string, o: PreloadOptions = {}): Promise<{ facts: Map<string, Facts>; pre: Preload } | null> {
+  const deps: FactsDeps = { ...realDeps(), ...o.deps, ...(o.pins?.size ? { pins: o.pins } : {}) };
+  if (!items.length || !deps.oneQuery || db.inTransaction()) return null;
+  const headRead = new Map<string, Reading>();
+  const readHead: HeadRead = async (d, repo, h) => {
+    const r = await deps.readHead(d, repo, h);
+    headRead.set(headReadKey(repo, h), r);
+    return r;
+  };
+  // Not through the shadow check: its read snapshot holds no GitHub read, which stores what it read. The step's own loads, which
+  // read the same rows in its transaction, are checked.
+  const got = await gather(db, items, now, { ...deps, readHead });
+  const g = got?.g ?? null;
+  return { facts: got?.facts ?? new Map(), pre: { g, kept: g ? { ahead: g.ahead, envs: g.envs, pool: g.pool } : null, headRead } };
 }
 
 // ---- pure: accepted heads ---------------------------------------------------------------------------------------------------
@@ -1582,7 +1636,7 @@ const recording = (got: ReadonlyMap<string, unknown>, needs: Map<string, Need>):
  */
 export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps, ahead?: AheadView): Promise<{ g: Gathered; facts: Map<string, Facts> } | null> {
   const repoReads = loadCache(db);
-  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, ahead);
+  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, { ...deps.kept, ...(ahead ? { ahead } : {}) });
   if (!g) return null;
   // A stored reading of a holding review without its id or submission time (one stored before they were kept) gets a live read
   // after the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
@@ -1603,9 +1657,14 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
       // A row change the shared reads depend on, or an ejection whose reading follows the item's tasks, needs them read again.
       if (keyOf(row.item) !== key || !sameShared(g.rows.get(key)!, row) || g.aloneOf.has(key)) return null;
       const head = row.kind === "pr" ? g.prs.get(key)?.item.head_oid ?? null : null;
-      const [liveNow, question, tasks, effects, t] = await dbNow.together(() => Promise.all([
-        liveTasksMany(dbNow, [k]), openQuestion(dbNow, k), tasksOf(dbNow, k, { limit: TASK_WINDOW }), effectsOf(dbNow, k), triesAt(dbNow, k, head, row.triesSince, g.releasedAt),
-      ]));
+      // With `oneQuery` the item's rows come from the facts statement, one statement; it reads the stored row's tries window,
+      // which is `row`'s, as the step wrote it.
+      const one = deps.oneQuery ? await loadFactsRows(dbNow, [k], { taskWindow: TASK_WINDOW }) : null;
+      const [liveNow, question, tasks, effects, t] = one
+        ? [one.live, one.questions.get(key) ?? null, one.tasks.get(key) ?? [], one.effects.get(key) ?? [], triesOfMany(one.tries, [{ item: k, head, since: row.triesSince }], g.releasedAt).get(key) ?? {}]
+        : await dbNow.together(() => Promise.all([
+          liveTasksMany(dbNow, [k]), openQuestion(dbNow, k), tasksOf(dbNow, k, { limit: TASK_WINDOW }), effectsOf(dbNow, k), triesAt(dbNow, k, head, row.triesSince, g.releasedAt),
+        ]));
       const liveList = liveNow.get(key) ?? [];
       const repinList = repinsOf([...liveList, ...row.requests]);
       // The autorepins' upstreams were read for the tasks before the writes: others need the shared reads again.
@@ -1730,7 +1789,7 @@ function repoWideRound(round: RoundRows): RoundRows {
  * The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. `givenAhead`:
  * the runner snapshot to route over instead of reading one (the shadow check's second load).
  */
-async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, givenAhead?: AheadView) {
+async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, given: NonNullable<FactsDeps["kept"]> = {}) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
@@ -1798,8 +1857,8 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     asks ? Promise.resolve(null) : loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
     one ? pickBy(one.perms, permPairs.map((p) => permKey(p.login, p.repo))) : loadPermissions(db, permPairs),
-    givenAhead ?? cachedAhead(db, nowMs) ?? keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs)).then((view): AheadView => ({ view, order: [] })),
-    keptRead(db, ctx, "envs", nowMs, () => loadEnvs(db, { enabled: true, nowMs })),
+    given.ahead ?? cachedAhead(db, nowMs) ?? (given.view ? Promise.resolve(given.view) : keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs))).then((view): AheadView => ({ view, order: [] })),
+    given.envs ?? keptRead(db, ctx, "envs", nowMs, () => loadEnvs(db, { enabled: true, nowMs })),
     Promise.resolve(ctx.merged),
     one ? pick(one.questions, present) : openQuestionsOf(db, present), one ? pick(one.tasks, present) : tasksOfMany(db, present, { limit: TASK_WINDOW }), one ? pick(one.effects, present) : effectsOfMany(db, present),
     one ? pick(one.reads, prKeys) : loadItemReads(db, prKeys),
@@ -1866,7 +1925,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     })).then((xs) => new Map(xs)),
     tries1 ?? triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
-    keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs)),
+    given.pool ?? keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs)),
     one ? landingFrom(one.landing.refusals as never, one.landing.resolutions as never, prHeads) : loadLanding(db, prHeads),
     Promise.resolve(prKeys.length ? identityOf(ctx.settings.get(GITHUB_IDENTITY_KEY)) : null),
     one ? pickBy(one.ejections, prHeads.map((h) => headOf(h.repo, h.number, h.head))) : loadEjectionsAt(db, prHeads),

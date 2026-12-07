@@ -142,6 +142,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     emit: async () => {},
     prefetchSensitive: async () => {},
     prefetchReads: async () => new Map(),
+    preloadFacts: async () => null,
     trackedRepos: async () => [],
     endItemSessions: async () => 0,
   };

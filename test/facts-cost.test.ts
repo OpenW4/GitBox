@@ -1,15 +1,22 @@
 // The statement budget of loading item facts: loadFactsMany at 1, 16 and 100 PRs with the rows a day's work leaves them
 // (tasks with runs, effects, checks, commits, comments, files, questions; some red heads), first on a handle that has read
-// nothing (cold) and then again (warm: the facts context, src/item/facts-context.ts, holds the repo-wide rows), and one reducer
-// step that writes. Each is measured both ways: with a statement per loader and with the per-item rows in one statement
-// (src/data/item/facts-query.ts). The bounds are the measured counts with a small margin: work that makes the load cheaper lowers them.
+// nothing (cold) and then again (warm: the facts context, src/item/facts-context.ts, holds the repo-wide rows), one reducer
+// step that writes, and a task job's first run (routing, claim, run, end) and resumed run. Each is measured both ways: with a
+// statement per loader and with the per-item rows in one statement (src/data/item/facts-query.ts), where a step loads the facts
+// once before its transaction (src/item/reduce.ts prepareStep). The bounds are the measured counts with a small margin: work
+// that makes the load cheaper lowers them.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
 import { installFactsDeps, loadFactsMany } from "../src/item/facts.ts";
 import { reduceItem } from "../src/item/reduce.ts";
 import type { DbStats } from "../src/db/index.ts";
+import { insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
+import { taskStep } from "../src/runner/core-steps.ts";
+import { KINDS } from "../src/task/kinds/index.ts";
+import type { KindModule } from "../src/task/contract.ts";
 import { CHECK, T0, T1, world, type World } from "./world-db.ts";
+import { reportingTaskRunner } from "./fake-runner.ts";
 
 const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toISOString();
 
@@ -19,8 +26,8 @@ const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toIS
  * too (`warmTrips`).
  */
 const BUDGET = {
-  loaders: { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116 },
-  one: { cold: { 1: 21, 16: 21, 100: 21 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 58 },
+  loaders: { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116, job: { first: 200, resumed: 80 } },
+  one: { cold: { 1: 21, 16: 21, 100: 21 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 40, job: { first: 80, resumed: 38 } },
 } as const;
 const warmTrips = 3;
 
@@ -98,4 +105,26 @@ for (const way of ["loaders", "one"] as const) test(`a reducer step that writes 
   assert.ok(value.changed, "the command changed the item");
   console.log(`reducer step (${way}): ${shown(stats)}`);
   assert.ok(stats.statements <= BUDGET[way].step, `reducer step (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
+});
+
+for (const way of ["loaders", "one"] as const) test(`a task job's first and resumed runs (${way}) stay within their statement budgets`, async () => {
+  const w = await setup(3, way);
+  // A Task Runner with room, the workspace environment and the core on: the job routes, claims, runs and ends PR 1's review.
+  await reportingTaskRunner(w.db, "op", 8, "operator");
+  await w.db.prepare("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, created_at) VALUES ('pods', 'pods', 'kubernetes', 1, 8, 'k', ?)").run(T0);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  const review: KindModule = { ...KINDS.review, run: async () => ({ end: "outcome", outcome: "replied", result: { summary: "Nothing blocks." } }) };
+  const first = await insertTask(w.db, { item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "1".padEnd(40, "a") }, T1);
+  await loadFactsMany(w.db, keys(3), T1);
+  const ran = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: first.id, job: { id: 1, resumes: 0 } }));
+  assert.equal((await loadTask(w.db, first.id))?.state, "done", "the job ran the review to its end");
+  // PR 2's review runs on a Task Runner; its job resumes after a restart.
+  const resumed = await insertTask(w.db, { item: { repo: "app", number: 2 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "2".padEnd(40, "a") }, T1);
+  await moveTask(w.db, resumed.id, ["queued"], { state: "running", at: T1 });
+  await insertRun(w.db, { taskId: resumed.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: T1 });
+  const again = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: resumed.id, job: { id: 2, resumes: 1 } }));
+  assert.equal((await loadTask(w.db, resumed.id))?.state, "done", "the resumed job ran the review to its end");
+  console.log(`task job (${way}): first run ${shown(ran.stats)}; resumed ${shown(again.stats)}`);
+  assert.ok(ran.stats.statements <= BUDGET[way].job.first, `task job's first run (${way}): ${ran.stats.statements} statements, budget ${BUDGET[way].job.first}`);
+  assert.ok(again.stats.statements <= BUDGET[way].job.resumed, `task job resumed (${way}): ${again.stats.statements} statements, budget ${BUDGET[way].job.resumed}`);
 });
