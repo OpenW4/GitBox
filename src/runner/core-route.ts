@@ -920,7 +920,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
     why = st.ok || full(st.why) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
-    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted }) : null;
+    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true }) : null;
     if (why === null) { since = null; ended = null; }
   };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {

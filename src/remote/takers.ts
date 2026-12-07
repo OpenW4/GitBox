@@ -327,10 +327,10 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
   const plan = { insertRepos: untaken, deleteRepos: [...st.noTakerRepos.keys()].filter((r) => !untaken.includes(r)), mark: [] as number[], clear: [] as number[], withdraw: [] as { id: number; reason: string }[] };
   for (const c of orderedOf(st.queue, nowMs).all) {
     const since = st.marked.get(c.id);
-    // A call bound to a login whose runners that would take it (claude, offering its tier) reported when they are back (a login refresh,
-    // a usage hold) waits for that end: its turn's give-back check keeps it (core-route.ts giveBackCheck).
+    // A call bound to a login whose runners that would take it (offering its tier; claude for a workspace session) reported when they are
+    // back (a login refresh, a usage hold) waits for that end; a turn's give-back check keeps it the same way (core-route.ts giveBackCheck).
     const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who))
-      || (c.forLogin !== null && heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted }) !== null);
+      || (c.forLogin !== null && heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true }) !== null);
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);

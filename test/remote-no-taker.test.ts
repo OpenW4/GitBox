@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { WORKSPACE_SERVER } from "../src/build/workspace-tools.ts";
 import { pool } from "../src/classify/run.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { computeChecks } from "../src/health-checks.ts";
@@ -183,10 +184,12 @@ test("a call bound to a login whose runner reported the end of its login refresh
   await db.close();
 });
 
-test("a bound call is not kept for a hold's end that only a runner of the login that would not take it reported (another harness, or without its tier)", async () => {
+test("a bound call is kept for a hold's end only when a runner of the login that would take it reported it: one offering its tier, and claude for a workspace session", async () => {
   const MIN = 60_000;
-  const others = [{ harness: "codex", models: { top: "gpt-6-astra" } }, { harness: "claude", models: { small: "haiku" } }];
+  const codex = { harness: "codex", models: { top: "gpt-6-astra" } };
+  const others = [{ ...codex, workspace: true, kept: false }, { harness: "claude", models: { small: "haiku" }, workspace: false, kept: false }, { ...codex, workspace: false, kept: true }];
   for (const other of others) {
+    const what = `${other.harness}, ${other.workspace ? "a workspace call" : "a call without tools"}`;
     const db = await connectDb(join(mkdtempSync(join(SCRATCH, "remote-no-taker-held-other-")), "t.db"));
     await db.run(db.k.insertInto("access").values({ login: "dave", role: "maintainer" }));
     await db.run(db.k.insertInto("repo_permissions").values({ login: "dave", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
@@ -198,17 +201,18 @@ test("a bound call is not kept for a hold's end that only a runner of the login 
       await storeStatus(db, refreshing, "dave", parseStatus({ slots: 1, busy: 0, readiness: "login-refresh", until: new Date(until).toISOString(), harness: other.harness, models: other.models, reserve: { fiveHour: 0, weekly: 0 } }), at);
     };
     await report(t0);
-    const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true,
-      bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: [], keepSession: false, hints: {} } }, t0);
+    // A workspace call that only names its workspace, as a read-only sibling does.
+    const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [{ repo: "photocraft", number: 7 }], level: 0, maxAttempts: 1, forLogin: "dave", boundSlot: true, ...(other.workspace && { workspaceId: 1 }),
+      bundle: { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", timeoutSeconds: 60, maxTurns: null, stdin: "x", system: null, mounts: [], mcpServers: other.workspace ? [WORKSPACE_SERVER] : [], keepSession: false, hints: {} } }, t0);
     const sweep = async (at: number): Promise<number> => { await report(at); await db.run(db.k.updateTable("remote_calls").set({ seen_at: at }).where("id", "=", id)); return await sweepTakers(db, at); };
     const marked = async () => (await db.get(db.k.selectFrom("remote_calls").select(["state", "no_taker_since"]).where("id", "=", id)))!;
 
     assert.equal(await sweep(t0), 0);
     const first = await marked();
     assert.equal(first.state, "queued");
-    assert.notEqual(first.no_taker_since, null, `${other.harness}: the wait for a taker starts at once`);
-    assert.equal(await sweep(t0 + NO_TAKER_MS), 1, `${other.harness}: withdrawn after NO_TAKER_MS, long before the other runner's end`);
-    assert.equal((await marked()).state, "failed");
+    assert.equal(first.no_taker_since === null, other.kept, `${what}: the wait for a taker starts at once unless the end keeps the call`);
+    assert.equal(await sweep(t0 + NO_TAKER_MS), other.kept ? 0 : 1, `${what}: withdrawn after NO_TAKER_MS, long before an end that does not count`);
+    assert.equal((await marked()).state, other.kept ? "queued" : "failed");
     await db.close();
   }
 });
