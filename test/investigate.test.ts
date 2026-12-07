@@ -96,6 +96,47 @@ describe("investigation routing", () => {
     assert.equal(issueInvestigates({ labels: ["missing feature"], settled: null, row: a.row, tasks: [queued] }), true);
   });
 
+  // A person's `investigate` on an issue that is not a bug, whose investigation failed and is queued again.
+  const LATER = { login: "mira", at: "2026-12-03T10:30:00.000Z", via: "github" as const };
+  const commandsFor = (text: string) => {
+    const p = parse(text);
+    assert.notEqual(p.kind, "ambiguous");
+    return commandsOf(p as Exclude<typeof p, { kind: "ambiguous" }>, { repo: REPO, parts: [] });
+  };
+  const failedInvestigation = () => {
+    const a = applyCommands(row(), commandsFor("investigate"), MIRA, { question: null, head: "fff0000", live: { pushing: null, readOnly: [] } });
+    const failed = investigateTask({ requestedBy: MIRA, state: "done", outcome: "failed", endedAt: NOW });
+    const retry = investigateTask({ id: 32, state: "queued" });
+    return { row: a.row, failed, retry, live: { pushing: null, readOnly: [{ task: retry, claimed: false }] } };
+  };
+  const startedScope = (r: ItemRow, tasks: Task[]): unknown => {
+    const investigates = issueInvestigates({ labels: ["missing feature"], settled: "missing feature", row: r, tasks });
+    const n = next(facts(r, { investigates }));
+    assert.equal(n.type, "start-task");
+    return n.type === "start-task" ? [n.task.kind, n.task.scope] : null;
+  };
+
+  for (const [text, afterReview] of [["review", null], ["review and implement", "implement"]] as const) {
+    test(`a ${text} after a failed investigation of a feature request reviews the issue`, () => {
+      const f = failedInvestigation();
+      const b = applyCommands(f.row, commandsFor(text), LATER, { question: null, head: "fff0000", live: f.live });
+      assert.deepEqual([b.row.goal, b.row.afterReview], ["review", afterReview]);
+      assert.ok(Array.isArray(b.cancel) && b.cancel.includes(f.retry.id), "the queued investigation gives way to the review");
+      assert.deepEqual(startedScope(b.row, [f.failed]), ["review", "issue"]);
+    });
+  }
+
+  test("without a later review a failed investigation is retried as one, and a later investigate investigates again", () => {
+    const f = failedInvestigation();
+    assert.deepEqual(startedScope(f.row, [f.failed]), ["review", "investigate"]);
+    const reviewed = applyCommands(f.row, commandsFor("review"), LATER, { question: null, head: "fff0000", live: f.live });
+    const AGAIN = { login: "mira", at: "2026-12-03T11:00:00.000Z", via: "github" as const };
+    const again = applyCommands(reviewed.row, commandsFor("investigate"), AGAIN, { question: null, head: "fff0000", live: { pushing: null, readOnly: [] } });
+    assert.deepEqual(again.tasks.map((t) => [t.kind, t.scope]), [["review", "investigate"]]);
+    const asked = investigateTask({ id: 33, requestedBy: AGAIN, state: "queued", createdAt: "2026-12-03T11:00:01.000Z" });
+    assert.deepEqual(startedScope(again.row, [f.failed, asked]), ["review", "investigate"]);
+  });
+
   test("confirmed implements, and the plan gets the root cause and the failing test", () => {
     const task = investigateTask();
     const end = reviewEnd(task, report(CONFIRMED));

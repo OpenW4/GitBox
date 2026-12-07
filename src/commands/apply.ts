@@ -404,10 +404,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
-   * that investigation (IssueFacts.investigates), so its retries investigate too.
+   * that investigation (IssueFacts.investigates), so its retries investigate too, until a plain review is asked for after it
+   * (issueReviewAsked).
    */
   const investigation = (): void => {
     if (row.kind !== "issue") return;
+    r.reviewAskedAt = null;
     const live = o.live.readOnly.filter((x) => isIssueReview(x.task) && !replaced.includes(x.task.id));
     if (live.some((x) => x.task.scope === "investigate") || tasks.some((x) => x.kind === "review" && x.scope === "investigate")) return;
     replaced.push(...live.map((x) => x.task.id));
@@ -415,6 +417,18 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       item: row.item, kind: "review", scope: "investigate", pushes: pushesOf("review", "investigate"), instruction: null,
       trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
     });
+  };
+  /**
+   * A plain `review`, `review and implement` or `review and plan` on an issue: the person's latest review request is the issue
+   * review, so an investigation asked for before it no longer makes the item investigate (ItemRow.reviewAskedAt), and a live
+   * investigation, a person's or a retry, gives way to it, as a live issue review gives way to `investigate`. next() then starts
+   * the review the issue's labels call for.
+   */
+  const issueReviewAsked = (): void => {
+    if (row.kind !== "issue") return;
+    r.reviewAskedAt = by.at;
+    for (const x of o.live.readOnly) if (x.task.kind === "review" && x.task.scope === "investigate" && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+    for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i]!.kind === "review" && tasks[i]!.scope === "investigate") tasks.splice(i, 1);
   };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
@@ -438,6 +452,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Investigation started by {login}: AutoCraft reproduces the bug, finds its root cause and writes a failing test; it comes back with one recommendation.", who));
           break;
         }
+        issueReviewAsked();
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
         break;
       case "merge":
@@ -466,6 +481,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
         r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
           lines.push(c.thenMerge
@@ -513,6 +529,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!ended || recommended) r.afterReview = "plan";
           r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
           if (investigates) investigation();
+          else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
             : !ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")

@@ -694,6 +694,12 @@ export type ItemRow = {
   carriedFrom?: CarriedFrom | null;
   /** A run found the PR's live head moved while the mirror still shows the old one (HeadLeft); a head-moved event clears it. */
   headLeft?: HeadLeft | null;
+  /**
+   * When a person last asked for a plain issue review (`review`, `review and implement`, `review and plan`; the By.at of their
+   * command). A person's investigation asked for before it no longer makes the issue's review an investigation
+   * (src/item/facts.ts issueInvestigates); a later `investigate` clears it. Absent or null: no such request.
+   */
+  reviewAskedAt?: string | null;
   version: number;
   updatedAt: string;
 };

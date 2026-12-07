@@ -516,11 +516,14 @@ export const BUG_LABEL = "bugfix";
 /**
  * Whether the issue's review is an investigation (IssueFacts.investigates): a type label on the GitHub issue decides first (the bug
  * label is a bug, any other type label is not), else the settled label of the current classification run; and whatever the labels
- * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice).
+ * say, an investigation a person asked for since the item was started keeps the item investigating (its retries, a failed twice)
+ * while it is their latest review request: a plain review asked for after it (ItemRow.reviewAskedAt) goes by the labels again.
  */
 export function issueInvestigates(o: { labels: readonly string[]; settled: string | null; row: ItemRow; tasks: readonly Task[] }): boolean {
   const since = o.row.started?.at ?? null;
-  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since))) return true;
+  const reviewAsked = o.row.reviewAskedAt ? Date.parse(o.row.reviewAskedAt) : null;
+  const latest = (t: Task): boolean => reviewAsked === null || (t.requestedBy !== null && Date.parse(t.requestedBy.at) > reviewAsked);
+  if (o.tasks.some((t) => t.kind === "review" && t.scope === "investigate" && t.requestedBy !== null && (since === null || t.createdAt >= since) && latest(t))) return true;
   const typed = o.labels.find(isTypeLabel);
   if (typed) return sameLabel(typed, BUG_LABEL);
   return o.settled !== null && sameLabel(o.settled, BUG_LABEL);
