@@ -129,7 +129,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     // 4. The landing: the highest car that counts green, or a lone PR whose own head is green on the default branch. A car the
     // failure step reran, rebuilt or ended has no reading that describes its runs any more, so it does not land in this pass.
     const green = await greenCars(ctx, train, stillRead(readTrain, train, read.readings), mainHead);
-    let plan = planLanding(train, green, mainHead);
+    // A car whose own CI failed this pass is not carried under a green car above it, also when the failure step reran it.
+    const failed = new Set([...read.readings].filter(([, r]) => r.state === "failed").map(([id]) => id));
+    let plan = planLanding(train, green, mainHead, failed);
     if (plan.kind === "none" && !train.cars.length) {
       // PRs ejected or landed in this pass are still in the queue snapshot: none of them lands as a car of one.
       const first = ctx.queue.find((w) => !gone.has(`${w.item.number}@${w.head}`));
