@@ -1290,8 +1290,9 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     if (report.outcome === "failed") {
       // A session that failed because its workspace stopped answering is the workspace layer's failure, tried again once the
-      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, it
-      // is the work's outcome as reported (not a dependency fetch's end), so the model's cost stays bounded.
+      // layer works, up to WORKSPACE_STOPS_MAX times for the task (one head); past that, or when the record cannot be read, the
+      // dependency fetch's rule below still applies, with its own cap, and else it is the work's outcome as reported, so the
+      // model's cost stays bounded.
       const callId = Number(r.callId), wsId = Number(ws.id);
       const known = Number.isSafeInteger(callId) && Number.isSafeInteger(wsId);
       // The workspace stopping is checked first, whatever a dependency fetch did before it: workspaceStopped leaves out the
@@ -1305,19 +1306,18 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
           // A streak of execs that never started is the cluster's exec failing (the item then waits on the cluster layer's health).
           return { end: "infra", layer: down.layer, error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
         }
-      } else {
-        // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
-        // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
-        // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
-        // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost
-        // stays bounded.
-        const fetchDown = known ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
-        if (fetchDown) {
-          const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
-          if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
-            await c.stopIfEnded();
-            return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
-          }
+      }
+      // A session that failed after its last dependency fetch failed in AutoCraft's infrastructure (the mirror, the fetch pod,
+      // the cluster, the workspace) failed on that layer, not on the work: the run is that layer's failure, retried and then
+      // waiting on the layer like any other, never a try or a person's question, up to DEPENDENCY_FETCH_DOWNS_MAX times for
+      // the task; past that, or when the record cannot be read, it is the work's outcome as reported, so the model's cost
+      // stays bounded.
+      const fetchDown = known ? await dependencyFetchDownFor(db, wsId, callId).catch(() => null) : null;
+      if (fetchDown) {
+        const earlierFetch = await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(DEPENDENCY_FETCH_DOWN)).length, () => Infinity);
+        if (earlierFetch < DEPENDENCY_FETCH_DOWNS_MAX) {
+          await c.stopIfEnded();
+          return { end: "infra", layer: fetchDown.layer, error: `${DEPENDENCY_FETCH_DOWN}: ${fetchDown.text.slice(0, 300)}` };
         }
       }
     }

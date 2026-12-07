@@ -317,7 +317,7 @@ test("a review reads the discussion maintainers first, gets the default branch's
   await t.close();
 });
 
-test("a session that fails after its last fetch_dependencies call failed in AutoCraft's infrastructure ends on that call's layer, not as a try", async () => {
+test("a failed session ends on a stopped workspace's layer, else on the layer of its last infra-failed fetch_dependencies call, up to each one's cap", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const at = new Date().toISOString();
@@ -374,17 +374,18 @@ test("a session that fails after its last fetch_dependencies call failed in Auto
 
   // Past the cap of earlier ends for the task, the run ends with the outcome the session reported.
   const tried = new Date().toISOString();
-  /** Task `id` with DEPENDENCY_FETCH_DOWNS_MAX earlier runs that ended on a dependency fetch's failure. */
-  const fetchCapped = async (id: number): Promise<void> => {
+  const fetchEnd = { layer: "network", error: `${DEPENDENCY_FETCH_DOWN}: the crate mirror did not accept connections` };
+  const stopEnd = { layer: "workspace", error: `${WORKSPACE_STOPPED}: its last 3 tool calls failed` };
+  /** Task `id` with two earlier runs of each end in `ends`, which is that end's cap. */
+  const cappedTask = async (id: number, ...ends: (typeof fetchEnd)[]): Promise<void> => {
     await db.run(db.k.insertInto("tasks").values({ id, repo: "demo", number: 7, kind: "do", scope: "read-only", state: "running", created_at: tried }));
-    for (let i = 1; i <= 2; i++) {
+    for (const end of ends.flatMap((e) => [e, e])) {
       await db.run(db.k.insertInto("task_runs").values({
-        task_id: id, try: 1, runner_login: "maintainer", claimed_at: tried, ended_at: tried, end_kind: "infra", layer: "network",
-        error: `${DEPENDENCY_FETCH_DOWN}: the crate mirror did not accept connections`, turns: 1, cost: 0,
+        task_id: id, try: 1, runner_login: "maintainer", claimed_at: tried, ended_at: tried, end_kind: "infra", ...end, turns: 1, cost: 0,
       }));
     }
   };
-  await fetchCapped(34);
+  await cappedTask(34, fetchEnd);
   const capped = await runWith(34, fetchesThenRead([mirror, mirror, mirror]));
   assert.ok(capped.end === "outcome" && capped.outcome === "failed", JSON.stringify(capped));
 
@@ -393,8 +394,16 @@ test("a session that fails after its last fetch_dependencies call failed in Auto
   const stoppedAfterFetch = [{ tool: "fetch_dependencies", result: mirror }, pod, pod, pod];
   const stopped = await runWith(35, stoppedAfterFetch);
   assert.ok(stopped.end === "infra" && stopped.layer === "workspace" && stopped.error.startsWith(WORKSPACE_STOPPED), JSON.stringify(stopped));
-  await fetchCapped(36);
+  await cappedTask(36, fetchEnd);
   const stoppedCapped = await runWith(36, stoppedAfterFetch);
   assert.ok(stoppedCapped.end === "infra" && stoppedCapped.layer === "workspace" && stoppedCapped.error.startsWith(WORKSPACE_STOPPED), JSON.stringify(stoppedCapped));
+
+  // Past the stop's cap the fetch's end still applies, until its own cap is reached too.
+  await cappedTask(37, stopEnd);
+  const pastStops = await runWith(37, stoppedAfterFetch);
+  assert.ok(pastStops.end === "infra" && pastStops.layer === "network" && pastStops.error.startsWith(DEPENDENCY_FETCH_DOWN), JSON.stringify(pastStops));
+  await cappedTask(38, stopEnd, fetchEnd);
+  const pastBoth = await runWith(38, stoppedAfterFetch);
+  assert.ok(pastBoth.end === "outcome" && pastBoth.outcome === "failed", JSON.stringify(pastBoth));
   await t.close();
 });
