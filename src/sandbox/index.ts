@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { SHARED_NAME } from "./command.ts";
 import { pruneSessionStores } from "./session-store.ts";
-import { buildCheckout, checkoutRoot, pruneCheckoutsSoon } from "./checkout.ts";
+import { buildCheckout, checkoutRoot, exists, pruneCheckoutsSoon } from "./checkout.ts";
 
 export { REPO_PATH, REPOS_ROOT, AGENTS_PATH, reposPath, sandboxCommand, type SandboxSpec } from "./command.ts";
 import { envVar } from "../env.ts";
@@ -69,9 +69,9 @@ async function checkoutOf(repo: string, sha: string, label: string, log: (line: 
   try {
     const dest = join(checkoutRoot(), repo, sha);
     pruneCheckoutsSoon(checkoutRoot(), MAX_AGE_MS);
-    pruneSessionStores(2 * 3600_000);
+    void pruneSessionStores(2 * 3600_000).catch((e: Error) => log(`  session store pruning: ${String(e.message).slice(0, 150)}`));
     const g = new Git(exec, fixupDir(), repo);
-    if (!existsSync(dest)) {
+    if (!await exists(dest)) {
       const why = await fetch(g);
       if (why) {
         log(`  ${label}: ${why}; asking without tools`);

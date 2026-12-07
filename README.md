@@ -39,7 +39,7 @@ flowchart TD
   next -- "a decision only a person can make" --> ask["One question with one recommendation"]
   ask -- "answer in words" --> next
   next -- "ready" --> queue["Merge queue: direct when CI is fresh, one batch for stale PRs"]
-  queue --> merged[Merged] --> post["Follow-up issues; post-merge review if AutoCraft changed the code"]
+  queue --> merged[Merged] --> post["Follow-up issues; post-merge review if the merge landed more than the pre-merge review read"]
 ```
 
 ### Trust boundaries

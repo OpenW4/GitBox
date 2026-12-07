@@ -562,6 +562,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["sync_state", "poll_missed_at", "TEXT"],
   ["sync_state", "poll_missed", "TEXT"],
   ["sync_state", "deliveries_checked_at", "TEXT"],
+  // When a sync request's CI wait started: the CI wait cap counts from it, NULL meaning requested_at (src/data/mirror/sync.ts loadSyncRequests).
+  ["sync_requests", "first_at", "TEXT"],
   // How a Discord link was made: code (dashboard link code) or verify (the public /verify pages).
   ["discord_links", "source", "TEXT NOT NULL DEFAULT 'code'"],
   // Statements, round trips and database time of a job, and the effects (GitHub writes, model calls, builds) it made.
@@ -698,7 +700,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The scheduler's score of a queued call's and a requested workspace's task (src/sched/pass.ts); NULL: no task.
   ["remote_calls", "sched_score", "REAL"],
   ["workspaces", "sched_score", "REAL"],
-  // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
+  // whether the latest lease could be steered (Claim.steer of a protocol 6 claude claim from a helper of 1.16.2 (STEER_HELPER, src/remote/calls.ts) or newer, on a call with stream-json output; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry steer messages (remote_steers).
   ["remote_calls", "steer", "INTEGER NOT NULL DEFAULT 0"],
   // Why a merge train car of one rides alone (src/merge/train/risk.ts aloneText): its PR was flagged risky when it was packed; null: not so.
   ["merge_batches", "alone", "TEXT"],
@@ -722,10 +724,20 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "dispatch_rank", "INTEGER"],
   // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
   ["job_workers", "over_since", "TEXT"],
+  // The reference folders whose shingle rebuild keeps failing in that job worker's process, as JSON (src/reference-lint.ts referenceRebuildFailures); NULL: none.
+  ["job_workers", "reference_failing", "TEXT"],
   // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
+  // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
+  // (src/item/contract.ts ItemRow.mergePaused).
+  ["item_state", "merge_paused", "TEXT"],
+  // What the failing checks' logs a ci-fix run's session was given showed (src/task/kinds/ci-fix.ts), which a resumed run that
+  // goes on in the workspace holding them takes: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was
+  // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
+  // before the column).
+  ["task_runs", "no_log_checks", "TEXT"],
 ];
 
 const STATE_INDEXES = [

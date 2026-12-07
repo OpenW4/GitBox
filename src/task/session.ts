@@ -6,7 +6,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, BUILD_CHECK_NAME, type ItemKey, type Part, type Question } from "../item/contract.ts";
 import { loadItemRow, loadItemRows, openQuestion } from "../data/item/index.ts";
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { loadComments, loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { loginsWithRole } from "../data/access/index.ts";
@@ -133,7 +133,7 @@ export type InputDeps = {
   /** The default branch's maintainer documents (AGENTS.md as AGENTS.txt, ROADMAP.md) that exist; none when they cannot be read. */
   repoDocs(db: Db, repo: string): Promise<{ name: string; text: string }[]>;
   /** Whether the repo has private reference documentation, whose tools a review's calls get. */
-  reference(repo: string): boolean;
+  reference(repo: string): Promise<boolean>;
   /** The repo's downstream consumers the item's tasks may see (src/deps/consumers.ts visibleConsumersOf), by name. */
   consumers(db: Db, repo: string): Promise<string[]>;
   parts(db: Db, item: ItemKey): Promise<Part[]>;
@@ -172,6 +172,12 @@ export type SessionDeps = {
   /** The task's current state, null when its row is gone; read from `tasks` when absent. */
   taskState?: (db: Db, taskId: number) => Promise<TaskState | null>;
   inputs?: Partial<InputDeps>;
+  /**
+   * Called once the try's inputs, read for this execution (sessionInput), are written into its workspace before its first turn:
+   * a try that starts, starts again after a restart, or goes on from a progress stop. Not called when a try a restart cut off goes
+   * on in the workspace that holds the inputs it was first given (cutOff). An error it throws ends the execution before any turn.
+   */
+  inputsPlaced?: (db: Db) => Promise<void>;
   now?: () => string;
 };
 
@@ -193,10 +199,13 @@ export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: s
   return await insertSession(db, { item, form, workspaceId: null, head: null, lastCallId: null, startedAt: at });
 }
 
-/** Ends a session and releases its workspace. */
+/** Ends a session and releases its workspace: the one read and, when a workspace request committed since, the one the ended row holds. */
 export async function endSession(db: Db, session: ItemSession, at: string, workspace: WorkspaceDeps = workspaceDeps): Promise<void> {
-  if (!await endSessionRow(db, session.id, at)) return;
-  if (session.workspaceId !== null) await workspace.releaseWorkspace(db, { id: session.workspaceId, repo: session.item.repo, head: session.head ?? "" });
+  const ended = await endSessionRow(db, session.id, at);
+  if (!ended) return;
+  for (const id of new Set([session.workspaceId, ended.workspaceId])) {
+    if (id !== null) await workspace.releaseWorkspace(db, { id, repo: session.item.repo, head: session.head ?? "" });
+  }
 }
 
 /** Item states whose sessions end (endItemSessions). */
@@ -282,11 +291,12 @@ export const inputDeps: InputDeps = {
     if (!branch) return [];
     const dir = await repoDocsFor(repo, branch);
     if (!dir) return [];
-    return REPO_DOC_NAMES.flatMap((name) => {
-      try { return [{ name, text: readFileSync(join(dir, name), "utf8") }]; } catch { return []; }
-    });
+    const docs = await Promise.all(REPO_DOC_NAMES.map(async (name) => {
+      try { return [{ name, text: await readFile(join(dir, name), "utf8") }]; } catch { return []; }
+    }));
+    return docs.flat();
   },
-  reference: (repo) => referenceDir(repo) !== undefined,
+  reference: async (repo) => (await referenceDir(repo)) !== undefined,
   consumers: async (db, repo) => (await visibleConsumersOf(db, repo)).map((c) => c.repo),
   parts: async (db, item) => (await loadItemRow(db, item))?.parts ?? [],
   question: (db, item) => openQuestion(db, item),
@@ -436,12 +446,13 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const context = o.kind?.context ? await o.kind.context(db, task) : null;
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item);
-  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers] = await Promise.all([
+  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo),
     CONSUMER_KINDS.includes(task.kind) ? d.consumers(db, task.item.repo) : Promise.resolve([]),
+    task.kind === "review" ? d.reference(task.item.repo) : Promise.resolve(false),
   ]);
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
@@ -449,7 +460,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   files.push(...docFiles(docs));
   const input: SessionInput = {
     task, item, diff, ciLogs: logs.map((l, i) => ({ check: l.check, path: files[i]!.path })), instruction: instructionOf(task),
-    parts, ownerStatements, earlier, question, context, standing, reference: task.kind === "review" && d.reference(task.item.repo),
+    parts, ownerStatements, earlier, question, context, standing, reference,
     ...(o.upstreams && { upstreams: o.upstreams }), ...(consumers.length && { consumers }),
   };
   return { input, files };
@@ -840,6 +851,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await noteRun(db, run.id, { workspaceId: ws.id });
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
       await w.placeInputs(db, ws, input, files);
+      await deps.inputsPlaced?.(db);
       const quiet = task.pushes && await d.quiet(db, task.item);
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
@@ -866,6 +878,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
     await w.placeInputs(db, ws, input, files);
+    await deps.inputsPlaced?.(db);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
     const given = await givenParts(db, task, run, input, false, now);

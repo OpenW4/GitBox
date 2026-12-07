@@ -1,6 +1,7 @@
 // The agent build share (src/build/agent-build-slots.ts): build pods of agent workspaces run within a number of slots over all
 // users and per user, and the rest wait in a line that takes users in turn. The line's order and grants hold their caps under
-// generated rows and under parallel asks on a real database; a command asking again keeps its place, and one that stopped
+// generated rows and under parallel asks on a real database; a workspace's second command waits while the workspace holds a
+// slot, and the slot goes to the next in line; a command asking again keeps its place, and one that stopped
 // asking loses it; the launcher's pass gives back the slots of pods that ended, and an ask those of workspaces no pass covers;
 // the queue view hides other users' workspaces from everyone but operators; an operator's limit for one user caps that user
 // alone, and the wait names it.
@@ -8,7 +9,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
-import { agentBuildQueue, GRANT_GRACE_MS, keepAgentBuildSlot, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
+import { agentBuildQueue, agentBuildQueueText, GRANT_GRACE_MS, keepAgentBuildSlot, releaseAgentBuildSlot, slotLine, slotWaitText, syncAgentBuildSlots, takeAgentBuildSlot, WAITER_GONE_MS, type SlotRow } from "../src/build/agent-build-slots.ts";
 import { createEnv } from "../src/build/envs.ts";
 import type { KPod } from "../src/build/kube-api.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -35,7 +36,7 @@ beforeEach(async () => {
 });
 
 const at = (s: number) => new Date(Date.UTC(2026, 11, 4, 12, 0, s)).toISOString();
-const row = (id: number, login: string, state: "waiting" | "granted", s = id): SlotRow => ({ id, login, state, created_at: at(s) });
+const row = (id: number, login: string, state: "waiting" | "granted", s = id, workspace_id = id): SlotRow => ({ id, workspace_id, login, state, created_at: at(s) });
 
 /** A small seeded generator, so a failure repeats. */
 function rng(seed: number): () => number {
@@ -43,7 +44,7 @@ function rng(seed: number): () => number {
   return () => ((x = (x * 1103515245 + 12345) >>> 0) / 2 ** 32);
 }
 
-test("over generated lines, grants never take the slots in use past the total or a user past their own cap", () => {
+test("over generated lines, grants never take the slots in use past the total, a user past their own cap or a workspace past one slot", () => {
   const r = rng(631);
   for (let world = 0; world < 500; world++) {
     const logins = ["alice", "bob", "carol", "dave"].slice(0, 1 + Math.floor(r() * 4));
@@ -51,7 +52,14 @@ test("over generated lines, grants never take the slots in use past the total or
     // Some users have an operator's limit of their own, above or below the setting, keyed by the lower-cased login.
     const overrides = new Map(logins.filter(() => r() < 0.4).map((who) => [who, 1 + Math.floor(r() * 10)] as [string, number]));
     const capOf = (who: string) => Math.min(overrides.get(who) ?? perLogin, total);
-    const rows = Array.from({ length: Math.floor(r() * 20) }, (_, i) => row(i + 1, logins[Math.floor(r() * logins.length)]!, r() < 0.3 ? "granted" : "waiting", Math.floor(r() * 50)));
+    // Each user has a few workspaces, so commands share them; a workspace holds at most one slot to begin with.
+    const holding = new Set<number>();
+    const rows = Array.from({ length: Math.floor(r() * 20) }, (_, i) => {
+      const u = Math.floor(r() * logins.length), ws = 10 * (u + 1) + Math.floor(r() * 3);
+      const state = r() < 0.3 && !holding.has(ws) ? "granted" : "waiting";
+      if (state === "granted") holding.add(ws);
+      return row(i + 1, logins[u]!, state, Math.floor(r() * 50), ws);
+    });
     const l = slotLine(rows, total, perLogin, overrides);
     const before = rows.filter((x) => x.state === "granted").length;
     const granted = new Set(l.grant);
@@ -61,16 +69,19 @@ test("over generated lines, grants never take the slots in use past the total or
       const got = rows.filter((x) => x.login === who && granted.has(x.id)).length;
       assert.ok(got === 0 || had + got <= capOf(who), `world ${world}: ${who} past their cap`);
     }
+    const slotsOf = new Map<number, number>();
+    for (const x of rows) if (x.state === "granted" || granted.has(x.id)) slotsOf.set(x.workspace_id, (slotsOf.get(x.workspace_id) ?? 0) + 1);
+    for (const [ws, c] of slotsOf) assert.ok(c <= 1, `world ${world}: workspace ${ws} holds ${c} slots`);
     // Every waiting row is in the order once; the grants and the line split it.
     assert.deepEqual([...l.order].sort((a, b) => a - b), rows.filter((x) => x.state === "waiting").map((x) => x.id).sort((a, b) => a - b));
     assert.deepEqual([...l.grant, ...l.line].sort((a, b) => a - b), [...l.order].sort((a, b) => a - b));
-    // Nothing is left waiting while a slot is free to a user under the cap.
+    // Nothing is left waiting while a slot is free to a user under the cap, unless its workspace holds a slot.
     const held = new Map<string, number>();
     for (const x of rows) if (x.state === "granted" || granted.has(x.id)) held.set(x.login, (held.get(x.login) ?? 0) + 1);
     const inUse = [...held.values()].reduce((a, b) => a + b, 0);
     for (const id of l.line) {
-      const who = rows.find((x) => x.id === id)!.login;
-      assert.ok(inUse >= total || (held.get(who) ?? 0) >= capOf(who), `world ${world}: ${who} waits beside a free slot`);
+      const x = rows.find((y) => y.id === id)!, who = x.login;
+      assert.ok(inUse >= total || (held.get(who) ?? 0) >= capOf(who) || slotsOf.has(x.workspace_id), `world ${world}: ${who} waits beside a free slot`);
     }
   }
 });
@@ -81,6 +92,15 @@ test("a user holding more slots comes after one holding fewer, and within a user
   const l = slotLine(rows, 2, 8);
   assert.deepEqual(l.grant, []);
   assert.deepEqual(l.order, [6, 5, 3, 4], "bob's older ask first, then his newer, then alice's oldest");
+});
+
+test("a waiting row skipped for its workspace takes none of its user's rounds", () => {
+  // alice holds workspace 10 and waits with a second command there and an older-than-bob's build of workspace 11; one slot is free.
+  const rows = [row(1, "alice", "granted", 0, 10), row(2, "alice", "waiting", 1, 10), row(3, "alice", "waiting", 2, 11), row(4, "bob", "granted", 0, 20), row(5, "bob", "waiting", 3, 21)];
+  const l = slotLine(rows, 3, 8);
+  assert.deepEqual(l.grant, [3], "alice's workspace-11 build takes the free slot, not bob's newer one");
+  assert.deepEqual(l.blocked, [2]);
+  assert.ok(l.line.includes(2) && l.line.includes(5));
 });
 
 test("two users waiting with nothing held take turns", () => {
@@ -209,6 +229,29 @@ test("a command that is kept (waiting behind its workspace's other pod) keeps it
   await takeAgentBuildSlot(db, { workspaceId: 3, n: 1, envId: "pods", login: "carol" }, t0 + WAITER_GONE_MS + 1000);
   const q = await agentBuildQueue(db, { login: "carol", operator: true }, t0 + WAITER_GONE_MS + 1000);
   assert.deepEqual(q.line.map((e) => e.login), ["bob", "carol"]);
+});
+
+test("two commands of one workspace waiting get one slot between them, and a third user's build gets the other", async () => {
+  await setCaps(4, 8);
+  const t0 = Date.parse(at(0));
+  for (const [ws, login] of [[30, "bob"], [31, "bob"], [21, "carol"], [40, "dave"]] as const) assert.ok((await takeAgentBuildSlot(db, { workspaceId: ws, n: 1, envId: "pods", login }, t0)).granted);
+  const first = { workspaceId: 10, n: 1, envId: "pods", login: "alice" }, second = { ...first, n: 2 }, carol = { workspaceId: 20, n: 1, envId: "pods", login: "carol" };
+  for (const [i, a] of [first, second, carol].entries()) assert.ok(!(await takeAgentBuildSlot(db, a, t0 + 1000 * (i + 1))).granted);
+  const asked = await db.all(db.k.selectFrom("agent_build_slots").select(["id", "created_at"]).where("workspace_id", "=", 10).where("n", "=", 2));
+  await releaseAgentBuildSlot(db, 30, 1);
+  await releaseAgentBuildSlot(db, 31, 1);
+  const t = await takeAgentBuildSlot(db, second, t0 + 5000);
+  assert.ok(!t.granted && t.ownWorkspace, "the workspace's second command waits for its workspace's other build");
+  assert.match(slotWaitText(t, "alice"), /^waiting for an agent build slot: waits for its workspace's other build; /);
+  const q = await agentBuildQueue(db, { login: "alice", operator: true }, t0 + 5000);
+  assert.deepEqual(q.line.map((e) => [e.workspace, e.call, e.waitsForWorkspace]), [[10, 2, true]]);
+  assert.match(agentBuildQueueText(q), /workspace 10 command 2, .*waits for its workspace's other build/);
+  const stored = await db.all(db.k.selectFrom("agent_build_slots").select(["workspace_id", "n", "state", "created_at"]).where("workspace_id", "in", [10, 20]));
+  const state = (ws: number, n: number) => stored.find((r) => Number(r.workspace_id) === ws && Number(r.n) === n);
+  assert.equal(state(10, 1)?.state, "granted", "the workspace's older command has a slot");
+  assert.equal(state(20, 1)?.state, "granted", "the other free slot goes to carol's waiting build");
+  assert.equal(state(10, 2)?.state, "waiting");
+  assert.equal(state(10, 2)?.created_at, asked[0]?.created_at, "the waiting command keeps its first ask");
 });
 
 test("a build pod that is being deleted keeps its slot until it is gone", async () => {

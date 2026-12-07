@@ -51,12 +51,14 @@ export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, strin
 /**
  * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
  * yet leased, whose workspace is ready before its first call, or claimed in the last few minutes with neither (liveRunLanes `calling`).
- * A run in its passes holds a slot of its login only while one of its pass calls is still queued there. Max calls at once bounds
+ * A run in its passes holds a slot of its login only while one of its pass calls is still queued there, and each of its pass calls
+ * queued on another login (a sibling pass routed elsewhere) holds a slot of that login until it is leased. Max calls at once bounds
  * model calls: a leased call, main or pass, counts among the leases, and a run that waits for its workspace, works between calls
  * (a build, a check, a push) or whose pass calls are all leased or finished takes no slot; the lease (src/remote/calls.ts) stays the hard cap. A person's own `do` on their own runner runs in its own lane
- * and takes no slot.
+ * and takes no slot. `placed`: the queued pass calls of task `taskId`'s run by login (loadPassRouter); that run's pass calls queued
+ * on its own login count one each, and of `placed` only the part the run does not already hold is added, so no call counts twice.
  */
-export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
+export async function loadRouteView(db: Db, nowMs: number, o: { placed?: { taskId: number; calls: ReadonlyMap<string, number> } } = {}): Promise<RouteView> {
   const [snapshot, accepted, runs, , score] = await db.together(() => Promise.all([
     loadRunnerSnapshot(db, nowMs, { started: async () => ({ live: [], prs: [] }), denials: loadPermissionDenials }),
     acceptedModels(db),
@@ -64,22 +66,46 @@ export async function loadRouteView(db: Db, nowMs: number): Promise<RouteView> {
     ensurePrompts(db),
     loadScoreContext(db, nowMs),
   ]));
-  return { snapshot, accepted, ...pendingOf(runs), now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };
+  const counted = pendingOf(runs);
+  if (o.placed) addPlaced(counted.pending, runs.filter((r) => r.taskId === o.placed!.taskId), o.placed.calls);
+  return { snapshot, accepted, ...counted, now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };
 }
 
-/** A live run as the routing counts it (liveRunLanes). */
-export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean };
+/**
+ * A live run as the routing counts it (liveRunLanes): `elsewhere` the logins of its pass calls queued on another login, one per
+ * call; `taskId` its task; `ownQueued` how many of its pass calls are queued on its own login.
+ */
+export type LiveRunLane = Parameters<typeof runLane>[0] & { login: string; calling: boolean; elsewhere?: readonly string[]; taskId?: number; ownQueued?: number };
 
-/** The runs of each login about to make a call, in its slots and on its Interactive slots (loadRouteView). Pure. */
+/**
+ * The runs of each login about to make a call, in its slots and on its Interactive slots (loadRouteView), and in the slots of each
+ * login a run's pass call is queued on beside its own (`elsewhere`). A calling slots-lane run in its passes holds a slot for
+ * each pass call queued on its own login (`ownQueued`). Logins compare case-insensitively. Pure.
+ */
 export function pendingOf(runs: readonly LiveRunLane[]): Pick<RouteView, "pending" | "interactivePending"> {
   const pending = new Map<string, number>(), interactivePending = new Map<string, number>();
+  const add = (m: Map<string, number>, login: string) => m.set(lower(login), (m.get(lower(login)) ?? 0) + 1);
   for (const r of runs) {
+    for (const login of r.elsewhere ?? []) add(pending, login);
     const lane = runLane(r, r.login);
     if (lane === "own" || !r.calling) continue;
-    const m = lane === "interactive" ? interactivePending : pending;
-    m.set(lower(r.login), (m.get(lower(r.login)) ?? 0) + 1);
+    add(lane === "interactive" ? interactivePending : pending, r.login);
+    if (lane === "slots" && (r.ownQueued ?? 0) > 1) pending.set(lower(r.login), pending.get(lower(r.login))! + r.ownQueued! - 1);
   }
   return { pending, interactivePending };
+}
+
+/**
+ * Adds to `pending` the queued calls `placed` (by login) that `own`, the runs that placed them, do not already hold (pendingOf
+ * counts their pass calls queued on their own login and elsewhere): a login gets the calls beyond the runs' count. Pure.
+ */
+function addPlaced(pending: Map<string, number>, own: readonly LiveRunLane[], placed: ReadonlyMap<string, number>): void {
+  const held = pendingOf(own).pending, more = new Map<string, number>();
+  for (const [login, n] of placed) more.set(lower(login), (more.get(lower(login)) ?? 0) + n);
+  for (const [k, n] of more) {
+    const extra = n - (held.get(k) ?? 0);
+    if (extra > 0) pending.set(k, (pending.get(k) ?? 0) + extra);
+  }
 }
 
 // ---- what a task needs, and whether a login's runners give it ------------------------------------------------------------------
@@ -868,14 +894,18 @@ export function passRouter(v: RouteView, task: Task, row: ItemRow | null, own: s
 }
 
 /**
- * passRouter with the view and the item's row read now. `placed`: the review's passes already queued or running,
- * by login, which the view does not count (a sibling call is no run), counted as taken.
+ * The route view a review's passes are routed over (loadPassRouter): `placed`, the review's pass calls still queued by login,
+ * counted as taken, less those its run already holds (each of its calls queued on its own login and elsewhere, which its pass
+ * record names), so each queued pass call counts once.
  */
+export async function loadPassView(db: Db, task: Task, placed: ReadonlyMap<string, number>, nowMs = Date.now()): Promise<RouteView> {
+  return await loadRouteView(db, nowMs, { placed: { taskId: task.id, calls: placed } });
+}
+
+/** passRouter with the view (loadPassView) and the item's row read now. `placed`: the review's pass calls still queued, by login. */
 export async function loadPassRouter(db: Db, task: Task, own: string | null, placed: ReadonlyMap<string, number> = new Map()): Promise<(tier: Tier) => PassPlace | null> {
   const row = await loadItemRow(db, task.item);
-  const v = await loadRouteView(db, Date.now());
-  for (const [login, n] of placed) v.pending.set(lower(login), (v.pending.get(lower(login)) ?? 0) + n);
-  return passRouter(v, task, row, own);
+  return passRouter(await loadPassView(db, task, placed), task, row, own);
 }
 
 // ---- a bound call whose runner went away ---------------------------------------------------------------------------------------
@@ -890,7 +920,8 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * runner reports, also while it cools off, and not-ready for a cooled-off runner that reports ready) once that has
  * held for GIVE_BACK_AFTER_MS, else null. Busy runners keep the call on every lane: a slot frees (the own lane is never full). On
  * the interactive lane a runner that no longer runs one, or a user who set their Interactive slots to 0, gives it back. A
- * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil) keeps the call instead, with
+ * runner refreshing its login or holding for its reserve (quota-held) with a known end (heldUntil, from the login's claude runners
+ * that offer the turn's tier; another runner's end does not count) keeps the call instead, with
  * no give-back, while that end comes before the call's time in the queue (`queuedMs`, given to the check) reaches `holdMs`; at
  * that limit a call that was kept goes back at once, and an end that passes without the runner taking calls again starts the
  * GIVE_BACK_AFTER_MS wait (a runner that stops taking calls during the hold starts it from then). A call kept because its runner
@@ -919,7 +950,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     last = st.ok || (slotsFull && lane === "own") ? "ok" : st.why;
     why = st.ok || full(st.why) ? null : st.why;
     fault = !st.ok && st.fault ? st.fault : [];
-    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs) : null;
+    until = why === "login-refresh" || why === "quota-held" ? heldUntil(snapshot, login, nowMs, { tier, accepted, workspace: true }) : null;
     if (why === null) { since = null; ended = null; }
   };
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
@@ -961,7 +992,7 @@ const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not
 /**
  * giveBackCheck's check, given the time and the call's time in the queue so far; `unable`: the bound runner could not take the
  * call at the last look (or none was made yet), so the wait may end in a give-back; `holding`: the last check kept the call for
- * the known end of its runner's login refresh or usage hold (heldUntil), so the wait ends in no give-back before that end; `holdEnd`:
+ * the known end of its runner's login refresh or usage hold (heldUntil: of the login's claude runners that offer the turn's tier), so the wait ends in no give-back before that end; `holdEnd`:
  * that end, else null; `look`: looks now, whatever the time since the last look; `full`: every look found the bound runner full
  * (busy or at its Max calls at once; never for the own lane), so a call still queued at the caller's wait limit goes back
  * without counting toward a cool-off; `state`: the login's state at the last
