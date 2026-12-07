@@ -5,7 +5,8 @@
 // Under /remote/ it also serves what a remote call reads from the runner's disk (the item,
 // reference and consumer tools, tarball mounts) to a dashboard that does not share that disk; those requests
 // carry the call's lease secret, checked here as the dashboard checks it.
-import { createWriteStream, unlinkSync } from "node:fs";
+import { createWriteStream } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { parseListen } from "../dash/server/config.ts";
@@ -81,18 +82,18 @@ async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
 }
 
 /** Streams the body to a temp file, stopping at the cap. */
-function receive(req: IncomingMessage, taskId: number, limit: number): Promise<string> {
+async function receive(req: IncomingMessage, taskId: number, limit: number): Promise<string> {
   const declared = Number(req.headers["content-length"] ?? 0);
-  if (declared > limit) return Promise.reject(new Refusal(413, "an artifact is at most 50 MB", { connection: "close" }));
-  const path = tempPath(taskId);
+  if (declared > limit) throw new Refusal(413, "an artifact is at most 50 MB", { connection: "close" });
+  // The body waits unread (the request stays paused) until the listeners below are attached.
+  const path = await tempPath(taskId);
+  if (req.destroyed) throw new Error("upload aborted");
   const out = createWriteStream(path, { mode: 0o600 });
   let size = 0;
-  return new Promise((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const fail = (e: Error) => {
       out.destroy();
-      try {
-        unlinkSync(path);
-      } catch { /* not created */ }
+      void unlink(path).catch(() => { /* not created */ });
       reject(e);
     };
     req.on("data", (c: Buffer) => {
@@ -203,7 +204,7 @@ export function handler(o: WorkerServerOptions) {
         try {
           await ownedTask(db, env.id, id);
         } catch (e) {
-          unlinkSync(tmp);
+          await unlink(tmp).catch(() => { /* already gone */ });
           throw e;
         }
         return reply(res, 200, await storeArtifact(db, id, name, tmp));

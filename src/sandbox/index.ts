@@ -69,7 +69,7 @@ async function checkoutOf(repo: string, sha: string, label: string, log: (line: 
   try {
     const dest = join(checkoutRoot(), repo, sha);
     pruneCheckoutsSoon(checkoutRoot(), MAX_AGE_MS);
-    pruneSessionStores(2 * 3600_000);
+    void pruneSessionStores(2 * 3600_000).catch((e: Error) => log(`  session store pruning: ${String(e.message).slice(0, 150)}`));
     const g = new Git(exec, fixupDir(), repo);
     if (!existsSync(dest)) {
       const why = await fetch(g);

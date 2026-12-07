@@ -92,7 +92,7 @@ export class Git {
     let r = await go();
     for (let i = 1; i <= 4 && r.code !== 0 && /cannot lock ref|Unable to create '.*\.lock'/.test(r.stderr); i++) {
       const path = /Unable to create '([^']+\.lock)'/.exec(r.stderr)?.[1];
-      if (!path || !clearLeftoverLock(this.dir, path)) await new Promise((ok) => setTimeout(ok, 250 * i));
+      if (!path || !await clearLeftoverLock(this.dir, path)) await new Promise((ok) => setTimeout(ok, 250 * i));
       r = await go();
     }
     return r;
@@ -110,11 +110,11 @@ export class Git {
     if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
     if (warmClone(this.dir)) return await go();
     return withFileLock(join(this.dir, FETCH_LOCK), async () => {
-      if (fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-      sweepInterruptedFetch(this.dir);
+      if (await fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
+      await sweepInterruptedFetch(this.dir);
       const started = Date.now();
       const r = await go();
-      if (r.code === 0) noteFetched(record, key, started);
+      if (r.code === 0) await noteFetched(record, key, started);
       return r;
     });
   }

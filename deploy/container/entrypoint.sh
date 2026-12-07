@@ -14,7 +14,13 @@ cmd="${1:-dashboard}"
 [ "$#" -gt 0 ] && shift
 case "$cmd" in
 dashboard) exec "${cli[@]}" dash serve "$@" ;;
-runner) exec "${cli[@]}" runner serve "$@" ;;
+runner)
+  # The watchdog (src/runner/watchdog.ts) sends SIGUSR2 once per blocked event loop: Node writes a diagnostic report, without
+  # the environment (it holds tokens), to a directory that outlives a container restart. More libuv threads, so file system
+  # calls stuck on a network volume do not starve DNS lookups and the other thread-pool work.
+  mkdir -p "$HOME/node-reports"
+  export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-64}"
+  exec node --no-warnings --report-on-signal --report-exclude-env --report-directory="$HOME/node-reports" src/cli.ts runner serve "$@" ;;
 sync) exec "${cli[@]}" sync "$@" ;;
 backup) exec bash deploy/backup.sh "${@:-daily}" ;;
 periodic) exec "${cli[@]}" periodic "$@" ;;

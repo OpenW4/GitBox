@@ -2,11 +2,12 @@
 // (stored as AGENTS.txt, so claude never loads it as project memory) and
 // ROADMAP.md from the DEFAULT BRANCH, never from the pull request's head.
 // One directory per repository and default-branch commit, outside the call's
-// working directory, mounted read-only at /repo-docs.
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+// working directory, mounted read-only at /repo-docs. The directories are on a
+// shared volume: every file system call here is asynchronous.
+import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { checkoutRoot, pruneCheckoutsSoon, touchCheckout } from "./checkout.ts";
+import { checkoutRoot, pruneCheckoutsSoon } from "./checkout.ts";
 import { SHARED_NAME } from "./command.ts";
 import { ownerOf } from "../owners.ts";
 
@@ -50,6 +51,15 @@ export function defaultDocsDeps(): DocsDeps {
 
 const heads = new Map<string, { sha: string; at: number }>();
 
+const exists = async (p: string): Promise<boolean> => {
+  try {
+    await stat(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 /**
  * The directory to mount at /repo-docs for `repo`, or null when its default branch has neither file
  * (or anything fails: the call then runs without the docs).
@@ -66,17 +76,21 @@ export async function repoDocsFor(repo: string, branch: string, d: DocsDeps = de
       heads.set(key, h);
     }
     const dest = join(root, repo, h.sha);
-    if (!existsSync(dest)) {
+    if (!await exists(dest)) {
       const docs = await d.read(repo, branch, h.sha);
       const tmp = `${dest}.tmp-${process.pid}`;
-      rmSync(tmp, { recursive: true, force: true });
-      mkdirSync(tmp, { recursive: true, mode: 0o700 });
-      for (const [name, text] of Object.entries(docs)) if (DOC_FILES[name]) writeFileSync(join(tmp, DOC_FILES[name]!), text, { mode: 0o644 });
-      mkdirSync(dirname(dest), { recursive: true });
-      try { renameSync(tmp, dest); } catch (e) { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(dest)) throw e; }
-    } else touchCheckout(dest);
+      await rm(tmp, { recursive: true, force: true });
+      await mkdir(tmp, { recursive: true, mode: 0o700 });
+      for (const [name, text] of Object.entries(docs)) if (DOC_FILES[name]) await writeFile(join(tmp, DOC_FILES[name]!), text, { mode: 0o644 });
+      await mkdir(dirname(dest), { recursive: true });
+      try { await rename(tmp, dest); } catch (e) { await rm(tmp, { recursive: true, force: true }); if (!await exists(dest)) throw e; }
+    } else {
+      // A fresher time keeps the directory from the pruning below; pruning then sees an older time if this fails.
+      const t = new Date();
+      await utimes(dest, t, t).catch(() => {});
+    }
     pruneCheckoutsSoon(root, MAX_AGE_MS);
-    return readdirSync(dest).length ? dest : null;
+    return (await readdir(dest)).length ? dest : null;
   } catch (e) {
     console.log(`  repo docs ${repo}: ${String((e as Error).message).slice(0, 150)}; asking without them`);
     return null;
