@@ -159,6 +159,7 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
         const h = await up.history(name);
         // An upstream whose history cannot be read stays a plain git merge, like one with no target.
         if (!h) continue;
+        // A pin on a commit the upstream cache lacks gets no target either, and so stays a plain git merge.
         target = await highestNeeded(h.git, h.head, [...commits]);
       }
       if (!target) continue;
