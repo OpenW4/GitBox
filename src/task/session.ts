@@ -21,7 +21,7 @@ import {
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
-import { adoptCall, ASK_PROMPT, loadCalls, loadSessionParents, withdrawCalls } from "../data/runners/index.ts";
+import { adoptCall, ASK_PROMPT, loadCallOrigin, loadCalls, loadSessionParents, SESSION_FALLBACK_PREFIX, withdrawCalls } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
@@ -84,7 +84,8 @@ const SHA = /^[0-9a-f]{40}$/;
 
 /**
  * One model turn asked of the runner seam. `resume`: the call whose harness session the turn continues. `adopt`: the turn is the
- * reply of that call, which the run queued before a restart and is still open or answered: it is waited for, not asked again.
+ * reply of that call, which the run queued before a restart and is still open or answered: it is waited for, not asked again; a
+ * follow-up among them that its session's runner does not take falls back to a fresh call (`fresh`, else `prompt`) like a new one.
  * `queued`: told the id of the call as soon as it is queued, so a restart finds it on the run.
  */
 export type TurnRequest = {
@@ -93,9 +94,9 @@ export type TurnRequest = {
   /** The prompt of the fresh call a resumed turn falls back to when its session's runner never takes the resume (`prompt` continues a session; this one starts it). */
   fresh?: string; queued?: (callId: string) => Promise<void>;
   /**
-   * The turn asks the session of `resume` again for a report it gave before a restart lost it. It never falls back to a fresh
-   * call, which would hold neither the task nor the report: a resume the runner refuses or withdraws ends the try with
-   * REPORT_LOST, and the task tries again from the item as it is.
+   * The turn asks the session of `resume` again for a report it gave before a restart lost it, or takes back (`adopt`) a call
+   * that asked so. It never falls back to a fresh call, which would hold neither the task nor the report: a resume the runner
+   * refuses or withdraws ends the try with REPORT_LOST, and the task tries again from the item as it is.
    */
   askAgain?: true;
   /** The call gets the repo's reference documentation tools. */
@@ -1055,9 +1056,10 @@ async function stopNote(db: Db, c: Pick<TurnsCtx, "w" | "ws" | "seed">, lastText
 
 /**
  * The first turn of a try a restart cut off: the reply of its open call (`adopt`), the report asked again of a read call (`ask`),
- * or none for a read call whose report the run's journal holds at its gate stage (`gate`): the try goes on from that stage.
+ * or none for a read call whose report the run's journal holds at its gate stage (`gate`): the try goes on from that stage. An open
+ * call that asked its session again for a lost report carries `askAgain`: taken back, it never falls back to a fresh call.
  */
-type First = { adopt: string } | { ask: string } | { gate: GateStageRow };
+type First = { adopt: string; askAgain?: true } | { ask: string } | { gate: GateStageRow };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
@@ -1090,7 +1092,9 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   // A stage newer than this build throws NewerStateError: the job is left for a newer worker.
   const row = call === "read" ? await loadStage<unknown, unknown>(db, run.id, gateStage(run.callId!)) : null;
   const gate = row ? gateStageOf(row) : null;
-  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId! } : gate ? { gate } : call === "read" ? { ask: run.callId! } : null } };
+  // A report asked again (TurnRequest.askAgain) is told by its prompt: turns() sends LOST_REPLY_MESSAGE only to ask so.
+  const askAgain = call === "open" && Number.isSafeInteger(Number(run.callId)) && (await loadCallOrigin(db, Number(run.callId)))?.stdin?.startsWith(LOST_REPLY_MESSAGE) === true;
+  return { session, record, go: { ws, first: call === "open" ? { adopt: run.callId!, ...(askAgain && { askAgain: true as const }) } : gate ? { gate } : call === "read" ? { ask: run.callId! } : null } };
 }
 
 /** What became of a run's call: `open` (queued, leased, or answered and unread), `read`, or `ended` (failed or gone). */
@@ -1151,6 +1155,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   // goes on from its last call.
   const ask = c.first && "ask" in c.first ? c.first.ask : null;
   let adopt = c.first && "adopt" in c.first ? c.first.adopt : undefined;
+  let adoptAskAgain = c.first !== undefined && "adopt" in c.first && c.first.askAgain === true;
   // A try cut off at its gate stage goes on from it, with the counts it had then: the session is not asked again.
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
@@ -1251,9 +1256,10 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const r = await c.deps.turn({
       db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
-      ...(prompt === LOST_REPLY_MESSAGE && resume !== null && { askAgain: true as const }),
+      ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
     });
     adopt = undefined;
+    adoptAskAgain = false;
     n++;
     await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 });
     session.lastCallId = r.callId;
@@ -1416,7 +1422,8 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promis
  * their own runner runs in its own lane, outside its limit; their question bound to another user runs on that user's Interactive
  * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up the runner could
  * never take (src/remote/calls.ts resumeRefusal) is queued as a fresh call at once; one whose harness session its helper turns out not to hold is
- * withdrawn as a fallback and sent once as a fresh call; a report asked again (`askAgain`) never is: either ends the try as infra
+ * withdrawn as a fallback and sent once as a fresh call, a follow-up taken back after a restart (`adopt`, by its own parent) too,
+ * also when it was withdrawn before it was taken back; a report asked again (`askAgain`) never is: either ends the try as infra
  * with REPORT_LOST. A runner that takes no call, or a call that fails, is infra.
  */
 /** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
@@ -1492,11 +1499,20 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     };
   };
   try {
+    // The session the call continues: a follow-up withdrawn for a fresh session falls back once, as a fresh call.
+    let parent: string | null;
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
-      // Ended between the run's read of it and now: the try is retried after the infra backoff.
-      if (!await adoptCall(db, id)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
-      out = await awaitCall(db, id, wait(id));
+      const origin = await loadCallOrigin(db, id);
+      parent = origin?.parentId == null ? null : String(origin.parentId);
+      if (await adoptCall(db, id)) out = await awaitCall(db, id, wait(id));
+      else {
+        // Withdrawn for a fresh session between the run's read of it and now (a claim found its runner no longer holds the
+        // session): the fallback below asks it again. Ended otherwise: the try is retried after the infra backoff.
+        const error = (await loadCalls(db, [id])).get(id)?.error ?? null;
+        if (parent === null || !error?.startsWith(SESSION_FALLBACK_PREFIX)) throw new InfraError("runner", `call ${id}, which the try had queued before the restart, ended before it was taken again`);
+        out = { state: "unclaimed", why: error.slice(SESSION_FALLBACK_PREFIX.length) };
+      }
     } else {
       // A resume the run's runner could never take (another login's session, a removed credential, a session past the runner's
       // keep) starts a fresh session at once instead of waiting in the queue first.
@@ -1505,17 +1521,18 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       // A report asked again of a session the runner cannot resume is lost with it: a fresh call would hold neither the task nor the report.
       if (refusal !== null && o.askAgain) throw new InfraError("runner", `${REPORT_LOST} the session of call ${o.resume} cannot be resumed (${refusal}); the task tries again`);
       if (refusal !== null) console.log(`task ${o.task.id}: the turn starts a fresh session instead of resuming call ${o.resume}: ${refusal}`);
-      id = refusal === null ? await queued(o.resume) : await queued(null, o.fresh);
+      parent = refusal === null ? o.resume : null;
+      id = parent !== null ? await queued(parent) : await queued(null, o.fresh);
       out = await awaitCall(db, id, wait(id));
-      if (out.state === "unclaimed" && o.resume !== null && refusal === null) {
-        if (o.askAgain) throw new InfraError("runner", `${REPORT_LOST} call ${id}, which asked the session of call ${o.resume} for it again, was withdrawn (${out.why}); the task tries again`);
-        const from = id;
-        id = await queued(null, o.fresh);
-        console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
-        // The run's first call is the one that ran, not the withdrawn one.
-        await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });
-        out = await awaitCall(db, id, wait(id));
-      }
+    }
+    if (out.state === "unclaimed" && parent !== null) {
+      if (o.askAgain) throw new InfraError("runner", `${REPORT_LOST} call ${id}, which asked the session of call ${parent} for it again, was withdrawn (${out.why}); the task tries again`);
+      const from = id;
+      id = await queued(null, o.fresh);
+      console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
+      // The run's first call is the one that ran, not the withdrawn one.
+      await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });
+      out = await awaitCall(db, id, wait(id));
     }
   } catch (e) {
     if (e instanceof GivenBackError) throw new InfraError("runner", `${GIVEN_BACK} ${e.message}`, { cause: e });
