@@ -10,7 +10,7 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceRows, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
@@ -21,7 +21,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type TaskBundle } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
-import { loadWorkspacePass } from "../src/data/build/index.ts";
+import { claimQueuedCalls, loadWorkspacePass } from "../src/data/build/index.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -258,6 +258,35 @@ describe("workspace relay", async () => {
     assert.deepEqual(order, [`call ${first}`, `stop ${first}`, `call ${second}`]);
     assert.equal(killedInTransaction, false);
     await server.end();
+    await submitCall(db, s.secret, ok);
+  });
+
+  test("every claimed call starts when the check for a read-only sibling fails on one of them", { timeout: 20_000 }, async () => {
+    const s = await session();
+    const at = new Date().toISOString();
+    for (let i = 0; i < 3; i++) await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "shell", args: JSON.stringify({ command: `echo ${i}` }), state: "queued", created_at: at }));
+    const ran = new Map<number, boolean | undefined>();
+    const fake: ToolSession = {
+      call: async (_name, _args, row, o) => {
+        ran.set(row, o?.sibling);
+        await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ text: "ran" }), finished_at: new Date().toISOString() }).where("id", "=", row));
+        return { text: "ran" };
+      },
+    };
+    const rows = new WorkspaceRows(db, s.ws, fake, "relay-test:1");
+    let checks = 0;
+    const check = (): boolean => {
+      if (++checks === 2) throw new Error("lock timeout");
+      return true;
+    };
+    await rows.serve(async (d) => await claimQueuedCalls(db, s.ws, s.id, "relay-test:1", d), () => s.id, check);
+    const ids = (await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).orderBy("id"))).map((r) => Number(r.id));
+    for (let i = 0; i < 200 && (ran.size < ids.length || rows.running); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual([...ran.keys()].sort((a, b) => a - b), ids, "each claimed call ran once");
+    assert.equal(ran.get(ids[1]!), undefined, "the call whose check failed runs as the workspace's own call's");
+    assert.ok(ran.get(ids[0]!) && ran.get(ids[2]!), "the others run as a sibling's, as their checks said");
+    const left = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "running"));
+    assert.deepEqual(left, [], "no claimed call is left running");
     await submitCall(db, s.secret, ok);
   });
 
