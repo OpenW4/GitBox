@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, claimOrder, ownRunner, type AheadView, passRouter, type SlotBudget, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -426,8 +426,7 @@ test("after one routing pass no task waits for a runner while one that may take 
 });
 
 /** A slot budget as routedTasks reads it (src/item/facts.ts podsOf): `slots` and those in use, and the items holding a workspace. */
-const budgetOf = (slots: number, active: number, holders: ReadonlySet<string>): SlotBudget =>
-  ({ free: slots - active, readOnly: (slots > 1 ? slots - 1 : slots) - active, holds: (c) => holders.has(itemId(c.task.item)) });
+const budgetOf = slotBudgetOf;
 
 /** Workspace slots a pass's bound tasks take, in claim order; breaks where one is over the budget. */
 function slotUse(v: RouteView, cands: RouteCand[], routes: ReadonlyMap<number, unknown>, b: SlotBudget): { used: number; breaks: string[] } {
@@ -472,9 +471,20 @@ test("with one free workspace slot the pass binds the first task in claim order 
   let kept: AheadView | null = null;
   const routes = await routeRunnable(v(), cands, all, (a) => { kept = a; }, budgetOf(2, 1, new Set(["app#3"])));
   assert.deepEqual([...routes.keys()].sort(), [1, 3]);
-  assert.ok(!kept!.order.some((e) => e.item === "app#2"), "the task past the slots is not in the pass the facts read");
+  const cutEntry = kept!.order.find((e) => e.item === "app#2");
+  assert.ok(cutEntry && cutEntry.route === null, "the task past the slots keeps its place in the pass the facts read, with no route");
+  assert.ok(placeIn(kept!, "app#2"), "its item reads a place");
   // Every task takes a slot when no item holds a workspace: one task only.
   assert.deepEqual([...(await routeRunnable(v(), cands, all, undefined, budgetOf(2, 1, new Set()))).keys()], [1]);
+});
+
+test("with the slots used up, the pass asks about only a few of the queued tasks, not the whole queue", async () => {
+  // A runner with room for two, one free slot, no holder, and 40 pushing tasks: the first task takes the slot, so no other task can fit.
+  const cands = Array.from({ length: 40 }, (_, i): RouteCand => ({ task: task(i + 1, "fix"), row: row(i + 1, { weight: 40 - i }) }));
+  let asked = 0;
+  const routes = await routeRunnable(view([runner("mira", { slots: 3 })]), cands, async (batch) => { asked += batch.length; return new Set(batch.map(({ task }) => task.id)); }, undefined, budgetOf(2, 1, new Set()));
+  assert.deepEqual([...routes.keys()], [1]);
+  assert.ok(asked <= 6, `asked about ${asked} of 40 tasks`);
 });
 
 test("a question in an item's chat goes to a shared runner's default Interactive slot, and the composer says a runner reads it", () => {

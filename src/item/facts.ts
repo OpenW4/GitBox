@@ -1105,15 +1105,16 @@ const SLOT_STATES: WorkspaceStateName[] = ["requested", ...POD_STATES];
  * The session environment's slot use for podsOf at `nowMs`: the workspaces that hold a slot (SLOT_STATES, less the idle ready
  * ones), plus the claimed model runs that have none yet (a run's workspace is recorded only once it is ready) and whose session
  * holds no workspace counted already (src/build/slot-promises.ts promisedSlots); and the items whose live pushing session holds a
- * ready one (by `<repo>#<n>`), whose next pushing task takes no further slot (podsOf reads them only when no slot is free; a
- * routing pass counts them free of its slot budget: src/runner/core-steps.ts routedTasks). Availability is a read: a
+ * ready one (by `<repo>#<n>`), whose next pushing task takes no further slot (podsOf reads them only when no slot is free), and
+ * of those `busyHolders`, whose workspace is not idle: only their tasks are free of a routing pass's slot budget
+ * (src/runner/core-steps.ts routedTasks), since an idle workspace is no slot in use until its task runs. Availability is a read: a
  * claim checks it again inside its write transaction (workspaceSlotFree), so task jobs claiming at once cannot over-claim. The
  * workspace launcher keeps the slots promised to those runs free from workspaces that are not an item session's.
  * `readyAt`: per repo, when its newest ready workspace got ready.
  */
-export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; readyAt: Map<string, string> }> {
+export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: number): Promise<{ active: number; holders: Set<string>; busyHolders: Set<string>; readyAt: Map<string, string> }> {
   const session = sessionEnvs(envs);
-  if (session.length !== 1) return { active: 0, holders: new Set(), readyAt: new Map() };
+  if (session.length !== 1) return { active: 0, holders: new Set(), busyHolders: new Set(), readyAt: new Map() };
   const env = session[0]!;
   const slots = workspaceSlotsOf(env);
   // One wave: a claim reads it under the workspace slots' domain, which every other claim waits for.
@@ -1124,8 +1125,8 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const readyAt = new Map<string, string>();
   for (const w of all) if (w.state === "ready" && w.state_at && w.state_at > (readyAt.get(w.repo) ?? "")) readyAt.set(w.repo, w.state_at);
   // The items whose live pushing session holds a ready workspace among all the rows (idle ones too): their next task reuses it.
-  const holders = (): Set<string> => {
-    const ready = new Set(all.filter((w) => w.state === "ready").map((w) => String(w.id)));
+  const holdersOf = (skip: ReadonlySet<number>): Set<string> => {
+    const ready = new Set(all.filter((w) => w.state === "ready" && !skip.has(w.id)).map((w) => String(w.id)));
     return new Set(sessions.filter((s) => s.form === "push" && s.workspaceId !== null && ready.has(s.workspaceId)).map((s) => keyOf(s.item)));
   };
   const unplaced = unplacedRuns(runs);
@@ -1133,9 +1134,10 @@ export async function workspacePool(db: Db, envs: readonly EnvRecord[], nowMs: n
   const idle = all.some((w) => w.state === "ready") && all.length + unplaced.length >= slots ? await idleReady(db, env.id, nowMs) : new Set<number>();
   const rows = all.filter((w) => !idle.has(w.id));
   const active = rows.length;
-  if (active >= slots) return { active, holders: holders(), readyAt };
-  if (active + unplaced.length < slots) return { active: active + unplaced.length, holders: holders(), readyAt };
-  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), holders: holders(), readyAt };
+  const held = { holders: holdersOf(new Set()), busyHolders: holdersOf(idle), readyAt };
+  if (active >= slots) return { active, ...held };
+  if (active + unplaced.length < slots) return { active: active + unplaced.length, ...held };
+  return { active: active + promisedSlots(rows, unplaced, sessions, runTasks), ...held };
 }
 
 /**

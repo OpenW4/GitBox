@@ -40,7 +40,7 @@ import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/c
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable, type SlotBudget } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable, slotBudgetOf, type SlotBudget } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -248,7 +248,7 @@ async function slotBudget(db: Db, nowMs: number): Promise<SlotBudget | undefined
   if (session.length !== 1) return undefined;
   const pool = await workspacePool(db, envs, nowMs);
   const slots = workspaceSlotsOf(session[0]!);
-  return { free: slots - pool.active, readOnly: (slots > 1 ? slots - 1 : slots) - pool.active, holds: (c) => pool.holders.has(itemId(c.task.item)) };
+  return slotBudgetOf(slots, pool.active, pool.busyHolders);
 }
 
 /**
