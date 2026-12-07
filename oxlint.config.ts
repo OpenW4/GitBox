@@ -95,8 +95,13 @@ export default {
   // An override, because the preset turns some of these on in overrides of its own, which win over `rules`.
   overrides: [
     { files: ["**/*"], rules: Object.fromEntries([...notAdopted, ...notYetPassing].map((rule) => [rule, "off"])) },
-    // In test/ it reports every test() and describe() call of node:test, whose promises the runner itself awaits.
-    // test/no-floating-promises.test.ts still guards test/.
-    { files: ["test/**"], rules: { "typescript/no-floating-promises": "off" } },
+    // node:test's runner awaits the promises of its own test() and suite() calls (it() and describe() are the same
+    // functions), so test/ need not. The rule stays on there for every other promise.
+    {
+      files: ["test/**"],
+      rules: {
+        "typescript/no-floating-promises": ["error", { allowForKnownSafeCalls: [{ from: "package", package: "node:test", name: ["test", "suite"] }] }],
+      },
+    },
   ],
 };
