@@ -1315,9 +1315,10 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
           : await runsOf(db, task.id).then((rs) => rs.filter((x) => x.end?.end === "infra" && x.end.error.startsWith(WORKSPACE_STOPPED)).length, () => Infinity);
         if (down !== null && earlier < WORKSPACE_STOPS_MAX) {
           await c.stopIfEnded();
-          // The run waits on the workspace layer even when the calls' execs never started: that layer's check runs a command in
-          // the pod, so it also waits out a cluster exec outage that the cluster's check (listing pods, an access review) passes.
-          return { end: "infra", layer: "workspace", error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
+          // `down.layer` is always `workspace` (see workspaceStopped). The run waits on that layer even when the calls' execs never
+          // started: its check runs a command in the pod, so it also waits out a cluster exec outage that the cluster's check
+          // (listing pods, an access review) passes.
+          return { end: "infra", layer: down.layer, error: `${WORKSPACE_STOPPED}: its last ${STOPPED_STREAK} tool calls failed (${down.text.slice(0, 300)})` };
         }
       }
     }
