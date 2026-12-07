@@ -461,10 +461,25 @@ describe("next() on a pull request", () => {
       assert.equal(again.task.trigger.ciAt, "ddd4444", "the failures are still read at the car's tip");
     }
     assert.equal(causeHolds(q, onMainFacts({ question: q })), false);
-    // A question of the PR's own red CI (no failed batch in its cause) is not the ejection's: it holds as before.
-    const own: Question = { ...q, id: 9, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 0 } };
-    assert.equal(causeHolds(own, onMainFacts({ question: own })), causeHolds(own, pr({ row: approved(), review: covered, ci: stale, merge: alone, tries, question: own })));
-    assert.equal(causeHolds(own, onMainFacts({ question: own })), true);
+    // A question of the PR's own red CI (no failed batch in its cause, the checks it names still failing) is not the ejection's:
+    // it holds as before.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], noNewFailures: false as const };
+    const own: Question = { ...q, id: 9, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 0, trigger: "test" } };
+    assert.equal(causeHolds(own, onMainFacts({ ci: red, question: own })), causeHolds(own, pr({ row: approved(), review: covered, ci: red, merge: alone, tries, question: own })));
+    assert.equal(causeHolds(own, onMainFacts({ ci: red, question: own })), true);
+    // A question of the ejection stored before its cause named the failed batch: with the PR's own CI green it is the ejection's,
+    // and gives way to the CI fix on the moved default branch.
+    const old: Question = { ...q, id: 10, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: q.cause.kind === "failed-twice" ? q.cause.taskId : 0, trigger: "test" } };
+    assert.equal(causeHolds(old, onMainFacts({ question: old })), false);
+    const oldGone = decide(onMainFacts({ question: old }));
+    assert.ok(oldGone.type === "start-task" && oldGone.task.kind === "ci-fix", `a CI fix on the new default branch, not the old question (${JSON.stringify(oldGone)})`);
+    assert.equal(oldGone.task.trigger.onMain, "eee5555");
+    assert.equal(oldGone.task.trigger.failedBatch?.id, 8);
+    // So it does when the PR's own CI is red only without failures of its own: optional checks, or the default branch's failures.
+    const optionalOnly = { ...pr().ci, state: "red" as const, failing: [{ id: "check:sonar", check: "sonar" }], failingChecks: ["sonar"], noNewFailures: true as const };
+    const fromDefault = { ...red, fromDefault: "ccc3333" };
+    const onDefault = { ...red, onDefault: { sha: "ccc3333", checks: ["test"] } };
+    for (const ci of [optionalOnly, fromDefault, onDefault]) assert.equal(causeHolds(old, onMainFacts({ ci, question: old })), false, JSON.stringify(ci));
     // Two failed tries of that CI fix ask, in their own question, which holds.
     const mainTries = { ...tries, "ci-fix:main": { head: "aaa1111", since: null, work: 2, infra: 0 } };
     const twiceMain = decide(onMainFacts({ tries: mainTries }));
