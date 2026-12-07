@@ -484,7 +484,7 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
   if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
-  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the read, and
+  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the CI read, and
   // asks a person only once the report bound passed with none (unreadCi).
   if (ci.state === "unread") return unreadCi(f);
   if (ci.state === "pending" || ci.state === "unreported") {
@@ -1654,7 +1654,7 @@ function unreported(f: PrFacts): Next {
 
 /**
  * Check 15 while the checks at the head are not read (CiFacts `unread`): nothing is known of its CI, so nothing is restarted. The
- * item waits `github` on the mirror for the report bound (as `unreported`) counted from when the head was seen, or from a person's
+ * item waits `github` on AutoCraft's CI read (`ci-read`) for the report bound (as `unreported`) counted from when the head was seen, or from a person's
  * answer or command after it (`triesSince`), so a yes waits one more bound; the wait's `until` re-plans it then. Past the bound a
  * person is asked `cannot` (ci-unread), naming the repo's last failed CI read when there is one. A reading at the head or a new
  * head ends it. Without `seenAt` no bound applies and the item only waits.
@@ -1662,14 +1662,14 @@ function unreported(f: PrFacts): Next {
 function unreadCi(f: PrFacts): Next {
   const ci = f.ci, head = f.github.head, at = short(head);
   const reason = `CI at ${at} is not read yet`;
-  if (!ci.seenAt) return githubWait(f, { what: "mirror", head, reason }, `The checks at ${at} are not read yet`);
+  if (!ci.seenAt) return githubWait(f, { what: "ci-read", head, reason }, `The checks at ${at} are not read yet`);
   const bound = ciReportBoundMs(ci.medianMs);
   const minutes = Math.round(bound / 60_000);
   const answered = f.row.triesSince;
   const from = Math.max(Date.parse(ci.seenAt), answered !== null ? Date.parse(answered) : -Infinity);
   const due = from + bound;
   if (Date.parse(f.now) < due) {
-    return githubWait(f, { what: "mirror", head, reason, until: iso(due) }, `The checks at ${at} are not read yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
+    return githubWait(f, { what: "ci-read", head, reason, until: iso(due) }, `The checks at ${at} are not read yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
   }
   const error = ci.readError ? `: the last read of the repo's checks failed with ${oneLineText(ci.readError)}` : "";
   const what = `The checks at ${at} could not be read from GitHub within ${minutes} minutes`;

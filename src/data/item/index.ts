@@ -418,7 +418,7 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * `until` (the end of a task's backoff, when it has one) and at each INFRA_RECHECK_MS mark after their `wait_since`, `github`
  * waits on an autorepin's upstream at their start and each UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound
  * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at its takeover (`takeoverAt`,
- * CORE_TIMERS "Review takeover"), and `github` mirror waits on a head's unread checks at their report bound (the detail's `until`,
+ * CORE_TIMERS "Review takeover"), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
  * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
@@ -448,8 +448,8 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
         if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
         continue;
       }
-      // A mirror wait on unread checks, at the end of its report bound (GithubWait `until`).
-      if (detail.what === "mirror" && typeof detail.until === "string") {
+      // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`).
+      if ((detail.what === "ci-read" || detail.what === "mirror") && typeof detail.until === "string") {
         const at = Date.parse(detail.until);
         if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
         continue;
