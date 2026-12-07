@@ -1,7 +1,8 @@
 // The statement budget of loading item facts: loadFactsMany at 1, 16 and 100 PRs with the rows a day's work leaves them
 // (tasks with runs, effects, checks, commits, comments, files, questions; some red heads), first on a handle that has read
 // nothing (cold) and then again (warm: the facts context, src/item/facts-context.ts, holds the repo-wide rows), and one reducer
-// step that writes. The bounds are the measured counts with a small margin: work that makes the load cheaper lowers them.
+// step that writes. Each is measured both ways: with a statement per loader and with the per-item rows in one statement
+// (src/data/item/facts-query.ts). The bounds are the measured counts with a small margin: work that makes the load cheaper lowers them.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
@@ -12,8 +13,11 @@ import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toISOString();
 
-/** Upper bounds on the statements, by items loaded, cold and warm; the reducer step's under `step`. */
-const BUDGET = { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116 } as const;
+/** Upper bounds on the statements, by items loaded, cold and warm; the reducer step's under `step`. `one`: with the per-item rows in one statement. */
+const BUDGET = {
+  loaders: { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116 },
+  one: { cold: { 1: 23, 16: 29, 100: 64 }, warm: { 1: 6, 16: 13, 100: 48 }, step: 60 },
+} as const;
 
 let current: World[] = [];
 afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
@@ -23,10 +27,10 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
  * files, a done review and a failed CI fix with two runs at its head, a pending comment effect and a done rerun, and on every
  * other PR an open question. Every fifth PR's head is red.
  */
-async function setup(n: number): Promise<World> {
+async function setup(n: number, way: "loaders" | "one"): Promise<World> {
   const w = await (await world()).repo();
   current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }) });
+  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
   const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
   for (let i = 1; i <= n; i++) {
     const head = `${i}`.padEnd(40, "a"), author = `dev${i}`, red = i % 5 === 0;
@@ -66,26 +70,26 @@ async function setup(n: number): Promise<World> {
 const keys = (n: number): ItemKey[] => Array.from({ length: n }, (_, i) => ({ repo: "app", number: i + 1 }));
 const shown = (s: DbStats): string => `${s.statements} statements${s.roundTrips ? `, ${s.roundTrips} round trips` : ""}`;
 
-for (const k of [1, 16, 100] as const) {
-  test(`loading the facts of ${k} PR${k > 1 ? "s" : ""} stays within its statement budget`, async () => {
-    const w = await setup(k);
+for (const way of ["loaders", "one"] as const) for (const k of [1, 16, 100] as const) {
+  test(`loading the facts of ${k} PR${k > 1 ? "s" : ""} (${way}) stays within its statement budget`, async () => {
+    const w = await setup(k, way);
     for (const run of ["cold", "warm"] as const) {
       const { value, stats } = await w.db.meter(() => loadFactsMany(w.db, keys(k), T1));
       assert.equal(value.size, k, "every PR has facts");
-      console.log(`facts of ${k}, ${run}: ${shown(stats)}`);
-      assert.ok(stats.statements <= BUDGET[run][k], `facts of ${k}, ${run}: ${stats.statements} statements, budget ${BUDGET[run][k]}`);
+      console.log(`facts of ${k} (${way}), ${run}: ${shown(stats)}`);
+      assert.ok(stats.statements <= BUDGET[way][run][k], `facts of ${k} (${way}), ${run}: ${stats.statements} statements, budget ${BUDGET[way][run][k]}`);
     }
   });
 }
 
-test("a reducer step that writes stays within its statement budget", async () => {
-  const w = await setup(3);
+for (const way of ["loaders", "one"] as const) test(`a reducer step that writes (${way}) stays within its statement budget`, async () => {
+  const w = await setup(3, way);
   // PR 4 is idle: a merge command starts it.
   await w.pr(4, { head: "4".padEnd(40, "a") });
   await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 4, 'pr', 'idle', ?)").run(T0);
   const event: ItemEvent = { item: { repo: "app", number: 4 }, at: T1, key: "comment:cost-1", kind: "command", by: { login: "op", at: T1, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" };
   const { value, stats } = await w.db.meter(() => reduceItem(w.db, event, { emit: async () => {} }));
   assert.ok(value.changed, "the command changed the item");
-  console.log(`reducer step: ${shown(stats)}`);
-  assert.ok(stats.statements <= BUDGET.step, `reducer step: ${stats.statements} statements, budget ${BUDGET.step}`);
+  console.log(`reducer step (${way}): ${shown(stats)}`);
+  assert.ok(stats.statements <= BUDGET[way].step, `reducer step (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
 });

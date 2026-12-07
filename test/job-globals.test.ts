@@ -146,6 +146,7 @@ const ALLOWED: Record<string, string> = {
   "item/facts.ts:realSensitive": SETUP,
   "item/facts.ts:realTested": SETUP,
   "item/facts.ts:installed": TEST,
+  "item/facts.ts:shadow": TEST,
   "item/facts.ts:workflowCache": CACHE,
   "item/facts.ts:sensitiveCache": CACHE,
   "item/facts.ts:diffUnread": KEYED,

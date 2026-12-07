@@ -16,9 +16,8 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, loadFactsRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, triesOfMany, unplacedRunTasks } from "../data/task/index.ts";
-import { loadFactsRows } from "../data/item/facts-query.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -1416,8 +1415,9 @@ const dataOf = (v: unknown): unknown => (typeof v === "function" ? "function"
   : v !== null && typeof v === "object" && !(v instanceof Map) && !(v instanceof Set) && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x !== "function")) : v);
 
 /** Throws on the parts of Gathered, and the items' facts, that the two ways load differently. */
-const sameLoads: ShadowCheck = (a, b) => {
-  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
+export const assertSameLoads: ShadowCheck = (a, b) => {
+  // `ahead` is the runner snapshot's kept read, the same code both ways: the second load may find the snapshot the first one left.
+  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => k !== "ahead" && !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
   const facts = [...new Set([...a.facts.keys(), ...b.facts.keys()])].filter((k) => !isDeepStrictEqual(a.facts.get(k), b.facts.get(k)));
   if ((a.gathered === null) !== (b.gathered === null) || parts.length || facts.length) {
     throw new Error(`facts differ between the loads: gathered ${parts.join(", ") || (a.gathered === null ? "null" : "-")}; facts of ${facts.join(", ") || "-"}`);
@@ -1428,9 +1428,9 @@ const sameLoads: ShadowCheck = (a, b) => {
  * The shadow check (tests only): each load reads both ways in one snapshot, hands both to `check` and returns the statements'
  * facts. AUTOCRAFT_FACTS_SHADOW=1 installs the check that throws on any difference; `shadowFacts(null)` removes it.
  */
-let shadow: ShadowCheck | null = process.env.AUTOCRAFT_FACTS_SHADOW === "1" ? sameLoads : null;
+let shadow: ShadowCheck | null = process.env.AUTOCRAFT_FACTS_SHADOW === "1" ? assertSameLoads : null;
 export function shadowFacts(check: ShadowCheck | "throw" | null): void {
-  shadow = check === "throw" ? sameLoads : check;
+  shadow = check === "throw" ? assertSameLoads : check;
 }
 
 async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps, check: ShadowCheck): Promise<Map<string, Facts>> {
