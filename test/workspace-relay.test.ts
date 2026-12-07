@@ -317,6 +317,20 @@ describe("workspace relay", async () => {
     assert.equal(workspaceStopped([...Array.from({ length: STOPPED_STREAK - 1 }, () => start), pod])?.layer, "workspace");
   });
 
+  test("fetch_dependencies calls that AutoCraft's infrastructure failed neither make nor break a workspace's stop streak", () => {
+    const row = (tool: string, result: object) => ({ tool, result: JSON.stringify(result) });
+    const pod = row("shell", { text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
+    const start = row("shell", { text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
+    const mirror = row("fetch_dependencies", { text: "failed: the crate mirror did not accept connections", isError: true, infra: true, layer: "network" });
+    const fetched = row("fetch_dependencies", { text: "cargo fetch finished in 3 s through the crate mirror." });
+    const streak = <T>(r: T, n = STOPPED_STREAK) => Array.from({ length: n }, () => r);
+    assert.deepEqual(workspaceStopped([pod, mirror, ...streak(pod, STOPPED_STREAK - 1)]), { text: "failed: workspace 3: its pod is not running", layer: "workspace" }, "a mirror failure inside the streak");
+    assert.equal(workspaceStopped([start, mirror, ...streak(start, STOPPED_STREAK - 1)])?.layer, "workspace");
+    assert.equal(workspaceStopped(streak(mirror)), null, "mirror failures alone are the fetch's");
+    assert.equal(workspaceStopped([pod, ...streak(mirror, STOPPED_STREAK - 1)]), null, "too few other failures");
+    assert.equal(workspaceStopped([...streak(pod, STOPPED_STREAK - 1), fetched, pod]), null, "a fetch that worked breaks the streak");
+  });
+
   test("a claimed call with no result by its deadline is answered with an error, and the workspace's next call gets its result", { timeout: 20_000 }, async (t) => {
     const s = await session();
     let release: () => void = () => {};

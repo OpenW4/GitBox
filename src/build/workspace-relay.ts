@@ -91,17 +91,20 @@ export const STOPPED_STREAK = 3;
  * row). Returns the last failure's text and the layer that failed, null when the workspace did not stop. The layer is always
  * `workspace`, also when every one of the calls' execs into the pod never started (rows marked `layer: "cluster"`): that layer's
  * check runs a command in the pod, so it sees an exec outage that the cluster's check (listing pods, an access review) passes.
+ * fetch_dependencies calls that failed in AutoCraft's infrastructure are left out (they are dependencyFetchDown's), so they
+ * neither make nor break a streak; a fetch that worked still breaks one.
  */
-export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" } | null {
-  if (rows.length < STOPPED_STREAK) return null;
-  const tail = rows.slice(-STOPPED_STREAK).map((r) => {
+export function workspaceStopped(rows: readonly { tool?: string; result: string | null }[]): { text: string; layer: "workspace" } | null {
+  const parsed = rows.map((r) => {
     try {
       const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
-      return o.infra === true && typeof o.text === "string" ? o.text : null;
+      return { tool: r.tool, infra: o.infra === true && typeof o.text === "string" ? o.text : null };
     } catch {
-      return null;
+      return { tool: r.tool, infra: null };
     }
-  });
+  }).filter((r) => !(r.tool === "fetch_dependencies" && r.infra !== null));
+  if (parsed.length < STOPPED_STREAK) return null;
+  const tail = parsed.slice(-STOPPED_STREAK).map((r) => r.infra);
   if (!tail.every((t) => t !== null)) return null;
   return { text: tail.at(-1)!, layer: "workspace" };
 }
