@@ -17,7 +17,7 @@ export const IMAGE_TOOLS = ["screenshot", "read"];
 export const IMAGE_KEEP_MS = 30 * 24 * 3600_000;
 const PRUNE_BATCH = 200;
 const NUMERIC = ["workspace_id", "n", "run_id"] as const;
-const STUCK = { text: "failed: the process running this call ended before it finished, so its outcome is unknown; check the workspace and call it again", isError: true };
+const STUCK = { text: "failed: the process running this call ended before it finished, so its outcome is unknown; check the workspace and call it again", isError: true, infra: true };
 
 /** `created_at` (ISO text) in epoch ms, within float error; compared with a 0.5 ms margin so an equal ms counts as not before. */
 const createdMs = (eb: any) => eb(eb.parens(eb.fn("julianday", [eb.ref("created_at")]), "-", eb.lit(2440587.5)), "*", eb.lit(86400000));
@@ -126,18 +126,23 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
 }
 
 /**
- * Fails calls running past their deadline: the process that ran them died. A claimed tool call has one from its claim, then from
- * its exec; rows without a deadline are the relay's own. The rows of a running agent build (`agent-build`,
- * src/build/agent-workspaces.ts) are left: the runner that restarts decides each one (a line's start row may still run in the pod,
- * and the resumed build hands it back to the session). Returns the rows failed. A row write: a compare-and-set on each call's
- * running state, as a settle of the call is (markCalls).
+ * Fails calls running more than `marginMs` past their deadline: the process that ran them died. A claimed tool call has one from
+ * its claim, then from its exec; rows without a deadline are the relay's own. The margin must be longer than the relay's longest
+ * wait between polls of a row (src/build/workspace-relay.ts: its safety poll and keep-alive tick), so a live relay always reaches
+ * a row past its deadline first and settles it with its own `start: "relay"` result; only rows whose relay or process is gone
+ * reach this sweep, which marks them `infra`. The rows of a running agent build (`agent-build`, src/build/agent-workspaces.ts) are
+ * left: the runner that restarts decides each one (a line's start row may still run in the pod, and the resumed build hands it
+ * back to the session). Returns the ids failed, in order. A row write: a compare-and-set on each call's running state, as a settle
+ * of the call is (markCalls).
  */
-export async function failStuckCalls(db: Db, nowIso: string): Promise<number> {
+export async function failStuckCalls(db: Db, nowIso: string, marginMs: number): Promise<number[]> {
   const q = queryDb(db);
-  return (await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", nowIso)
+  const before = new Date(Date.parse(nowIso) - marginMs).toISOString();
+  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
+    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", before)
     .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
-    .returning("id"))))).length;
+    .returning("id"))));
+  return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 
 /** The state, result and deadline of one call (of the workspace when given), or null; callers wrap it in `db.fresh`. */

@@ -54,6 +54,8 @@ export type QueuedCall = {
   cls: number; repo: string | null;
   /** A workspace session's call, which only the claude harness takes (src/remote/calls.ts leaseOne); absent where it was not read. */
   workspace?: boolean;
+  /** A turn of an item session (`remote_calls.item_session`), which the no-taker sweep keeps for its runner's known hold; absent where it was not read. */
+  itemSession?: boolean;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -64,8 +66,11 @@ export type PollRow = {
   stop: string | null;
 };
 /** `parentLive`: for a queued follow-up, the helper that ran its parent holds a lease that heartbeats or reported its status lately (STATUS_FRESH_MS). */
-/** The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall. */
-export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[] };
+/**
+ * The waits' fields of a queued call; `repos` are the repos of its items and its own repo, as in QueuedCall; `roomSeenAt`: when a
+ * give-back check first found its bound login able to take it or not full (`room_seen_at`), else null.
+ */
+export type QueuedWait = { parentId: number | null; queuedMs: number; queuedSince: number | null; since: number; promptId: string; tier: Tier; repos: string[]; roomSeenAt: number | null };
 export type CallPoll = { call: PollRow | null; liveness: { alive: boolean; since: number }; lost: boolean; gone: boolean; parentLive: boolean; queued: QueuedWait | null };
 
 export type UserSettings = {

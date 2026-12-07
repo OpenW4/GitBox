@@ -1,7 +1,11 @@
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { claimJob, claimReady, clearLeases, dispatchJobs, expiredHolds, loadHeldLeaseKeys, loadJobs, markResumed, releaseJobHold, markEnded, parkJob, releaseLeases, renewJobHolds, serverNowIso, takeLeases, takenFrom, type ClaimRules, type ReadyJob } from "../../src/data/jobs/index.ts";
+import { openRun } from "../../src/data/inference/index.ts";
 import { queryDb } from "../../src/db/query-db.ts";
+import type { Db } from "../../src/db/index.ts";
+import { takeBackExpired } from "../../src/runner/lifecycle.ts";
+import { MAX_RESUMES } from "../../src/runner/resuming.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import { both, flat, seedJobs } from "./jobs-fixture.ts";
 
@@ -69,7 +73,7 @@ both("an unrenewed lease comes back with its row: a job that parked itself is no
   assert.equal(await parkJob(db, waiting!.id, { wakeAt: Date.now() + 60_000, keys: [], wait, look: async () => ({ ready: false, keys: [], calls: [] }) }), "waiting");
   // A park whose wait had already ended: queued at once, as parkJob writes it.
   await q.run(q.k.updateTable("jobs").set((eb) => ({ state: "queued", waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, held_by: null, held_until: null })).where("id", "=", queued!.id));
-  assert.equal(await markEnded(db, [{ id: ended!.id, state: "failed", error: "taken back", clearProgress: false }]), 1);
+  assert.deepEqual(await markEnded(db, [{ id: ended!.id, state: "failed", error: "taken back", clearProgress: false }]), [ended!.id]);
   assert.equal((await markResumed(db, [{ id: resumed!.id, kind: "crash" }])).length, 1);
   assert.equal((await markResumed(db, [{ id: claimed!.id, kind: "handover" }])).length, 1);
   assert.notEqual(await claimJob(db, { ...rules(4), id: claimed!.id, holder: "pod-b:1" }), null);
@@ -110,6 +114,48 @@ both("expiredHolds finds running jobs whose lease ran out, not one still held or
   assert.deepEqual((await expiredHolds(db)).map((r) => r.id), [expired]);
   return null;
 });
+
+for (const c of ["claimed again", "claimed again at the crash limit", "renewed by its holder"] as const) {
+  both(`a take-back of a lease read run out leaves a job that was ${c} since the read, with its work lease, call and agent run`, async (db) => {
+    const q = queryDb(db);
+    const [id] = await seedJobs(db, [{ step: "review", repo: "app" }]);
+    const rules = { step: "review", repo: "app", number: null, cap: null, mutexSteps: [], logPath: "/tmp/x.log" };
+    const first = (await claimJob(db, { ...rules, id: id!, holder: "pod-a:1" }))!;
+    const runOut = () => q.run(q.k.updateTable("jobs").set({ held_until: new Date(Date.now() - 1000).toISOString() }).where("id", "=", id!));
+    await runOut();
+    // What one process read; the take-back it writes later is stale.
+    const stale = await expiredHolds(db);
+    assert.deepEqual(stale.map((r) => [r.id, r.held_by, r.hold_epoch]), [[id, "pod-a:1", first]]);
+    const quiet = { skip: () => false, stop: () => {}, log: () => {} };
+    let holder = "pod-a:1";
+    if (c === "renewed by its holder") {
+      assert.deepEqual(await renewJobHolds(db, "pod-a:1", [{ id: id!, epoch: first }]), [], "the holder renews its lease before the take-back");
+    } else {
+      // Another process takes the job back and claims it again first.
+      assert.deepEqual(await takeBackExpired(db, await expiredHolds(db), quiet), [id]);
+      assert.ok((await claimJob(db, { ...rules, id: id!, holder: "pod-b:1" }))! > first);
+      holder = "pod-b:1";
+      if (c === "claimed again at the crash limit") await q.run(q.k.updateTable("jobs").set({ crash_resumes: MAX_RESUMES }).where("id", "=", id!));
+    }
+    await takeLeases(db, [`held:${id}`], { id: id!, step: "review" });
+    await q.run(q.k.insertInto("remote_calls").values({ job_id: id!, step: "review", stage: 1, prompt_id: "review.item", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: "queued", items: "[]", repo: "app", since: 1, seen_at: 1, queued_since: 1, max_attempts: 2, timeout_ms: 1_200_000 }));
+    const run = await openRun(db, { jobId: id!, stage: 1, step: "review", promptId: "review.item", promptVersion: "v1", provider: "claude", model: "opus", items: [], prompt: "hello" }, (s) => s);
+    const look = async (d: Db) => {
+      const job = (await loadJobs(d, [id!])).get(id!)!;
+      const call = (await q.get(q.k.selectFrom("remote_calls").select("state").where("job_id", "=", id!)))!;
+      const agent = (await q.get(q.k.selectFrom("agent_runs").select("state").where("id", "=", run)))!;
+      const leases = (await q.all(q.k.selectFrom("work_leases").select("key").where("job_id", "=", id!))).length;
+      return { state: job.state, held_by: job.held_by, hold_epoch: Number(job.hold_epoch), crash_resumes: Number(job.crash_resumes), error: job.error, call: call.state, agent: agent.state, leases };
+    };
+    const before = await look(db);
+    assert.deepEqual([before.state, before.held_by], ["running", holder]);
+    const stops: number[] = [], lines: string[] = [];
+    assert.deepEqual(await takeBackExpired(db, stale, { skip: () => false, stop: (r) => stops.push(r.id), log: (l) => lines.push(l) }), [], "the stale take-back takes nothing");
+    assert.deepEqual([stops, lines], [[], []], "it stops no process and logs nothing");
+    assert.deepEqual(await look(db), before, "the job runs on under its holder, with its crash resumes, work lease, call and agent run");
+    return { ...before, hold_epoch: before.hold_epoch - first };
+  });
+}
 
 /** Runs `fn` with this process's clock (Date) `skewMs` off the real time; the database's clock stays right. */
 async function withSkewedClock<T>(skewMs: number, fn: () => Promise<T>): Promise<T> {

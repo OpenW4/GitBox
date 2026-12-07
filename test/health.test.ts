@@ -7,9 +7,9 @@ import { testDatabase, testDb } from "./test-db.ts";
 
 test("healthz answers while the process is up; readyz follows the database", async () => {
   const db = await testDb();
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => void (async () => {
     if (!await serveHealth(req, res, async () => await dbReady(db))) res.writeHead(404).end();
-  });
+  })());
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   try {
