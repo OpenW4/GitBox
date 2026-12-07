@@ -483,6 +483,8 @@ test("a review in its passes whose job ended unresumed keeps its leased pass cal
   // The task's next fresh job takes the run over: its pass takes back the call instead of the run being lost.
   await next();
   assert.deepEqual(asked.map((o) => o.adopt), [String(callId)]);
+  // The call taken back may be one that only asked its session for the report, which a fresh session could not answer.
+  assert.ok(asked[0]!.fresh?.startsWith("pass"), "a fallback of it would get the pass's own prompt");
   const c = await call();
   assert.equal(c.state, "done", c.error ?? "");
   assert.notEqual(c.consumed_at, null, "the pass's reply was read");

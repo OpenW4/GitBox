@@ -742,12 +742,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
-        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read.
+        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read. Either
+        // way a fresh call it falls back to gets the pass's own prompt: an open call may only ask a session for its report.
         const key = o.key;
         const earlier = resume === null && key !== undefined ? book.take(key) : null;
         const was: EarlierCall = earlier ? await earlierOf(db, earlier.call) : "ended";
         let adopt = was === "open" ? earlier!.call : undefined;
-        const fresh = was === "read" ? withNotes(text, at) : undefined;
+        const fresh = was === "ended" ? undefined : withNotes(text, at);
         const from = was === "read" ? earlier!.call : resume;
         const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
         // The call taken back or continued, with the runner and model it ran on.
