@@ -7,9 +7,10 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { isSourceSizeRefusal } from "../build/source-limit.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
@@ -17,7 +18,7 @@ import { pacedResultOf } from "../effects/paced.ts";
 import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, questionsOf } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
-import type { MainHeadSummary } from "../data/mirror/types.ts";
+import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
@@ -1311,6 +1312,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   // What the items wait on (found links, less what a person ignored) and the items that wait on them.
   const foundOf = (k: ItemKey): ItemLink[] => (links.from.get(keyOf(k)) ?? []).filter((l) => l.source !== "command" && !linkIgnored(rowOf(k).ignored, l));
   const dependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).filter((l) => l.source !== "command").map((l) => [keyOf(l.item), l.item] as const))).values()];
+  // The dependants that reach an item through a manifest link: one whose head only inherits its pins waits on nothing there.
+  const manifestDependentKeys = [...new Map(present.flatMap((k) => (links.to.get(keyOf(k)) ?? []).filter((l) => l.source === "manifest").map((l) => [keyOf(l.item), l.item] as const))).values()];
   // The other repos the links name: an item of one that is not public is shown without its name.
   const afterOf = (k: ItemKey): ItemKey[] => (rowOf(k).after ?? []).filter((on) => !rowOf(k).ignored.some((x) => x.item && keyOf(x.item) === keyOf(on)));
   const linkRepos = [...new Set(present.flatMap((k) => [...(links.from.get(keyOf(k)) ?? []).map((l) => l.on.repo), ...(links.to.get(keyOf(k)) ?? []).map((l) => l.item.repo), ...afterOf(k).map((on) => on.repo)]))];
@@ -1329,7 +1332,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, own, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
     loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
     loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
     loadPermissions(db, permPairs),
@@ -1337,12 +1340,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadEnvs(db, { enabled: true, nowMs }),
     mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
     Promise.all(present.map(async (k) => {
-      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: 500 }), effectsOf(db, k)]);
+      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: TASK_WINDOW }), effectsOf(db, k)]);
       return { k, question, tasks, effects };
     })),
     loadItemReads(db, prKeys),
     prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
+    manifestDependentKeys.length ? loadFiles(db, manifestDependentKeys) : Promise.resolve(new Map<string, FileRow[]>()),
+    manifestDependentKeys.length ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
     loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     linkRepos.length ? loadRepos(db, { names: linkRepos, all: true }) : Promise.resolve(new Map<string, { visibility: string | null }>()),
@@ -1500,8 +1505,9 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
 
   /**
    * An item's relations (LinkFacts). What waits on it: the open dependants with goal merge, not parked, whose link to it they
-   * did not ignore. A cycle is followed in the wait graph for a PR with goal merge, and the first PR of the chain by repo and
-   * number asks; the others wait on their links.
+   * did not ignore; a manifest link of a dependant head that only inherits its pins (pinsInherited) does not count. A cycle is
+   * followed in the wait graph for a PR with goal merge, and the first PR of the chain by repo and number asks; the others wait
+   * on their links.
    */
   const linkFactsOf = (k: ItemKey, row: ItemRow, tasks: readonly Task[], itemHead: string | null): LinkFacts => {
     const key = keyOf(k);
@@ -1512,6 +1518,8 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       if (l.source === "command" || (l.hold && l.item.repo === k.repo)) continue;
       const r = dependents.get(keyOf(l.item));
       if (!r || r.goal !== "merge" || r.parked || r.state === "merged" || r.state === "closed" || linkIgnored(r.ignored, l)) continue;
+      // A dependant head that only inherits its pins does not wait on what its manifests pin (pinsInherited), as its own side says.
+      if (l.source === "manifest" && pinsInherited((dependentFiles.get(keyOf(l.item)) ?? []).map((f) => f.path), dependentPrs.get(keyOf(l.item))?.changed_files)) continue;
       neededBy.set(keyOf(l.item), l.item);
       for (const login of [r.started?.login, r.approved?.login]) if (login && login !== AUTO_RULE) people.set(login.toLowerCase(), login);
     }
@@ -1740,6 +1748,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
     };
+    // A car base an earlier conflict task found takes no resolution at this head: the questions are read only then. The newest 500
+    // tasks are the facts' window; when it is full and holds no finding, the whole history is read, as runConflict reads it.
+    const onto = r?.conflict?.main;
+    if (onto !== undefined) {
+      const defaultHead = latestMain.get(k.repo)?.head_sha ?? null;
+      const all = unbuildableTask(tasks, onto, head) || tasks.length < TASK_WINDOW ? tasks : await tasksOf(db, k);
+      if (unbuildableTask(all, onto, head)) merge.unbuildable = unbuildableBase(all, await questionsOf(db, k), onto, head, defaultHead);
+    }
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",
@@ -1765,6 +1781,37 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     out.set(key, facts);
   }
   return out;
+}
+
+/** How many of an item's newest tasks the facts read of a pull request. */
+const TASK_WINDOW = 500;
+
+/**
+ * The newest done conflict task of the item that started at `head` and found car base `base` cannot be built (TaskResult.carBase
+ * `unbuildable`; a `gone` end is read again live, and a size refusal clears once the source size limit covers it).
+ */
+function unbuildableTask(tasks: readonly Task[], base: string, head: string): Task | null {
+  let found: Task | null = null;
+  for (const t of tasks) {
+    const c = t.result?.carBase;
+    if (t.kind === "conflict" && t.state === "done" && t.headAtStart === head && c?.base === base && c.why === "unbuildable" && !isSourceSizeRefusal(c.detail) && (!found || t.id > found.id)) found = t;
+  }
+  return found;
+}
+
+/**
+ * MergeFacts.unbuildable for car base `base` at `head`: the newest done conflict task of the item that started at that head and
+ * whose end found the base takes no resolution, and whether a `cannot` question with rule `base-unbuildable` was already asked
+ * for it (any state) at that head and default branch head `defaultHead` (as causeHolds reads them). Null when no task found it.
+ * Pure.
+ */
+export function unbuildableBase(tasks: readonly Task[], questions: readonly Question[], base: string, head: string, defaultHead: string | null): UnbuildableBase | null {
+  const t = unbuildableTask(tasks, base, head);
+  const found = t?.result?.carBase;
+  if (!t || !found) return null;
+  const asked = questions.some((q) => q.cause.kind === "cannot" && q.cause.rule === "base-unbuildable" && q.cause.base === base && q.cause.head === head
+    && (q.cause.defaultHead === undefined || q.cause.defaultHead === defaultHead));
+  return { base, why: "unbuildable", detail: found.detail, taskId: t.id, asked };
 }
 
 /** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */

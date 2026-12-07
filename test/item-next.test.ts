@@ -250,6 +250,31 @@ describe("next() on a pull request", () => {
     assert.ok(fresh.type === "wait" && fresh.effects.some((e) => e.kind === "ask-author"));
   });
 
+  test("a car base an earlier conflict task found takes no resolution starts no conflict task: the maintainers are asked once, then the PR waits in the queue", () => {
+    const covered = { ...pr().review, finalCovered: true };
+    const refused = { reason: "does not merge onto fff6666", canClear: true, at: "2026-11-29T09:40:00.000Z", conflict: { main: "fff6666", commit: null } };
+    const found = { base: "fff6666", why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules", taskId: 61, asked: false };
+    const at = (unbuildable: typeof found | null, o: { refusedOnto?: string; head?: string; defaultHead?: string } = {}) => pr({
+      row: approved(), review: covered,
+      github: { ...pr().github, ...(o.head ? { head: o.head } : {}), defaultHead: o.defaultHead ?? "m1" },
+      merge: { ...pr().merge, refused: { ...refused, conflict: { main: o.refusedOnto ?? "fff6666", commit: null } }, unbuildable },
+    });
+    const ask = decide(at(found));
+    assert.ok(ask.type === "ask" && ask.ask.kind === "cannot" && ask.ask.cause.kind === "cannot" && ask.ask.cause.rule === "base-unbuildable", ask.why);
+    assert.equal(ask.ask.cause.base, "fff6666");
+    assert.match(ask.ask.text, /symlink to an absolute path/);
+    const held = decide(at({ ...found, asked: true }));
+    assert.ok(held.type === "merge" && /fff6666/.test(held.why), `asked once: the PR waits in the queue (${held.type}: ${held.why})`);
+    const other = decide(at({ ...found, base: "ddd4444" }));
+    assert.ok(other.type === "start-task" && other.task.kind === "conflict" && other.task.trigger.base === "fff6666", "another base's finding holds nothing");
+
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, kind: ask.ask.kind, text: ask.ask.text, recommendation: [], cause: ask.ask.cause } as unknown as Question;
+    assert.equal(causeHolds(q, at(found)), true, "it holds while the head, that base and the default branch's head stay");
+    assert.equal(causeHolds(q, at(found, { refusedOnto: "ddd4444" })), false, "the queue's base moved");
+    assert.equal(causeHolds(q, at(found, { head: "bbb2222" })), false, "the head moved");
+    assert.equal(causeHolds(q, at(found, { defaultHead: "m2" })), false, "the default branch moved");
+  });
+
   test("a PR's package-sources question, the default branch's sources, ends when the default branch's head moves", () => {
     const at = (defaultHead: string) => pr({ row: approved(), github: { ...pr().github, defaultHead } });
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
@@ -833,12 +858,28 @@ describe("next() on a pull request", () => {
     const open = await decideAt(app5);
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12" && open.wait.detail.why === "upstream-pr", "it waits on the open upstream PR");
     assert.equal(decide(pr({ row: row({ goal: "review", started: MIRA }), links: await linksOf(app5) })).type, "start-task", "a review goal gets its review now");
+    // The upstream PR nobody started is recommended to the people of the PR that waits on it.
+    const lib12 = { repo: "lib", number: 12 };
+    await ensureItemRow(db, lib12, "pr", NOW);
+    const upstreamAsk = async () => decide(pr({ item: lib12, row: row({ item: lib12 }), links: await linksOf(lib12) }));
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [app5], "the dependant whose files are unread waits on the upstream PR");
+    const asks = await upstreamAsk();
+    assert.ok(asks.type === "ask" && asks.ask.cause.kind === "recommendation" && !!asks.ask.cause.neededBy, JSON.stringify(asks));
 
     // The same pin on a head whose complete file list touches no manifest is inherited from its base: no wait, no autorepin.
     await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/lib.rs', 1, 0, 'MODIFIED');
       UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
     assert.deepEqual((await linksOf(app5))?.waitsOn, [], "an inherited pin on an open upstream PR waits on nothing");
     assert.equal((await decideAt(app5)).type, "merge", "the PR does not wait on the upstream PR");
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [], "nothing waits on the upstream PR through an inherited pin");
+    assert.notEqual((await upstreamAsk()).type, "ask", "the upstream PR is not recommended for an inherited pin");
+    // Once the head changes its manifest, the pin is its own again: it waits on the upstream PR, which is recommended again.
+    await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'Cargo.toml', 1, 1, 'MODIFIED');
+      UPDATE items SET changed_files = 2 WHERE repo = 'app' AND number = 5`);
+    assert.deepEqual((await linksOf(lib12))?.neededBy, [app5], "a head that changes its manifest waits on the upstream PR again");
+    assert.equal((await upstreamAsk()).type, "ask", "the upstream PR is recommended again");
+    await db.script(`DELETE FROM pr_files WHERE repo = 'app' AND number = 5 AND path = 'Cargo.toml';
+      UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for an inherited pin");
     await db.script(`UPDATE items SET state = 'OPEN' WHERE repo = 'lib' AND number = 12;
