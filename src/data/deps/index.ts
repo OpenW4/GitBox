@@ -78,8 +78,14 @@ export type PrDepsFail = { head: string; count: number; since: string; at: strin
 export async function loadPrDeps(db: Db, keys: readonly Key[]): Promise<Map<string, PrDeps>> {
   const out = new Map<string, PrDeps>();
   if (!keys.length) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("pr_deps as d").selectAll().where(kx.refIn(db, "d", keys.map((k) => [k.repo, k.number] as const))), { label: "deps.loadPrDeps" });
+  return prDepsFrom(await queryDb(db).all(prDepsQuery(db, keys.map((k) => [k.repo, k.number] as const)), { label: "deps.loadPrDeps" }), out);
+}
+
+/** loadPrDeps' statement. */
+export const prDepsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) => queryDb(db).k.selectFrom("pr_deps as d").select(kx.cols("pr_deps", "d")).where(kx.refIn(db, "d", pairs));
+
+/** Adds the rows of prDepsQuery to `out`, by ref. */
+export function prDepsFrom(rows: readonly { repo: string; number: number; head: string | null; ecosystems: string; pins: string; note: string | null; read_at: string | null; fail_head: string | null; fails: number; failed_since: string | null; failed_at: string | null }[], out = new Map<string, PrDeps>()): Map<string, PrDeps> {
   for (const r of rows) {
     const fail = r.fail_head && r.failed_since && r.failed_at ? { head: r.fail_head, count: Number(r.fails), since: r.failed_since, at: r.failed_at } : null;
     out.set(refOf(r.repo, r.number), { head: r.head, ecosystems: parse<string[]>(r.ecosystems, []), pins: parse<DepPin[]>(r.pins, []), note: r.note, readAt: r.read_at, fail });
@@ -127,10 +133,15 @@ type LiveRepin = { id: number; item: Key; on: Key; at: string };
 
 /** The live autorepins people asked for whose task names an upstream. 1 statement. */
 async function liveRepins(db: Db): Promise<LiveRepin[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("tasks").select(["id", "repo", "number", "trigger", "created_at"])
-    .where("kind", "=", "do").where(kx.inList(db, "state", ["queued", "running"])).where("requested_by", "is not", null)
-    .where("trigger", "like", '%"preset":"autorepin"%'), { label: "deps.liveRepins" });
+  return liveRepinsFrom(await queryDb(db).all(liveRepinsQuery(db), { label: "deps.liveRepins" }));
+}
+
+/** liveRepins' statement. */
+export const liveRepinsQuery = (db: Db) => queryDb(db).k.selectFrom("tasks").select(["id", "repo", "number", "trigger", "created_at"])
+  .where("kind", "=", "do").where(kx.inList(db, "state", ["queued", "running"])).where("requested_by", "is not", null)
+  .where("trigger", "like", '%"preset":"autorepin"%').orderBy("id");
+
+function liveRepinsFrom(rows: readonly { id: number; repo: string; number: number; trigger: string | null; created_at: string }[]): LiveRepin[] {
   return rows.flatMap((r) => {
     const on = parse<{ upstream?: Key }>(r.trigger, {}).upstream;
     return on && typeof on.repo === "string" && Number.isInteger(on.number) ? [{ id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, on, at: r.created_at }] : [];
@@ -143,12 +154,25 @@ export async function loadLinks(db: Db, keys: readonly Key[]): Promise<{ from: M
   if (!keys.length) return { from, to };
   const q = queryDb(db);
   const pairs = keys.map((k) => [k.repo, k.number] as const);
+  const [rows, repins] = await Promise.all([q.all(linksQuery(db, pairs), { label: "deps.loadLinks" }), q.all(liveRepinsQuery(db), { label: "deps.liveRepins" })]);
+  return linksFrom(rows, repins, keys);
+}
+
+/** loadLinks' statement for the stored links from and to `pairs`. */
+export function linksQuery(db: Db, pairs: readonly (readonly [string, number])[]) {
   const onPairs = kx.tupleIn(db, ["l.on_repo", "l.on_number"], pairs, ["text", "bigint"]);
-  const [rows, repins] = await Promise.all([
-    q.all(q.k.selectFrom("item_links as l").select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "l.pin", "l.at", "l.hold"])
-      .where(kx.inList(db, "l.source", ["manifest", "body"])).where((eb) => eb.or([kx.refIn(db, "l", pairs), onPairs])), { label: "deps.loadLinks" }),
-    liveRepins(db),
-  ]);
+  return queryDb(db).k.selectFrom("item_links as l").select(["l.repo", "l.number", "l.on_repo", "l.on_number", "l.source", "l.head", "l.pin", "l.at", "l.hold"])
+    .where(kx.inList(db, "l.source", ["manifest", "body"])).where((eb) => eb.or([kx.refIn(db, "l", pairs), onPairs]))
+    .orderBy("l.repo").orderBy("l.number").orderBy("l.on_repo").orderBy("l.on_number").orderBy("l.source");
+}
+
+/** loadLinks from the rows of linksQuery and liveRepinsQuery. */
+export function linksFrom(
+  rows: readonly { repo: string; number: number; on_repo: string; on_number: number; source: string; head: string | null; pin: string | null; at: string; hold: number | null }[],
+  repinRows: readonly { id: number; repo: string; number: number; trigger: string | null; created_at: string }[], keys: readonly Key[],
+): { from: Map<string, ItemLink[]>; to: Map<string, ItemLink[]> } {
+  const from = new Map<string, ItemLink[]>(), to = new Map<string, ItemLink[]>();
+  const repins = liveRepinsFrom(repinRows);
   const want = new Set(keys.map((k) => refOf(k.repo, k.number)));
   const links: ItemLink[] = [
     ...rows.map((r): ItemLink => ({

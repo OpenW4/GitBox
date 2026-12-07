@@ -130,15 +130,25 @@ export async function loadLatestMainHeads(db: Db, repos?: string[]): Promise<Map
   const out = new Map<string, LatestMainHead>();
   if (repos && !repos.length) return out;
   const q = queryDb(db);
-  // For named repos, each one's newest row through the index main_ci_repo_latest: the repo's history is never read whole.
-  const newest = q.k.selectFrom("main.main_ci as x").select("x.head_sha").whereRef("x.repo", "=", "r.repo" as never).orderBy("x.updated_at", "desc").orderBy("x.first_seen_at", "desc").limit(1);
   const rows = repos
-    ? await q.all(q.k.selectFrom(kx.valuesTable(db, repos.map((repo) => ({ repo })), { repo: "text" }, "r"))
-      .innerJoin("main.main_ci as m", (j) => j.onRef("m.repo", "=", "r.repo").on("m.head_sha", "=", newest))
-      .select(["m.repo", "m.head_sha", "m.state", "m.committed_at", "m.updated_at"]))
+    ? await q.all(latestMainHeadsQuery(db, repos))
     : await q.all(q.k.selectFrom(q.k.selectFrom("main.main_ci as m")
       .select((eb) => ["m.repo", "m.head_sha", "m.state", "m.committed_at", "m.updated_at", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.updated_at", "desc").orderBy("m.first_seen_at", "desc")).as("rn")]).as("t"))
       .select(["t.repo", "t.head_sha", "t.state", "t.committed_at", "t.updated_at"]).where("t.rn", "=", 1));
+  return latestMainHeadsFrom(rows, out);
+}
+
+/** loadLatestMainHeads' statement for named repos: each one's newest row through the index main_ci_repo_latest, so the repo's history is never read whole. */
+export function latestMainHeadsQuery(db: Db, repos: readonly string[]) {
+  const q = queryDb(db);
+  const newest = q.k.selectFrom("main.main_ci as x").select("x.head_sha").whereRef("x.repo", "=", "r.repo" as never).orderBy("x.updated_at", "desc").orderBy("x.first_seen_at", "desc").limit(1);
+  return q.k.selectFrom(kx.valuesTable(db, repos.map((repo) => ({ repo })), { repo: "text" }, "r"))
+    .innerJoin("main.main_ci as m", (j) => j.onRef("m.repo", "=", "r.repo").on("m.head_sha", "=", newest))
+    .select(["m.repo", "m.head_sha", "m.state", "m.committed_at", "m.updated_at"]);
+}
+
+/** Adds loadLatestMainHeads' rows to `out`, by repo. */
+export function latestMainHeadsFrom(rows: readonly { repo: string; head_sha: string; state: string; committed_at: string | null; updated_at: string }[], out = new Map<string, LatestMainHead>()): Map<string, LatestMainHead> {
   for (const r of rows) out.set(r.repo, { head_sha: r.head_sha, state: r.state, committed_at: r.committed_at, updated_at: r.updated_at });
   return out;
 }

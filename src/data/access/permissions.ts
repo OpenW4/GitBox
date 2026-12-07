@@ -1,4 +1,5 @@
 // Cached repo permissions and the act rule (M03 access-a).
+import type { AliasedExpression } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -24,8 +25,19 @@ export async function loadPermissions(db: Db, pairs: readonly { login: Login; re
   for (const part of kx.chunks(pairs)) {
     const rows = await q.all(q.k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"])
       .where(kx.tupleIn(db, ["login", "repo"], part.map((p) => [p.login, p.repo]), ["citext", "text"])));
-    for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission, checkedAt: r.checked_at });
+    permissionsFrom(rows, out);
   }
+  return out;
+}
+
+/** The cached permission of each login in `logins` (a table named `w` with columns login and repo) on its repo; rows as loadPermissions reads them. */
+export const permissionsOfQuery = (db: Db, logins: AliasedExpression<{ login: string | null; repo: string | null }, "w">) =>
+  queryDb(db).k.selectFrom("main.repo_permissions as p").innerJoin(logins, (j) => j.onRef("w.repo", "=", "p.repo").on((eb) => kx.ciEq(db, "w.login", "p.login")))
+    .select(["p.login", "p.repo", "p.permission", "p.checked_at"]);
+
+/** Adds loadPermissions' rows to `out`, by permKey. */
+export function permissionsFrom(rows: readonly { login: string; repo: string; permission: string; checked_at: string }[], out = new Map<PermKey, PermEntry>()): Map<PermKey, PermEntry> {
+  for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission as PermEntry["permission"], checkedAt: r.checked_at });
   return out;
 }
 

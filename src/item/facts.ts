@@ -4,6 +4,7 @@
 // in src/runner/core-route.ts. T1.4.
 import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
+import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
   AUTO_RULE, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
@@ -16,7 +17,8 @@ import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
 import { ciTimesMsOf, effectsOf, effectsOfMany, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
-import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, unplacedRunTasks } from "../data/task/index.ts";
+import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, triesOfMany, unplacedRunTasks } from "../data/task/index.ts";
+import { loadFactsRows } from "../data/item/facts-query.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
@@ -74,7 +76,7 @@ import { rateLimited } from "../github/unsent.ts";
 import { GITHUB_IDENTITY_KEY, identityOf, plainLogin } from "../github/identity.ts";
 import { reposKey, sharedRead } from "./pass-reads.ts";
 import { keptRead, loadFactsContext } from "./facts-context.ts";
-import { loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
+import { landingFrom, loadLanding, type LandingRefusal, type Resolution } from "../data/landing/index.ts";
 import type { StoredCheck } from "../github/pr-checks.ts";
 
 // ---- seams ------------------------------------------------------------------------------------------------------------------
@@ -113,13 +115,18 @@ export type FactsDeps = {
    * the commit; the item is then reduced again. Unset, the loader reads in place.
    */
   readLater?: (key: string, read: () => Promise<unknown>) => void;
+  /**
+   * Reads the per-item rows in one statement per 500 items (src/data/item/facts-query.ts) in place of a statement per loader.
+   * Off unless AUTOCRAFT_FACTS_ONE_QUERY is 1.
+   */
+  oneQuery?: boolean;
 };
 
 let realSensitive: SensitiveRead | null = null;
 let realTested: TestedHolds | null = null;
 let installed: Partial<FactsDeps> = {};
 const realLayerHealthy = (layer: HealthLayer, db: Db): Promise<boolean> => layerHealthy(layer, db);
-const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, ...installed });
+const realDeps = (): FactsDeps => ({ layerHealthy: realLayerHealthy, ownDiffs: roundOwnDiffs, readHead, tested: (realTested ??= gitTested()), startsUnder: gitStartsUnder(), pins: new Map(), sensitive: (realSensitive ??= sensitiveReader()), knownBuild: readKnownBuild, reviewIds: readReviewIds, oneQuery: process.env.AUTOCRAFT_FACTS_ONE_QUERY === "1", ...installed });
 
 /**
  * Replaces seams for every load in this process, also those the reducer makes for an emitted event (which passes no deps):
@@ -1395,8 +1402,48 @@ export async function loadFacts(db: Db, item: ItemKey, now: string, deps?: Parti
 export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsIn?: Partial<FactsDeps>): Promise<Map<string, Facts>> {
   if (!items.length) return new Map();
   const deps: FactsDeps = { ...realDeps(), ...depsIn };
+  if (shadow) return shadowLoad(db, items, now, deps, shadow);
   const g = await gather(db, items, now, deps);
   return g ? assemble(g, deps) : new Map();
+}
+
+/** One way of loading facts, for the shadow check: what gather read and what assemble made of it. */
+export type FactsLoad = { gathered: Gathered | null; facts: Map<string, Facts> };
+type ShadowCheck = (statements: FactsLoad, oneQuery: FactsLoad) => void;
+
+/** A part of Gathered without its functions (the context's `optionalOf`, `cfg.repo`), which each load makes afresh. */
+const dataOf = (v: unknown): unknown => (typeof v === "function" ? "function"
+  : v !== null && typeof v === "object" && !(v instanceof Map) && !(v instanceof Set) && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).filter(([, x]) => typeof x !== "function")) : v);
+
+/** Throws on the parts of Gathered, and the items' facts, that the two ways load differently. */
+const sameLoads: ShadowCheck = (a, b) => {
+  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
+  const facts = [...new Set([...a.facts.keys(), ...b.facts.keys()])].filter((k) => !isDeepStrictEqual(a.facts.get(k), b.facts.get(k)));
+  if ((a.gathered === null) !== (b.gathered === null) || parts.length || facts.length) {
+    throw new Error(`facts differ between the loads: gathered ${parts.join(", ") || (a.gathered === null ? "null" : "-")}; facts of ${facts.join(", ") || "-"}`);
+  }
+};
+
+/**
+ * The shadow check (tests only): each load reads both ways in one snapshot, hands both to `check` and returns the statements'
+ * facts. AUTOCRAFT_FACTS_SHADOW=1 installs the check that throws on any difference; `shadowFacts(null)` removes it.
+ */
+let shadow: ShadowCheck | null = process.env.AUTOCRAFT_FACTS_SHADOW === "1" ? sameLoads : null;
+export function shadowFacts(check: ShadowCheck | "throw" | null): void {
+  shadow = check === "throw" ? sameLoads : check;
+}
+
+async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps, check: ShadowCheck): Promise<Map<string, Facts>> {
+  return db.read(async () => {
+    const load = async (oneQuery: boolean): Promise<FactsLoad> => {
+      const d = { ...deps, oneQuery };
+      const gathered = await gather(db, items, now, d);
+      return { gathered, facts: gathered ? assemble(gathered, d) : new Map() };
+    };
+    const off = await load(false), on = await load(true);
+    check(off, on);
+    return off.facts;
+  });
 }
 
 // ---- gather: every read the facts make ---------------------------------------------------------------------------------------
@@ -1482,7 +1529,7 @@ const recording = (got: ReadonlyMap<string, unknown>, needs: Map<string, Need>):
  */
 export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps): Promise<Gathered | null> {
   const repoReads = loadCache(db);
-  const g = await gatherFirst(db, items, now, repoReads);
+  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true);
   if (!g) return null;
   // A stored reading of a holding review without its id or submission time (one stored before they were kept) gets a live read
   // after the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
@@ -1507,8 +1554,21 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
   return g;
 }
 
+/** The entries of `m` at `keys`, as a loader given those keys gives them. */
+function pickBy<K, V>(m: ReadonlyMap<K, V>, keys: readonly K[]): Map<K, V> {
+  const out = new Map<K, V>();
+  for (const k of keys) { const v = m.get(k); if (v !== undefined) out.set(k, v); }
+  return out;
+}
+const pick = <V>(m: ReadonlyMap<string, V>, keys: readonly ItemKey[]): Map<string, V> => pickBy(m, keys.map(keyOf));
+/** The entries of `m`, keyed `<repo>#<n>@<head>`, of the items `keys`. */
+function pickHeads<V>(m: ReadonlyMap<string, V>, keys: readonly ItemKey[]): Map<string, V> {
+  const want = new Set(keys.map(keyOf));
+  return new Map([...m].filter(([k]) => want.has(k.slice(0, k.lastIndexOf("@")))));
+}
+
 /** The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. */
-async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads) {
+async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
@@ -1516,10 +1576,14 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // Wave 1: the rows and what every item reads. The repo-wide rows come from the facts context (src/item/facts-context.ts); the
   // repo-wide reads `shared` names are read once per merge pass (src/item/pass-reads.ts).
   const mergedSince = (l: Map<string, LimitRow>): string | null => ((l.get("merge")?.perDay ?? null) === null ? null : maxIso(dayStartOf(now), l.get("merge")?.resetAt) ?? dayStartOf(now));
-  const [rows, ctx, latestMain, live, noCi, links, repoDeps] = await db.together(() => Promise.all([
-    loadItemRows(db, uniq), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince }), loadLatestMainHeads(db, repoNames),
-    liveTasksMany(db, uniq), shared.noCi(db, repoNames), loadLinks(db, uniq), shared.repoDeps(db, repoNames),
+  // With `oneQuery` the per-item rows come from one statement (loadFactsRows), each map narrowed to the keys its loader takes.
+  const unless = <T>(read: () => Promise<T>): Promise<T | null> => (oneQuery ? Promise.resolve(null) : read());
+  const [one, rows0, ctx, latestMain0, live0, noCi, links0, repoDeps] = await db.together(() => Promise.all([
+    oneQuery ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
+    unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince }), unless(() => loadLatestMainHeads(db, repoNames)),
+    unless(() => liveTasksMany(db, uniq)), shared.noCi(db, repoNames), unless(() => loadLinks(db, uniq)), shared.repoDeps(db, repoNames),
   ]));
+  const rows = one?.rows ?? rows0!, latestMain = one?.latestMain ?? latestMain0!, live = one?.live ?? live0!, links = one?.links ?? links0!;
   const tracked = only(ctx.tracked, repoNames), repoRows = only(ctx.repos, repoNames.filter((r) => tracked.has(r)));
   const optionalOf = optionalChecksFrom(ctx.settings), trips = ctx.trips, limits = ctx.limits, cfg = ctx.config;
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1557,24 +1621,25 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
   const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
-    loadPrMirror(db, prKeys), loadItems(db, issueKeys, "card"), loadItems(db, implKeys, "ref"), loadItems(db, upKeys, "card"), loadChecks(db, prKeys), loadCommits(db, prKeys), loadFiles(db, prKeys),
-    loadMadePushes(db, prKeys), loadRunApprovals(db, prKeys), loadBatchMembership(db, prKeys),
-    loadPermissions(db, permPairs),
+    one ? pick(one.prs, prKeys) : loadPrMirror(db, prKeys), one ? pick(one.cards, issueKeys) : loadItems(db, issueKeys, "card"), one ? pick(one.impls, implKeys) : loadItems(db, implKeys, "ref"),
+    loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
+    one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
+    one ? pickBy(one.perms, permPairs.map((p) => permKey(p.login, p.repo))) : loadPermissions(db, permPairs),
     cachedAhead(db, nowMs) ?? keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs)).then((view): AheadView => ({ view, order: [] })),
     keptRead(db, ctx, "envs", nowMs, () => loadEnvs(db, { enabled: true, nowMs })),
     Promise.resolve(ctx.merged),
-    openQuestionsOf(db, present), tasksOfMany(db, present, { limit: TASK_WINDOW }), effectsOfMany(db, present),
-    loadItemReads(db, prKeys),
-    prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
+    one ? pick(one.questions, present) : openQuestionsOf(db, present), one ? pick(one.tasks, present) : tasksOfMany(db, present, { limit: TASK_WINDOW }), one ? pick(one.effects, present) : effectsOfMany(db, present),
+    one ? pick(one.reads, prKeys) : loadItemReads(db, prKeys),
+    one ? new Set(prKeys.map(keyOf).filter((r) => one.quiet.has(r))) : prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
     dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
     manifestDependentKeys.length ? loadFiles(db, manifestDependentKeys) : Promise.resolve(new Map<string, FileRow[]>()),
     manifestDependentKeys.length ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
-    loadPrDeps(db, prKeys),
+    one ? pick(one.prDeps, prKeys) : loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     Promise.resolve(only(ctx.repos, linkRepos)),
-    loadGates(db, prKeys),
+    one ? pick(one.gates, prKeys) : loadGates(db, prKeys),
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
-    issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
+    !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
   ]));
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
@@ -1610,8 +1675,9 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
   const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
-    loadAuthorCommentStats(db, authored),
-    loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
+    one ? pickBy(new Map(authored.flatMap((a) => { const st = one.comments.get(keyOf(a))?.get(a.author); return st ? [[keyOf(a), st] as const] : []; })), authored.map(keyOf))
+      : loadAuthorCommentStats(db, authored),
+    one ? pickBy(one.batches, [...new Set([...batches.values()].map((b) => b.batchId))]) : loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
       for (const sha of shas) {
         const f = await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha);
@@ -1619,13 +1685,14 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
       }
       return [key, null] as const;
     })).then((xs) => new Map(xs)),
-    triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
+    one ? triesOfMany(one.tries, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt)
+      : triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs)),
-    loadLanding(db, prHeads),
+    one ? landingFrom(one.landing.refusals as never, one.landing.resolutions as never, prHeads) : loadLanding(db, prHeads),
     Promise.resolve(prKeys.length ? identityOf(ctx.settings.get(GITHUB_IDENTITY_KEY)) : null),
-    loadEjectionsAt(db, prHeads),
-    loadReleasedHeads(db, prKeys),
+    one ? pickBy(one.ejections, prHeads.map((h) => headOf(h.repo, h.number, h.head))) : loadEjectionsAt(db, prHeads),
+    one ? pickHeads(one.released, prKeys) : loadReleasedHeads(db, prKeys),
     Promise.resolve(prKeys.length ? ownLoginsOf(cfg, ctx.appSlug) : new Set<string>()),
   ]));
   // The car the train ejected this PR from at its head as a culprit, unless set aside (`batch-again`) at or after that ejection: a

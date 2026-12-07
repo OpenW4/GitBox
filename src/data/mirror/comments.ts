@@ -1,5 +1,6 @@
 // Comment loaders (M01 mirror-a).
 import type { Expression, SqlBool } from "kysely";
+import type { AliasedExpression } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -73,19 +74,33 @@ export async function loadAuthorCommentStats(db: Db, rows: readonly { repo: stri
   const q = queryDb(db);
   for (const part of kx.chunks(rows)) {
     const want = kx.valuesTable(db, part.map((r) => ({ repo: r.repo, number: r.number, author: r.author })), { repo: "text", number: "bigint", author: "text" }, "k");
-    const found = await q.all(q.k.selectFrom("comments as c").innerJoin(want, (j) => j.onRef("k.repo", "=", "c.repo").onRef("k.number", "=", "c.number").onRef("k.author", "=", "c.author"))
-      .select((eb) => [
-        "c.repo", "c.number", eb.fn.countAll<number>().as("n"),
-        eb.fn.max<string | null>("c.created_at").as("newest"),
-        eb.fn.sum<number | null>(eb.fn<number>("length", [eb.fn.coalesce("c.body", eb.val(""))])).as("length"),
-        eb.fn.sum<number>(eb.case().when("c.url", "is not", null).then(eb.lit(1)).else(eb.lit(0)).end()).as("urls"),
-        kx.jsonRows(db, eb.selectFrom("comments as a").select("a.author").distinct().whereRef("a.repo", "=", "c.repo").whereRef("a.number", "=", "c.number")
-          .where("a.author", "is not", null).whereRef("a.author", "=", "k.author")).as("authors"),
-      ])
-      .groupBy(["c.repo", "c.number", "k.author"]), { label: "mirror.loadAuthorCommentStats" });
-    for (const r of found) out.set(refKey(r.repo, Number(r.number)), {
-      n: Number(r.n), newest: r.newest, length: Number(r.length ?? 0), hasUrls: Number(r.urls) > 0,
-      authors: kx.parseJsonRows<{ author: string }>(r.authors).map((a) => a.author),
+    for (const [key, byAuthor] of authorCommentStatsFrom(await q.all(authorCommentStatsQuery(db, want), { label: "mirror.loadAuthorCommentStats" }))) for (const st of byAuthor.values()) out.set(key, st);
+  }
+  return out;
+}
+
+/** loadAuthorCommentStats' statement over `want`, a table named `k` with each item's repo, number and author. */
+export function authorCommentStatsQuery(db: Db, want: AliasedExpression<{ repo: string | null; number: number | null; author: string | null }, "k">) {
+  return queryDb(db).k.selectFrom("comments as c").innerJoin(want, (j) => j.onRef("k.repo", "=", "c.repo").onRef("k.number", "=", "c.number").onRef("k.author", "=", "c.author"))
+    .select((eb) => [
+      "c.repo", "c.number", eb.ref("k.author").as("for_author"), eb.fn.countAll<number>().as("n"),
+      eb.fn.max<string | null>("c.created_at").as("newest"),
+      eb.fn.sum<number | null>(eb.fn<number>("length", [eb.fn.coalesce("c.body", eb.val(""))])).as("length"),
+      eb.fn.sum<number>(eb.case().when("c.url", "is not", null).then(eb.lit(1)).else(eb.lit(0)).end()).as("urls"),
+      kx.jsonRows(db, eb.selectFrom("comments as a").select("a.author").distinct().whereRef("a.repo", "=", "c.repo").whereRef("a.number", "=", "c.number")
+        .where("a.author", "is not", null).whereRef("a.author", "=", "k.author")).as("authors"),
+    ])
+    .groupBy(["c.repo", "c.number", "k.author"]);
+}
+
+/** The rows of authorCommentStatsQuery by ref, then by author. `authors` may arrive parsed when the rows were read as JSON. */
+export function authorCommentStatsFrom(rows: readonly unknown[]): Map<RefKey, Map<string, CommentStats>> {
+  const out = new Map<RefKey, Map<string, CommentStats>>();
+  for (const r of rows as { repo: string; number: number; for_author: string; n: number; newest: string | null; length: number | null; urls: number; authors: string | { author: string }[] | null }[]) {
+    const authors = typeof r.authors === "string" || r.authors === null ? kx.parseJsonRows<{ author: string }>(r.authors) : r.authors;
+    const key = refKey(r.repo, Number(r.number));
+    (out.get(key) ?? out.set(key, new Map()).get(key)!).set(r.for_author, {
+      n: Number(r.n), newest: r.newest, length: Number(r.length ?? 0), hasUrls: Number(r.urls) > 0, authors: authors.map((a) => a.author),
     });
   }
   return out;

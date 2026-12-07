@@ -185,9 +185,12 @@ const ident = (name: string): string => {
  * the value with `parseJsonRows`. `q` may refer to the enclosing query's tables.
  */
 export function jsonRows(d: D, q: SelectQueryBuilder<any, any, any>): RawBuilder<string | null> {
-  const pairs = sql.join(selectionNames(q).flatMap((n) => [sql.lit(n), sql.ref(`s.${n}`)]));
+  const names = selectionNames(q);
+  const pairs = sql.join(names.flatMap((n) => [sql.lit(n), sql.ref(`s.${n}`)]));
+  // Postgres functions take at most 100 arguments: a wider row goes whole (row_to_json keys it by the same column names).
+  const row = names.length > 50 ? sql`row_to_json(s)` : sql`json_build_object(${pairs})`;
   return pgOf(d)
-    ? sql`(SELECT COALESCE(json_agg(json_build_object(${pairs})), '[]'::json)::text FROM ${q} AS s)`
+    ? sql`(SELECT COALESCE(json_agg(${row}), '[]'::json)::text FROM ${q} AS s)`
     : sql`(SELECT json_group_array(json_object(${pairs})) FROM ${q} AS s)`;
 }
 

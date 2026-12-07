@@ -12,14 +12,24 @@ const CHECK_COLUMNS = kx.cols("pr_checks", "pc");
 /** The stored checks row of each PR. With `checksOnlyIfNotGreen` the check list is read only where `overall` is "failure" or "pending", where optional checks can change the reading (null elsewhere). */
 export async function loadChecks(db: Db, keys: KeySource, o?: { checksOnlyIfNotGreen?: boolean }): Promise<Map<RefKey, PrChecksView>> {
   const q = queryDb(db);
-  const cols = (CHECK_COLUMNS as readonly string[]).filter((c) => c !== "pc.checks");
-  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(
-    (joinKeys(db, q.k.selectFrom("pr_checks as pc"), k, "pc") as AnyQ).select((eb: kx.AnyEb) => [
-      ...cols.map((c) => eb.ref(c).as(c.slice(3))),
-      (o?.checksOnlyIfNotGreen ? eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end() : eb.ref("pc.checks")).as("checks"),
-    ] as never), { label: "mirror.loadChecks" })));
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(checksQuery(db, k, o), { label: "mirror.loadChecks" })));
   const out = new Map<RefKey, PrChecksView>();
-  for (const rows of parts) for (const r of rows as PrChecksView[]) out.set(refKey(r.repo, r.number), r);
+  for (const rows of parts) checksFrom(rows, out);
+  return out;
+}
+
+/** loadChecks' statement for one chunk of keys. */
+export function checksQuery(db: Db, keys: KeySource, o?: { checksOnlyIfNotGreen?: boolean }): AnyQ {
+  const cols = (CHECK_COLUMNS as readonly string[]).filter((c) => c !== "pc.checks");
+  return (joinKeys(db, queryDb(db).k.selectFrom("pr_checks as pc"), keys, "pc") as AnyQ).select((eb: kx.AnyEb) => [
+    ...cols.map((c) => eb.ref(c).as(c.slice(3))),
+    (o?.checksOnlyIfNotGreen ? eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end() : eb.ref("pc.checks")).as("checks"),
+  ] as never);
+}
+
+/** Adds the rows of checksQuery to `out`, by ref. */
+export function checksFrom(rows: readonly unknown[], out = new Map<RefKey, PrChecksView>()): Map<RefKey, PrChecksView> {
+  for (const r of rows as PrChecksView[]) out.set(refKey(r.repo, Number(r.number)), r);
   return out;
 }
 
@@ -186,8 +196,17 @@ export async function removeDiffFacts(db: Db, heads: DiffFactsKey[]): Promise<vo
 export async function loadGates(db: Db, keys: KeySource): Promise<Map<RefKey, Gate>> {
   const q = queryDb(db);
   const out = new Map<RefKey, Gate>();
-  const parts = await Promise.all(keyChunks(keys).map((k) => q.all((joinKeys(db, q.k.selectFrom("review_gates as g"), k, "g") as AnyQ).select(GATE_COLUMNS.map((c) => `g.${c}`) as never), { label: "mirror.loadGates" })));
-  for (const rows of parts) for (const r of rows as Gate[]) out.set(refKey(r.repo, r.number), r);
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(gatesQuery(db, k), { label: "mirror.loadGates" })));
+  for (const rows of parts) gatesFrom(rows, out);
+  return out;
+}
+
+/** loadGates' statement for one chunk of keys. */
+export const gatesQuery = (db: Db, keys: KeySource): AnyQ => (joinKeys(db, queryDb(db).k.selectFrom("review_gates as g"), keys, "g") as AnyQ).select(GATE_COLUMNS.map((c) => `g.${c}`) as never);
+
+/** Adds the rows of gatesQuery to `out`, by ref. */
+export function gatesFrom(rows: readonly unknown[], out = new Map<RefKey, Gate>()): Map<RefKey, Gate> {
+  for (const r of rows as Gate[]) out.set(refKey(r.repo, Number(r.number)), r);
   return out;
 }
 const GATE_COLUMNS = ["repo", "number", "blocked", "by_login", "reviews", "read_at", "failures", "failed_at"] as const;

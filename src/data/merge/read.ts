@@ -27,7 +27,8 @@ export function batchViews(db: Db) {
 
 export function toBatchView(r: unknown): BatchView {
   const { members, ...rest } = r as BatchRaw;
-  return { ...rest, state: rest.state as BatchState, members: kx.parseJsonRows<BatchMember>(members) } as BatchView;
+  // Read inside a JSON row set (src/data/item/facts-query.ts) SQLite gives the members as JSON, not as its text.
+  return { ...rest, state: rest.state as BatchState, members: typeof members === "string" || members == null ? kx.parseJsonRows<BatchMember>(members) : members as BatchMember[] } as BatchView;
 }
 
 type MergedRaw = { repo: string; number: number; head_oid: string; outcome: string; reason: string | null; at: string; method: string | null; first_at: string | null; is_last: number; is_last_merged: number; via_batch: number };

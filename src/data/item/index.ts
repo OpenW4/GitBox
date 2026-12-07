@@ -193,17 +193,23 @@ export async function issuesOfPrs(db: Db, prs: readonly ItemKey[]): Promise<Map<
   return out;
 }
 
+/** The item rows of `pairs` (loadItemRows' statement). */
+export const itemRowsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) => queryDb(db).k.selectFrom("item_state").select(STATE_COLS).where(kx.refIn(db, "item_state", pairs));
+
+/** Adds the rows of itemRowsQuery to `out`, by `repo#number`. */
+export function itemRowsFrom(rows: readonly unknown[], out = new Map<string, ItemRow>()): Map<string, ItemRow> {
+  for (const r of rows) {
+    const row = itemRowOf(r as StateDbRow);
+    out.set(keyOf(row.item), row);
+  }
+  return out;
+}
+
 export async function loadItemRows(db: Db, items: ItemKey[]): Promise<Map<string, ItemRow>> {
   const out = new Map<string, ItemRow>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where(kx.refIn(db, "item_state", part)));
-    for (const r of rows) {
-      const row = itemRowOf(r as StateDbRow);
-      out.set(keyOf(row.item), row);
-    }
-  }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) itemRowsFrom(await q.all(itemRowsQuery(db, part)), out);
   return out;
 }
 
@@ -550,12 +556,19 @@ export async function openQuestionsOf(db: Db, items: readonly ItemKey[]): Promis
   const out = new Map<string, Question>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.refIn(db, "questions", part)));
-    for (const r of rows) {
-      const question = questionOf(r as QuestionDbRow);
-      out.set(keyOf(question.item), question);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) openQuestionsFrom(await q.all(openQuestionsQuery(db, part)), out);
+  return out;
+}
+
+/** The open questions of `pairs` (openQuestionsOf's statement). */
+export const openQuestionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.refIn(db, "questions", pairs));
+
+/** Adds the rows of openQuestionsQuery to `out`, by `repo#number`. */
+export function openQuestionsFrom(rows: readonly unknown[], out = new Map<string, Question>()): Map<string, Question> {
+  for (const r of rows) {
+    const question = questionOf(r as QuestionDbRow);
+    out.set(keyOf(question.item), question);
   }
   return out;
 }
@@ -821,15 +834,22 @@ export async function effectsOfMany(db: Db, items: readonly ItemKey[]): Promise<
   const out = new Map<string, EffectRow[]>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("effects").select([...EFFECT_COLS, "repo", "number"]).where(kx.refIn(db, "effects", part)).orderBy("id"), { label: "item.effectsOfMany" });
-    for (const r of rows) {
-      const e = effectRowOf(r as EffectDbRow);
-      const key = keyOf({ repo: r.repo, number: Number(r.number) });
-      const list = out.get(key);
-      if (list) list.push(e);
-      else out.set(key, [e]);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) effectsFrom(await q.all(effectsQuery(db, part), { label: "item.effectsOfMany" }), out);
+  return out;
+}
+
+/** The effects of `pairs`, oldest first (effectsOfMany's statement). */
+export const effectsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("effects").select([...EFFECT_COLS, "repo", "number"]).where(kx.refIn(db, "effects", pairs)).orderBy("id");
+
+/** Adds the rows of effectsQuery to `out`, by `repo#number`. */
+export function effectsFrom(rows: readonly unknown[], out = new Map<string, EffectRow[]>()): Map<string, EffectRow[]> {
+  for (const r of rows as (EffectDbRow & { repo: string; number: number | string })[]) {
+    const e = effectRowOf(r);
+    const key = keyOf({ repo: r.repo, number: Number(r.number) });
+    const list = out.get(key);
+    if (list) list.push(e);
+    else out.set(key, [e]);
   }
   return out;
 }
