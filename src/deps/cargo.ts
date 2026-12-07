@@ -1,5 +1,6 @@
 // The Cargo reader: git dependencies on GitHub from the root Cargo.toml (dependencies of every kind and target,
-// [workspace.dependencies], [patch]) and Cargo.lock (every git package the build resolved, members' manifests included).
+// [workspace.dependencies], [patch]) and Cargo.lock (every git package the build resolved, members' manifests included). The
+// merge train's repin also reads members' manifests themselves (cargoTreePins) and moves or blanks their pins.
 // Only the TOML that dependency tables use is read: table headers, `key = "string"` and one-line inline tables.
 import { normalizeRepo } from "../cratemirror/git.ts";
 import type { DepPin, DepReader } from "./reader.ts";
@@ -107,6 +108,11 @@ export function lockPins(text: string): (Found & { commit: string })[] {
 
 /** The root manifest's pins, each with the commit the lockfile resolved it to, and the lockfile's other git packages. */
 export function cargoPins(manifest: string | undefined, lock: string | undefined): DepPin[] {
+  return cargoTreePins(manifest === undefined ? [] : [manifest], lock);
+}
+
+/** The pins of several manifests of one tree (the root's and members'), each with the commit the lockfile resolved it to, and the lockfile's other git packages. */
+export function cargoTreePins(manifests: readonly string[], lock: string | undefined): DepPin[] {
   const byKey = new Map<string, DepPin>();
   const keyOf = (f: { repo: string; how: string; ref: string | null }): string => `${f.repo}\n${f.how}\n${f.ref ?? ""}`;
   const add = (f: Found, commit: string | null): void => {
@@ -116,7 +122,7 @@ export function cargoPins(manifest: string | undefined, lock: string | undefined
     if (f.patch) p.patch = true;
     if (commit && !p.commit) p.commit = commit;
   };
-  for (const f of manifestPins(manifest ?? "")) add(f, null);
+  for (const manifest of manifests) for (const f of manifestPins(manifest)) add(f, null);
   for (const f of lockPins(lock ?? "")) add(f, f.commit);
   for (const p of byKey.values()) p.crates.sort();
   return [...byKey.values()];
@@ -129,15 +135,36 @@ export function cargoPins(manifest: string | undefined, lock: string | undefined
  */
 export function setCargoRev(text: string, slug: string, commit: string): string {
   const want = slug.toLowerCase();
+  return rewriteRevs(text, (repo) => (repo === want ? commit : null));
+}
+
+/**
+ * `text` (a Cargo.toml) with the `rev` of every GitHub git dependency that setCargoRev moves set to `_`; a `rev` anywhere else
+ * (another table, a source not on GitHub) is kept. Only the inside of lines changes: the blanked text has the same lines.
+ */
+export function blankCargoRevs(text: string): string {
+  return rewriteRevs(text, () => "_");
+}
+
+/**
+ * `text` with the `rev` of every GitHub git dependency in dependency tables of every kind and target, [workspace.dependencies]
+ * and [patch] set to `pick(repo)` (`owner/name`, lower case), or kept where it gives null. Only `rev` values change, each within
+ * its line; the rest of the text is kept byte for byte.
+ */
+function rewriteRevs(text: string, pick: (repo: string) => string | null): string {
   const lines = text.split("\n");
-  const setRev = (line: string): string => line.replace(/(^|[{,\s])(rev\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')/, (_m, pre: string, key: string) => `${pre}${key}"${commit}"`);
+  const setRev = (line: string, to: string): string => line.replace(/(^|[{,\s])(rev\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')/, (_m, pre: string, key: string) => `${pre}${key}"${to}"`);
+  const target = (f: Fields): string | null => {
+    const repo = f.git && f.rev !== undefined ? repoOfUrl(f.git) : null;
+    return repo ? pick(repo) : null;
+  };
   // A crate table (`[dependencies.foo]`, `[patch.x.foo]`) is read whole before its `rev` line is set: `git` may come after it.
   let table: number[] | null = null;
   const closeTable = (): void => {
     if (!table) return;
-    const f = fieldsOf(table.map((i) => stripComment(lines[i]!)).join(" "));
-    if (f.git && f.rev !== undefined && repoOfUrl(f.git) === want) {
-      for (const i of table) if (/^\s*rev\s*=/.test(stripComment(lines[i]!))) lines[i] = setRev(lines[i]!);
+    const to = target(fieldsOf(table.map((i) => stripComment(lines[i]!)).join(" ")));
+    if (to !== null) {
+      for (const i of table) if (/^\s*rev\s*=/.test(stripComment(lines[i]!))) lines[i] = setRev(lines[i]!, to);
     }
     table = null;
   };
@@ -160,12 +187,14 @@ export function setCargoRev(text: string, slug: string, commit: string): string 
     if (!inDeps) continue;
     const entry = /^("(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(\{.*\})\s*$/.exec(line);
     if (!entry) continue;
-    const f = fieldsOf(entry[2]!);
-    if (f.git && f.rev !== undefined && repoOfUrl(f.git) === want) lines[i] = setRev(lines[i]!);
+    const to = target(fieldsOf(entry[2]!));
+    if (to !== null) lines[i] = setRev(lines[i]!, to);
   }
   closeTable();
   return lines.join("\n");
 }
+
+const isManifest = (path: string): boolean => path === "Cargo.toml" || path.endsWith("/Cargo.toml");
 
 export const cargoReader: DepReader = {
   ecosystem: "cargo",
@@ -177,7 +206,8 @@ export const cargoReader: DepReader = {
   },
   repin: {
     lock: "Cargo.lock",
-    manifest: (path) => path === "Cargo.toml" || path.endsWith("/Cargo.toml"),
+    manifest: isManifest,
+    pins: (files) => cargoTreePins([...files].filter(([path]) => isManifest(path)).map(([, text]) => text), files.get("Cargo.lock")),
     setPin: setCargoRev,
     // Only the moved packages are updated; cargo adds what the new commit brings with them.
     lockCommand: (names) => ["cargo", "update", ...[...new Set(names)].sort().flatMap((n) => ["-p", n])],

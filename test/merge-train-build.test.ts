@@ -137,6 +137,54 @@ both("a car whose PRs pin one upstream at different commits is repinned once, to
   for (const c of [a, b]) assert.ok(await isAncestor(c, tip), "contributors' commits stay in");
 });
 
+both("a pin conflict in a member crate's manifest, with no lockfile, is repinned rather than left at the car's side", async ({ db }) => {
+  const { git, commit, file } = await repo();
+  const { up, ups: [u1, u2, u3] } = await upstream();
+  const root = `[workspace]\nmembers = ["crates/x"]\n`;
+  const crate = (rev: string) => `[package]\nname = "x"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const lock = `version = 4\n\n[[package]]\nname = "libs"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${u3}#${u3}"\n`;
+  const main = await commit([], { "Cargo.toml": root, "crates/x/Cargo.toml": crate(u1), "crates/x/src/lib.rs": "\n" });
+  const a = await commit([main], { "crates/x/Cargo.toml": crate(u2) });
+  const b = await commit([main], { "crates/x/Cargo.toml": crate(u3) });
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async () => 41, read: async () => ({ state: "passed", locks: new Map([["Cargo.lock", lock]]) }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  const car = built.cars[0]!;
+  if (built.unresolved.some((u) => u.number === 2)) {
+    assert.ok(!car.merged.some((m) => m.number === 2), "#2 goes to conflict resolution, not into the car");
+    return;
+  }
+  assert.ok(car.merged.some((m) => m.number === 2), "#2 is in the car or waits for a resolution");
+  assert.ok(car.held, "the car waits for its repin");
+  const done = await advanceRepin(env, car.tip);
+  assert.equal(done.kind, "done");
+  assert.match(await file((done as { tip: string }).tip, "crates/x/Cargo.toml"), new RegExp(`rev = "${u3}"`), "#2's pin is not lost to #1's");
+});
+
+both("a conflicting `rev` outside the dependency tables is not taken from the car's side: the PR goes to conflict resolution", async ({ db }) => {
+  const { git, commit, file } = await repo();
+  const { up, ups: [, , u3] } = await upstream();
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[package.metadata.x]\nrev = "${rev}"\n`;
+  const main = await commit([], { "Cargo.toml": manifest("a"), "src/main.rs": "fn main() {}\n" });
+  const a = await commit([main], { "Cargo.toml": manifest("b") });
+  const b = await commit([main], { "Cargo.toml": manifest("c") });
+  const queued: unknown[] = [];
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async (i) => { queued.push(i); return 41; }, read: async () => ({ state: "running", queuedAt: AT }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  const car = built.cars[0]!;
+  assert.deepEqual(car.merged.map((m) => m.number), [1], "#2 does not merge with the car's side of its `rev`");
+  assert.deepEqual(built.unresolved.map((u) => u.number), [2], "#2 waits for a conflict resolution");
+  assert.equal(await file(car.tip, "Cargo.toml"), manifest("b"), "the car keeps #1's value");
+  assert.equal(queued.length, 0, "no repin");
+});
+
 both("an upstream whose history cannot be read leaves its pins a plain git merge and does not stop the car build", async ({ db }) => {
   const { git, commit } = await repo();
   const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
