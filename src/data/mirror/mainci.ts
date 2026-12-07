@@ -20,7 +20,8 @@ const SETTLED = ["red", "green", "optional"];
  * optional) while a rerun of the head's checks runs, then a prune to the newest 50 heads of every repo
  * of the call; returns the state per "repo@sha". The caller classifies the state. One row per head in a statement (the later wins).
  * `reread`: heads that are no longer the tip, read again; each updates its stored row's readings (state, failing, checks, the
- * state change time and settled state as above) and nothing else: no new row, no prune, and updated_at stays as it was.
+ * state change time and settled state as above) and nothing else: no new row, no prune, and updated_at stays as it was. One
+ * UPDATE per slice of heads, however many repos.
  */
 export async function saveMainHeads(db: Db, heads: MainHead[], at: string, o: { reread?: boolean } = {}): Promise<Map<string, string>> {
   const out = new Map<string, string>();
@@ -31,16 +32,22 @@ export async function saveMainHeads(db: Db, heads: MainHead[], at: string, o: { 
     // A head read again after the branch moved on: its own row only, never a new one (a pruned head stays gone), and
     // updated_at unchanged, since it names the head the latest poll saw as the tip (loadLatestMainHeads).
     const rows = [...last.values()];
-    await retryRows(db, () => atomically(db, rows.length, async () => {
-      for (const h of rows) {
-        const r = await q.run(q.k.updateTable("main.main_ci")
+    const parts = kx.chunks(rows);
+    await retryRows(db, () => atomically(db, parts.length, async () => {
+      for (const part of parts) {
+        const v = kx.valuesTable(db, part.map((h) => ({ v_repo: h.repo, v_sha: h.sha, state: h.state, failing: h.failing, checks: h.checks })),
+          // v_repo, not repo: the returned columns are named bare, which a column of v by the same name would make ambiguous (Postgres).
+          { v_repo: "text", v_sha: "text", state: "text", failing: "text", checks: "text" }, "v");
+        const done = await q.all(q.k.updateTable("main.main_ci as m").from(v)
           .set((eb) => ({
-            state: h.state, failing: h.failing, checks: h.checks,
-            state_changed_at: eb.case().when("state", "=", h.state).then(eb.ref("state_changed_at")).else(at).end(),
-            settled_state: SETTLED.includes(h.state) ? h.state : eb.ref("settled_state"),
+            state: eb.ref("v.state").$castTo<string>(), failing: eb.ref("v.failing").$castTo<string>(), checks: eb.ref("v.checks").$castTo<string>(),
+            state_changed_at: eb.case().when("m.state", "=", eb.ref("v.state")).then(eb.ref("m.state_changed_at")).else(at).end(),
+            settled_state: eb.case().when("v.state", "in", SETTLED).then(eb.ref("v.state")).else(eb.ref("m.settled_state")).end(),
           }))
-          .where("repo", "=", h.repo).where("head_sha", "=", h.sha));
-        if (Number(r.changes) > 0) out.set(`${h.repo}@${h.sha}`, h.state);
+          .where((eb) => eb.and([eb("m.repo", "=", eb.ref("v.v_repo")), eb("m.head_sha", "=", eb.ref("v.v_sha"))]))
+          .returning(["repo", "head_sha"]));
+        const stored = new Set(done.map((r) => `${r.repo}@${r.head_sha}`));
+        for (const h of part) if (stored.has(`${h.repo}@${h.sha}`)) out.set(`${h.repo}@${h.sha}`, h.state);
       }
     }));
     return out;
@@ -72,15 +79,24 @@ export async function saveMainHeads(db: Db, heads: MainHead[], at: string, o: { 
 /**
  * Stored heads to read again because their checks were still running when the branch moved on: per repo of `tips`, its heads
  * other than the tip just read whose state is `running` and that were first seen at or after `since`, the newest `perRepo` of them.
+ * `skip` (keyed `repo@sha`): heads left out, which do not take one of the `perRepo` places.
  */
-export async function loadRecheckMainHeads(db: Db, tips: { repo: string; sha: string }[], since: string, perRepo: number): Promise<{ repo: string; head_sha: string; branch: string }[]> {
+export async function loadRecheckMainHeads(db: Db, tips: { repo: string; sha: string }[], since: string, perRepo: number, skip: ReadonlySet<string> = new Set()): Promise<{ repo: string; head_sha: string; branch: string }[]> {
   if (!tips.length) return [];
   const q = queryDb(db);
   const ranked = q.k.selectFrom("main.main_ci as m")
     .innerJoin(kx.valuesTable(db, tips.map((t) => ({ repo: t.repo, sha: t.sha })), { repo: "text", sha: "text" }, "t"), (j) => j.onRef("t.repo", "=", "m.repo"))
     .whereRef("m.head_sha", "!=", "t.sha").where("m.state", "=", "running").where("m.first_seen_at", ">=", since)
     .select((eb) => ["m.repo", "m.head_sha", "m.branch", eb.fn.agg<number>("row_number").over((o) => o.partitionBy("m.repo").orderBy("m.first_seen_at", "desc").orderBy("m.head_sha", "desc")).as("rn")]);
-  return await q.all(q.k.selectFrom(ranked.as("r")).select(["r.repo", "r.head_sha", "r.branch"]).where("r.rn", "<=", perRepo).orderBy("r.repo").orderBy("r.rn"), { label: "mirror.loadRecheckMainHeads" });
+  // Skipped heads rank too, so the limit leaves room for as many of them as there are.
+  const rows = await q.all(q.k.selectFrom(ranked.as("r")).select(["r.repo", "r.head_sha", "r.branch"]).where("r.rn", "<=", perRepo + skip.size).orderBy("r.repo").orderBy("r.rn"), { label: "mirror.loadRecheckMainHeads" });
+  const taken = new Map<string, number>();
+  return rows.filter((r) => {
+    if (skip.has(`${r.repo}@${r.head_sha}`)) return false;
+    const n = taken.get(r.repo) ?? 0;
+    taken.set(r.repo, n + 1);
+    return n < perRepo;
+  });
 }
 
 /** Every stored head (without its check list) of tracked repos, per repo; `repos` narrows it, `hiddenOk` is the viewer's repo filter. */
@@ -159,7 +175,7 @@ export async function loadMainCiAt(db: Db, pairs: { repo: string; sha: string }[
   return out;
 }
 
-/** The head the latest poll saw in each repo (every poll refreshes `updated_at` of the head it reads, so a force push back to an older commit counts). */
+/** The head the latest poll saw in each repo (every poll refreshes `updated_at` of the tip it reads, so a force push back to an older commit counts; a head read again later (saveMainHeads `reread`) keeps its `updated_at`). */
 export async function loadLatestMainHeads(db: Db, repos?: string[]): Promise<Map<string, LatestMainHead>> {
   const out = new Map<string, LatestMainHead>();
   if (repos && !repos.length) return out;

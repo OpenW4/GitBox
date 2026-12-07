@@ -214,3 +214,39 @@ test("a head whose run the next head superseded is read again after the branch m
   assert.equal((await loadLatestMainHeads(db, ["app"])).get("app")?.head_sha, b2, "the tip is still the head the poll read last");
   assert.deepEqual(await mainFailingAt(db, "app", a1), [{ id: "a::t1" }], "the baseline at a1 is the tested head before it");
 });
+
+test("a head read again whose gate runs were cancelled when the branch moved on is stored superseded, not red", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+  const ago = (min: number) => new Date(Date.now() - min * 60_000).toISOString();
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: ago(180), pipeline: 1 }));
+  await putRepos(db, { name: "app", visibility: "public", synced_at: ago(180) });
+  const a1 = "a".repeat(40), b2 = "b".repeat(40);
+  const run = (name: string, status: string, conclusion: string | null) => ({ __typename: "CheckRun", name, status, conclusion, detailsUrl: null });
+  const commit = (oid: string, committed: number, gate: [string, string | null]) => ({
+    oid, committedDate: ago(committed), messageHeadline: `Change ${oid.slice(0, 1)}`,
+    statusCheckRollup: { contexts: { nodes: [run("ci / gate (ubuntu-24.04)", gate[0], gate[1])] } },
+  });
+  let tip = commit(a1, 30, ["IN_PROGRESS", null]), a1Now = tip;
+  const client: Querier = {
+    spent: 0, remaining: null,
+    query: async (q, v) => {
+      const vars = v as Record<string, string>;
+      if (q.includes("defaultBranchRef")) return Object.fromEntries(Object.keys(vars).map((k) => [k.replace("o", "r"), { defaultBranchRef: { name: "main", target: tip } }])) as never;
+      if (q.includes("object(oid:")) return Object.fromEntries(Object.keys(vars).filter((k) => k.startsWith("s")).map((k) => [`a${k.slice(1)}`, { object: vars[k] === a1 ? a1Now : null }])) as never;
+      return {} as never;
+    },
+  };
+  await pollMainCi(db, client);
+  tip = commit(b2, 10, ["IN_PROGRESS", null]);
+  a1Now = commit(a1, 30, ["COMPLETED", "CANCELLED"]);
+  await pollMainCi(db, client);
+  const row = (await loadMainCiAt(db, [{ repo: "app", sha: a1 }])).get(`app@${a1}`)!;
+  assert.deepEqual([row.state, row.settled_state], ["superseded", null], "cancelled is no result");
+  assert.equal((await redMainHeads(db)).has("app"), false, "the branch does not count as red");
+  // A gate that really failed stays red.
+  a1Now = commit(a1, 30, ["COMPLETED", "FAILURE"]);
+  await db.run(db.k.updateTable("main.main_ci").set({ state: "running" }).where("head_sha", "=", a1));
+  const later = await (async () => { await pollMainCi(db, client); return (await loadMainCiAt(db, [{ repo: "app", sha: a1 }])).get(`app@${a1}`)!; })();
+  assert.equal(later.state, "red");
+});
