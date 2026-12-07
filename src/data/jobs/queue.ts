@@ -81,8 +81,17 @@ export async function loadJobs(db: Db, ids: number[]): Promise<Map<number, JobRo
   if (!ids.length) return out;
   const q = queryDb(db);
   for (const part of kx.chunks(ids)) {
-    for (const r of await q.all(q.k.selectFrom("jobs").select(kx.cols("jobs")).$narrowType<{ state: JobState }>().where(kx.inList(db, "id", part, "bigint")))) out.set(r.id, r);
+    for (const r of await q.all(jobsQuery(db, part))) out.set(r.id, r);
   }
+  return out;
+}
+
+/** loadJobs' statement for one chunk of ids. */
+export const jobsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("jobs").select(kx.cols("jobs")).$narrowType<{ state: JobState }>().where(kx.inList(db, "id", [...ids], "bigint"));
+
+/** jobsQuery's rows by id, as loadJobs gives them. */
+export function jobsFrom(rows: readonly unknown[], out = new Map<number, JobRow>()): Map<number, JobRow> {
+  for (const r of rows as JobRow[]) out.set(Number(r.id), r);
   return out;
 }
 

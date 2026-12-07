@@ -13,11 +13,16 @@ import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toISOString();
 
-/** Upper bounds on the statements, by items loaded, cold and warm; the reducer step's under `step`. `one`: with the per-item rows in one statement. */
+/**
+ * Upper bounds on the statements, by items loaded, cold and warm; the reducer step's under `step`. `one`: with the per-item rows
+ * in one statement and the conditional rows in one more (src/data/item/facts-round.ts); warm, its Postgres round trips are bounded
+ * too (`warmTrips`).
+ */
 const BUDGET = {
   loaders: { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116 },
-  one: { cold: { 1: 23, 16: 29, 100: 64 }, warm: { 1: 6, 16: 13, 100: 48 }, step: 60 },
+  one: { cold: { 1: 21, 16: 21, 100: 21 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 58 },
 } as const;
+const warmTrips = 3;
 
 let current: World[] = [];
 afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
@@ -78,6 +83,7 @@ for (const way of ["loaders", "one"] as const) for (const k of [1, 16, 100] as c
       assert.equal(value.size, k, "every PR has facts");
       console.log(`facts of ${k} (${way}), ${run}: ${shown(stats)}`);
       assert.ok(stats.statements <= BUDGET[way][run][k], `facts of ${k} (${way}), ${run}: ${stats.statements} statements, budget ${BUDGET[way][run][k]}`);
+      if (way === "one" && run === "warm" && stats.roundTrips) assert.ok(stats.roundTrips <= warmTrips, `facts of ${k} (one), warm: ${stats.roundTrips} round trips, budget ${warmTrips}`);
     }
   });
 }

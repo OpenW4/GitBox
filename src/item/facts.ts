@@ -49,7 +49,7 @@ import { isAncestor } from "../deps/history.ts";
 import { SHARED_NAME } from "../sandbox/command.ts";
 import { readTested, type TestedRead } from "../task/kinds/ci-fix.ts";
 import { sensitiveReader, type SensitiveRead } from "../core/sensitive-read.ts";
-import { mergeCallLive } from "../merge/adapter.ts";
+import { mergeCallLive, mergeCallLiveOf } from "../merge/adapter.ts";
 import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
@@ -1591,7 +1591,7 @@ function roundAsksOf(o: {
   const mainCi = new Set(onRed.map((k) => k.repo));
   const alone: ItemKey[] = [], cars = new Set<number>(), batchPrs: ItemKey[] = [];
   const prHeadFailures: [string, string][] = [], ciRuns: { repo: string; number: number; head: string }[] = [], questions: ItemKey[] = [], history: ItemKey[] = [];
-  const ciTimes = new Set<string>(), required = new Set<string>();
+  const ciTimes = new Set<string>(), required = new Set<string>(), jobs: number[] = [];
   for (const k of prKeys) {
     const key = keyOf(k), row = rowOf(k), head = headOfPr(k);
     const m = one.membership.get(key), b = m ? one.batches.get(m.batchId) : undefined;
@@ -1601,7 +1601,11 @@ function roundAsksOf(o: {
     if (e && !ejectionReleased(one.released, ref, e)) { alone.push(k); cars.add(e.car); }
     const stored = one.checks.get(key), atHead = stored?.head_oid === head ? stored : undefined;
     const checks = atHead ? parseStoredChecks(atHead.checks) : [];
-    if (atHead) ciRuns.push({ repo: k.repo, number: k.number, head });
+    // ownCiOf reads the run only while AutoCraft CI's check fails at the head.
+    if (checks.some((c) => c.name === CI_CHECK_NAME && c.state === "failure")) ciRuns.push({ repo: k.repo, number: k.number, head });
+    const call = row.mergeStarted?.head === head ? row.mergeStarted.call : null;
+    if (call?.by === "job") jobs.push(call.job.id);
+    else if (call) cars.add(call.batch);
     if (checks.some((c) => c.state === "failure")) {
       prHeadFailures.push([k.repo, head]);
       if (row.goal === "merge") mainCi.add(k.repo);
@@ -1620,7 +1624,7 @@ function roundAsksOf(o: {
     instructions: { items: prKeys.filter((k) => reviewsOfGate(one.gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED")), counts: instructs },
     checks: batchPrs,
     stepTasks: { step: BUILD_CHECK_STEP, items: prKeys.filter((k) => o.noCi.has(k.repo) && rowOf(k).goal === "merge"), perItem: 20 },
-    prHeadFailures, ciRuns, questions, history, ciTimes: [...ciTimes], required: [...required],
+    prHeadFailures, ciRuns, questions, history, ciTimes: [...ciTimes], required: [...required], jobs,
     ...(faulted ? { ownFault: { after: o.releasedAt } } : {}),
   };
 }
@@ -1824,7 +1828,7 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
   } : undefined;
   /** What a round reads for `needs` that the rows read so far do not answer. */
   const missing = (needs: readonly Need[]): RoundAsks => {
-    const a = { ciRuns: [] as { repo: string; number: number; head: string }[], tasks: [] as number[], questions: [] as ItemKey[], history: [] as ItemKey[], ciTimes: [] as string[], required: [] as string[], prHeadFailures: [] as [string, string][], mainCi: [] as string[] };
+    const a = { ciRuns: [] as { repo: string; number: number; head: string }[], tasks: [] as number[], questions: [] as ItemKey[], history: [] as ItemKey[], ciTimes: [] as string[], required: [] as string[], prHeadFailures: [] as [string, string][], mainCi: [] as string[], jobs: [] as number[], batches: [] as number[] };
     let fault = false;
     for (const n of needs) {
       if (n.kind === "healthy" && n.layer === "harness" && ownHealth && g.round?.ownFault == null) fault = true;
@@ -1832,6 +1836,8 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
       else if (n.kind === "task" && !asked("tasks", String(n.id))) a.tasks.push(n.id);
       else if ((n.kind === "questions" || n.kind === "history") && !asked(n.kind, keyOf(n.item))) a[n.kind].push(n.item);
       else if (n.kind === "ci-times" && !asked("ciTimes", n.repo)) a.ciTimes.push(n.repo);
+      else if (n.kind === "merge-call" && n.started.call.by === "job" && !asked("jobs", String(n.started.call.job.id))) a.jobs.push(n.started.call.job.id);
+      else if (n.kind === "merge-call" && n.started.call.by !== "job" && !asked("batches", String(n.started.call.batch))) a.batches.push(n.started.call.batch);
       else if (n.kind === "required" && !recalledRequired(n.repo) && !asked("required", n.repo)) a.required.push(n.repo);
       else if (n.kind === "no-new" || n.kind === "triage" || n.kind === "from-default") {
         const head = n.kind === "triage" ? n.sum.head : n.head;
@@ -1885,7 +1891,12 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
       case "from-default":
         return await fromDefault(db, repoReads, n.item, n.head, n.failing, n.current, g.nowMs, deps,
           deferred ? (read) => deps.readLater!(`tested:${keyOf(n.item)}@${n.head}`, read) : undefined, stored);
-      case "merge-call": return await mergeCallLive(db, n.started);
+      case "merge-call": {
+        const call = n.started.call;
+        if (call.by === "job" && asked("jobs", String(call.job.id))) return mergeCallLiveOf(n.started, g.round!.jobs.get(call.job.id), undefined);
+        if (call.by !== "job" && asked("batches", String(call.batch))) return mergeCallLiveOf(n.started, undefined, g.round!.batches.get(call.batch));
+        return await mergeCallLive(db, n.started);
+      }
       case "history": return asked("history", keyOf(n.item)) ? g.round!.history.get(keyOf(n.item)) ?? [] : await tasksOf(db, n.item);
       case "ci-run": case "task": return await ciNeed(db, n, (l) => deps.layerHealthy(l, db));
     }

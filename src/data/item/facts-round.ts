@@ -16,6 +16,8 @@ import { ownFaultQuery, tasksAllQuery, tasksFrom } from "../task/index.ts";
 import { buildTasksFrom, buildTasksQuery, ciRunsAtFrom, ciRunsAtQuery, stepTasksFrom, stepTasksQuery, type CiRunRow, type TaskRecord } from "../build/index.ts";
 import { failuresFrom, failuresKey, mainFailuresQuery, prHeadFailuresQuery, requiredCheckNamesFrom, requiredCheckNamesQuery, type MainFailures, type PrHeadFailures } from "../merge/index.ts";
 import { batchViews, toBatchView } from "../merge/read.ts";
+import { jobsFrom, jobsQuery } from "../jobs/queue.ts";
+import type { JobRow } from "../jobs/types.ts";
 import type { BatchView } from "../merge/types.ts";
 import { itemsFrom, itemsQuery } from "../mirror/items.ts";
 import { checksFrom, checksQuery } from "../mirror/checks.ts";
@@ -64,6 +66,8 @@ export type RoundAsks = {
   files?: readonly ItemKey[];
   /** Event keys applied to their items (eventApplied). */
   applied?: readonly { item: ItemKey; key: string }[];
+  /** Job rows by id (loadJobs). */
+  jobs?: readonly number[];
 };
 
 /** What one round read, by the keys its loaders give; `asked` holds every asked key (`<set>:<key>`), with or without a row. */
@@ -89,12 +93,13 @@ export type RoundRows = {
   itemRows: Map<string, ItemRow>;
   files: Map<string, FileRow[]>;
   applied: Set<string>;
+  jobs: Map<number, JobRow>;
 };
 
 export const emptyRound = (): RoundRows => ({
   asked: new Set(), prHeadFailures: new Map(), mainFailures: new Map(), mainCi: new Map(), ownFault: null, ciRuns: new Map(), tasks: new Map(), questions: new Map(),
   history: new Map(), ciTimes: new Map(), required: new Map(), stepTasks: new Map(), batches: new Map(), checks: new Map(), eventLines: new Map(), instructions: new Map(),
-  cards: new Map(), prs: new Map(), itemRows: new Map(), files: new Map(), applied: new Set(),
+  cards: new Map(), prs: new Map(), itemRows: new Map(), files: new Map(), applied: new Set(), jobs: new Map(),
 });
 
 const ref = (k: ItemKey): string => `${k.repo}#${k.number}`;
@@ -197,6 +202,11 @@ export async function loadFactsRound(db: Db, asks: RoundAsks, into: RoundRows = 
   if (asks.applied?.length) {
     add("applied", eventsAppliedQuery(db, asks.applied), (r) => { for (const k of eventsAppliedFrom(r)) into.applied.add(k); });
     mark("applied", asks.applied.map((a) => `${ref(a.item)}:${a.key}`));
+  }
+  if (asks.jobs?.length) {
+    const ids = [...new Set(asks.jobs)];
+    add("jobs", jobsQuery(db, ids), (r) => { jobsFrom(r, into.jobs); });
+    mark("jobs", ids.map(String));
   }
   const q = queryDb(db);
   for (const part of kx.chunks(cols, COLUMNS)) {

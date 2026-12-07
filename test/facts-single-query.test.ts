@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { assertSameLoads, installFactsDeps, loadFactsMany, shadowFacts } from "../src/item/facts.ts";
 import { runHistory } from "./sim/property.ts";
-import { T0, T1, world, type World } from "./world-db.ts";
+import { CHECK, T0, T1, world, type World } from "./world-db.ts";
 
 let current: World[] = [];
 afterEach(() => { for (const w of current) w.close(); current = []; shadowFacts(null); installFactsDeps({}); });
@@ -61,5 +61,96 @@ test("both ways load the same facts for the rows few items have", async () => {
   const diffs = recordDiffs();
   const facts = await loadFactsMany(w.db, keys, T1);
   assert.equal(facts.size, 3, "every item has facts");
+  assert.deepEqual(diffs, []);
+});
+
+test("both ways load the same facts for the rare conditional reads", async () => {
+  const w = await (await world()).repo();
+  current.push(w);
+  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), tested: async () => null });
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  const head = (n: number) => `${n}`.padEnd(40, "b");
+  const failing = (name: string, conclusion = "failure") => JSON.stringify([{ name, state: "failure", status: "completed", conclusion }]);
+  const state = (n: number, extra = "") => run(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, updated_at${extra ? `, ${extra.split("=")[0]}` : ""})
+    VALUES ('app', ?, 'pr', 'working', 'merge', 'op', ?, 'github', ?${extra ? ", ?" : ""})`, n, T0, T0, ...(extra ? [extra.slice(extra.indexOf("=") + 1)] : []));
+  // The default branch: an older red head with stored failures, and a newer green one.
+  const red = "d".repeat(40), cur = "c".repeat(40);
+  await run(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at, settled_state)
+    VALUES ('app', ?, 'main', 'red', ?, '[]', ?, ?, ?, ?, NULL)`, red, JSON.stringify([{ name: CHECK }]), T0, T0, T0, T0);
+  await run(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, committed_at, first_seen_at, state_changed_at, updated_at, settled_state)
+    VALUES ('app', ?, 'main', 'green', '[]', '[]', ?, ?, ?, ?, NULL)`, cur, T1, T1, T1, T1);
+  const keys = JSON.stringify({ [CHECK]: { steps: [], tests: ["t::a"], summary: null, bad: null, runId: 1 } });
+  await run("INSERT INTO main_ci_failures (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)", red, keys, T0);
+  // PR 4: a red-main PR AutoCraft opened (its intent applied), whose targets are the red head's failures.
+  await w.pr(4, { head: head(4), ci: "failure" });
+  await run("UPDATE items SET head_ref = ?, head_repo = (SELECT owner || '/' || name FROM repos WHERE name = 'app') WHERE repo = 'app' AND number = 4", `autocraft/red-main-${red}`);
+  await state(4);
+  await run("INSERT INTO item_events (repo, number, at, kind, event_key, actor, via, data, state_before, state_after, line) VALUES ('app', 4, ?, 'command', 'red-main:intent:app#4', 'op', 'red-main', '{}', 'idle', 'working', 'Fix red main')", T0);
+  // PR 5: a writer requested changes; each person's instructions on it.
+  await w.pr(5, { head: head(5) });
+  await state(5);
+  await run("INSERT INTO review_gates (repo, number, blocked, by_login, read_at, failures, reviews) VALUES ('app', 5, 1, 'rev', ?, 0, ?)", T0, JSON.stringify([{ login: "rev", state: "CHANGES_REQUESTED", at: T0, id: 1 }]));
+  await run("INSERT INTO item_events (repo, number, at, kind, event_key, actor, via, data, state_before, state_after, line) VALUES ('app', 5, ?, 'command', 'c5', 'op', 'github', ?, 'idle', 'working', 'merge')", T1, JSON.stringify({ by: { login: "op", at: T1 }, commands: [{ word: "merge" }] }));
+  // PR 6: AutoCraft CI's own run at the head ended without running, on a build task that failed with no results.
+  await w.pr(6, { head: head(6) });
+  await run("UPDATE pr_checks SET overall = 'failure', checks = ? WHERE repo = 'app' AND number = 6", failing("AutoCraft CI", "cancelled"));
+  await state(6);
+  const task = Number(((await w.db.prepare(`INSERT INTO build_tasks (step, repo, number, head_sha, requires, plan, state, queued_at, ended_at, results)
+    VALUES ('ci', 'app', 6, ?, '{}', '[]', 'failed', ?, ?, '[]') RETURNING id`).get(head(6), T0, T0)) as { id: number | string }).id);
+  await run("INSERT INTO ci_runs (repo, number, head, task_id, attempts, state, conclusion, summary, created_at, ended_at) VALUES ('app', 6, ?, ?, 1, 'ended', 'cancelled', 'No pod.', ?, ?)", head(6), task, T0, T0);
+  // PR 7: a fruitless restart of its CI, answered since.
+  await w.pr(7, { head: head(7), ci: "pending" });
+  await run("UPDATE pr_checks SET overall = 'none', checks = '[]' WHERE repo = 'app' AND number = 7");
+  await state(7);
+  await run("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at, done_at, result) VALUES ('app', 7, 'restart-ci', ?, 'done', ?, ?, ?, ?)",
+    JSON.stringify({ kind: "restart-ci", item: { repo: "app", number: 7 }, head: head(7) }), T0, T0, T0, JSON.stringify({ runs: 0, rerun: [] }));
+  await run(`INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, inbox, state, answered_by, answered_at, answered_via, answer_text, answer_commands)
+    VALUES ('app', 7, 'decision', 'CI is silent.', '[]', ?, ?, '[]', 'answered', 'op', ?, 'github', 'wait', '[]')`, JSON.stringify({ kind: "cannot", rule: "ci-silent", head: head(7) }), T0, T1);
+  // PR 8: a merge call the train runs in a job that is running.
+  await w.pr(8, { head: head(8) });
+  const job = Number(((await w.db.prepare("INSERT INTO jobs (step, params, requested_by, requested_at, state, started_at) VALUES ('merge', '{}', 'pipeline', ?, 'running', ?) RETURNING id").get(T0, T0)) as { id: number | string }).id);
+  await run(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, merge_started_head, merge_started_at, merge_started_call, updated_at)
+    VALUES ('app', 8, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?, ?, ?)`, T0, head(8), T0, JSON.stringify({ by: "job", job: { id: job, resumes: 0 } }), T0);
+  // PR 9: red on a test the default branch's red head also failed, with the head's logs read; PR 10 pins PR 9 in its manifest.
+  await w.pr(9, { head: head(9), ci: "failure" });
+  await state(9);
+  await run("INSERT INTO pr_head_failures (repo, head_sha, state, keys, reason, read_at) VALUES ('app', ?, 'read', ?, NULL, ?)", head(9), keys, T0);
+  await w.pr(10, { head: head(10) });
+  await run("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 10, 'pr', 'idle', ?)", T0);
+  await run("INSERT INTO item_links (repo, number, on_repo, on_number, source, head, pin, at) VALUES ('app', 10, 'app', 9, 'manifest', ?, 'p9', ?)", head(10), T0);
+  await run("UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 10");
+  await run("INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 10, ?, 'Cargo.toml', 1, 1, 'MODIFIED')", head(10));
+  const diffs = recordDiffs();
+  const facts = await loadFactsMany(w.db, [4, 5, 6, 7, 8, 9, 10].map((number) => ({ repo: "app", number })), T1);
+  assert.equal(facts.size, 7, "every item has facts");
+  const pr = (n: number) => facts.get(`app#${n}`) as any;
+  // Each rare path is reached, so the comparison covers its reads.
+  assert.ok(pr(4).redMainChange?.targetsAt, "the red-main PR has targets");
+  assert.ok(pr(5).merge.changesRequested, "the writer's review holds PR 5");
+  assert.ok(pr(6).ci.ownCiUnrun, "AutoCraft CI did not run at PR 6's head");
+  assert.ok(pr(7).ci.restart?.last?.answered, "the restart's question was answered");
+  assert.ok(pr(8).merge.inFlight, "the merge call is live");
+  assert.ok(pr(9).ci.fromDefault, "PR 9's failures came from the default branch");
+  assert.deepEqual(diffs, []);
+});
+
+test("both ways load the same facts in a repo with no CI", async () => {
+  const w = await (await world()).repo();
+  current.push(w);
+  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), knownBuild: async () => true });
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  for (const n of [1, 2]) {
+    const head = `${n}`.padEnd(40, "e");
+    await w.pr(n, { head });
+    await run("UPDATE pr_checks SET overall = 'none', checks = '[]' WHERE repo = 'app' AND number = ?", n);
+    await run("INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, updated_at) VALUES ('app', ?, 'pr', 'working', 'merge', 'op', ?, 'github', ?)", n, T0, T0);
+    // PR 1's build and test passed at its head; PR 2's is queued.
+    await run(`INSERT INTO build_tasks (step, repo, number, head_sha, requires, plan, state, queued_at, ended_at, results)
+      VALUES ('ci-build-test', 'app', ?, ?, '{}', '[]', ?, ?, ?, '[]')`, n, head, n === 1 ? "done" : "queued", T0, n === 1 ? T0 : null);
+  }
+  const diffs = recordDiffs();
+  const facts = await loadFactsMany(w.db, [1, 2].map((number) => ({ repo: "app", number })), T1);
+  assert.equal(facts.size, 2, "every item has facts");
+  assert.ok((facts.get("app#1") as any).ci.build && (facts.get("app#2") as any).ci.build, "AutoCraft's build is each head's check");
   assert.deepEqual(diffs, []);
 });
