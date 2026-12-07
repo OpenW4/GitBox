@@ -23,6 +23,15 @@ export async function enabled(db: Db): Promise<V2Enabled> {
 
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
+/**
+ * What a request body costs from the login's command-item budget: its number of items, or 1 when the list is missing, empty
+ * or not one a request takes (it is refused with a 400 anyway).
+ */
+export function itemCount(json: unknown): number {
+  const raw = obj(json).items;
+  return Array.isArray(raw) && raw.length >= 1 && raw.length <= ITEMS_MAX ? raw.length : 1;
+}
+
 function itemOf(v: unknown): ItemKey {
   const o = obj(v);
   if (typeof o.repo === "string" && o.repo && Number.isInteger(o.number) && (o.number as number) > 0) return { repo: o.repo, number: o.number as number };

@@ -32,7 +32,7 @@ async function fresh(k8s = true): Promise<World> {
 }
 
 const envOf = (w: World, role: Role, login = role === "operator" ? OPERATOR : "maint", canWrite = true, canAnswer = true, mayUseWorkspaces = true): McpEnv => ({
-  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0,
+  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => canWrite, canRead: async () => true }),
 });
 
