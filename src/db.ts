@@ -407,6 +407,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["build_pod_runs", "node", "TEXT"],
   ["build_pod_runs", "reserved_cpu_m", "INTEGER"],
   ["build_pod_runs", "reserved_mem_bytes", "INTEGER"],
+  // The run's reserved limits of CPU and memory, which a quota on limits.cpu or limits.memory counts (src/build/launcher.ts readView); null on runs of before them.
+  ["build_pod_runs", "reserved_lim_cpu_m", "INTEGER"],
+  ["build_pod_runs", "reserved_lim_mem_bytes", "INTEGER"],
   ["build_pod_runs", "disruptions", "INTEGER NOT NULL DEFAULT 0"],
   ["build_pod_runs", "replaces", "INTEGER NOT NULL DEFAULT 0"],
   // How far a running step container's output reached the task log (src/build/launcher.ts podLog).

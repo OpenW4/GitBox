@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { computeCapacity, feedbackCapacity, podRequest, poolRoom, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
+import { computeCapacity, feedbackCapacity, heldByRuns, podRequest, poolRoom, quotaRoom, toCapNode, toCapPod, type CapNode, type CapPod, type CapacitySettings, type Res } from "../src/build/capacity.ts";
 import type { KPod } from "../src/build/kube-api.ts";
 import { BUILD_CLASS_FLOOR } from "../src/build/pods.ts";
 import { FETCH_LABEL, WORKSPACE_APP } from "../src/build/workspace-pods.ts";
@@ -111,4 +111,26 @@ test("a workspace pool holds what it has plus what fits, under its ceiling, and 
   const limits = cap({ nodes: [node("a", 16, 64)], quota: { cpu: Infinity, mem: Infinity, limMem: 16 * GI } });
   assert.equal(poolRoom(20, 3, limits, ws, false), 4, "a quota on memory limits bounds it");
   assert.equal(poolRoom(20, 3, roomy, ws, true), 3, "a stalled pool keeps what it holds");
+});
+
+test("a build run holds the quota share of its reservation its live pod does not use", () => {
+  const run = (podName: string | null, lim: number | null = null) => ({ pod: podName, cpuM: 4000, memBytes: 8 * GI, limCpuM: lim === null ? null : lim * 1000, limMemBytes: lim === null ? null : lim * GI });
+  const fetch = toCapPod({
+    metadata: { name: "fetch" },
+    spec: { containers: [{ name: "step-0", resources: { requests: { cpu: "1", memory: "2Gi" }, limits: { cpu: "4", memory: "6Gi" } } }] },
+    status: { phase: "Running" },
+  } as KPod);
+  const smaller = heldByRuns([run("fetch", 10)], [fetch]);
+  assert.ok(smaller.cpu > 0 && smaller.mem > 0, "a smaller pod leaves part of the reservation held");
+  assert.ok(smaller.limCpu > 0 && smaller.limMem > 0, "and part of its stored limits");
+  assert.deepEqual([smaller.mem + fetch.request.mem, smaller.limMem + fetch.request.limMem!], [8 * GI, 10 * GI], "with the pod's share, the whole reservation");
+  for (const [why, held] of [
+    ["no pod", heldByRuns([run(null)], [fetch])],
+    ["a pod not listed", heldByRuns([run("gone")], [fetch])],
+    ["an ended pod", heldByRuns([run("fetch")], [{ ...fetch, phase: "Succeeded" }])],
+  ] as const) assert.deepEqual([held.cpu, held.mem], [4000, 8 * GI], `${why}: the whole reservation is held`);
+  const larger = heldByRuns([run("big", 1)], [pod("big", "a", 8, 16, { request: { cpu: 8000, mem: 16 * GI, limCpu: 16000, limMem: 32 * GI } })]);
+  assert.deepEqual(larger, { cpu: 0, mem: 0, limCpu: 0, limMem: 0 }, "a pod larger than the reservation holds nothing beyond itself");
+  const unstored = heldByRuns([run(null)], []);
+  assert.deepEqual([unstored.limCpu, unstored.limMem], [0, 0], "limits a run did not store hold nothing");
 });

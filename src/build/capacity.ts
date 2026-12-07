@@ -3,6 +3,8 @@
  * its allocatable minus the requests of every pod it is given that is not a build pod, minus our own reservations there (each
  * build run's, and each workspace pod's request on its node: the row's, the warm node it is pinned to, or the one its pod was placed on), minus a per-node reserve. Build pods are
  * excluded because each run reserves its largest stage's request for its whole life, so the pod itself would count twice.
+ * The quota counts the pods that live; a run whose current pod is smaller than its reservation, or that has none, holds the
+ * rest (heldByRuns), so the run's larger pod later finds that share of the quota free.
  */
 import type { KContainerSpec, KNode, KPod, KResourceQuota } from "./kube-api.ts";
 import { APP_LABEL, quantity } from "./pods.ts";
@@ -103,11 +105,24 @@ export function podRequest(spec: KPod["spec"]): Res {
   return { cpu: Math.max(sum.cpu, initMax.cpu) + o.cpu, mem: Math.max(sum.mem, initMax.mem) + o.mem };
 }
 
+/** Effective limits of CPU and memory of a pod, counted as a quota on limits counts them: as podRequest does requests. */
+export function podLimits(spec: KPod["spec"]): { limCpu: number; limMem: number } {
+  const lim = (c: KContainerSpec) => resOf(c.resources?.limits);
+  const sum: Res = { cpu: 0, mem: 0 }, initMax: Res = { cpu: 0, mem: 0 };
+  for (const c of spec?.containers ?? []) { const r = lim(c); sum.cpu += r.cpu; sum.mem += r.mem; }
+  for (const c of spec?.initContainers ?? []) {
+    const r = lim(c);
+    if (c.restartPolicy === "Always") { sum.cpu += r.cpu; sum.mem += r.mem; } else { initMax.cpu = Math.max(initMax.cpu, r.cpu); initMax.mem = Math.max(initMax.mem, r.mem); }
+  }
+  const o = resOf(spec?.overhead);
+  return { limCpu: Math.max(sum.cpu, initMax.cpu) + o.cpu, limMem: Math.max(sum.mem, initMax.mem) + o.mem };
+}
+
 export function toCapPod(p: KPod): CapPod {
   const sched = p.status?.conditions?.find((c) => c.type === "PodScheduled");
   return {
     name: p.metadata.name, node: p.spec?.nodeName || null, phase: p.status?.phase ?? "Unknown", priority: p.spec?.priority ?? 0,
-    request: podRequest(p.spec), ours: p.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"],
+    request: { ...podRequest(p.spec), ...podLimits(p.spec) }, ours: p.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"],
     unschedulable: sched?.status === "False" && sched.reason === "Unschedulable",
     workspace: p.metadata.labels?.["app.kubernetes.io/name"] === WORKSPACE_APP || p.metadata.labels?.[BUILD_LABEL] !== undefined || p.metadata.labels?.[FETCH_LABEL] !== undefined,
   };
@@ -140,6 +155,27 @@ export function quotaRoom(quotas: readonly KResourceQuota[]): Res | null {
 /** The smallest hard limit across the namespace's quotas; null when none limits what build pods use. A request above it never fits. */
 export function quotaHard(quotas: readonly KResourceQuota[]): Res | null {
   return acrossQuotas(quotas, (q, name, parse) => parse(q.status?.hard?.[name]));
+}
+
+/** A build run as the quota sees it: its current pod (null between pods) and what it reserved; limits null when not stored. */
+export type HeldRun = { pod: string | null; cpuM: number; memBytes: number; limCpuM: number | null; limMemBytes: number | null };
+
+/**
+ * The quota share build runs hold beyond their current pods: per run and key, its reservation less its live pod's request or
+ * limit (`pods`, the namespace's), never below none. A run with no pod, or whose pod is not listed or has ended, holds all of
+ * its reservation: the quota no longer counts that pod. A limit the run did not store holds nothing.
+ */
+export function heldByRuns(runs: readonly HeldRun[], pods: readonly CapPod[]): Required<Pick<Res, "cpu" | "mem" | "limCpu" | "limMem">> {
+  const live = new Map(pods.filter((p) => p.phase !== "Succeeded" && p.phase !== "Failed").map((p) => [p.name, p.request]));
+  const out = { cpu: 0, mem: 0, limCpu: 0, limMem: 0 };
+  for (const r of runs) {
+    const p = r.pod ? live.get(r.pod) : undefined;
+    out.cpu += Math.max(0, r.cpuM - (p?.cpu ?? 0));
+    out.mem += Math.max(0, r.memBytes - (p?.mem ?? 0));
+    if (r.limCpuM !== null) out.limCpu += Math.max(0, r.limCpuM - (p?.limCpu ?? 0));
+    if (r.limMemBytes !== null) out.limMem += Math.max(0, r.limMemBytes - (p?.limMem ?? 0));
+  }
+  return out;
 }
 
 /** The quota keys of `room` that `r` exceeds. */

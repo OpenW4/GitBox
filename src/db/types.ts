@@ -262,6 +262,8 @@ export interface BuildPodRuns {
   node: string | null;
   reserved_cpu_m: number | null;
   reserved_mem_bytes: number | null;
+  reserved_lim_cpu_m: number | null;
+  reserved_lim_mem_bytes: number | null;
   disruptions: Generated<number>;
   replaces: Generated<number>;
   log_positions: Generated<string>;
@@ -4059,7 +4061,7 @@ export const COLUMNS = {
   autorepins: ["repo", "number", "ref_repo", "ref_number", "login", "github_id", "requested_at", "state", "sha", "head", "task_id", "tries", "tried_at", "to_head", "result", "done_at", "notice", "ref_branch"],
   build_artifacts: ["task_id", "name", "bytes", "content_type", "file"],
   build_envs: ["id", "label", "kind", "enabled", "slots", "confidential", "confidential_since", "confidential_online_at", "key_hash", "capabilities", "reported_slots", "version", "paused_reason", "last_seen_at", "created_at", "updated_by", "updated_at", "settings", "health", "health_at", "reported_workspace_slots"],
-  build_pod_runs: ["task_id", "env_id", "key_hash", "pvc", "stage", "pod", "pod_created_at", "prepared", "results", "failed", "ran", "logged", "create_tries", "failing_since", "retry_at", "started_at", "node", "reserved_cpu_m", "reserved_mem_bytes", "disruptions", "replaces", "log_positions", "image", "restarts", "waited_ms", "waiting_since"],
+  build_pod_runs: ["task_id", "env_id", "key_hash", "pvc", "stage", "pod", "pod_created_at", "prepared", "results", "failed", "ran", "logged", "create_tries", "failing_since", "retry_at", "started_at", "node", "reserved_cpu_m", "reserved_mem_bytes", "reserved_lim_cpu_m", "reserved_lim_mem_bytes", "disruptions", "replaces", "log_positions", "image", "restarts", "waited_ms", "waiting_since"],
   build_sizes: ["repo", "memory_request_bytes", "memory_limit_bytes", "updated_at", "reason", "warm_target", "memory_source"],
   build_state: ["key", "value", "updated_at"],
   build_task_logs: ["task_id", "seq", "step", "chunk"],

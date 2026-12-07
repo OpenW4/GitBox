@@ -149,7 +149,14 @@ export type ClaimInputs = {
   startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
 };
-export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
+/**
+ * `runs`: every pod run, placed on a node or not, with its current pod and what it reserved (limits null on runs of before
+ * they were stored), so the quota can count the share a run holds beyond its current pod (src/build/launcher.ts readView).
+ */
+export type EnvPassState = {
+  envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[];
+  runs: { envId: string; pod: string | null; cpuM: number; memBytes: number; limCpuM: number | null; limMemBytes: number | null }[];
+};
 /** `step`: the step of the newest chunk read (null without one). */
 export type LogTail = { text: string; bytes: number; truncated: boolean; step: string | null };
 
