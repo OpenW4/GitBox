@@ -224,12 +224,15 @@ test("a later turn's fresh prompt, for a session its runner cannot resume, holds
   };
   let turns: TurnRequest[] = [], call = 10, report: SessionReport = { outcome: "pushed", summary: "Fix the crash" };
   const DETAIL = "the refused change breaks the frobnicator";
-  let refuse = 1;
+  let refuse = 1, unreadableAt = 0;
+  const answered: string[] = [];
   const deps: SessionDeps = {
     async turn(o) {
       turns.push(o);
       const id = String(++call);
+      answered.push(id);
       await o.queued?.(id);
+      if (answered.length === unreadableAt) return { callId: id, report: null, error: "no JSON", cost: 0.1 };
       return { callId: id, report, cost: 0.1 };
     },
     workspace,
@@ -245,6 +248,7 @@ test("a later turn's fresh prompt, for a session its runner cannot resume, holds
   };
   const tryTask = async (number: number, k: KindModule): Promise<Task> => {
     turns = [];
+    answered.length = 0;
     const task = await insertTask(db, { item: { repo: "demo", number }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
     await runTask(db, { ...(await loadTask(db, task.id))!, state: "running" }, run, k, deps);
@@ -256,19 +260,29 @@ test("a later turn's fresh prompt, for a session its runner cannot resume, holds
   assert.equal(turns.length, 2);
   assert.equal(turns[0]!.fresh, undefined, "a session's first turn is the task's prompt already");
   assert.equal(turns[0]!.resume, null, "a new session's first turn resumes nothing");
-  assert.equal(turns[1]!.resume, "11", "the follow-up resumes the first turn's call");
+  assert.equal(turns[1]!.resume, answered[0], "the follow-up resumes the first turn's call");
   assert.ok(turns[1]!.prompt.includes(DETAIL), "the resumed session gets the refusal");
   const fresh = turns[1]!.fresh ?? "";
   assert.ok(fresh.includes(`task ${refused.id}`), "a new session gets the task's prompt");
   assert.ok(fresh.includes(DETAIL), "and the refusal");
   assert.ok(fresh.includes("git status"), "and is told to look at the tree the earlier session left");
+  assert.ok(!/\bagain\b|You reported/.test(fresh), "and is not told of a report it never wrote");
+
+  // A refusal, then a reply that is not the report: a new session for the report ask still hears of the refusal.
+  refuse = 1;
+  unreadableAt = 2;
+  await tryTask(23, kind);
+  unreadableAt = 0;
+  assert.equal(turns.length, 3);
+  assert.equal(turns[2]!.resume, answered[1], "the report ask resumes the refused turn's call");
+  assert.ok((turns[2]!.fresh ?? "").includes(DETAIL), "a new session for the report ask still hears of the refusal");
 
   // A lint ask: a new session writes the report itself, with the problems kept out of its texts.
   const MESSAGE = "name no frobnicator in the summary";
   report = { outcome: "nothing-to-do", summary: "The frobnicator already does it" };
   const linted = await tryTask(22, { ...kind, lint: async (_db, _t, _r, o) => o.stage === "first" ? [{ field: "summary", message: MESSAGE, text: "frobnicator" }] : [] });
   assert.equal(turns.length, 2);
-  assert.equal(turns[1]!.resume, "13");
+  assert.equal(turns[1]!.resume, answered[0]);
   assert.ok(turns[1]!.prompt.includes(MESSAGE));
   const lintFresh = turns[1]!.fresh ?? "";
   assert.ok(lintFresh.includes(`task ${linted.id}`) && lintFresh.includes(MESSAGE), "a new session gets the task's prompt and the problems");

@@ -474,15 +474,22 @@ export const REPORT_FRESH_MESSAGE = "The earlier session's last reply was not th
 export const LOST_REPLY_MESSAGE = "AutoCraft restarted and lost your last reply before it read the report. Do not use tools. Reply with only the JSON report object again, as the instructions describe.";
 /** Asked of a session that reported `pushed` with a tree that holds no change. */
 export const NO_CHANGE_MESSAGE = "You reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or reply with the report that says what you found instead.";
+/** NO_CHANGE_MESSAGE as a new session reads it: the earlier session reported `pushed`, this one has written no report yet. */
+export const NO_CHANGE_FRESH_MESSAGE = "The earlier session reported `pushed`, but the tree in /work/src holds no change against the commit it was seeded at. Make the change with your tools, or write the JSON report that says what you found instead.";
 
-/** The follow-up turn for a gate refusal: every problem, with its file and line where the gate named one. */
-export function refusalMessage(problems: GateProblem[]): string {
+/**
+ * The follow-up turn for a gate refusal: every problem, with its file and line where the gate named one. `fresh`: as a new
+ * session reads it (TurnRequest.fresh), which writes the report itself.
+ */
+export function refusalMessage(problems: GateProblem[], o: { fresh?: boolean } = {}): string {
   const lines = problems.map((p) => `- ${p.path ? `${p.path}${p.line ? `:${p.line}` : ""}: ` : ""}${p.detail} (${p.step}, ${p.code})`);
+  if (o.fresh) return `AutoCraft's checks refused the earlier session's change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then write the JSON report yourself. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
   return `AutoCraft's checks refused your change before the push:\n${lines.join("\n")}\n\nFix each problem in /work/src with your tools, or undo the part of the change that causes it, then reply with the JSON report again. If the task cannot be done without the refused change, say so in the report with outcome failed.`;
 }
 
-/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). */
-export function unusableMessage(why: string): string {
+/** The follow-up turn for a change the harness cannot take from the tree (too large, not text, does not apply). `fresh`: as for refusalMessage. */
+export function unusableMessage(why: string, o: { fresh?: boolean } = {}): string {
+  if (o.fresh) return `AutoCraft could not take the earlier session's change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then write the JSON report yourself. If the task cannot be done so, say so in the report with outcome failed.`;
   return `AutoCraft could not take your change from /work/src: ${why}.\n\nMake the change smaller and keep it to source text: remove build output, generated or vendored files and large data from /work/src, then reply with the JSON report again. If the task cannot be done so, say so in the report with outcome failed.`;
 }
 
@@ -1167,13 +1174,14 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
-  // The follow-up as a new session reads it after the task's prompt and SESSION_GONE_NOTE: the turn's fresh prompt, sent when its
-  // session's resume is refused or withdrawn (turnCall). Null for a session's first turn (its prompt is the task's prompt
-  // already), for a cut (which starts a new session itself) and for a lost reply (asked again, never in a fresh session).
-  let again: string | null = null;
-  const followUp = (text: string, freshText = text): void => {
+  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and SESSION_GONE_NOTE: the
+  // turn's fresh prompt, sent when its session's resume is refused or withdrawn (turnCall). Empty for a session's first turn (its
+  // prompt is the task's prompt already), after a cut (which starts a new session itself) and for a lost reply (asked again,
+  // never in a fresh session). A later ask adds to the earlier ones: the new session hears of every refusal and lint problem.
+  let again: string[] = [];
+  const followUp = (text: string, freshText: string): void => {
     prompt = text;
-    again = freshText;
+    again.push(freshText);
   };
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
@@ -1241,7 +1249,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
     }
     refusals++;
-    followUp(refusalMessage(g.problems));
+    followUp(refusalMessage(g.problems), refusalMessage(g.problems, { fresh: true }));
     return null;
   };
   for (;;) {
@@ -1258,7 +1266,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       const ready = st.result ? st : await replayable(st);
       if (!ready) {
         prompt = LOST_REPLY_MESSAGE;
-        again = null;
+        again = [];
         continue;
       }
       const out = await atGate(ready, end);
@@ -1273,7 +1281,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
       ...(prompt === LOST_REPLY_MESSAGE && resume !== null && { askAgain: true as const }),
-      ...(resume !== null && again !== null && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again}` }),
+      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again.join("\n\n")}` }),
     });
     adopt = undefined;
     n++;
@@ -1291,7 +1299,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
         await noteRun(db, run.id, { addLoginCuts: 1 });
       }
       prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText))}`;
-      again = null;
+      again = [];
       resume = null;
       continue;
     }
@@ -1352,13 +1360,13 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     const change = await c.w.readChange(db, ws, c.seed.ref, commitMessage(task, report));
     if (!change) {
       if (emptyAsks++ >= 1) return failed("the session reported a change, but the tree holds none");
-      followUp(NO_CHANGE_MESSAGE);
+      followUp(NO_CHANGE_MESSAGE, NO_CHANGE_FRESH_MESSAGE);
       continue;
     }
     if ("fails" in change) return failed(change.fails);
     if ("unusable" in change) {
       if (unusableAsks++ >= 1) return failed(`the change could not be taken from the tree: ${change.unusable}`);
-      followUp(unusableMessage(change.unusable));
+      followUp(unusableMessage(change.unusable), unusableMessage(change.unusable, { fresh: true }));
       continue;
     }
     const data: GateStageData = {
