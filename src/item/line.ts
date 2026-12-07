@@ -249,6 +249,8 @@ function waitDraft(wait: Wait): Draft {
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
             : d.stuck?.length
               ? said(t("Waiting for CI on {head}: {checks} stayed pending past the settle bound, so AutoCraft restarts the head's workflow runs; ends when they report or the head changes.", { head, checks: d.stuck.join(", ") }), t("Waiting for CI on {head}: {checks} stayed pending", { head, checks: plain(d.stuck.join(", ")) }))
+            : d.spent
+              ? said(t("Waiting for CI on {head} to report, with no run AutoCraft can restart there; ends when a check reports or the head changes.", { head }), t("Waiting for CI on {head} to report", { head }))
             : (d.total === 0 || d.reportBy) && d.restart
               ? said(t("Waiting for CI on {head} to report after AutoCraft restarted its runs; ends when a check reports or the head changes.", { head }), t("Waiting for CI on {head} to report after AutoCraft restarted its runs", { head }))
               : d.total === 0 || d.reportBy
