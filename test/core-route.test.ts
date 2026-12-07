@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, claimClass, ownRunner, type AheadView, passRouter, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -451,6 +451,68 @@ test("after one routing pass no task waits for a runner while one that may take 
     for (const b of [...routingBreaks(v0, cands, runnable, routes), ...reasonBreaks(v0, cands, runnable, routes), ...talkBreaks(v0, cands), ...lineBreaks(v0, cands, runnable)]) breaks.push(`seed ${seed}: ${b}`);
   }
   assert.deepEqual(breaks.slice(0, 5), []);
+});
+
+/** A slot budget as routedTasks reads it (src/item/facts.ts podsOf): `slots` and those in use, and the items holding a workspace. */
+const budgetOf = slotBudgetOf;
+
+/** Workspace slots a pass's bound tasks take, in claim order; breaks where one is over the budget. */
+function slotUse(v: RouteView, cands: RouteCand[], routes: ReadonlyMap<number, unknown>, b: SlotBudget): { used: number; breaks: string[] } {
+  let used = 0;
+  const breaks: string[] = [];
+  for (const c of claimOrder(cands, v.score, v.now)) {
+    if (!routes.has(c.task.id) || (c.task.pushes && b.holds(c))) continue;
+    used++;
+    if (used > b.free) breaks.push(`task ${c.task.id} takes slot ${used} of ${b.free} free`);
+    else if (!c.task.pushes && used > b.readOnly) breaks.push(`read-only task ${c.task.id} takes slot ${used} of the ${b.readOnly} read-only tasks may take`);
+  }
+  return { used, breaks };
+}
+
+test("a pass under a workspace slot budget never binds past it, and no task the slots left would fit waits while a runner has room", async () => {
+  const breaks: string[] = [];
+  for (let seed = 1; seed <= 400; seed++) {
+    const { v, cands, runnable } = randomWorld(seed);
+    const r = rng(seed + 100_000);
+    const slots = r.int(1, 4), active = r.int(0, slots);
+    const holders = new Set(cands.filter(({ task }) => task.pushes && r.chance(0.2)).map(({ task }) => itemId(task.item)));
+    const b = budgetOf(slots, active, holders);
+    const v0 = copyView(v);
+    const routes = await routeRunnable(v, cands, async (batch) => new Set(batch.flatMap(({ task }) => (runnable.has(task.id) ? [task.id] : []))), undefined, b);
+    const { used, breaks: over } = slotUse(v0, cands, routes, b);
+    for (const x of over) breaks.push(`seed ${seed}: ${x}`);
+    // The tasks the slots left after the pass would still take; the others may wait for a slot, not for a runner.
+    const fits = (c: RouteCand): boolean => (c.task.pushes && b.holds(c)) || (used + 1 <= b.free && (c.task.pushes || used + 1 <= b.readOnly));
+    const eligible = new Set(cands.filter((c) => runnable.has(c.task.id) && (routes.has(c.task.id) || fits(c))).map(({ task }) => task.id));
+    // routingBreaks also names a bound task that does not wait for a runner (none is eligible).
+    for (const x of routingBreaks(v0, cands, eligible, routes)) breaks.push(`seed ${seed}: ${x}`);
+  }
+  assert.deepEqual(breaks.slice(0, 5), []);
+});
+
+test("with one free workspace slot the pass binds the first task in claim order and a task whose item holds a workspace, and gives the runner room the others leave to it", async () => {
+  // A runner with room for two tasks; three pushing tasks on different items, the lightest of whose item holds a ready workspace.
+  const v = () => view([runner("mira", { slots: 3 })]);
+  const cands = [9, 5, 3].map((weight, i): RouteCand => ({ task: task(i + 1, "fix"), row: row(i + 1, { weight }) }));
+  const all = async () => new Set(cands.map(({ task }) => task.id));
+  assert.deepEqual([...(await routeRunnable(v(), cands, all)).keys()].sort(), [1, 2], "without a budget the runner's room decides");
+  let kept: AheadView | null = null;
+  const routes = await routeRunnable(v(), cands, all, (a) => { kept = a; }, budgetOf(2, 1, new Set(["app#3"])));
+  assert.deepEqual([...routes.keys()].sort(), [1, 3]);
+  const cutEntry = kept!.order.find((e) => e.item === "app#2");
+  assert.ok(cutEntry && cutEntry.route === null, "the task past the slots keeps its place in the pass the facts read, with no route");
+  assert.ok(placeIn(kept!, "app#2"), "its item reads a place");
+  // Every task takes a slot when no item holds a workspace: one task only.
+  assert.deepEqual([...(await routeRunnable(v(), cands, all, undefined, budgetOf(2, 1, new Set()))).keys()], [1]);
+});
+
+test("with the slots used up, the pass asks about only a few of the queued tasks, not the whole queue", async () => {
+  // A runner with room for two, one free slot, no holder, and 40 pushing tasks: the first task takes the slot, so no other task can fit.
+  const cands = Array.from({ length: 40 }, (_, i): RouteCand => ({ task: task(i + 1, "fix"), row: row(i + 1, { weight: 40 - i }) }));
+  let asked = 0;
+  const routes = await routeRunnable(view([runner("mira", { slots: 3 })]), cands, async (batch) => { asked += batch.length; return new Set(batch.map(({ task }) => task.id)); }, undefined, budgetOf(2, 1, new Set()));
+  assert.deepEqual([...routes.keys()], [1]);
+  assert.ok(asked <= 6, `asked about ${asked} of 40 tasks`);
 });
 
 /**
