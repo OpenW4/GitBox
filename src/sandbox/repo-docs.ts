@@ -4,7 +4,7 @@
 // One directory per repository and default-branch commit, outside the call's
 // working directory, mounted read-only at /repo-docs. The directories are on a
 // shared volume: every file system call here is asynchronous.
-import { mkdir, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { checkoutRoot, pruneCheckoutsSoon } from "./checkout.ts";
@@ -78,11 +78,10 @@ export async function repoDocsFor(repo: string, branch: string, d: DocsDeps = de
     const dest = join(root, repo, h.sha);
     if (!await exists(dest)) {
       const docs = await d.read(repo, branch, h.sha);
-      const tmp = `${dest}.tmp-${process.pid}`;
-      await rm(tmp, { recursive: true, force: true });
-      await mkdir(tmp, { recursive: true, mode: 0o700 });
+      // A directory of this call's own: calls for the same commit can run at once, and each publishes only a whole one.
+      await mkdir(dirname(dest), { recursive: true, mode: 0o700 });
+      const tmp = await mkdtemp(`${dest}.tmp-`);
       for (const [name, text] of Object.entries(docs)) if (DOC_FILES[name]) await writeFile(join(tmp, DOC_FILES[name]!), text, { mode: 0o644 });
-      await mkdir(dirname(dest), { recursive: true });
       try { await rename(tmp, dest); } catch (e) { await rm(tmp, { recursive: true, force: true }); if (!await exists(dest)) throw e; }
     } else {
       // A fresher time keeps the directory from the pruning below; pruning then sees an older time if this fails.

@@ -2,7 +2,8 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+// The clones are on a shared volume: every file system call here is asynchronous.
+import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { envVar } from "../env.ts";
@@ -13,9 +14,9 @@ export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./e
 import { failReason, type Exec, type ExecResult } from "./exec.ts";
 
 /** Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. */
-function warmClone(dir: string): boolean {
+async function warmClone(dir: string): Promise<boolean> {
   try {
-    return readdirSync(join(dir, "objects", "pack")).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
+    return (await readdir(join(dir, "objects", "pack"))).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
   } catch {
     return false;
   }
@@ -108,7 +109,7 @@ export class Git {
   private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
     if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-    if (warmClone(this.dir)) return await go();
+    if (await warmClone(this.dir)) return await go();
     return withFileLock(join(this.dir, FETCH_LOCK), async () => {
       if (await fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
       await sweepInterruptedFetch(this.dir);
@@ -143,7 +144,7 @@ export class Git {
    * repository is made under the fetch lock, so two processes never initialise one clone at once.
    */
   async init(): Promise<void> {
-    mkdirSync(this.dir, { recursive: true });
+    await mkdir(this.dir, { recursive: true });
     if (await this.made()) return;
     await withFileLock(join(this.dir, FETCH_LOCK), async () => {
       if (!(await this.made())) await this.must(["init", "--bare", "--quiet", "."]);
@@ -153,9 +154,9 @@ export class Git {
   /** Whether the directory holds a whole repository: GIT_DIR names it, so rev-parse succeeds only for one, and a whole init wrote `bare = true` beside HEAD. */
   private async made(): Promise<boolean> {
     if ((await this.git(["rev-parse", "--git-dir"])).code !== 0) return false;
-    if (!existsSync(join(this.dir, "HEAD"))) return true;
+    if (!await stat(join(this.dir, "HEAD")).then(() => true, () => false)) return true;
     try {
-      return /^\s*bare\s*=\s*true\s*$/m.test(readFileSync(join(this.dir, "config"), "utf8"));
+      return /^\s*bare\s*=\s*true\s*$/m.test(await readFile(join(this.dir, "config"), "utf8"));
     } catch {
       return false;
     }

@@ -96,6 +96,8 @@ async function receive(req: IncomingMessage, taskId: number, limit: number): Pro
       void unlink(path).catch(() => { /* not created */ });
       reject(e);
     };
+    // The open or a write can fail (the task's artifact directory removed meanwhile): without a listener the process ends.
+    out.on("error", fail);
     req.on("data", (c: Buffer) => {
       size += c.length;
       if (size > limit) {
@@ -105,7 +107,8 @@ async function receive(req: IncomingMessage, taskId: number, limit: number): Pro
     });
     req.on("error", fail);
     req.on("aborted", () => fail(new Error("upload aborted")));
-    req.on("end", () => out.end(() => resolve(path)));
+    // The callback also runs when the stream failed, with the error: `fail` takes that.
+    req.on("end", () => out.end((e?: Error | null) => { if (!e) resolve(path); }));
   });
 }
 

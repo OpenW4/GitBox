@@ -71,18 +71,30 @@ export function startWatchdog(o: WatchdogOptions = {}): Watchdog {
   };
   const thread = new Worker(new URL(import.meta.url), { workerData: data });
   thread.unref();
+  let started = false, ended = false;
   const ready = new Promise<void>((resolve, reject) => {
-    thread.once("message", () => resolve());
-    thread.once("error", reject);
+    // A thread that fails or exits, at the start or later, leaves the runner without the watchdog; the stall watcher still
+    // logs stalls once they end. Said once: an error is followed by the exit.
+    const lost = (why: string): void => {
+      if (ended) return;
+      ended = true;
+      try { writeSync(data.fd, `${data.prefix}the event loop watchdog ${started ? "stopped" : "did not start"}: ${why}\n`); } catch { /* nowhere to say it */ }
+      reject(new Error(why));
+    };
+    thread.once("message", () => { started = true; resolve(); });
+    thread.on("error", (e: Error) => lost(e.message));
+    thread.on("exit", (code) => lost(`its thread exited with code ${code}`));
   });
-  // A failed thread leaves the runner without the watchdog; the stall watcher still logs stalls once they end.
-  void ready.catch((e: Error) => { try { writeSync(data.fd, `${data.prefix}the event loop watchdog did not start: ${e.message}\n`); } catch { /* nowhere to say it */ } });
+  void ready.catch(() => { /* said above */ });
   return {
     beat: () => void Atomics.add(ints, BEAT, 1),
     step: (name) => put(STEP_SEQ, STEP_LEN, STEP_AT, name),
     section: (path) => put(SECTION_SEQ, SECTION_LEN, SECTION_AT, path),
     ready,
-    stop: () => void thread.terminate(),
+    stop: () => {
+      ended = true;
+      void thread.terminate();
+    },
   };
 }
 

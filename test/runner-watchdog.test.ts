@@ -19,7 +19,7 @@ test("a blocked event loop is reported while the block lasts, with its step and 
     await new Promise((ok) => setTimeout(ok, 250));
     stalls.step("the probe step");
     const before = signals;
-    const lines = section("probe", () => {
+    const lines = section("watched-section", () => {
       // A synchronous block: nothing on this thread runs until it ends, so whatever reaches the file came while it lasted.
       const sleep = new Int32Array(new SharedArrayBuffer(4));
       const until = Date.now() + 30_000;
@@ -33,7 +33,7 @@ test("a blocked event loop is reported while the block lasts, with its step and 
     for (const l of lines) {
       assert.match(l, /blocked/);
       assert.match(l, /the probe step/);
-      assert.match(l, /probe/);
+      assert.match(l, /last section entered watched-section/);
       if (process.platform === "linux") assert.match(l, /main thread state [A-Z]/);
     }
     // The signal reaches its handler once the loop runs again.
