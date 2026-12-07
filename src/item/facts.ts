@@ -1462,8 +1462,7 @@ const dataOf = (v: unknown): unknown => (typeof v === "function" ? "function"
 
 /** Throws on the parts of Gathered, and the items' facts, that the two ways load differently. */
 export const assertSameLoads: ShadowCheck = (a, b) => {
-  // `ahead` is the runner snapshot's kept read, the same code both ways: the second load may find the snapshot the first one left.
-  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => k !== "ahead" && !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
+  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
   const facts = [...new Set([...a.facts.keys(), ...b.facts.keys()])].filter((k) => !isDeepStrictEqual(a.facts.get(k), b.facts.get(k)));
   if ((a.gathered === null) !== (b.gathered === null) || parts.length || facts.length) {
     throw new Error(`facts differ between the loads: gathered ${parts.join(", ") || (a.gathered === null ? "null" : "-")}; facts of ${facts.join(", ") || "-"}`);
@@ -1481,12 +1480,14 @@ export function shadowFacts(check: ShadowCheck | "throw" | null): void {
 
 async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps, check: ShadowCheck): Promise<Map<string, Facts>> {
   return db.read(async () => {
-    const load = async (oneQuery: boolean): Promise<FactsLoad> => {
+    // The second load routes over the first one's runner snapshot: a step running beside this one may keep a newer snapshot
+    // between the two loads (core-route.ts cachedAhead), which is the same code both ways.
+    const load = async (oneQuery: boolean, ahead?: AheadView): Promise<FactsLoad> => {
       const d = { ...deps, oneQuery };
-      const got = await gather(db, items, now, d);
+      const got = await gather(db, items, now, d, ahead);
       return { gathered: got?.g ?? null, facts: got?.facts ?? new Map() };
     };
-    const off = await load(false), on = await load(true);
+    const off = await load(false), on = await load(true, off.gathered?.ahead);
     check(off, on);
     return off.facts;
   });
@@ -1573,9 +1574,9 @@ const recording = (got: ReadonlyMap<string, unknown>, needs: Map<string, Need>):
  * (recording which need each stops at) and reads those needs together, batched where a loader takes a set. Gives what it read
  * and the facts the rounds assembled (an item's facts are final in the round it asks for nothing more); null when no item is present.
  */
-export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps): Promise<{ g: Gathered; facts: Map<string, Facts> } | null> {
+export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps, ahead?: AheadView): Promise<{ g: Gathered; facts: Map<string, Facts> } | null> {
   const repoReads = loadCache(db);
-  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true);
+  const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true, ahead);
   if (!g) return null;
   // A stored reading of a holding review without its id or submission time (one stored before they were kept) gets a live read
   // after the step, which reduces the item again: otherwise nothing reads a PR nobody touches, and its takeover never comes due.
@@ -1650,8 +1651,11 @@ function repoWideNeeds(later: ReadonlyMap<string, unknown>): Map<string, unknown
   return new Map([...later].filter(([key]) => /^(healthy|ci-times|required|read-error):/.test(key)));
 }
 
-/** The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. */
-async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false) {
+/**
+ * The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. `givenAhead`:
+ * the runner snapshot to route over instead of reading one (the shadow check's second load).
+ */
+async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false, givenAhead?: AheadView) {
   const nowMs = Date.parse(now);
   const uniq = [...new Map(items.map((k) => [keyOf(k), k])).values()];
   const repoNames = [...new Set(uniq.map((k) => k.repo))];
@@ -1708,7 +1712,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
     one ? pickBy(one.perms, permPairs.map((p) => permKey(p.login, p.repo))) : loadPermissions(db, permPairs),
-    cachedAhead(db, nowMs) ?? keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs)).then((view): AheadView => ({ view, order: [] })),
+    givenAhead ?? cachedAhead(db, nowMs) ?? keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs)).then((view): AheadView => ({ view, order: [] })),
     keptRead(db, ctx, "envs", nowMs, () => loadEnvs(db, { enabled: true, nowMs })),
     Promise.resolve(ctx.merged),
     one ? pick(one.questions, present) : openQuestionsOf(db, present), one ? pick(one.tasks, present) : tasksOfMany(db, present, { limit: TASK_WINDOW }), one ? pick(one.effects, present) : effectsOfMany(db, present),
