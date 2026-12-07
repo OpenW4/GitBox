@@ -748,6 +748,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           if (key !== undefined && where && adopt !== undefined) placedCalls.set(key, { call: adopt, login: where.login });
           const queued = key === undefined ? undefined : async (id: string): Promise<void> => {
             await book.note(key, id, where?.login, where?.as.model);
+            // A pass call is the run's first model call but not its call to resume (call_id): the start gap counts from it.
+            await noteRun(db, run.id, { firstCallId: id });
             if (where) placedCalls.set(key, { call: id, login: where.login });
             // Queued after the pass was cut: its turn ends at the call's first poll.
             const why = cut.get(key);

@@ -284,8 +284,14 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   await stopped;
   const cut = (await loadRun(db, run.id))!;
   assert.equal(cut.callId, null, "a pass is not the run's call");
+  const calls = async () => (await db.get(db.k.selectFrom("task_runs").select(["call_id", "first_call_id"]).where("id", "=", run.id)))!;
+  const firstPass = (await calls()).first_call_id;
+  assert.ok(firstPass === "21" || firstPass === "22", "the run's first call is a pass's, so its start gap leaves out the passes' time");
 
   const end = await runTask(db, await running(), cut, review, deps);
+  const after = await calls();
+  assert.equal(after.first_call_id, firstPass, "the integrator's call does not replace the first call");
+  assert.equal(after.call_id, String(call), "the call to resume is the integrator's, never a pass's");
   const resumed = turns.slice(2);
   const passes = resumed.filter((o) => o.as?.promptId === "task.review.find");
   assert.deepEqual(passes.map((o) => o.adopt).sort(), ["21", "22"], "each pass takes back the call it had queued");
