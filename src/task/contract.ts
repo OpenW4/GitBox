@@ -621,6 +621,12 @@ export type TaskRun = {
   transcript: string | null;
   /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
   mergedDefault?: string;
+  /**
+   * What the failing checks' logs a ci-fix run's session was given showed: the checks with no readable log, or null when a log
+   * was read; absent when the run recorded none. A resumed run that goes on in the workspace holding those logs takes it; one
+   * whose session starts again with logs read afresh records what those show instead.
+   */
+  noLogChecks?: string[] | null;
 };
 
 /** The retry rule's answer for a failed run, an infra failure, or a nothing-to-do whose trigger still holds (design 3.5). */

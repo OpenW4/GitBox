@@ -9,6 +9,7 @@ import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
+import { insertRun, insertSession, insertTask, loadRun, pinNoLogChecks, sessionsOf } from "../src/data/task/index.ts";
 import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
@@ -283,13 +284,25 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
     const trigger: TaskTrigger = { failingChecks: ["Workers Builds"], failingTests: ["check:Workers Builds"] };
     const report: SessionReport = { outcome: "nothing-to-do", summary: "Not caused by this PR", notThePrs: true };
     const unread = async () => [{ check: "Workers Builds", text: "(no failed step's log could be read)\n", unread: true as const }];
-    const run = async (o: { logs?: () => Promise<{ check: string; text: string; unread?: true }[]>; redOnDefault?: () => Promise<boolean> } = {}) => {
+    const pinned: (string[] | null)[] = [];
+    // `inWorkspace`: a resumed run whose call is still open goes on in the workspace that holds its first inputs (no inputs placed).
+    const run = async (o: { logs?: () => Promise<{ check: string; text: string; unread?: true }[]>; redOnDefault?: () => Promise<boolean>; run?: Partial<TaskRun>; inWorkspace?: true } = {}) => {
       const w = world("ci-fix", trigger);
       const task = w.add(w.spec(), T0);
       task.state = "running";
       const deps = sessionDeps([structuredClone(report)], [], []);
       if (o.logs) deps.inputs = { ...deps.inputs, ciLogs: o.logs };
-      return await runCiFix(db, task, runOf(task, 1), { session: deps, tested: async () => ({ merge: false, base: null }), ...(o.redOnDefault && { redOnDefault: o.redOnDefault }) });
+      let r: TaskRun = { ...runOf(task, 1), ...o.run };
+      if (o.inWorkspace) {
+        const live = (await sessionsOf(db, item)).find((s) => s.form === "push" && s.state === "live");
+        task.sessionId = (live ?? await insertSession(db, { item, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: T0 })).id;
+        r = { ...r, workspaceId: "w1" };
+        deps.earlierCall = async () => "open";
+        deps.workspace = { ...deps.workspace!, workspaceAsIs: async (_d, _s, id) => ({ id, repo: item.repo, head: HEAD }), placeInputs: async () => assert.fail("a run that goes on in its workspace places no inputs") };
+      }
+      return await runCiFix(db, task, r, {
+        session: deps, tested: async () => ({ merge: false, base: null }), pinNoLog: async (_db, _id, checks) => { pinned.push(checks); }, ...(o.redOnDefault && { redOnDefault: o.redOnDefault }),
+      });
     };
     // No log, and an empty default branch fails nothing: the end names the checks, with no evidence that they are not the PR's.
     const none = await run({ logs: unread });
@@ -305,6 +318,52 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
     // A readable log: no mark.
     const read = await run();
     assert.ok(read.end === "outcome" && read.outcome === "nothing-to-do" && read.result.noLog === undefined, JSON.stringify(read));
+    // The first execution records what its read found, for a run resumed later.
+    assert.deepEqual(pinned, [["Workers Builds"], ["Workers Builds"], ["Workers Builds"], null]);
+
+    // A resumed run (its call set) that goes on in its workspace takes what the logs its session was given showed, not the logs as
+    // a later read finds them.
+    pinned.length = 0;
+    const keptRead = await run({ inWorkspace: true, run: { callId: "c1", noLogChecks: null }, logs: unread });
+    assert.ok(keptRead.end === "outcome" && keptRead.outcome === "nothing-to-do" && keptRead.result.noLog === undefined, JSON.stringify(keptRead));
+    const keptNone = await run({ inWorkspace: true, run: { callId: "c1", noLogChecks: ["Workers Builds"] } });
+    assert.ok(keptNone.end === "outcome" && keptNone.outcome === "nothing-to-do", JSON.stringify(keptNone));
+    assert.deepEqual(keptNone.result.noLog, { checks: ["Workers Builds"] }, "a session given no log keeps the mark, though the logs are readable now");
+    assert.deepEqual(pinned, [], "a run that goes on in its workspace records nothing again");
+    // A resumed run whose session starts again (its call ended, its workspace lost) is given the logs as they are now: they decide,
+    // and are recorded for a later restart.
+    const againNone = await run({ run: { callId: "c1", noLogChecks: null }, logs: unread });
+    assert.ok(againNone.end === "outcome" && againNone.outcome === "nothing-to-do", JSON.stringify(againNone));
+    assert.deepEqual(againNone.result.noLog, { checks: ["Workers Builds"] }, "a log read first and gone since is no log for the new session");
+    const againRead = await run({ run: { callId: "c1", noLogChecks: ["Workers Builds"] } });
+    assert.ok(againRead.end === "outcome" && againRead.outcome === "nothing-to-do" && againRead.result.noLog === undefined, JSON.stringify(againRead));
+    assert.deepEqual(pinned, [["Workers Builds"], null]);
+    // A resumed run in its workspace that recorded nothing (it started before the record) reads again: a failed read gives no
+    // mark; an empty read names the trigger's checks, as a first read's does.
+    pinned.length = 0;
+    let calls = 0;
+    const throwsFirst = async () => {
+      if (calls++ === 0) throw new Error("the logs expired");
+      return await unread();
+    };
+    const thrown = await run({ inWorkspace: true, run: { callId: "c1" }, logs: throwsFirst });
+    assert.ok(thrown.end === "outcome" && thrown.outcome === "nothing-to-do" && thrown.result.noLog === undefined, JSON.stringify(thrown));
+    const emptyAgain = await run({ inWorkspace: true, run: { callId: "c1" }, logs: async () => [] });
+    assert.ok(emptyAgain.end === "outcome" && emptyAgain.outcome === "nothing-to-do", JSON.stringify(emptyAgain));
+    assert.deepEqual(emptyAgain.result.noLog, { checks: ["Workers Builds"] });
+    const unreadAgain = await run({ inWorkspace: true, run: { callId: "c1" }, logs: unread });
+    assert.ok(unreadAgain.end === "outcome" && unreadAgain.result?.noLog?.checks.includes("Workers Builds"), JSON.stringify(unreadAgain));
+    assert.deepEqual(pinned, []);
+
+    // On the database: a recorded list and a recorded read log stay apart from a run that recorded nothing.
+    const stored = await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD }, T0);
+    const runs = await Promise.all([1, 2, 3].map((n) => insertRun(db, { taskId: stored.id, try: n, runner: null, callId: null, workspaceId: null, claimedAt: at(n) })));
+    await pinNoLogChecks(db, runs[0]!.id, ["Workers Builds"]);
+    await pinNoLogChecks(db, runs[1]!.id, null);
+    const back = await Promise.all(runs.map(async (r) => (await loadRun(db, r.id))!));
+    assert.deepEqual(back[0]!.noLogChecks, ["Workers Builds"]);
+    assert.equal(back[1]!.noLogChecks, null);
+    assert.ok(!("noLogChecks" in back[2]!), "a run that recorded nothing has no record");
   } finally {
     await t.close();
   }

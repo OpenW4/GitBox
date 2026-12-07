@@ -731,6 +731,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
+  // What the failing checks' logs a ci-fix run's session was given showed (src/task/kinds/ci-fix.ts), which a resumed run that
+  // goes on in the workspace holding them takes: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was
+  // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
+  // before the column).
+  ["task_runs", "no_log_checks", "TEXT"],
 ];
 
 const STATE_INDEXES = [
