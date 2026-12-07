@@ -97,7 +97,7 @@ export type McpEnv = {
   expensive: () => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
-  /** Set for a tools/call: the workspace tools wait with it. */
+  /** Set for a tools/call: the workspace tools, read_item's refresh and get_item's read of a missing item wait with it. */
   wait?: McpWait;
 };
 
@@ -1188,7 +1188,7 @@ async function getWorkflowItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   // An item the mirror has not caught up with yet (just opened) is read from GitHub first.
   let got = await getItemV2(env.db, user, r, { link: (p) => link(env, p) });
   if (!got) {
-    const m = await readMissing(env.db, r, () => getItemV2(env.db, user, r, { link: (p) => link(env, p) }), MISSING_READ_WAIT_MS);
+    const m = await readMissing(env.db, r, () => getItemV2(env.db, user, r, { link: (p) => link(env, p) }), MISSING_READ_WAIT_MS, env.wait);
     got = m.found;
     if (!got) {
       throw new HttpError(404, m.pending
@@ -1578,7 +1578,7 @@ async function readItem(env: McpEnv, raw: unknown): Promise<ToolResult> {
   // synced_at is cut to the second, so a read that started in the cutoff's second counts as one after it.
   const cutoff = a.refresh ? now : maxAge !== undefined ? now - maxAge * 60_000 : null;
   const after = cutoff === null ? null : new Date(Math.floor(cutoff / 1000) * 1000 - 1);
-  const read = after ? await readAfter(env.db, r, after, wait * 1000) : { readAt: (await loadItemReads(env.db, [r])).get(ref) ?? null, fresh: null, queued: false };
+  const read = after ? await readAfter(env.db, r, after, wait * 1000, env.wait) : { readAt: (await loadItemReads(env.db, [r])).get(ref) ?? null, fresh: null, queued: false };
   const row = (await loadItems(env.db, [r], "text")).get(ref);
   if (!row) {
     const why = after === null ? "Call again with refresh to read it from GitHub."
