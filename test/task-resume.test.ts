@@ -6,7 +6,7 @@
 // the job that queued it: the task's next job takes its reply.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
 import { LOST_REPLY_MESSAGE, runTask, sessionDeps } from "../src/task/session.ts";
 import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../src/task/contract.ts";
@@ -306,6 +306,116 @@ test("a review cut off while its passes run takes back their calls, asks none ag
   assert.deepEqual(restoredAt, ["pod-commit"], "the pod's git holds its own commit, not the repository sha the workspace was seeded from");
   assert.equal((result?.passes as { treeChanged?: true } | undefined)?.treeChanged, true);
   await t.close();
+});
+
+/**
+ * A full review on 3 parallel passes, its own Task Runner ready: `turn` answers each call of its two runs. The first run ends
+ * infra (kept with endRun); the second is a fresh try of the same task. Returns both runs' ends and the second run's turns.
+ */
+async function reviewAfterInfra(turn: (o: TurnRequest, run: 1 | 2) => Promise<{ report: unknown; cost: number }>): Promise<{ first: Awaited<ReturnType<typeof runTask>>; second: Awaited<ReturnType<typeof runTask>>; turns: TurnRequest[][] }> {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await writeSetting(db, "review_variant", JSON.stringify({ preset: "arm-c", specialists: { count: 3 }, parallel: true }));
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      s.workspaceId = "5";
+      s.head = seed.ref;
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async workspaceAsIs(_d, s, id) { return s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async podCommit() { return "pod-commit"; },
+    async restoreTree() { return true; },
+    async readChange() { return null; },
+    async releaseWorkspace() {},
+  };
+  const turns: TurnRequest[][] = [[], []];
+  let now: 1 | 2 = 1, call = 20;
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns[now - 1]!.push(o);
+      const id = String(++call);
+      await o.queued?.(id);
+      const r = await turn(o, now);
+      return { callId: id, report: r.report as SessionReport, cost: r.cost };
+    },
+    earlierCall: async () => "ended",
+    workspace,
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+      reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const base: KindModule = {
+    kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "review", scopeSentence: () => null,
+    end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary, findings: (r as SessionReport & { findings?: unknown[] }).findings } }) as never,
+  };
+  const review: KindModule = { ...base, passes: async (d, c) => await reviewPasses(d, c, base) };
+  await db.run(db.k.insertInto("access").values({ login: "maintainer", role: "maintainer" }));
+  const tokenId = (await createToken(db, "maintainer", "helper", { kind: "runner" })).row.id;
+  await storeStatus(db, tokenId, "maintainer", parseStatus({ readiness: "ready", slots: 4, busy: 0, harness: "claude", models: { top: "opus", mid: "sonnet", small: "haiku" }, reserve: { fiveHour: 0, weekly: 0 } }));
+  await db.run(db.k.updateTable("remote_helpers").set({ idle_claim_at: Date.now() }).where("token_id", "=", tokenId));
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+  const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
+  const run1 = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const first = await runTask(db, await running(), run1, review, deps);
+  await endRun(db, run1.id, first, { at: CLAIMED });
+  now = 2;
+  const run2 = await insertRun(db, { taskId: task.id, try: 2, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+  const second = await runTask(db, await running(), run2, review, deps);
+  await t.close();
+  return { first, second, turns };
+}
+
+const integrated = {
+  outcome: "replied", summary: "integrated",
+  findings: [{ title: "Leak", detail: "d", class: "regression", file: "src/a.rs", line: 10, candidates: ["c1"] }],
+  verdicts: [{ candidate: "c1", verdict: "confirmed", reason: "r" }],
+};
+const leaked = { title: "Handle leaked on the error path", detail: "d", file: "src/a.rs", line: 10 };
+const isFind = (o: TurnRequest): boolean => o.as?.promptId === "task.review.find";
+const isIntegrate = (o: TurnRequest): boolean => o.as?.promptId === "task.review.integrate";
+
+test("a review try after an infra end asks again only the passes that failed, and its integrator runs", async () => {
+  let finds = 0;
+  const { first, second, turns } = await reviewAfterInfra(async (o, run) => {
+    if (isFind(o)) {
+      if (run === 1 && ++finds > 1) throw new InfraError("call", "the call failed");
+      return { report: { outcome: "replied", summary: "pass", candidates: [leaked] }, cost: 0.01 };
+    }
+    return { report: integrated, cost: 0.5 };
+  });
+  assert.equal(first.end, "infra", "two of three passes gave no report");
+  const firstFinds = turns[0]!.filter(isFind);
+  assert.equal(firstFinds.length, 3);
+  const reported = firstFinds[0]!.prompt, failed = firstFinds.slice(1).map((o) => o.prompt).sort();
+  const again = turns[1]!.filter(isFind);
+  assert.deepEqual(again.map((o) => o.prompt).sort(), failed, "only the passes that failed are asked again");
+  assert.ok(!again.some((o) => o.prompt === reported), "the pass that reported is not asked again");
+  assert.equal(turns[1]!.filter(isIntegrate).length, 1);
+  assert.ok(second.end === "outcome" && second.outcome === "replied");
+  const result = second.end === "outcome" ? second.result as { passes?: { calls: { step: string }[] } } : undefined;
+  assert.deepEqual(result?.passes?.calls.map((c) => c.step), ["specialist", "specialist", "specialist", "integrator"], "every pass and the integrator are on the record");
+});
+
+test("a review try after an infra end at its integrator goes straight to the integrator with the merged candidates", async () => {
+  let integrates = 0;
+  const { first, second, turns } = await reviewAfterInfra(async (o) => {
+    if (isFind(o)) return { report: { outcome: "replied", summary: "pass", candidates: [leaked] }, cost: 0.01 };
+    if (++integrates === 1) throw new InfraError("call", "the call failed");
+    return { report: integrated, cost: 0.5 };
+  });
+  assert.equal(first.end, "infra");
+  assert.equal(turns[0]!.filter(isFind).length, 3);
+  assert.equal(turns[1]!.filter(isFind).length, 0, "no pass is asked again");
+  const integrate = turns[1]!.filter(isIntegrate);
+  assert.equal(integrate.length, 1);
+  assert.match(integrate[0]!.prompt, /Handle leaked on the error path/, "the integrator reads the earlier passes' candidates");
+  assert.ok(second.end === "outcome" && second.outcome === "replied");
+  const result = second.end === "outcome" ? second.result as { findings?: { title: string }[] } : undefined;
+  assert.deepEqual(result?.findings?.map((f) => f.title), ["Leak"]);
 });
 
 test("a review resumed from merged candidates saved before cleared claims were kept goes on to the integrator with its candidates", async () => {

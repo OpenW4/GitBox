@@ -871,9 +871,19 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const given = await givenParts(db, task, run, input, false, now);
     const docs = files.filter(isDocFile);
     // A fresh try runs the kind's passes from the start, keeping them on the run as they go; a record an earlier executor of the
-    // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches.
+    // run kept is dropped, so a later restart does not rebuild a plan the tree no longer matches. A try after an infrastructure
+    // end (not one at a head the PR had left) goes on from the passes the earlier run kept: those that reported are not asked
+    // again, and with their candidates merged the integrator runs at once. Its calls are not taken back, and the tree flags are
+    // not carried over, since this workspace is freshly seeded.
     if (kind.passes && run.workspaceId !== null) await savePassRecord(db, run.id, null);
-    const pc = kind.passes ? passContext(ws, session, input, files, await podBase(ws, seed.ref), passBook(db, run.id, { plan: null, calls: {} })) : null;
+    let book: PassBook | null = null;
+    if (kind.passes) {
+      const prev = (await runsOf(db, task.id)).filter((r) => r.id < run.id).at(-1);
+      const kept = prev?.end?.end === "infra" && prev.end.movedTo === undefined ? await loadPassRecord(db, prev.id) : null;
+      book = passBook(db, run.id, { plan: kept?.plan ?? null, calls: {} });
+      if (kept?.plan != null) await book.flush();
+    }
+    const pc = book ? passContext(ws, session, input, files, await podBase(ws, seed.ref), book) : null;
     const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
     return await loop(plan, pc, { task, run, kind, session, ws, seed, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, prompt, (p) => p);
   } catch (e) {
