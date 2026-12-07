@@ -30,7 +30,7 @@ import { reader, veiled } from "../api/v2/common.ts";
 import { loadLaneState } from "../../data/jobs/index.ts";
 import { scaleOf, scaleText, SCALE_MARK } from "../../runner/scale.ts";
 import { idleText } from "../../sched/idle.ts";
-import { callStatus, claimableCalls } from "../../remote/calls.ts";
+import { callStatus, claimableCalls, STEER_HELPER } from "../../remote/calls.ts";
 import { BuildError } from "../../build/envs.ts";
 import * as aw from "../../build/agent-workspaces.ts";
 import { agentBuildQueue, agentBuildQueueText } from "../../build/agent-build-slots.ts";
@@ -61,6 +61,7 @@ import * as v2Item from "../api/v2/item.ts";
 import * as v2Events from "../api/v2/events.ts";
 import * as v2Request from "../api/v2/request.ts";
 import { ITEMS_MAX } from "../api/v2/request.ts";
+import { commandBusyLine, gaveUpOnContention } from "../../commands/request.ts";
 import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
 import * as v2Overview from "../api/v2/overview.ts";
@@ -498,7 +499,7 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "steer_model_call",
-    description: `Sends a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message, which the agent takes in at its next step, and the call's transcript shows it with your user as the sender. The runner picks it up with its next heartbeat (within ${HEARTBEAT_S} seconds) and writes it only while the agent still takes input; the reply says it was queued, not that the agent took it, and a message that arrives after the agent gave its answer is never written. Only a call running on a Task Runner that can steer (Claude Code, a runner of protocol 6 or later) takes one; for any other, and for a call that is not running, the reply says it was not delivered and why. Operators, and maintainers with write access to every repository of the call.`,
+    description: `Sends a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message, which the agent takes in at its next step, and the call's transcript shows it with your user as the sender. The runner picks it up with its next heartbeat (within ${HEARTBEAT_S} seconds) and writes it only while the agent still takes input; the reply says it was queued, not that the agent took it, and a message that arrives after the agent gave its answer is never written. Only a call running on a Task Runner that can steer (Claude Code, a runner of protocol 6 or later and of version ${STEER_HELPER} or newer) takes one; for any other, and for a call that is not running, the reply says it was not delivered and why. Operators, and maintainers with write access to every repository of the call.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["id", "text"],
       properties: { id: { type: "integer", minimum: 1, description: "The model call id, as list_model_calls showed it while the call waited." }, text: { type: "string", description: `The message, at most ${STEER_TEXT_MAX} characters.` } },
@@ -2137,6 +2138,8 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
   } catch (e) {
     if (e instanceof HttpError && e.status === 403 && e.message.startsWith("no write access")) return { text: e.message + PERMISSION_HINT, isError: true };
     if (e instanceof BadArgs || e instanceof HttpError) return { text: e.message, isError: true };
+    // A command whose write still gave up on contention after request()'s own retries rolled back: say what was recorded.
+    if (name === "command" && gaveUpOnContention(e)) return { text: commandBusyLine(e), isError: true };
     console.error(`mcp tool ${String(name)}: ${(e as Error).stack ?? e}`);
     return { text: "server error; it is logged", isError: true };
   }
