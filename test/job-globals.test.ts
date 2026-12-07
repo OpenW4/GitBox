@@ -64,6 +64,7 @@ const ALLOWED: Record<string, string> = {
   "dash/api/visible.ts:namePatterns": CACHE,
   "dash/server/config.ts:devSessionKey": SETUP,
   "dash/server/images.ts:currentIndex": SETUP,
+  "dash/server/util.ts:branding": SETUP,
   "data/access/identity.ts:held": CACHE,
   "data/access/identity.ts:generation": CACHE,
   "data/access/identity.ts:watched": SETUP,

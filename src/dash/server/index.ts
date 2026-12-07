@@ -63,7 +63,7 @@ import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
-import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate } from "./util.ts";
+import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate, useBranding } from "./util.ts";
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
 import type { Db } from "../../db/index.ts";
@@ -87,7 +87,6 @@ const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ?
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
 const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
-const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
   png: "image/png", ico: "image/x-icon", woff2: "font/woff2", json: "application/json",
@@ -262,6 +261,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   bindSecrets(config.secrets, dbAppKeys);
   useAppKeys(dbAppKeys);
   useTranscriptSealer(box);
+  // The pages and session-free files follow the branding of the build this server serves.
+  useBranding(config.branding);
+  const publicFiles = new Set(config.branding.publicFiles);
   // Without the runner's disk, build artifacts are asked of the runner (src/remote/runner-client.ts).
   const runnerBase = runnerUrl();
   useRunnerClient(runnerBase ? { url: runnerBase, sessionKey: config.secrets.sessionKey } : null);
@@ -741,7 +743,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
       }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
-      if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
+      if (method === "GET" && publicFiles.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);
       // A read request's handler shares what is read with its session.
       const isRead = method === "GET" && url.pathname.startsWith("/api/") && url.pathname !== "/api/live";
