@@ -148,16 +148,19 @@ test("a sweep stops at its time slice after the item it is on, and the next one 
     const first = await run(null, 2);
     assert.deepEqual(first.rechecked, [1, 2], "stops once its slice is used");
     assert.deepEqual(first.r.resumeAfter, key(2), "and says where it stopped");
+    assert.equal(first.r.start, null, "its part began at the first item");
     const faulty = (r: { violations: { invariant: string; item: ItemKey }[] }) => [...new Set(r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort();
     assert.deepEqual(faulty(first.r), [1, 2], "the invariants are checked on the rows it re-ran, not reported on the ones it did not reach");
 
     const next = await run(first.r.resumeAfter, 99);
     assert.deepEqual(next.rechecked, [3, 4, 5], "the next sweep goes on after it");
+    assert.deepEqual(next.r.start, first.r.resumeAfter, "and its part begins where the first one stopped");
     assert.deepEqual(faulty(next.r), [3, 4, 5], "and checks the rows it re-ran");
     assert.equal(next.r.resumeAfter, null, "and the one after starts at the first item again");
 
     const past = await run(key(5), 99);
     assert.deepEqual(past.rechecked, [1, 2, 3, 4, 5], "a resume point with no item after it starts again at the first item");
+    assert.equal(past.r.start, null, "and says its part began there");
 
     const late = await run(null, 0);
     assert.deepEqual(late.rechecked, [1], "a slice used from the start still re-runs one item");
@@ -191,6 +194,60 @@ test("the sweep step saves where its re-runs stopped and runs its later passes; 
     assert.doesNotMatch(rest.note ?? "", /next sweep/);
   } finally {
     await t.close();
+  }
+});
+
+test("the sweep record keeps the faults an earlier part found until the part covering their item checks it again, or the item leaves the swept states", async () => {
+  const t = await testDatabase("", "sqlite");
+  const t2 = await testDatabase("", "sqlite");
+  try {
+    const working = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
+    /** Items 1–3 working; item 1's review runs with no open run, its run ended within the grace: it stays working with no claimed run (I2). */
+    const setup = async (tdb: typeof t) => {
+      const db = await world(tdb, { 1: working, 2: working, 3: working });
+      const task = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(0));
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(0) }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
+      assert.ok(await endRun(db, run.id, { end: "infra", layer: "runner", error: "lost" }, { at: at(9) }));
+      return { db, task };
+    };
+    const faultOn1 = async (db: Db) => ((await loadSweepMark(db))?.violations ?? []).some((v) => v.ref === "app#1" && v.invariant === "I2");
+    const firstPartOnly = { timeUp: async () => true };
+
+    {
+      const { db, task } = await setup(t);
+      await sweepStep(db, at(10), undefined, firstPartOnly);
+      const first = await loadSweepMark(db);
+      assert.deepEqual(first?.resumeAfter, key(1), "the first part re-runs item 1 alone");
+      assert.ok(await faultOn1(db), "and finds its fault");
+
+      await sweepStep(db, at(20));
+      const second = await loadSweepMark(db);
+      assert.equal(second?.resumeAfter, null, "the second part reaches the last item");
+      assert.ok(await faultOn1(db), "the fault the first part found stays in the record");
+      assert.ok(!second?.corrected.some((c) => c.ref === "app#1"), "corrections are the last sweep's own");
+
+      // A run claimed for the task: the part covering item 1 finds it fixed.
+      await insertRun(db, { taskId: task.id, try: 2, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(25) });
+      await sweepStep(db, at(30), undefined, firstPartOnly);
+      assert.deepEqual((await loadSweepMark(db))?.resumeAfter, key(1));
+      assert.ok(!(await faultOn1(db)), "the fault is gone once its item was checked again");
+    }
+
+    {
+      const { db } = await setup(t2);
+      await sweepStep(db, at(10), undefined, firstPartOnly);
+      assert.ok(await faultOn1(db));
+      const { queryDb } = await import("../src/db/query-db.ts");
+      const q = queryDb(db);
+      await q.run(q.k.updateTable("main.items").set({ state: "CLOSED", closed_at: at(15), updated_at: at(15) }).where("repo", "=", "app").where("number", "=", 1));
+      await sweepStep(db, at(20));
+      assert.equal((await loadItemRow(db, key(1)))?.state, "closed", "the sweep applies the close the mirror shows");
+      assert.ok(!(await faultOn1(db)), "a fault on an item that left the swept states is not kept");
+    }
+  } finally {
+    await t.close();
+    await t2.close();
   }
 });
 

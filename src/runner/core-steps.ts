@@ -13,14 +13,14 @@ import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
-import { itemId, refs, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
+import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
 import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { loadFacts, loadFactsMany, sessionEnvironments, workspaceSlotFree } from "../item/facts.ts";
 import { queuedHold } from "../item/next.ts";
-import { sweep, type SweepCursor } from "../item/sweep.ts";
+import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
@@ -36,7 +36,7 @@ import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark } from "../data/jobs/index.ts";
+import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -649,7 +649,9 @@ export async function effectsWork(db: Db, now: string, check: { queues: boolean;
 /**
  * The 10-minute sweep (src/item/sweep.ts): a state it changes is a missed event, logged with its wait kind and stored with its
  * broken invariants for the `core` health check. Its re-runs stop at the job's time slice (`o.timeUp`) and the next sweep goes
- * on after the last item re-run (the mark's `resumeAfter`); the mark and the passes after the re-runs run either way.
+ * on after the last item re-run (the mark's `resumeAfter`); the mark and the passes after the re-runs run either way. The mark's
+ * corrections are this sweep's; its faults are this sweep's and those earlier parts found on the rows it did not check
+ * (`earlierFaults`), so a fault that stays shows in health on every sweep, not only on those whose part covers its item.
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -661,10 +663,11 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
     timeUp: o.timeUp, after: prev?.resumeAfter ?? null,
     ...job ? { from, save: (c: SweepCursor) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {},
   });
+  const kept = await earlierFaults(db, prev?.violations ?? [], r);
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
-    violations: r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })),
+    violations: [...r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })), ...kept],
     resumeAfter: r.resumeAfter,
   });
   const log = o.log ?? (() => {});
@@ -685,7 +688,38 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   await pruneStages(db, now).catch((e) => log(`task run stages: ${e instanceof Error ? e.message : String(e)}`));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+}
+
+type StoredFault = SweepMark["violations"][number];
+
+/**
+ * The faults of the previous mark that this sweep did not check again, kept in its mark until the part covering their item
+ * checks it: those on working, waiting and asking rows outside the part `r` re-ran. Not kept: I1 and `reduce`, which every
+ * sweep finds again in full, and the faults of rows no longer in those states (an item that left them, or an idle or parked row
+ * with work, which every sweep checks).
+ */
+async function earlierFaults(db: Db, faults: readonly StoredFault[], r: Pick<SweepReport, "start" | "resumeAfter">): Promise<StoredFault[]> {
+  if (r.start === null && r.resumeAfter === null) return [];
+  const outside: { fault: StoredFault; item: ItemKey }[] = [];
+  for (const fault of faults) {
+    if (fault.invariant === "I1" || fault.invariant === "reduce") continue;
+    const item = itemKeyOf(fault.ref);
+    if (item && !reRan(item, r)) outside.push({ fault, item });
+  }
+  if (!outside.length) return [];
+  const rows = await loadItemRows(db, [...new Map(outside.map((o) => [itemId(o.item), o.item])).values()]);
+  return outside.filter((o) => {
+    const row = rows.get(itemId(o.item));
+    return !!row && SWEPT_STATES.includes(row.state);
+  }).map((o) => o.fault);
+}
+
+/** `<repo>#<n>` (itemId) as its key; null when it is not one. */
+function itemKeyOf(ref: string): ItemKey | null {
+  const at = ref.lastIndexOf("#");
+  const number = Number(ref.slice(at + 1));
+  return at > 0 && Number.isInteger(number) && number > 0 ? { repo: ref.slice(0, at), number } : null;
 }
 
 /** A stored sweep cursor, or null when it is unreadable. */
