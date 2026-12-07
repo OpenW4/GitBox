@@ -522,9 +522,10 @@ export type Cause =
    * `defaultHead`: on a PR's `package-sources` and `base-unbuildable`, the default branch's head when it was asked.
    * `base`: on `base-unbuildable`, the merge train car base that takes no resolution. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
-   * accepts the refused head, which carrying needs; the question recommends it.
+   * accepts the refused head, which carrying needs; the question recommends it. `onHead`: on a `fork-workflows` refusal of a
+   * ci-fix whose change could not go onto the fork's own head (CannotBlock `onHead`): no AutoCraft change waits to be pushed.
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; base?: string; layer?: InfraLayer; carry?: true };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; base?: string; layer?: InfraLayer; carry?: true; onHead?: true };
 
 export type QuestionOption = { label: string; commands: Command[] };
 
@@ -634,6 +635,7 @@ export type ResolutionConflict = { main: string; commit: string | null };
  * carrying PR. `refusal`: what the refused task's end would have asked or answered without a carry (its `cannot` end, or the
  * refused update's landing), which the reducer asks or answers when the carry ends without a carrying PR (ItemEvent
  * `carry-ended`). `off`: why it ended so; it stays at `head`, so that head is not carried again, and a new head clears it.
+ * A `cannot` refusal's `onHead`: the refused ci-fix's change could not go onto the fork's own head (CannotBlock `onHead`).
  */
 export type Carry = {
   head: string;
@@ -641,7 +643,7 @@ export type Carry = {
   why: string;
   task: { id: number; kind: TaskKind; trigger: TaskTrigger; requeued: boolean };
   refusal:
-    | { kind: "cannot"; rule: "fork-workflows" | "cannot-push"; detail: string; triesLeft: boolean }
+    | { kind: "cannot"; rule: "fork-workflows" | "cannot-push"; detail: string; triesLeft: boolean; onHead?: true }
     | { kind: "update"; landing: { why: "fork-workflows" | "push-denied"; detail: string }; model: string | null };
   off?: string;
 };
