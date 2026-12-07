@@ -8,7 +8,7 @@ import { loadHoldStatus } from "../../../data/intake/index.ts";
 import { talkFor } from "../../../runner/core-route.ts";
 import { yesText } from "../../../item/line.ts";
 import { view } from "../../../item/view.ts";
-import { planQuestion, type ItemKey, type Question } from "../../../item/contract.ts";
+import type { ItemKey, Question } from "../../../item/contract.ts";
 import { HttpError } from "../../server/util.ts";
 import type { Req } from "../../types.ts";
 import { needVisible } from "../visible.ts";
@@ -26,8 +26,6 @@ export function questionOf(q: Question): ItemQuestionShape {
   return {
     id: q.id, kind: q.kind, text: q.text, yesRuns: q.recommendation, yesLine: yesText(q), options: q.options, state: q.state, askedAt: q.askedAt,
     answeredBy: q.answer?.by.login ?? null, answerText: q.answer?.text ?? null, withdrawnWhy: q.withdrawn?.why ?? null,
-    // An open plan question stays open only while its plan is the issue's current one (next.ts causeHolds).
-    ...(planQuestion(q) ? { planFeedback: true as const } : {}),
   };
 }
 

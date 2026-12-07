@@ -26,6 +26,13 @@ test("free text on a plan question changes the plan; elsewhere a model reads it"
   assert.equal(kind(words, null), "free");
 });
 
+test("text with none of the sender's own words is no plan change: quotes, comments, code and the mention alone", () => {
+  for (const text of ["> quoted only", "<!-- hidden -->", "```\nfix it\n```", "@autocraftbot"]) {
+    assert.equal(readingOf(text, plan, { ...o, slug: "autocraftbot" }).kind, "free", text);
+  }
+  assert.equal(readingOf("@autocraftbot also fix the header", plan, { ...o, slug: "autocraftbot" }).kind, "plan");
+});
+
 test("on a plan question, commands, options, notes, do, ask and answer read as they do on any question", () => {
   for (const text of ["yes", "implement", ...options.map((x) => x.label)]) assert.equal(kind(text, plan), "plain", text);
   assert.equal(kind("@ann have a look", plan), "note");

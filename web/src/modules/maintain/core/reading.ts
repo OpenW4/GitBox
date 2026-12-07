@@ -2,7 +2,7 @@
 // classifyText): a note, a plain command, a change to the plan, or text a model reads. Plain data with no React, so the root
 // test suite can load it.
 import { t } from "../../../../../src/i18n/index.ts";
-import { classifyText } from "../../../../../src/commands/classify.ts";
+import { classifyText, planChange } from "../../../../../src/commands/classify.ts";
 import { describe } from "../../../../../src/commands/parse.ts";
 import type { QuestionShape } from "../../../api/v2.ts";
 
@@ -20,7 +20,8 @@ export function readingOf(text: string, question: QuestionShape | null, o: { slu
     if (c.parsed.kind === "yes") return { kind: "plain", line: question ? question.yesLine : t("yes") };
     if (c.parsed.kind === "commands") return { kind: "plain", line: describe(c.parsed.parts, c.parsed.items) };
   }
-  // `do`, `ask` and `answer:` are read before plan feedback on the server too.
-  if (c.kind === "ambiguous" && question?.planFeedback) return { kind: "plan" };
+  // `do`, `ask` and `answer:` are read before plan feedback on the server too. Text with nothing left of the sender's own words
+  // (only quotes, code, HTML comments or the mention) is no plan change there, and a model reads it.
+  if (c.kind === "ambiguous" && question?.planFeedback && planChange(text, o.slug).length) return { kind: "plan" };
   return { kind: "free" };
 }

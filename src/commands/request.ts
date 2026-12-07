@@ -38,13 +38,13 @@ import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
 import { itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
-import { COMMAND_TEXT_MAX, type CommandPart, type Parsed } from "./parsed.ts";
+import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
-import { classifyText, type Classified } from "./classify.ts";
+import { classifyText, planChange, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { dropsWords, planCommands, validatePlan } from "./plan.ts";
 import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
@@ -360,14 +360,7 @@ export function planAsked(f: Facts): boolean {
   return plannedIssue(f) && planQuestion(f.question);
 }
 
-/**
- * Text that answers a plan's question as the change to the plan it is: the sender's own words without the app's mention. Quoted
- * lines, code and HTML comments are not their words (commentLines) and are left out, as the parser leaves them out.
- */
-export function planChange(text: string, slug?: string | readonly string[]): Command[] {
-  const said = commentLines(slug ? withoutMention(text, slug) : text).filter(Boolean).join("\n").trim().slice(0, COMMAND_TEXT_MAX);
-  return said ? [{ word: "plan", instructions: said }] : [];
-}
+export { planChange };
 
 /** The plan change free text on one item makes, when that item's open question is its plan's; else null. */
 const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {

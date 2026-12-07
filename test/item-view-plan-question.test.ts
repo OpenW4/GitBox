@@ -44,8 +44,6 @@ test("no plan feedback on a pull request, an issue with its PR, an unstarted iss
   }
 });
 
-test("the log's question is marked as plan feedback only while it is an open plan question", () => {
-  assert.equal(questionOf(planAsk).planFeedback, true);
-  assert.equal(questionOf(question({ kind: "recommendation", head: null, taskId: null, plan: 10 }, "answered")).planFeedback, undefined);
-  assert.equal(questionOf(question({ kind: "decision" })).planFeedback, undefined);
+test("the log's question carries no plan feedback mark: only the item's view knows the issue is planned", () => {
+  assert.equal(questionOf(planAsk).planFeedback, undefined);
 });

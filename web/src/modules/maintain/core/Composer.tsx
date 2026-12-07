@@ -1,7 +1,8 @@
 // The item chat's composer: one box for commands, answers, questions and notes, the same text as on every other surface. A status
 // row says when no Task Runner can read free text or when runners are busy; under the box a live line says what a plain command
 // runs (read by the parser the server runs), that a note to @login runs nothing, that free text on a plan's open question changes
-// the plan at once with no Task Runner, or that other free text only runs when it reads clearly without a Task Runner. Every
+// the plan (read as a plan change with no Task Runner, but the new revision is written by one and waits for it), or that other
+// free text only runs when it reads clearly without a Task Runner. Every
 // message goes out: free text is read on the server, which replies with what ran.
 import { useId, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -39,7 +40,9 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
   const status = !draft.trim() ? ""
     : to.length ? t("A note to {people}. It runs nothing.", { people: to.map((x) => `@${x}`).join(", ") })
     : plain !== null ? t("Runs: {cmd}", { cmd: plain })
-    : reading.kind === "plan" ? t("Changes the plan: a new revision with your words.")
+    : reading.kind === "plan" ? (talk.state === "busy" || talk.state === "none"
+      ? t("Changes the plan: a new revision with your words, written when a Task Runner frees up.")
+      : t("Changes the plan: a new revision with your words."))
     : unaided ? t("With no Task Runner free, only a message that reads clearly without one runs. Commands such as merge or hold always run.")
     : talk.state === "busy" ? (talk.ahead ? t("Read when a Task Runner frees up ({n} calls ahead).", { n: talk.ahead }) : t("Read when a Task Runner frees up."))
     : "";
