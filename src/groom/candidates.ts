@@ -35,6 +35,13 @@ export async function locationChange(gh: GhRead, repo: string, branch: string, f
   return { sha, at: at || null, title: title ?? "" };
 }
 
+/** The pull requests GitHub associates with commit `sha`. A failed read throws, so the commit is looked at again on the next sweep. */
+export async function pullsOfCommit(gh: GhRead, repo: string, sha: string): Promise<number[]> {
+  const r = await gh(["api", `repos/${slugOf(repo)}/commits/${sha}/pulls`, "--jq", ".[].number"]);
+  if (r.code !== 0) throw new Error(`pull requests of ${sha.slice(0, 7)}: ${r.err.trim().slice(0, 200) || `exit code ${r.code}`}`);
+  return r.out.split("\n").map(Number).filter((n) => Number.isInteger(n) && n > 0);
+}
+
 const numbers = (v: unknown): number[] => (Array.isArray(v) ? v.filter((n): n is number => Number.isInteger(n)) : []);
 const parsed = (s: string | null): unknown => { try { return s === null ? null : JSON.parse(s); } catch { return null; } };
 

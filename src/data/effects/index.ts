@@ -130,16 +130,36 @@ export async function recordEffectFailed(db: Db, row: EffectRow, error: string, 
 }
 
 /**
- * The follow-up filings the daily cap counts (src/effects/followups.ts followUpCapHold): every `open-issue` row still pending,
- * and those done at or after `since`. 1 statement.
+ * What the daily cap counts for `repo` (src/effects/followups.ts followUpCapHold), classed blocking post-merge findings
+ * (`regression`) aside: `filed`, the new issues its follow-ups made at or after `since` (a comment on an open issue is none),
+ * and `ahead`, its pending follow-ups other than `id` that go before one of rank `rank`: a lower rank (a blocking finding and a
+ * high one 0, a low one 2, any other 1), or the same rank and older. Counted in the database, as every send asks. 2 statements.
  */
-export async function followUpRows(db: Db, since: string): Promise<EffectRow[]> {
+export async function followUpCounts(db: Db, o: { repo: string; since: string; id: number; rank: number }): Promise<{ filed: number; ahead: number }> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
-    .where("kind", "=", "open-issue")
-    .where((eb) => eb.or([eb("state", "=", "pending"), eb.and([eb("state", "=", "done"), eb("done_at", ">=", since)])]))
-    .orderBy("id"));
-  return rows.map(rowOf);
+  const rows = () => q.k.selectFrom("main.effects").select((eb) => eb.fn.countAll<number>().as("n")).where("kind", "=", "open-issue")
+    .where((eb) => eb(eb.fn.coalesce(kx.jsonText(db, "payload", "$.repo"), eb.ref("repo")), "=", o.repo))
+    .where((eb) => eb(eb.fn.coalesce(kx.jsonBool(db, "payload", "$.regression"), eb.lit(0)), "=", 0));
+  const severity = kx.jsonText(db, "payload", "$.severity");
+  const [filed, ahead] = await db.together(() => Promise.all([
+    q.get(rows().where("state", "=", "done").where("done_at", ">=", o.since).where(kx.jsonText(db, "result", "$.number"), "is not", null)
+      .where(kx.jsonBool(db, "result", "$.commented"), "is", null)),
+    q.get(rows().where("state", "=", "pending").where("id", "!=", o.id).where((eb) => {
+      const rank = eb.case()
+        .when(kx.jsonBool(db, "payload", "$.blocking"), "=", 1).then(eb.lit<number>(0))
+        .when(severity, "=", "high").then(eb.lit<number>(0))
+        .when(severity, "=", "low").then(eb.lit<number>(2))
+        .else(eb.lit<number>(1)).end();
+      return eb.or([eb(rank, "<", o.rank), eb.and([eb(rank, "=", o.rank), eb("id", "<", o.id)])]);
+    })),
+  ]));
+  return { filed: Number(filed?.n ?? 0), ahead: Number(ahead?.n ?? 0) };
+}
+
+/** Clears what a pending effect says while it waits, keeping its claim. One statement that takes only its row lock. */
+export async function clearEffectError(db: Db, id: number): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.effects").set({ error: null }).where("id", "=", id).where("state", "=", "pending"))));
 }
 
 /** Effects that ended failed, newest first (the health list). */

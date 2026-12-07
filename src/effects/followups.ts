@@ -3,7 +3,7 @@
 // repo's merges: they are effects of a merged item, and nothing in next() reads them. T2.12.
 import { loadMainFixApprovals, loadRepoGuards, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
 import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/item/index.ts";
-import { followUpRows } from "../data/effects/index.ts";
+import { followUpCounts } from "../data/effects/index.ts";
 import { tasksOf } from "../data/task/index.ts";
 import type { Db } from "../db/index.ts";
 import { emit } from "../item/events.ts";
@@ -62,11 +62,9 @@ export function placeOf(e: IssueEffect): { file: string; line: number | null } |
   return e.file ? { file: e.file, line: e.line ?? null } : locationOf(e.body);
 }
 
-/** Whether two places are one: the same file, and lines at most SAME_PLACE_LINES apart (or neither has a line). */
+/** Whether two places are one: the same file, and lines at most SAME_PLACE_LINES apart. Without a line nothing shows they are. */
 function samePlace(a: { file: string; line: number | null }, b: { file: string; line: number | null }): boolean {
-  if (a.file !== b.file) return false;
-  if (a.line === null || b.line === null) return a.line === b.line;
-  return Math.abs(a.line - b.line) <= SAME_PLACE_LINES;
+  return a.file === b.file && a.line !== null && b.line !== null && Math.abs(a.line - b.line) <= SAME_PLACE_LINES;
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
@@ -74,39 +72,62 @@ const SEVERITY_RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2 };
 /** A follow-up's rank, lowest first: a blocking finding as high, one without a severity as medium. */
 export const severityRank = (e: IssueEffect): number => (e.blocking || e.regression ? 0 : SEVERITY_RANK[e.severity ?? "medium"]);
 
-/** A low finding or follow-up as the item's history line notes it instead of filing it. */
-const lowNote = (title: string, file: string | null, line: number | null): string => `${title}${file ? ` (${file}${line ? `:${line}` : ""})` : ""}`;
+/** A finding or follow-up as the item's history line notes it instead of filing it. */
+const unfiledNote = (title: string, file: string | null, line: number | null): string => `${title}${file ? ` (${file}${line ? `:${line}` : ""})` : ""}`;
+
+/** The issue effects of the item that filed, or still may file, something: a failed write filed nothing. */
+const filedFor = async (db: Db, item: ItemKey): Promise<IssueEffect[]> =>
+  (await effectsOf(db, item)).flatMap((r) => (r.effect.kind === "open-issue" && r.state !== "failed" ? [r.effect] : []));
 
 /**
- * Drops the follow-ups already filed: one whose finding an earlier issue effect of the item has (other than its own key, which
- * the outbox drops anyway; a failed write filed nothing), or whose title an open issue of the repo has. Also one that points
- * to the same place (samePlace) as an earlier issue effect of the item, as one of `filed` (effects filed beside these, which
- * are kept), or as another of `effects` that goes first: a listed part first, then the higher severity, then the earlier one.
+ * `effects` without those whose title says they are filed: one whose finding an issue effect of `before` has (other than its own
+ * key, which the outbox drops anyway), or whose title an open issue of the repo has.
  */
-async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[], filedBeside: readonly IssueEffect[] = []): Promise<IssueEffect[]> {
-  if (!effects.length) return effects;
+async function newTitles(db: Db, item: ItemKey, effects: IssueEffect[], before: readonly IssueEffect[]): Promise<IssueEffect[]> {
   const filed = new Map<string, (string | null)[]>();
-  const places: { key: string | null; at: { file: string; line: number | null } }[] = [];
-  for (const r of await effectsOf(db, item)) {
-    if (r.effect.kind !== "open-issue" || r.state === "failed") continue;
-    const k = findingKey(classless(r.effect.title));
-    (filed.get(k) ?? filed.set(k, []).get(k)!).push(r.effect.key);
-    const at = placeOf(r.effect);
-    if (at) places.push({ key: r.effect.key, at });
-  }
-  for (const e of filedBeside) {
-    const at = placeOf(e);
-    if (at) places.push({ key: e.key, at });
+  for (const e of before) {
+    const k = findingKey(classless(e.title));
+    (filed.get(k) ?? filed.set(k, []).get(k)!).push(e.key);
   }
   const open = new Set<string>();
   const byRepo = Map.groupBy(effects, (e) => e.repo ?? item.repo);
   for (const [repo, es] of byRepo) for (const t of await openIssueTitles(db, repo, es.flatMap((e) => classVariants(e.title)))) open.add(`${repo}\u0000${t}`);
-  const fresh = effects.filter((e) => !classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`)) && !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key));
+  return effects.filter((e) => !classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`)) && !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key));
+}
+
+/**
+ * The notes of the low-severity findings (`low`, by findingKey): none of a finding that is filed after all (`filing`), was filed
+ * for the item before, or has an open issue.
+ */
+async function lowNotes(db: Db, item: ItemKey, low: ReadonlyMap<string, IssueEffect>, filing: ReadonlyMap<string, unknown>): Promise<string[]> {
+  const rest = [...low].flatMap(([k, e]) => (filing.has(k) ? [] : [e]));
+  if (!rest.length) return [];
+  return (await newTitles(db, item, rest, await filedFor(db, item))).map((e) => unfiledNote(e.title, e.file ?? null, e.line ?? null));
+}
+
+/**
+ * Drops the follow-ups already filed (newTitles). Also one that points to the same place (samePlace) as an earlier issue effect
+ * of the item, as one of `filedBeside` (effects filed beside these, which are kept), or as another of `effects` that goes first:
+ * a listed part first, then the higher severity, then the earlier one. Those dropped for their place may be other defects, so
+ * they go to `samePlaces`, which the item's history line notes.
+ */
+async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[], samePlaces: string[], filedBeside: readonly IssueEffect[] = []): Promise<IssueEffect[]> {
+  if (!effects.length) return effects;
+  const before = await filedFor(db, item);
+  const places: { key: string | null; at: { file: string; line: number | null } }[] = [];
+  for (const e of [...before, ...filedBeside]) {
+    const at = placeOf(e);
+    if (at) places.push({ key: e.key, at });
+  }
+  const fresh = await newTitles(db, item, effects, before);
   const order = fresh.map((e, i) => ({ e, i })).sort((a, b) => Number(a.e.part === undefined) - Number(b.e.part === undefined) || severityRank(a.e) - severityRank(b.e) || a.i - b.i);
   const kept = new Set<IssueEffect>();
   for (const { e } of order) {
     const at = placeOf(e);
-    if (at && places.some((p) => p.key !== e.key && samePlace(p.at, at))) continue;
+    if (at && places.some((p) => p.key !== e.key && samePlace(p.at, at))) {
+      samePlaces.push(unfiledNote(e.title, at.file, at.line));
+      continue;
+    }
     kept.add(e);
     if (at) places.push({ key: e.key, at });
   }
@@ -145,29 +166,29 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
  * effect has a key from the part or the task, so asking again adds nothing. A finding several tasks reported is filed once,
  * with the latest task's text; one a listed part has is filed as the part, and so is one at the same place (notFiled). Text
  * that names the product or the pipeline's account is not filed (the same refusal as the post-merge filing). A low-severity
- * part or follow-up is not filed: it goes to `lows`, which the item's history line notes.
+ * part or follow-up is not filed: it goes to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's
+ * history line notes both.
  */
-export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = []): Promise<Effect[]> {
+export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = []): Promise<Effect[]> {
   const row = await loadItemRow(db, item);
   if (!row || await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const byFinding = new Map<string, IssueEffect>();
+  const low = new Map<string, IssueEffect>();
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string): void => {
     const t = issueTitle(title);
-    if (t && severity === "low") {
-      lows.push(lowNote(t, file, line));
-      return;
-    }
     const owner = repo ? knownOwner(item.repo) : null;
     const from = repo ? (owner ? `${owner}/${item.repo}#${item.number}` : `pull request ${item.number} of ${item.repo}`) : undefined;
     const body = issueBody({ number: item.number, body: bodyText, file, line, ...(from && { from }) });
     if (!t || refusal([title, bodyText, t, body], login)) return;
     const k = findingKey(t);
     if (byFinding.get(k)?.part !== undefined) return;
-    byFinding.set(k, {
+    const e: IssueEffect = {
       item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }),
       ...(file && { file }), ...(file && line && { line }), ...(severity && { severity }),
-    });
+    };
+    if (severity !== "low") byFinding.set(k, e);
+    else if (!low.has(k)) low.set(k, e);
   };
   // Listed parts are filed only for items a person approved (design 2.1); a goal review's PR merged by hand files none.
   if (row.approved) {
@@ -200,7 +221,8 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
     add(`followup:${itemId(item)}:uncovered:${review.id}`, u.title, u.body, null, null, "medium");
   }
   void at;
-  return await notFiled(db, item, [...byFinding.values()]);
+  lows.push(...await lowNotes(db, item, low, byFinding));
+  return await notFiled(db, item, [...byFinding.values()], samePlaces);
 }
 
 /**
@@ -211,19 +233,16 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
  * run-ended event adds nothing. Every blocking finding is filed under its own key, which the automatic fix follows; a
  * non-blocking finding or follow-up the result repeats, one already filed for the item, or one at the place of a blocking
  * finding or of an earlier follow-up, is not filed again. A low-severity non-blocking finding or follow-up is not filed: it goes
- * to `lows`, which the item's history line notes. A quiet PR files none.
+ * to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's history line notes both. A quiet PR files none.
  */
-export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult, lows: string[] = []): Promise<Effect[]> {
+export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, result: TaskResult, lows: string[] = [], samePlaces: string[] = []): Promise<Effect[]> {
   if (await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const blocking: IssueEffect[] = [];
   const byFinding = new Map<string, IssueEffect | null>();
+  const low = new Map<string, IssueEffect>();
   const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, block: boolean, severity: Severity | undefined, cls?: FindingClass): void => {
     const t = issueTitle(title);
-    if (!block && t && severity === "low") {
-      lows.push(lowNote(t, file, line));
-      return;
-    }
     const named = isNamedClass(cls) ? cls : undefined;
     const shown = named && t ? classTitle(named, t) : t;
     const body = issueBody({ number: item.number, body: bodyText, file, line, ...(named && { found: named }) });
@@ -241,6 +260,8 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
     if (block) {
       blocking.push(e);
       byFinding.set(k, null);
+    } else if (severity === "low") {
+      if (!low.has(k)) low.set(k, e);
     } else if (!byFinding.has(k)) byFinding.set(k, e);
   };
   (result.findings ?? []).forEach((f, i) => add(`followup:${itemId(item)}:postmerge:${taskId}:finding:${i}`, f.title, f.detail, f.file ?? null, f.line ?? null, f.blocking, f.severity,
@@ -251,37 +272,29 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
     add(`followup:${itemId(item)}:postmerge:${taskId}:uncovered`, u.title, u.body, null, null, false, "medium");
   }
   const rest = [...byFinding.values()].filter((e): e is IssueEffect => e !== null);
-  return [...blocking, ...await notFiled(db, item, rest, blocking)];
+  lows.push(...await lowNotes(db, item, low, byFinding));
+  return [...blocking, ...await notFiled(db, item, rest, samePlaces, blocking)];
 }
 
-/** The repo a follow-up row files in: its own (a placement's upstream), else its item's. */
-const targetOf = (e: IssueEffect): string => e.repo ?? e.item.repo;
-
-/** Whether a done filing made a new issue (not a comment on an open one it duplicates). */
-const madeIssue = (r: EffectRow): boolean => {
-  const res = r.result as { number?: unknown; commented?: unknown } | null;
-  return typeof res?.number === "number" && res.commented !== true;
-};
+/** How soon a follow-up held only behind pending ones is checked again: any of them may end as a comment, or fail, and file nothing. */
+export const FOLLOW_UP_RECHECK_MS = 5 * 60_000;
 
 /**
- * When the daily cap (`followup_daily_max`, per target repo and UTC day) holds back follow-up row `row` at `now`: the next
- * 00:00 UTC when the repo's issues filed today, with its pending follow-ups that go before this one (higher severity first, a
- * blocking finding as high and none as medium, then the older), reach the cap. Null when it may be sent now, and always for a
- * classed blocking post-merge finding (`regression`), whose automatic fix never waits. A comment on an open issue it duplicates
- * is no filing.
+ * When the daily cap (`followup_daily_max`, per target repo and UTC day) holds back follow-up row `row` at `now`. The next 00:00
+ * UTC when the repo's issues filed today reach the cap. When they reach it only with its pending follow-ups that go before this
+ * one (higher severity first, a blocking finding as high and none as medium, then the older), FOLLOW_UP_RECHECK_MS from now: not
+ * all of those become issues. Null when it may be sent now, and always for a classed blocking post-merge finding (`regression`),
+ * whose automatic fix never waits. A comment on an open issue it duplicates is no filing.
  */
 export async function followUpCapHold(db: Db, row: EffectRow, now: string): Promise<string | null> {
   const e = row.effect;
   if (e.kind !== "open-issue" || e.regression) return null;
   const max = (await readConfig(db, [SETTINGS.followupDailyMax.name])).followupDailyMax;
   const day = `${now.slice(0, 10)}T00:00:00.000Z`;
-  const repo = targetOf(e);
-  const rows = (await followUpRows(db, day)).filter((r): r is EffectRow & { effect: IssueEffect } => r.effect.kind === "open-issue" && !r.effect.regression && targetOf(r.effect) === repo && r.id !== row.id);
-  const filed = rows.filter((r) => r.state === "done" && madeIssue(r)).length;
-  const rank = severityRank(e);
-  const ahead = rows.filter((r) => r.state === "pending" && (severityRank(r.effect) < rank || (severityRank(r.effect) === rank && r.id < row.id))).length;
-  if (filed + ahead < max) return null;
-  return new Date(Date.parse(day) + 24 * 60 * 60_000).toISOString();
+  // The repo the row files in: its own (a placement's upstream), else its item's.
+  const { filed, ahead } = await followUpCounts(db, { repo: e.repo ?? e.item.repo, since: day, id: row.id, rank: severityRank(e) });
+  if (filed >= max) return new Date(Date.parse(day) + 24 * 60 * 60_000).toISOString();
+  return filed + ahead < max ? null : new Date(Date.parse(now) + FOLLOW_UP_RECHECK_MS).toISOString();
 }
 
 /**

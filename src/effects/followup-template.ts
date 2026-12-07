@@ -78,7 +78,8 @@ export function locationOf(body: string): { file: string; line: number | null } 
  */
 export function issueBody(o: { number: number; body: string; file: string | null; line: number | null; from?: string; found?: NamedClass }): string {
   const where = o.file ? `\n\nLocation: \`${o.file.replace(/`/g, "")}${o.line ? `:${o.line}` : ""}\`` : "";
-  const text = `${cleanBody(o.body)}${where}`.slice(0, ISSUE_BODY_MAX);
+  // The body is cut before the Location line goes on: grooming and the comparison of new follow-ups read that line.
+  const text = `${cleanBody(o.body).slice(0, Math.max(0, ISSUE_BODY_MAX - where.length))}${where}`;
   const found = o.found ? `, which merged: its post-merge review found ${CLASS_FOUND[o.found]}` : "";
   return `Follow-up to ${o.from ?? `#${o.number}`}${found}.\n\n${text}\n`;
 }

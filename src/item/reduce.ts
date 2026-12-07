@@ -1496,6 +1496,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const notes: string[] = [];
     // Low-severity findings and follow-ups of the merge or the post-merge review: noted in the history line, never filed.
     const lows: string[] = [];
+    // Those not filed because another follow-up of the item points to the same place: noted too, as they may be other defects.
+    const samePlaces: string[] = [];
     let row1 = it.row;
     // A merge call the mechanics no longer carry: back in the queue (next() reads inFlight null).
     if (facts0.kind === "pr" && original.mergeStarted && row1.mergeStarted === original.mergeStarted && !facts0.merge.inFlight && it.merged === null) {
@@ -1596,7 +1598,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const tie = row2.updateFirst;
     if (tie && tie.why === undefined && facts.kind === "pr" && facts.afterUpdate?.[tie.key]?.state === "holds") row2 = { ...row2, updateFirst: null };
     if (task && task.kind === "review" && task.scope === "post-merge" && end?.end === "outcome" && end.outcome === "replied" && original.state === "merged") {
-      effects.push(...await postMergeEffects(db, item, task.id, end.result, lows));
+      effects.push(...await postMergeEffects(db, item, task.id, end.result, lows, samePlaces));
     }
     let queued = row2.mergeQueued;
     let started = false;
@@ -1692,7 +1694,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       carFixes = await d.carFixesEnded(db, item, landedBy ?? null);
     }
     if (entering("merged")) {
-      effects.push(...(await d.followUpEffects(db, item, at, lows)));
+      effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces)));
       const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       if (sha && (await d.postMergeReviewDue(db, original, sha, { carFixed: carFixes.length > 0 }))) {
         await d.insertTask(db, { item, kind: "review", scope: "post-merge", pushes: false, instruction: null, trigger: carFixes.length ? { carFixes } : {}, requestedBy: null, headAtStart: sha }, at);
@@ -1724,7 +1726,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       notes.push(`the dependency pins at ${gaveUp.head.slice(0, 7)} could not be read (${gaveUp.fails} tries): it goes on with the pins CI built`);
     }
     if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
-    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0;
+    if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
+    const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0;
     const refused = it.refused;
     // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
     const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";

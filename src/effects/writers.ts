@@ -39,7 +39,7 @@ import { claimForWork, issueInfo, pullRequestInfo, releaseItem } from "../github
 import { pipelineMe } from "../github/pipeline-account.ts";
 import { ownerOf } from "../owners.ts";
 import { forPerson, worked } from "./assignment.ts";
-import { modelFollowUpDupeJudge, sameDefect, sameFileIssues, type FollowUpDupeJudge } from "./followup-dupes.ts";
+import { COMPARE_MAX_MS, modelFollowUpDupeJudge, sameDefect, sameFileIssues, type FollowUpDupeJudge } from "./followup-dupes.ts";
 import { FOLLOWUP_LABEL } from "./followup-template.ts";
 import { scoped } from "../runner/job-scope.ts";
 
@@ -58,6 +58,8 @@ export type WriterDeps = {
   followUpJudge: FollowUpDupeJudge;
   /** The repos whose follow-up label the job made sure exists. */
   labelled: () => Set<string>;
+  /** The repos whose follow-up label the job could not make: it is not tried again. */
+  unlabelled: () => Set<string>;
 };
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
@@ -223,46 +225,50 @@ export type FiledFollowUp = { number: number; url: string; repo: string; comment
  * starts (the part's `filedAs`, a regression's fix) is the outbox's, after the write (src/effects/outbox.ts afterIssueFiled).
  * A follow-up that names a file, other than a classed blocking post-merge finding (fixed at once), is first compared with the
  * open follow-up and self-evaluation issues of its repo that name the same file: the first that is the same defect gets the
- * follow-up as a comment instead of a new issue. A new issue gets the follow-up label, made once per repo and job; when the
- * label cannot be made the issue is filed without it.
+ * follow-up as a comment instead of a new issue (for COMPARE_MAX_MS at most; then it is filed). A new issue gets the follow-up
+ * label, made once per repo and job; when the label cannot be made the repo's issues of the job are filed without it.
  */
 async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow): Promise<FiledFollowUp> {
   const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo);
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
   if (mayHaveSent(row)) {
-    // An earlier send may have filed it, here or in the item's repo.
+    // An earlier send may have filed it, here or in the item's repo, or commented it on an open issue there. The comment is
+    // looked for on every issue, before any comparison: asked again, the comparison may answer otherwise.
     for (const r of new Set([repo, e.item.repo])) {
-      const line = (await marked(d, { repo: r, number: e.item.number }, "issues?state=all", ".pull_request == null and ", row))[0];
+      const at = { repo: r, number: e.item.number };
+      const line = (await marked(d, at, "issues?state=all", ".pull_request == null and ", row))[0];
       const [n, url] = line?.split(" ") ?? [];
       if (n && url && Number.isInteger(Number(n))) return { number: Number(n), url, repo: r };
+      if (!e.file || e.regression) continue;
+      const said = (await marked(d, at, "issues/comments", "", row))[0]?.split(" ").pop();
+      const on = said?.match(/\/issues\/(\d+)#issuecomment-/)?.[1];
+      if (said && on) return { number: Number(on), url: said, repo: r, commented: true };
     }
   }
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
   if (e.file && !e.regression) {
+    const until = Date.now() + COMPARE_MAX_MS;
     for (const open of await sameFileIssues(db, repo, e.file)) {
-      const same = await sameDefect(db, { repo, followup: { title: e.title, body: e.body, file: e.file, line: e.line ?? null }, issue: open }, d.followUpJudge);
+      if (Date.now() >= until) break;
+      const same = await sameDefect(db, { repo, followup: { title: e.title, body: e.body, file: e.file, line: e.line ?? null }, issue: open }, d.followUpJudge, until);
       if (!same) continue;
-      const on = { repo, number: open.number };
-      if (mayHaveSent(row)) {
-        const found = await postedComment(d, on, row);
-        if (found) return { number: open.number, url: found.url ?? "", repo, commented: true };
-      }
-      const r = await ghComment(w, g, d.exec, "core-comment", { ...on, pr: false }, note, `The same defect was found again:\n\n${e.body}`, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
+      const r = await ghComment(w, g, d.exec, "core-comment", { repo, number: open.number, pr: false }, note, `The same defect was found again:\n\n${e.body}`, { effect: row.id, ...(e.part !== undefined && { part: e.part }) });
       if (r.code !== 0) throw failed(`${repo}#${open.number}: the follow-up was not commented`, r);
       return { number: open.number, url: r.stdout.trim().split("\n").pop() ?? "", repo, commented: true };
     }
   }
   let labels: string[] = [];
-  const labelled = d.labelled();
+  const labelled = d.labelled(), unlabelled = d.unlabelled();
   if (labelled.has(repo)) labels = [FOLLOWUP_LABEL.name];
-  else {
+  else if (!unlabelled.has(repo)) {
     try {
       await ensureLabel(w, g, d.exec, { repo, ...FOLLOWUP_LABEL });
       labelled.add(repo);
       labels = [FOLLOWUP_LABEL.name];
     } catch (err) {
+      unlabelled.add(repo);
       console.error(`core: the label ${FOLLOWUP_LABEL.name} could not be made in ${repo}: ${oneLine(err instanceof Error ? err.message : String(err))}; the follow-up is filed without it`);
     }
   }
@@ -365,8 +371,9 @@ async function prDescription(db: Db, d: WriterDeps, e: Of<"pr-description">, row
   return { edited: e.parts, ...(out.left && { skipped: out.left }) };
 }
 
-/** The repos whose follow-up label the running job made (ensureLabel), shared by every set of writers it uses. */
+/** The repos whose follow-up label the running job made (ensureLabel), and could not make, shared by every set of writers it uses. */
 const labelledRepos = scoped(() => new Set<string>());
+const unlabelledRepos = scoped(() => new Set<string>());
 
 /**
  * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the effects step runs the merge pass
@@ -396,6 +403,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
     followUpJudge: deps?.followUpJudge ?? modelFollowUpDupeJudge,
     labelled: deps?.labelled ?? labelledRepos,
+    unlabelled: deps?.unlabelled ?? unlabelledRepos,
     notice: deps?.notice ?? (() => {
       if (notice) return notice;
       const k = d.discordKeys();

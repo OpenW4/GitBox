@@ -155,7 +155,7 @@ const REVIEW_DELTA = review(
   "The review of commits someone else pushed after the head a maintainer's approval accepted: a fix, a merge of the default branch or a small adjustment is accepted; unrelated, outsized or malicious work is not, and a maintainer decides about it.",
   ["This pull request was accepted at an earlier head. Someone else pushed commits after it; the task names both heads and where the delta since the accepted head is. Judge only those commits.",
     "Accept them (`accepted: true`) when they fix something, answer a review or CI, merge the default branch, rebase, or make a small adjustment within the PR's purpose. Do not accept them (`accepted: false`) when they add functionality the PR did not have when it was accepted, grow the change well beyond its purpose, change CI workflows, build scripts or agent instruction files without a need the PR states, or look malicious. A maintainer then decides about them; say in `summary` what the commits do and why they were not accepted.",
-    `Also report blocking problems the new commits bring, as findings. ${BLOCKING} ${LOCATED}`, SETTLE, NUMBERED].join("\n\n"),
+    `Also report blocking problems the new commits bring, as findings. ${BLOCKING} Report a non-blocking finding only when it meets the filing bar. ${FILING_BAR} ${LOCATED}`, SETTLE, NUMBERED].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "accepted": true, "findings": [FINDING, ...]}', true,
 );
 
@@ -171,9 +171,9 @@ const REVIEW_FINAL = review(
 
 const REVIEW_POST_MERGE = review(
   "task.review.post-merge",
-  "The check of a merged pull request whose code AutoCraft changed after the approval, or that the automatic rule merged: blocking problems in what landed; every finding becomes a follow-up issue, and a blocking one is fixed at once.",
-  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. Each finding becomes a follow-up issue. " + FILING_BAR + " A blocking finding with a class (regression, off-purpose, security, data loss) is fixed at once through an ordinary pull request, and a security or data-loss follow-up names its class, so give every blocking finding its class.",
-    BLOCKING, LOCATED, SETTLE, NUMBERED].join("\n\n"),
+  "The check of a merged pull request whose code AutoCraft changed after the approval, or that the automatic rule merged: blocking problems in what landed; a blocking finding becomes a follow-up issue and is fixed at once, a non-blocking one becomes an issue unless its severity is low.",
+  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. A blocking finding becomes a follow-up issue. Report a non-blocking finding only when it meets the filing bar; it becomes a follow-up issue too, unless its severity is \"low\". " + FILING_BAR + " A blocking finding with a class (regression, off-purpose, security, data loss) is fixed at once through an ordinary pull request, and a security or data-loss follow-up names its class, so give every blocking finding its class.",
+    `${BLOCKS} Everything else is non-blocking.`, LOCATED, SETTLE, NUMBERED].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', false,
 );
 
@@ -297,7 +297,7 @@ const REVIEW_INTEGRATE: ClaudePrompt = { ...review(
     `## Evidence\n\n${CLEARED_EVIDENCE} This holds for your verdicts' reasons and your summary too.`,
     `## Your own review\n\nWhen the task asks for your own review, also review the whole change yourself, beyond the candidates, with every lens below. Report every defect you can support; a finding of your own has no "candidates".\n\n${RECALL_RULES}`,
     LENSES_BLOCK,
-    `## What blocks\n\n${BLOCKS} A finding you are unsure of never blocks: give it class null. Report every confirmed defect, minor ones included: a non-blocking finding is fixed before the merge or becomes a follow-up issue, and never holds the merge.`,
+    `## What blocks\n\n${BLOCKS} A finding you are unsure of never blocks: give it class null. Report every confirmed defect, minor ones included: a non-blocking finding never holds the merge, and is fixed before it when it is in the fix list. One you leave out of the fix list becomes a follow-up issue unless its severity is \"low\", so give it \"high\" or \"medium\" only when it meets the filing bar: ${FILING_BAR}`,
     LOCATED, REVIEW_DECISION, PLACEMENT, NUMBERED,
     RECOMMEND,
     'Each FINDING may carry "candidates": ["c1", ...]. Add "verdicts": [{"candidate": "c1", "verdict": "confirmed", "rejected" or "unsure", "reason": "one line"}, ...] with one entry per listed candidate, and "uncovered": the changed files no one read, when your own review leaves any.',

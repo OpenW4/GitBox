@@ -7,7 +7,10 @@ import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../src/ef
 import type { ItemRow } from "../src/item/contract.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addTrackedRepo, setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
-import { enqueue, runOutbox } from "../src/effects/outbox.ts";
+import { enqueue, mayHaveSent, runOutbox } from "../src/effects/outbox.ts";
+import { StoppedError } from "../src/agents/call.ts";
+import { sameDefect } from "../src/effects/followup-dupes.ts";
+import { issueBody, locationOf } from "../src/effects/followup-template.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
 import type { EffectRow } from "../src/effects/contract.ts";
@@ -291,11 +294,52 @@ test("over the daily cap the higher severity is filed first and the rest wait fo
   await enqueue(db, [issue(ITEM, "medium-a", "medium"), issue(other, "high-b", "high"), issue(other, "plain-b")], later);
   await runOutbox(db, later, { send });
   assert.deepEqual(sent, ["earlier", "high-b"], "one filed today and room for one: the high one goes");
+  // One held while the high one was still pending is asked again shortly; by then the day's issues reach the cap.
+  await runOutbox(db, "2026-11-29T15:05:00.000Z", { send });
   const waiting = [...await effectsOf(db, ITEM), ...await effectsOf(db, other)].filter((r) => r.state === "pending");
   assert.deepEqual(waiting.map((r) => r.nextAt), ["2026-11-30T00:00:00.000Z", "2026-11-30T00:00:00.000Z"], "the rest wait for the next UTC day");
   assert.ok(waiting.every((r) => r.tries === 0), "a held follow-up counts no try");
-  await runOutbox(db, "2026-11-30T00:05:00.000Z", { send });
+  const looked: boolean[] = [];
+  await runOutbox(db, "2026-11-30T00:05:00.000Z", { send: async (d, row) => { looked.push(mayHaveSent(row)); return await send(d, row); } });
   assert.deepEqual(sent.slice(2).sort(), ["medium-a", "plain-b"]);
+  assert.deepEqual(looked, [false, false], "a follow-up the cap held was never sent: nothing is looked up on GitHub for it");
+  await tdb.close();
+});
+
+test("follow-ups ahead that end as comments leave the day's room to the lower one", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await writeSetting(db, "followup_daily_max", "1");
+  const issue = (number: number, title: string, severity: "high" | "medium") => ({ item: { repo: ITEM.repo, number }, as: null, key: `followup:${ITEM.repo}#${number}:a`, kind: "open-issue" as const, title, body: title, severity });
+  const sent: string[] = [];
+  const send = async (_db: Db, row: EffectRow) => {
+    const title = row.effect.kind === "open-issue" ? row.effect.title : "";
+    sent.push(title);
+    return { ok: true as const, result: { number: 30, url: "u", ...(title === "high" && { commented: true }) } };
+  };
+  await enqueue(db, [issue(1, "medium", "medium"), issue(2, "high", "high")], AT);
+  await runOutbox(db, AT, { send, atOnce: 1 });
+  assert.deepEqual(sent, ["high"]);
+  await runOutbox(db, "2026-11-29T11:00:00.000Z", { send });
+  assert.deepEqual(sent, ["high", "medium"], "sent the same day: the high one filed no issue");
+  await tdb.close();
+});
+
+test("follow-ups without lines in one file are all filed; one left out for its place is noted, and a low one once", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "The drain loops when the lease ends", source: "review", blocking: false, file: "src/a.ts", line: 10, state: "listed" }]);
+  const low = { title: "Rename the helper", body: "Naming.", severity: "low" };
+  const nolines = [{ title: "The cache read fails on a cold start", body: "x", file: "src/b.ts" }, { title: "The queue drops a batch", body: "y", file: "src/b.ts" }];
+  await doneTask(db, [...nolines, low, { title: "Lease expiry repeats the batch", body: "z", file: "src/a.ts", line: 12 }]);
+  await doneTask(db, [low, { title: "The drain loops when the lease ends", body: "Again.", severity: "low" }]);
+  const lows: string[] = [], samePlaces: string[] = [];
+  const effects = await followUpEffects(db, ITEM, AT, lows, samePlaces);
+  assert.deepEqual(effects.map((e) => e.kind === "open-issue" ? e.title : "").sort(), ["The cache read fails on a cold start", "The drain loops when the lease ends", "The queue drops a batch"]);
+  assert.deepEqual(lows, ["Rename the helper"], "once, and not the one that repeats a listed part");
+  assert.deepEqual(samePlaces, ["Lease expiry repeats the batch (src/a.ts:12)"]);
+  assert.equal(locationOf(issueBody({ number: 1, body: "long ".repeat(2000), file: "src/a.ts", line: 3 }))?.line, 3, "a long body keeps its Location line");
   await tdb.close();
 });
 
@@ -334,5 +378,19 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   const create = calls.find((a) => a[0] === "issue" && a[1] === "create")!;
   assert.ok(create.includes("--label") && create.includes("autocraft-followup"), "a new follow-up carries the label");
   assert.ok(calls.some((a) => a[0] === "label" && a[1] === "create"), "the label is made first");
+
+  // A resend after a comment whose answer was lost finds it, whatever the comparison would say now.
+  const lost: Exec = async (cmd, args, o) => args.some((a) => a.includes("/issues/comments?"))
+    ? { code: 0, stdout: ` https://github.com/${TEST_OWNER}/app/issues/30#issuecomment-5\n`, stderr: "" } : await exec(cmd, args, o);
+  const again = coreWriters({ exec: lost, labelled: () => new Set(), followUpJudge: { jev: async () => false, haiku: async () => false } });
+  calls.length = 0;
+  assert.deepEqual(await again["open-issue"]!(db, effect, { ...row, tries: 1 }), { number: 30, url: `https://github.com/${TEST_OWNER}/app/issues/30#issuecomment-5`, repo: "app", commented: true });
+  assert.ok(!calls.some((a) => a[0] === "issue"), "nothing is written again");
+
+  const ask = { repo: "app", followup: { title: "t", body: "b", file: "src/a.ts", line: 1 }, issue: { number: 30, title: "t", body: "b" } };
+  const stopped = async (): Promise<never> => { throw new StoppedError("off"); };
+  await assert.rejects(sameDefect(db, ask, { jev: stopped, haiku: stopped }), StoppedError, "a stopped job files nothing");
+  const never = () => new Promise<never>(() => {});
+  assert.equal(await sameDefect(db, ask, { jev: never, haiku: never }, Date.now()), false, "a comparison past its time is given up");
   await tdb.close();
 });

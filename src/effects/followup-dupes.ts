@@ -1,7 +1,7 @@
 // Before a follow-up issue is filed (src/effects/writers.ts openIssue): the open follow-up and self-evaluation issues of its repo
 // that name the same file, and whether one of them is the same defect. Jev reads the pair first; where Jev is unsure or
-// unavailable, Haiku does, on any Task Runner. A pair neither could read counts as different, so the follow-up is filed.
-import { NoTakerError, WaitLimitError } from "../agents/call.ts";
+// unavailable, Haiku does, on any Task Runner. A pair neither could read in time counts as different, so the follow-up is filed.
+import { isHalt, NoTakerError, WaitLimitError } from "../agents/call.ts";
 import { NO_VALID_ANSWER, runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { openIssuesNaming } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
@@ -13,6 +13,11 @@ import { FOLLOWUP_LABEL } from "./followup-template.ts";
 
 /** Open issues of the same file one follow-up is compared with, newest first. */
 export const SAME_FILE_ISSUES_MAX = 5;
+/**
+ * The longest one send compares one follow-up: its row is claimed under the outbox's lease (EFFECT_LEASE_MS), which a send that
+ * starts late in a run (OUTBOX_BUDGET_MS) must still end inside.
+ */
+export const COMPARE_MAX_MS = 2 * 60_000;
 /** How long the Haiku call waits for a Task Runner to take it. */
 const TAKE_WAIT_MS = 15_000;
 
@@ -59,16 +64,26 @@ export const modelFollowUpDupeJudge: Readonly<FollowUpDupeJudge> = {
   },
 };
 
-/** Whether the pair is one defect: Jev's sure answer, else Haiku's; anything neither could answer is no. A failed call is no. */
-export async function sameDefect(db: Db, a: FollowUpDupeAsk, judge: FollowUpDupeJudge = modelFollowUpDupeJudge): Promise<boolean> {
-  try {
+/**
+ * Whether the pair is one defect: Jev's sure answer, else Haiku's; anything neither could answer by `until` (a time in ms) is no.
+ * A failed call is no; one that ends the job's work (isHalt) is thrown, so nothing is filed after it.
+ */
+export async function sameDefect(db: Db, a: FollowUpDupeAsk, judge: FollowUpDupeJudge = modelFollowUpDupeJudge, until: number = Date.now() + COMPARE_MAX_MS): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<false>((resolve) => { timer = setTimeout(resolve, Math.max(0, until - Date.now()), false); });
+  const read = async (): Promise<boolean> => {
     const j = await judge.jev(db, a);
     if (typeof j === "boolean") return j;
-    const h = await judge.haiku(db, a);
-    return h === true;
+    return Date.now() < until && await judge.haiku(db, a) === true;
+  };
+  try {
+    return await Promise.race([read(), late]);
   } catch (e) {
+    if (isHalt(e)) throw e;
     console.error(`follow-ups: comparing a follow-up with ${a.repo}#${a.issue.number} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}; it is filed`);
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -81,7 +96,7 @@ export const namesFile = (body: string, file: string): boolean => body.includes(
  */
 export async function sameFileIssues(db: Db, repo: string, file: string): Promise<{ number: number; title: string; body: string }[]> {
   const isOwn = await ownLoginTest(db, repo);
-  const rows = await openIssuesNaming(db, repo, file, 50);
+  const rows = await openIssuesNaming(db, repo, file);
   return rows.filter((r) => namesFile(r.body, file)
     && (r.labels.includes(FOLLOWUP_LABEL.name) || r.labels.includes(EVAL_LABEL.name) || (isOwn(r.author) && /^Follow-up to /m.test(r.body))))
     .slice(0, SAME_FILE_ISSUES_MAX).map((r) => ({ number: r.number, title: r.title, body: r.body }));

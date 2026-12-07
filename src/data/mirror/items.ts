@@ -195,13 +195,13 @@ export async function loadRecentRefs(db: Db, repos: readonly string[], limit: nu
 }
 
 /**
- * Open issues of `repo` whose body holds `text` (a LIKE match, so the caller checks the body itself), newest first, at most
- * `limit`. 1 statement.
+ * Open issues of `repo` whose body holds `text` (a LIKE match, so the caller checks the body itself), newest first: every one,
+ * since the caller's filter comes after the read. 1 statement.
  */
-export async function openIssuesNaming(db: Db, repo: string, text: string, limit: number): Promise<{ number: number; title: string; body: string; author: string | null; labels: string[] }[]> {
+export async function openIssuesNaming(db: Db, repo: string, text: string): Promise<{ number: number; title: string; body: string; author: string | null; labels: string[] }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.items").select(["number", "title", "body", "author", "labels"]).where("repo", "=", repo).where("kind", "=", "issue").where("state", "=", "OPEN")
-    .where("body", "like", `%${text}%`).orderBy("created_at", "desc").orderBy("number", "desc").limit(limit), { label: "mirror.openIssuesNaming" });
+    .where("body", "like", `%${text}%`).orderBy("created_at", "desc").orderBy("number", "desc"), { label: "mirror.openIssuesNaming" });
   return rows.map((r) => {
     let labels: string[] = [];
     try { const v = JSON.parse(r.labels ?? "[]") as unknown; if (Array.isArray(v)) labels = v.filter((x): x is string => typeof x === "string"); } catch { labels = []; }
