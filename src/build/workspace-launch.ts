@@ -312,18 +312,13 @@ async function envPass(c: Ctx): Promise<void> {
         if (session) sessionLeft++;
         continue;
       }
-      // Taken before the create, so an environment that shares the view later in the pass, and a build claim made beside it,
-      // see this pod. No node: a build claim took the room since the pool was sized.
-      const node = pool?.cap.take(pool.request) ?? null;
-      if (pool && node === null) {
+      const started = await start(c, w, pool && placeIn(c, pool));
+      // No room: a build claim took it since the pool was sized.
+      if (started === null) {
         waiting++;
         continue;
       }
-      const created = pool && node !== null ? c.state.book?.(c.s.namespace, node, pool.request) : undefined;
-      if (!await start(c, w).finally(created)) {
-        if (node !== null) pool?.cap.release(pool.request, node);
-        break;
-      }
+      if (!started) break;
       active++;
     }
     if (waiting) await yieldSlots(c, rows, waiting);
@@ -377,6 +372,31 @@ async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly
   const held = new Set(rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName) && !pinned(w)).map((w) => w.pod));
   const stalled = pods.some((p) => held.has(p.metadata.name) && feedbackCapacity(null, p).stop);
   return { cap: view.cap, request: workspaceRequest(c.s), stalled };
+}
+
+/**
+ * Takes a workspace pod's room off its pool's view and books it against the build pass's views (state.book), once start
+ * knows the node the pod is pinned to (`pin`: its kept volume's, or the node of the warm version it copies), before the
+ * create: so an environment that shares the view later in the pass, and a build claim made beside it, see the pod on the node
+ * it goes to. A pinned pod goes to its node whatever room that has, once the pool has room for a pod; any other pod takes the
+ * node with the most room. Null when there is no room. The returned call ends the booking once the create returned, and
+ * gives the room back to the view when the create failed.
+ */
+function placeIn(c: Ctx, pool: { cap: Capacity; request: Res }): Place {
+  return (pin) => {
+    let node: string | null = null;
+    if (pin === null) node = pool.cap.take(pool.request);
+    else if (pool.cap.fit(pool.request) !== null) {
+      pool.cap.book(pool.request, pin, true);
+      node = pin;
+    }
+    if (node === null) return null;
+    const created = c.state.book?.(c.s.namespace, node, pool.request);
+    return (failed) => {
+      created?.();
+      if (failed) pool.cap.release(pool.request, node);
+    };
+  };
 }
 
 /**
@@ -574,8 +594,17 @@ export function workspaceImages(s: KubeSettings, defaultImage: string | null, to
 /** The images of the toolchain the workspace was made with: a resume runs the toolchain its volume was seeded in. */
 const imagesOf = (c: Ctx, w: Pick<WorkspaceRow, "toolchain">): Images | string => workspaceImages(c.s, c.d.defaultImage, w.toolchain);
 
-/** Starts a requested workspace. False when the environment should wait before the next create. */
-async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
+/**
+ * Takes a pod's room before its create, given the node the pod is pinned to (null: none); null when there is no room. The
+ * returned call is made once the create returned, `failed` when it failed.
+ */
+type Place = (pin: string | null) => ((failed: boolean) => void) | null;
+
+/**
+ * Starts a requested workspace, its room taken through `place` when given. False when the environment should wait before the
+ * next create; null when `place` found no room, and the workspace stays requested.
+ */
+async function start(c: Ctx, w: WorkspaceRow, place: Place | null): Promise<boolean | null> {
   const images = imagesOf(c, w);
   if (typeof images === "string") {
     await giveUp(c, w, images);
@@ -586,15 +615,24 @@ async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
   const pvc = w.pvc ?? name;
   const fresh = w.pvc ? 0 : 1;
   let ci: Partial<Pick<WorkspaceRow, "warm" | "warm_commit">> = {};
-  if (w.layout === LAYOUT_CI) {
-    const warm = await planWarm(c, w, fresh === 1, images.toolchainImage);
+  const warm = w.layout === LAYOUT_CI ? await planWarm(c, w, fresh === 1, images.toolchainImage) : null;
+  // The node the pod is pinned to: its kept volume's (a resume), or the node of the warm version a fresh volume copies.
+  const end = place?.(fresh ? warm?.use?.node ?? null : w.node);
+  if (end === null) return null;
+  if (warm) {
     const full = warm.use && !warm.use.cargoOnly ? warm.use : null;
     ci = { warm: JSON.stringify(warm), warm_commit: fresh ? full?.commit ?? null : w.warm_commit };
     const crates = warm.use?.cargoOnly ? `; copies CARGO_HOME from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : "";
     c.d.log(`workspace launcher: workspace ${w.id}: ${full ? `starts warm from ${full.key}@${full.commit.slice(0, 12)} on ${full.node} (${full.target})` : warm.why ? `starts cold: ${warm.why}${crates}` : "keeps its volume's target"}`);
   }
-  if (!await moveWorkspace(c.d.db, w.id, ["requested"], "starting", { pod: name, pvc, volume_fresh: fresh, create_tries: 0, error: null, ...ci }, c.now())) return true;
-  return await create(c, { ...w, state: "starting", pod: name, pvc, volume_fresh: fresh, create_tries: 0, ...ci }, images);
+  let created: boolean | undefined;
+  try {
+    if (!await moveWorkspace(c.d.db, w.id, ["requested"], "starting", { pod: name, pvc, volume_fresh: fresh, create_tries: 0, error: null, ...ci }, c.now())) return true;
+    created = await create(c, { ...w, state: "starting", pod: name, pvc, volume_fresh: fresh, create_tries: 0, ...ci }, images);
+    return created;
+  } finally {
+    end?.(created === false);
+  }
 }
 
 // ---- layout 2 ------------------------------------------------------------------------

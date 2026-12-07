@@ -9,9 +9,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { envSettings, createEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
-import { launcherPass, LauncherState, runLauncherLoops, sharedCapacity, workspaceLauncherPass, workspaceReads } from "../src/build/launcher.ts";
+import { launcherPass, LauncherState, PassReads, runLauncherLoops, sharedCapacity, workspaceLauncherPass, workspaceReads } from "../src/build/launcher.ts";
 import { createTask } from "../src/build/tasks.ts";
-import { workspaceRequest } from "../src/build/workspace-pods.ts";
+import { workspacePvcSpec, workspaceRequest } from "../src/build/workspace-pods.ts";
 import { workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, getWorkspace } from "../src/build/workspaces.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
@@ -217,6 +217,36 @@ test("a build claimed during a workspace pass takes its room from that pass's ne
   assert.equal(await e.taskState(over), "queued", "the workspace being created holds its room");
   assert.equal(await e.workspaceState(second), "requested", "the node's room went to the build");
   await e.end([task, over], [first, second]);
+});
+
+test("a resumed workspace's pod is booked against the build views on its volume's node, not the node with the most room", async () => {
+  await createEnv(db, { id: "resumed", label: "Resumed", kind: "kubernetes", slots: 4, settings: { ...SETTINGS, workspaceCpuRequest: "2" } }, "op");
+  const s = envSettings(await stored("resumed"));
+  kube.nodes = [node("node-p", "8"), node("node-q", "16")];
+  const lstate = new LauncherState();
+  const wstate = new WorkspaceState();
+  // A build view read now: what the workspace loop is creating comes off it.
+  const free = async () => {
+    lstate.reads = new PassReads(lstate.starting);
+    const view = await sharedCapacity(deps, lstate, s) as { cap: { nodes: { name: string; free: { cpu: number } }[] } };
+    return new Map(view.cap.nodes.map((n) => [n.name, n.free.cpu]));
+  };
+  const before = await free();
+  // A parked workspace whose kept volume local-path bound to node-p.
+  const ws = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "resumed", owner: "cli" }, clock);
+  const kept = `ws-${ws}-kept`;
+  await kube.createPvc(s.namespace, workspacePvcSpec(s, "resumed", ws, kept));
+  await db.run(db.k.updateTable("workspaces").set({ pvc: kept, node: "node-p", base_commit: SHA }).where("id", "=", ws));
+  let during = new Map<string, number>();
+  await duringCreate(`ws-${ws}-`, async () => { during = await free(); }, async () => {
+    await workspaceLauncherPass(deps, lstate, wstate);
+    await wstate.idle();
+  });
+  assert.equal((await getWorkspace(db, ws))!.state, "starting");
+  assert.ok(during.get("node-p")! < before.get("node-p")!, "the pod's room is off its volume's node");
+  assert.equal(during.get("node-q"), before.get("node-q"), "the node with the most room keeps it");
+  await db.run(db.k.updateTable("workspaces").set({ state: "ended" }).where("id", "=", ws));
+  await disable("resumed");
 });
 
 /** Starts three workspaces on a node with room for one and passes five times; the ones that waited, and the stored sizes. */
