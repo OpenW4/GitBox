@@ -3,8 +3,8 @@
 
 /** The named sets, each the one before plus more: the item core's short steps, then its task step. */
 export const POOL_STEP_SETS: Record<string, readonly string[]> = {
-  core: ["item", "effects", "sweep", "read"],
-  task: ["item", "effects", "sweep", "read", "task"],
+  core: ["item", "merge", "effects", "status", "sweep", "read"],
+  task: ["item", "merge", "effects", "status", "sweep", "read", "task"],
 };
 
 /** The pooled steps: every step (`all`), or these. */
