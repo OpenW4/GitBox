@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { loadCarChecks, loadCars, loadTrain, openBurst, updateCars } from "../src/data/merge/index.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
@@ -13,7 +13,7 @@ import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
 import { githubCarCi, judgeTip, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
-import { STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
+import { recordRuns, STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
@@ -341,4 +341,42 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   tips[tip] = { runs: [{ ...run(1, "completed", "success"), ...fork }], checks: [check("test", "completed", "success")] };
   assert.equal((await read()).state, "green");
   assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "the note is gone once nothing waits for approval");
+});
+
+test("a fork run GitHub answered 'not waiting' for is not approved again at the same tip after the approved list expires", async () => {
+  const tip = sha("a"), member = sha("5");
+  const w = await world();
+  const db = w.db;
+  await coreOn(db);
+  await w.pr(5, { head: member });
+  await w.pr(9, { head: tip });
+  const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+  const by = { login: "op", at: NOW, via: "github" as const };
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+  const fork = { head_repository: { full_name: "pipeline-bot/app" }, repository: { full_name: "o/app" } };
+  const gh = fakeGh({ [tip]: { runs: [{ ...run(1, "completed", "action_required"), ...fork }] } });
+  let approvals = 0;
+  const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
+    if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    return gh(cmd, args);
+  };
+  const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
+  await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW } }]);
+  const ci = githubCarCi(db, deps);
+  const read = async () => ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+
+  assert.equal((await read()).state, "approval");
+  assert.equal(approvals, 1, "the waiting run is approved");
+  // Past the approved list's TTL, a checks sync still sees the run's suite at action_required at the same tip.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 3_600_000 + 60_000 });
+  try {
+    await recordRuns(db, [{ repo: "app", number: 9, head_oid: tip, state: "OPEN", cross_repo: true, suites: [{ id: 1, name: "CI", event: "pull_request", status: "COMPLETED", conclusion: "ACTION_REQUIRED" }] }]);
+    assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
+    assert.equal(approvals, 1, "the run GitHub answered 'not waiting' for at this tip is not approved again");
+    assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car still says a person acts on the run");
+  } finally {
+    mock.timers.reset();
+    await db.close();
+  }
 });
