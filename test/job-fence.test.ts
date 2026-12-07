@@ -1,14 +1,17 @@
 // The job lease fence (src/db/fence.ts): a write from inside a job's scope (src/runner/job-scope.ts) commits only while the
-// job's row still has the claim's number, so once another holder claims the job the old holder's writes fail with
-// FENCED_CODE: a write transaction, a row write and a lone statement alike. A claim waits for the old holder's write under
-// way, in either `pg_write_mode`. Outside a job the role fence applies as before. Postgres only: SQLite fences nothing.
+// job's row still has the claim's number and is not taken back, so once the job's lease is taken back or another holder
+// claims the job the old holder's writes fail with FENCED_CODE: a write transaction, a row write and a lone statement alike.
+// A claim and a take-back wait for the old holder's write under way, in either `pg_write_mode`; the job's own park does not
+// refuse its run's writes. Outside a job the role fence applies as before. Postgres only: SQLite fences nothing.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { claimJob, markResumed } from "../src/data/jobs/index.ts";
 import { forgetDomainSetting } from "../src/db/domains.ts";
 import { assertFence, FENCED_CODE, FencedError, isFenced, setFence } from "../src/db/fence.ts";
 import { jobsWrite } from "../src/data/jobs/queue.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import { JobScope } from "../src/runner/job-scope.ts";
+import { resumeJobs } from "../src/runner/lifecycle.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
 import { seedJobs } from "./data/jobs-fixture.ts";
@@ -44,6 +47,14 @@ async function claimed(db: Db, holder: string): Promise<{ id: number; scope: Job
 /** The job's run is taken back (its lease ran out), so another holder may claim it. */
 const takeBack = async (db: Db, id: number) => assert.equal((await markResumed(db, [{ id, kind: "crash" }])).length, 1);
 
+/** The job's run parked on a wait that had already ended: queued again with its lease given up and `started_at` kept, as parkJob writes it. */
+async function parkedQueued(db: Db, id: number): Promise<void> {
+  const q = queryDb(db);
+  const r = await q.run(q.k.updateTable("jobs").set((eb) => ({ state: "queued", waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, held_by: null, held_until: null }))
+    .where("id", "=", id).where("state", "=", "running"));
+  assert.equal(r.changes, 1);
+}
+
 const probes = async (db: Db, id: number): Promise<string[]> =>
   (await db.prepare("SELECT what FROM fence_probe WHERE job = ? ORDER BY what").all(id) as { what: string }[]).map((r) => r.what);
 
@@ -57,7 +68,7 @@ function writes(db: Db, rowDb: Db, id: number): Record<string, () => Promise<unk
   };
 }
 
-test("once another holder claims a job, every write from inside the old holder's scope fails with FENCED_CODE; the new holder's commit", { skip: needsPg }, async () => {
+test("once a job is taken back or another holder claims it, every write from inside the old holder's scope fails with FENCED_CODE; the new holder's commit", { skip: needsPg }, async () => {
   await withApp(async (db, rowDb) => {
     const a = await claimed(db, "pod-a:1");
     const ws = writes(db, rowDb, a.id);
@@ -65,9 +76,14 @@ test("once another holder claims a job, every write from inside the old holder's
     assert.deepEqual(await probes(db, a.id), ["lone", "rows", "write"], "the holder's writes commit");
     await a.scope.run(() => assertFence(db));
 
-    // Its lease is taken back (held_by cleared, the number kept): what the old run still writes is not refused yet.
+    // Its lease is taken back (held_by cleared, the number kept): what the old run still writes is refused already.
     await takeBack(db, a.id);
-    await a.scope.run(ws.write);
+    await db.script(`DELETE FROM fence_probe`);
+    for (const [name, w] of Object.entries(ws)) {
+      await assert.rejects(a.scope.run(w), (e: unknown) => isFenced(e) && (e as { code?: unknown }).code === FENCED_CODE, `the taken-back run's ${name} is refused`);
+    }
+    await assert.rejects(a.scope.run(() => assertFence(db)), FencedError);
+    assert.deepEqual(await probes(db, a.id), [], "nothing of the taken-back run committed");
 
     const epoch = await claimJob(db, { ...RULES, repo: repoOf.get(a.id)!, id: a.id, holder: "pod-b:1" });
     assert.notEqual(epoch, null);
@@ -133,7 +149,7 @@ for (const mode of ["lock", "serializable"] as const) {
         try {
           // The old holder's write holds while the claim comes: the claim commits after it, so the write is not lost.
           const a = await claimed(db, "pod-a:1");
-          await takeBack(db, a.id);
+          await parkedQueued(db, a.id);
           let release!: () => void;
           const held = new Promise<void>((r) => { release = r; });
           let inserted!: () => void;
@@ -153,7 +169,7 @@ for (const mode of ["lock", "serializable"] as const) {
 
           // The claim holds while the old holder's write comes: the write waits, then reads the new claim and is refused.
           const c = await claimed(db, "pod-a:1");
-          await takeBack(db, c.id);
+          await parkedQueued(db, c.id);
           let done!: () => void;
           const open = new Promise<void>((r) => { done = r; });
           let claimedNow!: () => void;
@@ -170,6 +186,55 @@ for (const mode of ["lock", "serializable"] as const) {
           done();
           assert.notEqual(await claiming, null);
           await assert.rejects(late, isFenced, "the old holder's write after the claim is refused");
+          assert.deepEqual(await probes(db, c.id), []);
+        } finally {
+          forgetDomainSetting();
+        }
+      });
+    });
+
+    test(`pg_write_mode ${mode}, ${kind.name}: a take-back waits for the stalled run's write under way, and the run's write that waits for a take-back is refused`, { skip: needsPg, timeout: 60_000 }, async () => {
+      await withApp(async (db) => {
+        await db.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(mode);
+        forgetDomainSetting();
+        try {
+          // The stalled run's write holds while the take-back comes: the take-back commits after it, so the write is not lost.
+          const a = await claimed(db, "pod-a:1");
+          let release!: () => void;
+          const held = new Promise<void>((r) => { release = r; });
+          let inserted!: () => void;
+          const wrote = new Promise<void>((r) => { inserted = r; });
+          const write = a.scope.run(() => db.write(async () => {
+            await db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'held')").run(a.id);
+            inserted();
+            await held;
+          }, kind.opts));
+          await wrote;
+          const resume = resumeJobs(db, [{ id: a.id, kind: "crash" }], "its lease ran out");
+          await someoneWaits(db);
+          release();
+          await write;
+          assert.ok((await resume).has(a.id), "the job is taken back");
+          assert.deepEqual(await probes(db, a.id), ["held"]);
+
+          // The take-back holds while the stalled run's write comes: the write waits, then reads the resumed row and is refused.
+          const c = await claimed(db, "pod-a:1");
+          let done!: () => void;
+          const open = new Promise<void>((r) => { done = r; });
+          let tookBack!: () => void;
+          const inTakeBack = new Promise<void>((r) => { tookBack = r; });
+          const taking = jobsWrite(db, async () => {
+            const got = await resumeJobs(db, [{ id: c.id, kind: "crash" }], "its lease ran out");
+            tookBack();
+            await open;
+            return got;
+          });
+          await inTakeBack;
+          const late = c.scope.run(() => db.write(() => db.prepare("INSERT INTO fence_probe (job, what) VALUES (?, 'late')").run(c.id), kind.opts));
+          await someoneWaits(db);
+          done();
+          assert.ok((await taking).has(c.id), "the job is taken back");
+          await assert.rejects(late, (e: unknown) => isFenced(e) && (e as { code?: unknown }).code === FENCED_CODE, "the stalled run's write after the take-back is refused");
           assert.deepEqual(await probes(db, c.id), []);
         } finally {
           forgetDomainSetting();

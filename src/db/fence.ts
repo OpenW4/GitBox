@@ -6,9 +6,12 @@
 //
 // A job the runner claimed runs with its claim's lease (src/runner/job-scope.ts JobScope.lease): each write from inside it
 // also takes the job's fence lock shared and checks that the job's row still has the claim's number (`hold_epoch`) with its
-// holder, or no holder: the writes a job leaves running after its end or park are not refused, since those clear `held_by`
-// and keep the number. Only a claim moves the number, and it takes the job's fence lock exclusive first (jobClaimLock), so
-// each write of a job whose lease another holder claimed committed before the claim or fails.
+// holder, or no holder after the job's own end or park: the writes a job leaves running after those are not refused, since
+// they clear `held_by` and keep the number (a park keeps `started_at`). A take-back (src/runner/lifecycle.ts resumeJobs)
+// clears `held_by` and `started_at` and puts the job back in the queue, keeping the number: a write that finds that row is
+// refused, the rule takenFrom (src/data/jobs/leases.ts) reads a lost lease by. A claim moves the number; it and a take-back
+// both take the job's fence lock exclusive first (jobClaimLock), so each write of a run whose lease was taken back or
+// claimed by another holder committed before that or fails.
 import type { Compilable } from "kysely";
 import { envVar } from "../env.ts";
 import { currentScope } from "../runner/job-scope.ts";
@@ -67,6 +70,16 @@ function jobFence(): JobFence | null {
 const quoted = (text: string): string => `'${text.replace(/'/g, "''")}'`;
 
 /**
+ * The condition a job row without a holder must meet for a write of its run to pass: not one a take-back put back in the
+ * queue (src/runner/lifecycle.ts resumeJobs clears `started_at`), the rule takenFrom (src/data/jobs/leases.ts) reads; the
+ * job's own park (`waiting`, or `queued` with `started_at` kept) or end (another state) passes.
+ */
+const NOT_RESUMED = `NOT (state = 'queued' AND started_at IS NULL)`;
+
+/** The error of a write refused because the job's lease is no longer the run's. */
+const lostJob = (id: number): string => `job ${id} is no longer held by this run: it was taken back or another holder claimed it`;
+
+/**
  * The statements a write transaction runs after its other locks (empty when the process has no fence and runs no leased
  * job): the fence lock shared, then the epoch check, which as a statement of its own reads the lease as committed once the
  * lock is held; inside a leased job, then the job's fence lock shared and the check of the job's lease. The role, epochs,
@@ -86,8 +99,8 @@ export function fenceSql(o: { serializable?: boolean } = {}): string {
   }
   if (j) {
     if (!o.serializable) out += `; SELECT pg_advisory_xact_lock_shared(${JOB_FENCE_LOCK}, ${jobKey(j.jobId)})`;
-    out += `; DO $jobfence$BEGIN IF NOT EXISTS (SELECT 1 FROM jobs WHERE id = ${j.jobId} AND hold_epoch = ${j.epoch} AND (held_by = ${quoted(j.holder)} OR held_by IS NULL)) THEN `
-      + `RAISE EXCEPTION 'job ${j.jobId} is no longer held by this run: another holder claimed it' USING ERRCODE = '${FENCED_CODE}'; END IF; END$jobfence$`;
+    out += `; DO $jobfence$BEGIN IF NOT EXISTS (SELECT 1 FROM jobs WHERE id = ${j.jobId} AND hold_epoch = ${j.epoch} AND (held_by = ${quoted(j.holder)} OR (held_by IS NULL AND ${NOT_RESUMED}))) THEN `
+      + `RAISE EXCEPTION '${lostJob(j.jobId)}' USING ERRCODE = '${FENCED_CODE}'; END IF; END$jobfence$`;
   }
   return out;
 }
@@ -103,9 +116,10 @@ export function jobFenceSessionSql(): string {
 }
 
 /**
- * The statement a claim of job `id` runs before it moves the job's `hold_epoch`, in the same transaction: it takes the job's
- * fence lock exclusive, so it waits for the fenced writes of the job's earlier holder under way, and the writes that holder
- * starts after the claim find the new number and fail. Postgres only.
+ * The statement a claim of job `id` runs before it moves the job's `hold_epoch`, and a take-back (resumeJobs) before it puts
+ * the job back in the queue, in the same transaction: it takes the job's fence lock exclusive, so it waits for the fenced
+ * writes of the job's earlier holder under way, and the writes that holder starts after it find the new number or the
+ * resumed row and fail. Postgres only.
  */
 export const jobClaimLock = (db: Db, id: number): Compilable<unknown> =>
   queryDb(db).k.selectNoFrom(sql.raw<number>(`pg_advisory_xact_lock(${JOB_FENCE_LOCK}, ${jobKey(id)})`).as("locked"));
@@ -118,8 +132,9 @@ export class FencedError extends Error {
 }
 
 /**
- * Throws a FencedError when this process's fence no longer holds, or inside a leased job when another holder claimed the
- * job: for actions outside the database (Kubernetes calls). Does nothing without either or on SQLite, where nothing is fenced.
+ * Throws a FencedError when this process's fence no longer holds, or inside a leased job when the job was taken back or
+ * another holder claimed it: for actions outside the database (Kubernetes calls). Does nothing without either or on SQLite,
+ * where nothing is fenced.
  */
 export async function assertFence(db: Db): Promise<void> {
   const f = currentFence();
@@ -131,7 +146,9 @@ export async function assertFence(db: Db): Promise<void> {
     if (r === undefined || Number(r.epoch) !== f.epoch) throw new FencedError(`this process no longer leads the ${f.role}: another copy took over`);
   }
   if (j) {
-    const r = await q.get(q.k.selectFrom("jobs").select(["held_by", "hold_epoch"]).where("id", "=", j.jobId));
-    if (r === undefined || Number(r.hold_epoch) !== j.epoch || (r.held_by !== null && r.held_by !== j.holder)) throw new FencedError(`job ${j.jobId} is no longer held by this run: another holder claimed it`);
+    const r = await q.get(q.k.selectFrom("jobs").select(["held_by", "hold_epoch", "state", "started_at"]).where("id", "=", j.jobId));
+    if (r === undefined || Number(r.hold_epoch) !== j.epoch || (r.held_by !== null && r.held_by !== j.holder)) throw new FencedError(lostJob(j.jobId));
+    // A row without a holder that a take-back put back in the queue (NOT_RESUMED).
+    if (r.held_by === null && r.state === "queued" && r.started_at === null) throw new FencedError(lostJob(j.jobId));
   }
 }
