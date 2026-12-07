@@ -270,7 +270,7 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
     const named = whole ?? byColon ?? byLead;
     const rest = byColon ? split![2]! : byLead ? lead![3]! : "";
     // A comment after a duplicate's reason that names more items leaves the choice of item to the router.
-    if (byLead?.as === "duplicate" && NAMES_ITEM.test(rest)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+    if ((byColon ?? byLead)?.as === "duplicate" && NAMES_ITEM.test(rest)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
     const said = whole ? "" : named ? (emptyTail(rest) ? "" : rest.trim()) : tail;
     if (bare && !named && DUPLICATE_LEAD.test(tail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {

@@ -164,7 +164,7 @@ test("after a close's colon, the words are its closing comment; words that doubt
     assert.deepEqual(closeOf(`close: ${said}`), { word: "close", comment: said }, said);
   }
   // A comment after a duplicate's reason that names more items is the router's.
-  for (const many of ["duplicate of #12 and #13 too", "duplicate of #12, see #13", "dup of #12 see issue 13"]) {
+  for (const many of ["duplicate of #12 and #13 too", "duplicate of #12, see #13", "duplicate of #12: see #13", "dup of #12 see issue 13"]) {
     assert.equal(parse(`close: ${many}`).kind, "ambiguous", many);
   }
   for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged", "duplicate of the loader issue"]) {
