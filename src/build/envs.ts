@@ -217,6 +217,12 @@ export async function kubeReport(db: Db, id: string, caps: Capabilities, slots: 
   await reportKubeEnv(db, { id, caps, slots, health, priorHealth, reachable, at: new Date().toISOString() });
 }
 
+/** Whether `text` is what sessionEnvProblem says for some count of eligible environments. */
+export function isSessionEnvProblem(text: string): boolean {
+  const count = /^(\d+) kubernetes environments are enabled; item sessions need exactly one$/.exec(text)?.[1];
+  return text === sessionEnvProblem(0) || (count !== undefined && text === sessionEnvProblem(Number(count)));
+}
+
 /** Why item sessions have no environment, given how many are eligible (src/task/workspace.ts sessionEnv); null when exactly one is. */
 export function sessionEnvProblem(eligible: number): string | null {
   if (eligible === 1) return null;

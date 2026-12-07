@@ -2,7 +2,9 @@
 // end or reopening the mirror shows for a row in any state, end the try of a task left running with no run, and check
 // invariants I1–I5. A sweep that changes an item's state counts in health as a missed event. T1.3. The re-runs work in slices:
 // a sweep whose job used its time slice stops after the item it is on and returns where it stopped, and the next sweep goes on
-// from there.
+// from there. A sweep's report holds the faults of its own part (the rows it re-ran), of the resting rows with work, I1 and the
+// `reduce` faults of applying the mirror's end or reopening, which can be on any row; the caller keeps the faults the other parts
+// found (src/runner/core-steps.ts sweepStep).
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
@@ -25,11 +27,31 @@ export const STRANDED_GRACE_MS = 30 * 60_000;
 /** `reduce`: the item's reducer step threw; the sweep went on with the other items. */
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10" | "reduce"; detail: string };
 /**
- * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `resumeAfter` is the last
- * item re-run when the sweep stopped at its time slice, the start of the next sweep's re-runs; null when the re-runs reached the
- * last item.
+ * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `start` is the item after
+ * which the re-runs began (null: at the first item). `resumeAfter` is the last item re-run when the sweep stopped at its time
+ * slice, the start of the next sweep's re-runs; null when the re-runs reached the last item. Together they give the part this
+ * sweep re-ran and checked (`reRan`). `violations` holds the faults of that part, of the idle and parked rows with work, I1,
+ * and the `reduce` faults of applying the mirror's end or reopening, which can be on any row. The invariants of the working,
+ * waiting and asking rows outside the part were not checked.
  */
-export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[]; resumeAfter: ItemKey | null };
+export type SweepReport = {
+  checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[];
+  start: ItemKey | null; resumeAfter: ItemKey | null;
+};
+
+/**
+ * Item order as itemsInStates reads the rows (repo, then number). Repos compare by code unit: item_state.repo sorts by code point
+ * on both databases (SQLite's BINARY, Postgres' COLLATE "C"), which is the same order for the ASCII names GitHub allows.
+ */
+function compareItems(a: ItemKey, b: ItemKey): number {
+  if (a.repo !== b.repo) return a.repo < b.repo ? -1 : 1;
+  return a.number - b.number;
+}
+
+/** Whether `item` lies in the part a sweep re-ran: after its `start`, up to and including its `resumeAfter`. */
+export function reRan(item: ItemKey, r: Pick<SweepReport, "start" | "resumeAfter">): boolean {
+  return (r.start === null || compareItems(item, r.start) > 0) && (r.resumeAfter === null || compareItems(item, r.resumeAfter) <= 0);
+}
 /**
  * How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. `start` is the item after
  * which this sweep's re-runs began (null: at the first item).
@@ -99,7 +121,7 @@ export const SWEEP_DEPS: SweepDeps = {
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], resumeAfter: null };
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], start: null, resumeAfter: null };
   // First, so the items a lift resumes are re-run in this pass when they fall inside its slice (after `o.after`, before the time
   // slice ends); the others are re-run by the sweep that reaches them.
   await d.liftPostMergeTrips(db);
@@ -176,6 +198,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   };
   await rerunFrom(o.from?.after ?? from);
   if (from && !report.checked) { from = undefined; await rerunFrom(from); }
+  report.start = from ?? null;
 
   const runsByTask = new Map<number, number>();
   for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);

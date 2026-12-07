@@ -17,7 +17,7 @@ export type GroomRef = {
 };
 
 /** An open issue of the repo, as the grooming reads it. */
-export type GroomIssue = { number: number; author: string | null; createdAt: string | null; title: string; body: string };
+export type GroomIssue = { number: number; author: string | null; createdAt: string | null; title: string; body: string; labels: string[] };
 /** A pull request merged into the repo's default branch, with what it names. */
 export type MergedPr = { number: number; mergedAt: string; title: string | null; closingIssues: string | null; textRefs: string | null; body: string | null };
 
@@ -25,6 +25,8 @@ export type MergedPr = { number: number; mergedAt: string; title: string | null;
 const HELD_STATES = ["working", "waiting", "asking", "parked"];
 
 const parse = <T,>(s: string | null, dflt: T): T => { try { return s === null ? dflt : JSON.parse(s) as T; } catch { return dflt; } };
+/** A mirror row's labels: the names of its stored JSON list. */
+const labelsOf = (s: string | null): string[] => { const v = parse<unknown>(s, []); return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []; };
 
 /**
  * The repo's open issues, and the numbers among them the item core is working on or a person parked (an item_state row that is
@@ -33,11 +35,11 @@ const parse = <T,>(s: string | null, dflt: T): T => { try { return s === null ? 
 export async function loadGroomIssues(db: Db, repo: string): Promise<{ issues: GroomIssue[]; held: Set<number> }> {
   const q = queryDb(db);
   const [rows, held] = await db.together(() => Promise.all([
-    q.all(q.k.selectFrom("items").select(["number", "author", "created_at", "title", "body"]).where("repo", "=", repo).where("kind", "=", "issue").where("state", "=", "OPEN")),
+    q.all(q.k.selectFrom("items").select(["number", "author", "created_at", "title", "body", "labels"]).where("repo", "=", repo).where("kind", "=", "issue").where("state", "=", "OPEN")),
     q.all(q.k.selectFrom("item_state").select("number").where("repo", "=", repo).where("kind", "=", "issue").where(kx.inList(db, "state", HELD_STATES))),
   ]));
   return {
-    issues: rows.map((r) => ({ number: Number(r.number), author: r.author, createdAt: r.created_at, title: r.title ?? "", body: r.body ?? "" })),
+    issues: rows.map((r) => ({ number: Number(r.number), author: r.author, createdAt: r.created_at, title: r.title ?? "", body: r.body ?? "", labels: labelsOf(r.labels) })),
     held: new Set(held.map((r) => Number(r.number))),
   };
 }

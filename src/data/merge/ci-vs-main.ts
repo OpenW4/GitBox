@@ -1,6 +1,7 @@
 // The failing tests and locations of the default branch's red heads (`main_ci_failures`) and of PR heads (`pr_head_failures`).
 // The rule is src/mainci/no-new.ts.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 
 /** One failed check of a head as a comparison reads it (src/mainci/no-new.ts). */
@@ -17,10 +18,16 @@ export type CheckFailures = {
   passed?: true;
   /**
    * The step a check whose build stops after a failure (AutoCraft CI) stopped at, its first failed one in plan order: no step after
-   * it, or after its parallel run, ran. Its failures compare only with a default-branch head where the same check stopped at the
-   * same step. Absent for other checks.
+   * it, or after its parallel run, ran. When that step is in a parallel run, the run's last step instead, the same whichever step
+   * of the run failed. Its failures compare only with a default-branch head where the same check stopped at the same step, or in
+   * the same parallel run. Absent for other checks.
    */
   stoppedAt?: string;
+  /**
+   * The step names of the parallel run `stoppedAt` is in; absent outside one, and in reads stored before stops were named by their
+   * run, whose `stoppedAt` is a failed step of it.
+   */
+  stoppedRun?: string[];
 };
 /**
  * A check's workflow run: its attempt and when GitHub made it, which bound the default-branch head its merge commit holds; `base`,
@@ -63,6 +70,20 @@ export async function loadPrHeadFailures(db: Db, repo: string, headSha: string):
   const r = (await q.all(q.k.selectFrom("pr_head_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"])
     .where("f.repo", "=", repo).where("f.head_sha", "=", headSha)))[0];
   return r ? { repo: r.repo, headSha: r.head_sha, state: r.state as PrHeadFailures["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at } : null;
+}
+
+/** The stored failures of many PR heads of one repo, by head; a head with none stored has no entry. One statement per chunk of heads. */
+export async function loadPrHeadFailuresMany(db: Db, repo: string, heads: readonly string[]): Promise<Map<string, PrHeadFailures>> {
+  const out = new Map<string, PrHeadFailures>();
+  const shas = [...new Set(heads)];
+  if (!shas.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(shas)) {
+    const rows = await q.all(q.k.selectFrom("pr_head_failures as f").select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"])
+      .where("f.repo", "=", repo).where(kx.inList(db, "f.head_sha", part)));
+    for (const r of rows) out.set(r.head_sha, { repo: r.repo, headSha: r.head_sha, state: r.state as PrHeadFailures["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at });
+  }
+  return out;
 }
 
 /** Stores the failures of a PR head, replacing the row there. */

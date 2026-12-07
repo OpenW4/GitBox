@@ -8,7 +8,7 @@ import test from "node:test";
 import { assertValidGql } from "./gql.ts";
 import { COMMENTS, COMMON, itemsQuery, PR_EXTRA, PR_FULL } from "../src/mirror.ts";
 import { checksQuery } from "../src/github/pr-checks.ts";
-import { mainCiQuery } from "../src/mainci/index.ts";
+import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
@@ -100,6 +100,7 @@ const BUILT: Record<string, string[]> = {
   "github/aliased.ts": [
     aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
     aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,
+    aliasedQuery([headField("a", "b", "0123abcd"), headField("a", "c", "4567ef01")]).query,
   ],
 };
 
