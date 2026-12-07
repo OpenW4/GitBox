@@ -1,5 +1,6 @@
-// A cancel of a workflow run that completed between the read and the cancel (GitHub: HTTP 409) counts as done, not as a failed
-// write (src/github/write.ts cancelRun), for a CI restart and for the cleanup of an ended car; every other refusal still fails.
+// A cancel of a workflow run that ended between the read and the cancel (GitHub: HTTP 409, "... that is completed" or "... that is
+// not in progress") counts as done, not as a failed write (src/github/write.ts cancelRun), for a CI restart and for the cleanup of
+// an ended car; every other refusal still fails.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { guardCoreRuns, guardRepo } from "../src/github/guard.ts";
@@ -14,6 +15,9 @@ const sha = (c: string) => c.repeat(40);
 const HEAD = sha("a");
 const ok = (v: unknown = {}): ExecResult => ({ code: 0, stdout: JSON.stringify(v), stderr: "" });
 const COMPLETED_409: ExecResult = { code: 1, stdout: "", stderr: "gh: Cannot cancel a workflow run that is completed. (HTTP 409)" };
+const NOT_IN_PROGRESS_409: ExecResult = { code: 1, stdout: "", stderr: "gh: Cannot cancel a workflow run that is not in progress. (HTTP 409)" };
+/** Both wordings GitHub gives a cancel of a run that has already ended. */
+const ENDED_409 = [COMPLETED_409, NOT_IN_PROGRESS_409];
 type Run = { id: number; status: string; conclusion?: string | null; run_attempt?: number };
 
 /** A fake gh: the run list at `head` is `reads[k]` on the k-th read (the last one after that), each run's cancel answers from `cancels`. */
@@ -45,20 +49,22 @@ async function prWorld() {
 }
 
 test("a CI restart counts a run that completed before its cancel as done: no failed row, not cancelled, not rerun, not waiting", async () => {
-  const { db, g } = await prWorld();
-  const gh = fakeGh(HEAD, [
-    [{ id: 1, status: "in_progress" }, { id: 2, status: "queued" }],
-    [{ id: 1, status: "completed", conclusion: "success" }, { id: 2, status: "completed", conclusion: "cancelled" }],
-  ], { 1: COMPLETED_409 });
-  const r = await ghRestartRuns({ db, login: "core" }, gh.exec, g);
-  assert.ok(!("off" in r), JSON.stringify(r));
-  assert.deepEqual(r.cancelled, [2]);
-  assert.deepEqual(r.rerun, [2], "only the run that ended cancelled is rerun");
-  assert.deepEqual(r.waiting, []);
-  const rows = await cancelRows(db);
-  assert.ok(rows.every((d) => d.state === "done" && d.error === undefined), JSON.stringify(rows));
-  assert.equal(rows.find((d) => d.run === 1)?.completed, true);
-  assert.notEqual(rows.find((d) => d.run === 2)?.completed, true);
+  for (const ended of ENDED_409) {
+    const { db, g } = await prWorld();
+    const gh = fakeGh(HEAD, [
+      [{ id: 1, status: "in_progress" }, { id: 2, status: "queued" }],
+      [{ id: 1, status: "completed", conclusion: "success" }, { id: 2, status: "completed", conclusion: "cancelled" }],
+    ], { 1: ended });
+    const r = await ghRestartRuns({ db, login: "core" }, gh.exec, g);
+    assert.ok(!("off" in r), `${ended.stderr}: ${JSON.stringify(r)}`);
+    assert.deepEqual(r.cancelled, [2], ended.stderr);
+    assert.deepEqual(r.rerun, [2], `only the run that ended cancelled is rerun: ${ended.stderr}`);
+    assert.deepEqual(r.waiting, [], ended.stderr);
+    const rows = await cancelRows(db);
+    assert.ok(rows.every((d) => d.state === "done" && d.error === undefined), `${ended.stderr}: ${JSON.stringify(rows)}`);
+    assert.equal(rows.find((d) => d.run === 1)?.completed, true, ended.stderr);
+    assert.notEqual(rows.find((d) => d.run === 2)?.completed, true, ended.stderr);
+  }
 });
 
 test("a CI restart whose only open run completed before its cancel reads the runs again and leaves nothing waiting", async () => {
@@ -70,7 +76,7 @@ test("a CI restart whose only open run completed before its cancel reads the run
   assert.equal(gh.calls.filter((c) => c.includes("/actions/runs?head_sha=")).length, 2);
 });
 
-test("a cancel refused otherwise (a 409 that does not say the run completed, a 403) is still a failed write", async () => {
+test("a cancel refused otherwise (a 409 in neither wording, a 403) is still a failed write", async () => {
   for (const refusal of [
     { code: 1, stdout: "", stderr: "gh: Conflict (HTTP 409)" },
     { code: 1, stdout: "", stderr: "gh: Resource not accessible by integration (HTTP 403)" },
@@ -88,14 +94,16 @@ test("a cancel refused otherwise (a 409 that does not say the run completed, a 4
 });
 
 test("an ended car's cleanup goes on past a run that completed before its cancel and reports only the runs it cancelled", async () => {
-  const w = await (await world()).repo();
-  const tip = sha("b");
-  const [car] = await openBurst(w.db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }] }], "2026-12-01T10:00:00.000Z", "t");
-  const g = await guardRepo(w.db, "app", "close-own", "pipeline");
-  assert.ok(!("refused" in g));
-  const gh = fakeGh(tip, [[{ id: 1, status: "in_progress" }, { id: 2, status: "queued" }, { id: 3, status: "completed", conclusion: "success" }]], { 1: COMPLETED_409 });
-  const r = await ghCancelOwnRuns({ db: w.db, login: "batch" }, g, gh.exec, { id: car!.id, repo: "app", commit_sha: tip });
-  assert.deepEqual(r, { cancelled: [2] });
-  const rows = await cancelRows(w.db);
-  assert.deepEqual(rows.map((d) => [d.run, d.state, d.completed ?? false, d.error ?? null]), [[1, "done", true, null], [2, "done", false, null]]);
+  for (const ended of ENDED_409) {
+    const w = await (await world()).repo();
+    const tip = sha("b");
+    const [car] = await openBurst(w.db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: sha("5"), resolved: false }] }], "2026-12-01T10:00:00.000Z", "t");
+    const g = await guardRepo(w.db, "app", "close-own", "pipeline");
+    assert.ok(!("refused" in g), ended.stderr);
+    const gh = fakeGh(tip, [[{ id: 1, status: "in_progress" }, { id: 2, status: "queued" }, { id: 3, status: "completed", conclusion: "success" }]], { 1: ended });
+    const r = await ghCancelOwnRuns({ db: w.db, login: "batch" }, g, gh.exec, { id: car!.id, repo: "app", commit_sha: tip });
+    assert.deepEqual(r, { cancelled: [2] }, ended.stderr);
+    const rows = await cancelRows(w.db);
+    assert.deepEqual(rows.map((d) => [d.run, d.state, d.completed ?? false, d.error ?? null]), [[1, "done", true, null], [2, "done", false, null]], ended.stderr);
+  }
 });

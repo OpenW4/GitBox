@@ -13,6 +13,7 @@ import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/disc
 import type { Search } from "../src/discord/search.ts";
 import { handleDispatch } from "../src/discord/store.ts";
 import { followOf, threadTarget } from "../src/discord/threads.ts";
+import type { AppPermission } from "../src/remote/permission.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -175,6 +176,37 @@ test("a write permission cached over a minute ago is read again through the GitH
   await send("w-2", "<@100> review texturecraft#2");
   assert.ok(!(await started()).includes("texturecraft#2"));
   assert.match(rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n"), /no write access to texturecraft/);
+});
+
+test("a public @-command reply on a repo whose permission GitHub could not read gives a fixed reason, never the API path or the error text", async () => {
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: "secret" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "secret", owner: "storytold", visibility: "private" }]);
+  await db.run(db.k.insertInto("items").values({ repo: "secret", number: 1, kind: "pr", state: "OPEN", title: "Fix 1", body: "", head_oid: "sha1", url: "https://github.com/storytold/secret/pull/1" }));
+  await coreRows(db);
+  // No repo_permissions row for nora on it: the permission function is asked.
+  const logged: string[] = [];
+  let next: () => Promise<AppPermission> = async () => ({ kind: "unavailable" });
+  const own = new Pings({ db, keys, rest, search: {} as Search, log: (l) => assert.fail(l), commands: new AtCommands({ db, keys, rest, log: (l) => logged.push(l), permission: () => next() }) });
+  await own.dispatch("READY", { user: { id: "100" } });
+  const cases: { id: string; raw: string; answer: () => Promise<AppPermission> }[] = [
+    { id: "e-1", raw: "GitHub permission check failed: GET /repos/owner/secret/collaborators/nora/permission: HTTP 502", answer: async () => ({ kind: "error", why: "GitHub permission check failed: GET /repos/owner/secret/collaborators/nora/permission: HTTP 502" }) },
+    { id: "e-2", raw: "SQLITE_BUSY: database is locked DBSECRET", answer: async () => { throw new Error("SQLITE_BUSY: database is locked DBSECRET"); } },
+  ];
+  for (const c of cases) {
+    next = c.answer;
+    const sent = rest.sent.length;
+    const logs = logged.length;
+    const m = { id: c.id, channel_id: "c1", guild_id: "g1", content: "<@100> review secret#1", type: 0, author: { id: "u70" } };
+    await handleDispatch(db, keys, "MESSAGE_CREATE", m);
+    await own.dispatch("MESSAGE_CREATE", m);
+    await own.idle();
+    assert.ok(!(await started()).includes("secret#1"), c.id);
+    const posted = rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n");
+    assert.match(posted, /could not read/, c.id);
+    assert.ok(!posted.includes("/repos/"), posted);
+    assert.ok(!posted.includes(c.raw), posted);
+    assert.ok(logged.slice(logs).some((l) => l.includes(c.raw)), c.id);
+  }
 });
 
 test("`status` in reply to a message that links a pull request answers with that pull request only, not search results", async () => {
