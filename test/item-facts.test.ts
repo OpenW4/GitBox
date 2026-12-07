@@ -89,7 +89,10 @@ test("a red-main branch name alone does not make a PR the red-main PR: our open 
   assert.equal(redMainPrs([prs[0]!], opened, null).size, 0);
 });
 
-/** A goal review PR at head b, after a full review at a and a delta review that accepted the author's commits up to b. */
+/**
+ * A goal review PR after a full review at a. `withDelta`: at head b, after a delta review that accepted the author's commits up to
+ * b; else still at head a, with the full review alone.
+ */
 function goalReviewAfterDelta(recommendation: NonNullable<NonNullable<Task["result"]>["recommendation"]>, withDelta: boolean): PrFacts {
   const r = row({ goal: "review", fullReview: false, approved: null, acceptedHead: withDelta ? "b" : "a" });
   const head = withDelta ? "b" : "a";
@@ -119,12 +122,25 @@ test("a goal review's recommendation question keeps the full review's recommenda
   assert.ok(n.ask.cause.kind === "recommendation" && n.ask.cause.taskId === 2, "the newest review is the cause, so a newer one replaces the question");
 });
 
-test("a full review's ask author after an accepted delta review of the author's push goes to the maintainers, not to the author again", () => {
+test("a full review's ask author after an accepted delta review of the author's push runs a full review, not the old ask again", () => {
   const rec = { text: "The panel is not wired in.", commands: [{ word: "ask-author" as const, words: "Please wire the panel." }] };
   const before = next(goalReviewAfterDelta(rec, false));
   assert.ok(before.type === "wait" && before.wait.kind === "author" && before.effects.some((e) => e.kind === "ask-author"), "the full review alone asks the author");
   const after = next(goalReviewAfterDelta(rec, true));
-  assert.equal(after.type, "ask");
-  if (after.type !== "ask") return;
-  assert.deepEqual(after.ask.recommendation.map((c) => c.word), ["ask-author"], "the maintainers get the full review's recommendation");
+  assert.ok(after.type === "start-task" && after.task.kind === "review" && after.task.scope === "full", "the new head is judged before anyone is asked");
+});
+
+test("after a fix and an accepted author push, the question no longer recommends the fix that was made", () => {
+  const rec = { text: "Fix 1, then merge.", commands: [{ word: "fix" as const, parts: [1] }, { word: "merge" as const, fullReview: false }] };
+  const f = goalReviewAfterDelta(rec, true);
+  // AutoCraft pushed c for part 1, then the author pushed d, which a delta review accepted.
+  const parts = [{ n: 1, title: "A bound is off by one", source: "review" as const, blocking: false, state: "fixed" as const, fixedAt: "c" }];
+  const full = task(1, { result: { summary: "", recommendation: rec } });
+  const fix = task(2, { kind: "fix", scope: null, pushes: true, outcome: "pushed", trigger: { parts: [1] }, pushedHead: "c" });
+  const delta = task(3, { scope: "delta", headAtStart: "d", trigger: { from: "c" }, result: { summary: "", accepted: true } });
+  const r = { ...f.row, parts, acceptedHead: "d" };
+  const n = next({ ...f, row: r, github: { ...f.github, head: "d" }, ci: { ...f.ci, head: "d" }, review: reviewFacts(r, "d", [full, fix, delta], []) });
+  assert.ok(n.type === "ask" && n.ask.kind === "recommendation");
+  assert.deepEqual(n.ask.recommendation.map((c) => c.word), ["merge"]);
+  assert.notEqual(n.ask.text, rec.text);
 });

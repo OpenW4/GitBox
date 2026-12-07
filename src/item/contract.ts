@@ -968,10 +968,14 @@ export type ReviewFacts = {
   reviewDone: boolean;
   /** The newest review task of any scope: the recommendation question's cause, so a newer review replaces the question. */
   lastReviewTaskId: number | null;
-  /** The recommendation of the newest full review that gave one (a delta review gives none); null while none is ready. */
+  /** The recommendation of the newest full review that replied or gave one (a delta review gives none); null when it has none. */
   recommendation: Recommendation | null;
   /** The full review `recommendation` comes from; null with it. */
   recommendationTaskId: number | null;
+  /** A fix after that review made parts, so its words describe code that changed since. */
+  fixedSince?: true;
+  /** The newest review is a delta review after that one: others' commits followed the code it judged. */
+  pushedSince?: true;
   /** The changed files that review says it did not read (TaskResult.uncovered); absent when it read them all. */
   uncovered?: { taskId: number; files: string[] };
   /** The accepted head is our push the mirror has not seen yet: reached from the mirror's head by our own pushes alone (next() waits github "mirror"). */

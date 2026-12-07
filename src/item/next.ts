@@ -310,6 +310,10 @@ export function nextPr(f: PrFacts): Next {
   if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
   // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
   const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
+  // An `ask author` that others' commits followed describes the code before them: a full review judges the new head.
+  if (goal === "review" && !planned.length && f.review.pushedSince && f.review.recommendation?.commands.some((c) => c.word === "ask-author")) {
+    return start(f, "review", "full", {}, "Commits followed the review that asked the author: the pull request is reviewed again");
+  }
   if (goal === "review" && f.review.reviewDone && !planned.length) return authorRoute(f) ?? { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
   // 11
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
@@ -1298,13 +1302,14 @@ function recommendationCause(head: string | null, taskId: number | null, pr?: nu
 /**
  * Goal review's one recommendation. Once a fix pushed the head, the review's own text describes code that changed, so the
  * question is asked from the parts' state: the fixed parts, the listed ones, and a fix of the blocking listed parts or a merge.
+ * That holds after later commits too (ReviewFacts.fixedSince).
  */
 /**
  * A review that finds the PR incomplete or wrong, so that only its author can finish it, recommends `ask author`: AutoCraft
  * asks the author at once with the review's words, and the item waits for their push (owner, 11-28, AUTO-162), which check 8
  * reviews. A reply from the author instead sends the recommendation to the maintainers as the question. Only for a review a
- * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question. Once
- * a newer review follows the recommendation (a delta review that accepted the author's push), it goes to the maintainers too.
+ * person started: the automatic rule's reviews, and a PR whose author is a bot, come to the maintainers as the question. So
+ * does a recommendation a newer review follows; after a delta review of later commits, check 10 runs a full review instead.
  */
 function authorRoute(f: PrFacts): Next | null {
   const rec = f.review.recommendation;
@@ -1387,7 +1392,7 @@ function ownSideConflictRoute(f: PrFacts): Next {
 function recommendationAsk(f: PrFacts): Ask {
   const cause = recommendationCause(f.github.head, f.review.lastReviewTaskId);
   const parts = f.row.parts;
-  if (parts.some((p) => p.state === "fixed" && p.fixedAt === f.github.head)) {
+  if (parts.some((p) => p.state === "fixed" && (p.fixedAt === f.github.head || f.review.fixedSince))) {
     const nums = (state: Part["state"], blocking?: true) => parts.filter((p) => p.state === state && (!blocking || p.blocking)).map((p) => p.n);
     const fixed = nums("fixed"), listed = nums("listed"), blocking = nums("listed", true);
     const text = [

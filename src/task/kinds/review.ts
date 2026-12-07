@@ -306,9 +306,10 @@ export function reviewPost(task: Task, r: TaskResult): string {
 /**
  * The run's end from the session's report. A review never pushes. `nothing-to-do` is read as a reply (a review that found
  * nothing has replied; for a delta review, unless it says otherwise, the commits are accepted). A delta review that does not
- * say whether the commits are accepted, a decision without a readable question, a full or issue review that does not ask for a
- * decision and has no recommendation whose text and commands read (one whose commands are over COMMAND_TEXT_MAX says so), or an
- * issue review whose recommendation names work beside a backlog, ask-author, hold or release, fails the try.
+ * say whether the commits are accepted, a decision without a readable question, an issue review, or a full review of an item
+ * whose goal is review, that does not ask for a decision and has no recommendation whose text and commands read (one whose
+ * commands are over COMMAND_TEXT_MAX says so), or an issue review whose recommendation names work beside a backlog, ask-author,
+ * hold or release, fails the try. A full review's `nothing-to-do` with no finding may leave the recommendation out.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -330,9 +331,11 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
     // An issue review whose recommendation does not read would come back as a question nobody needs (`review and implement`
-    // would stop at it), and a full review's would come back as a plain merge no review recommended; a fresh review is tried
-    // instead.
-    if (!rec && report.outcome !== "needs-decision") {
+    // would stop at it), and a goal review's full review would come back as a plain merge no review recommended; a fresh review
+    // is tried instead. Any other goal asks no question from it, and a clean review that left it out has nothing to recommend.
+    const clean = report.outcome === "nothing-to-do" && !findings.length && raw.recommendation == null;
+    const needed = scope === "issue" || (input?.standing?.goal === "review" && !clean);
+    if (!rec && needed && report.outcome !== "needs-decision") {
       const what = scope === "issue" ? "an issue review" : "a full review";
       const o = raw.recommendation as Record<string, unknown> | null;
       const written = o && typeof o === "object" ? commandsText(o.commands ?? o.command) : null;
