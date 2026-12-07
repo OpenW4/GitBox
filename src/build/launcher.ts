@@ -499,13 +499,15 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   let extra = 0;
   if (step === WARM_STEP && c.s.warmWriter) extra = warmMemory({ key, gc: false, bytes: sizing.warmBytes, volume: sizing.reflink }) ?? 0;
   else if (step !== WARM_STEP && !c.s.warmWriter && sizing.warmTarget === "tmpfs") extra = warmCopyMemory(sizing.warmBytes) ?? 0;
+  // A producer's restore, publish and gc, and a consumer's warm-copy, are limited at the environment's cpuLimit.
+  const warm = step === WARM_STEP ? !!c.s.warmWriter : !c.s.warmWriter && sizing.warmTarget !== "none";
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const cpu = stepCpuOf(c.s, sizing, plan);
   const reserve = (steps: readonly TaskStep[]): Res => {
     // A parallel run's containers run at the same time: their requests and limits add up.
     const run = widestRun(c.s, cpu, steps);
-    const lim = taskLimits(c.s, memory, extra, postgres, run);
+    const lim = taskLimits(c.s, memory, extra, postgres, run, warm);
     return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
   };
   let res = reserve(plan);

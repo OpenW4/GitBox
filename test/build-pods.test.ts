@@ -12,10 +12,10 @@ import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest
 import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
 import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import { KubeError, type CapacityApi, type ExecResult, type KNode, type KPod, type KPvc, type KResourceQuota, type KubeApi } from "../src/build/kube-api.ts";
-import { podRequest } from "../src/build/capacity.ts";
+import { podLimits, podRequest } from "../src/build/capacity.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
-import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared } from "../src/build/pods.ts";
 import { claim, createTask, getTask, warmKeyOf } from "../src/build/tasks.ts";
 import { changeWarmRepos, queueWarm, recordWarmBytes, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -56,21 +56,26 @@ class FakeKube implements KubeApi, CapacityApi {
     if (this.down) throw new Error("connect ECONNREFUSED");
     return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel));
   }
-  /** A ResourceQuota on requests.memory (bytes) that counts the live pods and refuses a create past it, as the API would; null for none. */
+  /** A ResourceQuota on `quotaKey` (bytes) that counts the live pods and refuses a create past it, as the API would; null for none. */
   quotaMemory: number | null = null;
+  quotaKey: "requests.memory" | "limits.memory" = "requests.memory";
   /** The pod creates that quota refused. */
   quotaRefusals = 0;
-  /** The memory the live pods request, as the quota's status reports it. */
+  /** What a pod counts against that quota. */
+  quotaOf(spec: KPod["spec"]) {
+    return this.quotaKey === "limits.memory" ? podLimits(spec).limMem : podRequest(spec).mem;
+  }
+  /** What the live pods count, as the quota's status reports it. */
   quotaUsed() {
-    return [...this.pods.values()].filter((p) => p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed").reduce((n, p) => n + podRequest(p.spec).mem, 0);
+    return [...this.pods.values()].filter((p) => p.status?.phase !== "Succeeded" && p.status?.phase !== "Failed").reduce((n, p) => n + this.quotaOf(p.spec), 0);
   }
   async createPod(ns: string, pod: object) {
     this.#refused("pod", pod);
     const p = structuredClone(pod) as Pod;
     assert.equal((p.metadata as { namespace?: string }).namespace, ns);
-    if (this.quotaMemory !== null && this.quotaUsed() + podRequest(p.spec).mem > this.quotaMemory) {
+    if (this.quotaMemory !== null && this.quotaUsed() + this.quotaOf(p.spec) > this.quotaMemory) {
       this.quotaRefusals++;
-      throw new KubeError(403, `pods "${p.metadata.name}" is forbidden: exceeded quota: build, requested: requests.memory=${podRequest(p.spec).mem}, used: requests.memory=${this.quotaUsed()}, limited: requests.memory=${this.quotaMemory}`);
+      throw new KubeError(403, `pods "${p.metadata.name}" is forbidden: exceeded quota: build, requested: ${this.quotaKey}=${this.quotaOf(p.spec)}, used: ${this.quotaKey}=${this.quotaUsed()}, limited: ${this.quotaKey}=${this.quotaMemory}`);
     }
     this.pods.set(p.metadata.name, { ...p, status: { phase: "Pending" } });
   }
@@ -101,7 +106,7 @@ class FakeKube implements KubeApi, CapacityApi {
   }
   async getQuota() {
     if (this.forbidden) throw new Error("HTTP 403");
-    if (this.quotaMemory !== null) return [{ metadata: { name: "build" }, status: { hard: { "requests.memory": String(this.quotaMemory) }, used: { "requests.memory": String(this.quotaUsed()) } } }];
+    if (this.quotaMemory !== null) return [{ metadata: { name: "build" }, status: { hard: { [this.quotaKey]: String(this.quotaMemory) }, used: { [this.quotaKey]: String(this.quotaUsed()) } } }];
     return structuredClone(this.quotas) as KResourceQuota[];
   }
   async canI() { return true; }
@@ -945,7 +950,7 @@ test("a warm writer takes only warm builds, at the newest default-branch head; n
   await d.close();
 });
 
-test("under cluster capacity, a warm run's unused reservation is held in the quota: a task that fits only in it is not claimed, and the run's last pod is created", async () => {
+for (const quotaKey of ["requests.memory", "limits.memory"] as const) test(`under cluster capacity, a warm run's unused reservation is held in a quota on ${quotaKey}: a task that fits only in it is not claimed, and the run's last pod is created`, async () => {
   const d = await connectDb(":memory:");
   await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1)");
   await putRepos(d, [{ name: "app", visibility: "public" }, { name: "lib", visibility: "public" }]);
@@ -953,13 +958,14 @@ test("under cluster capacity, a warm run's unused reservation is held in the quo
   await d.run(d.k.insertInto("main_ci").values({
     repo: "app", head_sha: "a".repeat(40), branch: "main", state: "green", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at,
   }));
-  // Both environments build in the warm namespace under its one quota; the plain one's steps ask for less memory than the warm target adds.
+  // Both environments build in the warm namespace under its one quota; the plain one's pods ask for, and are limited to, less memory than the warm target adds.
   const plain = parseSettings({ namespace: WARM.namespace, image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, memoryRequest: "2Gi", memoryLimit: "4Gi" });
   await createEnv(d, { id: "plain", label: "Plain", kind: "kubernetes", slots: 2, settings: plain }, "op");
   await createEnv(d, { id: "warm", label: "Warm", kind: "kubernetes", slots: 2, settings: WARM }, "op");
-  // A known small version: the producer's last pod adds an in-memory warm target, which its fetch pod does not.
-  await recordWarmBytes(d, warmKeyOf("app"), 2 * 1024 ** 3);
+  // A known version small enough for memory: the producer's last pod adds an in-memory warm target, which its fetch pod does not.
+  await recordWarmBytes(d, warmKeyOf("app"), 8 * 1024 ** 3);
   const k = new FakeKube();
+  k.quotaKey = quotaKey;
   k.nodes = [node("node-a", "64")];
   const st = new LauncherState();
   const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, st);
@@ -978,10 +984,10 @@ test("under cluster capacity, a warm run's unused reservation is held in the quo
     assert.equal(fetchPod.metadata.labels!["craft.build/network"], "mirror");
     fetchPod.status = { phase: "Running" };
 
-    const reserved = Number((await d.get(d.k.selectFrom("build_pod_runs").select("reserved_mem_bytes").where("task_id", "=", warm)))!.reserved_mem_bytes);
-    const gap = reserved - podRequest(fetchPod.spec).mem;
+    const stored = (await d.get(d.k.selectFrom("build_pod_runs").select(["reserved_mem_bytes", "reserved_lim_mem_bytes", "reserved_lim_cpu_m"]).where("task_id", "=", warm)))!;
+    const gap = Number(quotaKey === "limits.memory" ? stored.reserved_lim_mem_bytes : stored.reserved_mem_bytes) - k.quotaOf(fetchPod.spec);
     assert.ok(gap > 0, "the fetch pod is smaller than the run's reservation");
-    assert.ok(taskRequest(plain).memBytes <= gap, "a plain task fits in the share the fetch pod leaves");
+    assert.ok((quotaKey === "limits.memory" ? taskLimits(plain) : taskRequest(plain)).memBytes <= gap, "a plain task fits in the share the fetch pod leaves");
     // The quota has room beside the fetch pod only for the share the run's last pod needs.
     k.quotaMemory = k.quotaUsed() + gap;
     const other = await createTask(d, { step: "verify", repo: "lib", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
@@ -994,6 +1000,7 @@ test("under cluster capacity, a warm run's unused reservation is held in the quo
     const last = onlyOf(warm);
     assert.equal(last.length, 1);
     assert.equal(last[0]!.metadata.labels!["craft.build/network"], "none", "the run's last pod is created");
+    assert.ok(podLimits(last[0]!.spec).limCpu <= Number(stored.reserved_lim_cpu_m), "its warm containers are within the run's reserved CPU limit");
     assert.equal(k.quotaRefusals, 0, "the quota refused no pod");
 
     // The plain environment's pass comes first: the warm run ends in the first pass, its share is free in the next.
@@ -1002,6 +1009,35 @@ test("under cluster capacity, a warm run's unused reservation is held in the quo
     await run();
     assert.equal(await stateOf(other), "running", "once the warm run ends its share is claimed");
     assert.equal(k.quotaRefusals, 0);
+  } finally {
+    await d.close();
+  }
+});
+
+test("under cluster capacity, a plain run reserves the CPU limit of its largest pod, below the environment's cpuLimit", async () => {
+  const d = await connectDb(":memory:");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('lib', 1)");
+  await putRepos(d, [{ name: "lib", visibility: "public" }]);
+  const s = parseSettings({ image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } });
+  await createEnv(d, { id: "plain", label: "Plain", kind: "kubernetes", slots: 1, settings: s }, "op");
+  const k = new FakeKube();
+  k.nodes = [node("node-a", "64")];
+  const st = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, capacity: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  try {
+    const id = await createTask(d, { step: "verify", repo: "lib", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+    await run();
+    const reserved = Number((await d.get(d.k.selectFrom("build_pod_runs").select("reserved_lim_cpu_m").where("task_id", "=", id)))!.reserved_lim_cpu_m);
+    const limits: number[] = [];
+    // The task, source and step pods, one after another.
+    for (let stage = 0; stage < 3; stage++) {
+      const pod = k.only(id);
+      limits.push(podLimits(pod.spec).limCpu);
+      k.end(pod, { source: { exitCode: 0, message: SOURCE_OK } });
+      await run();
+    }
+    assert.equal(reserved, Math.max(...limits), "the run reserves what its largest pod is limited to");
+    assert.ok(reserved < quantity(s.cpuLimit) * 1000);
   } finally {
     await d.close();
   }
