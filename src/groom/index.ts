@@ -11,7 +11,7 @@
 // pipeline's own runs. Issues people opened are never candidates, nor are those the GitHub App filed for a Discord reporter.
 // The command line is src/groom/cli.ts.
 import { createHash } from "node:crypto";
-import { isHalt, poolRoom } from "../agents/call.ts";
+import { isHalt, NoTakerError, poolRoom } from "../agents/call.ts";
 import { runModelStep } from "../agents/step.ts";
 import { GROOM_CONFIRM } from "../agents/steps.ts";
 import { pool } from "../classify/run.ts";
@@ -231,7 +231,10 @@ export async function runGroom(db: Db, p: GroomParams, log: (l: string) => void 
         if (v.verdict === "not-done") return;
         const after = await loadGroomRefs(db, repo, [issue.number]);
         count(s, await actOnVerdict(x, issue.number, after.filter((r) => keys.includes(r.key)), (v.verdict === "done" ? after : after.filter((r) => keys.includes(r.key))).map((r) => r.key)));
-      }), d.confirm ? todo.length : poolRoom(db, () => [repo], (i) => [{ repo, number: todo[i]!.issue.number }], { promptId: PROMPT.id }), { skipped: () => { s.waiting++; } });
+      }), d.confirm ? todo.length : poolRoom(db, () => [repo], (i) => [{ repo, number: todo[i]!.issue.number }], { promptId: PROMPT.id }), {
+        // A unit left unstarted, or whose call no Task Runner took, waits without a count.
+        skipped: () => { s.waiting++; },
+      });
     }
   }
 
@@ -247,8 +250,10 @@ function count(s: GroomSummary, r: Awaited<ReturnType<typeof actOnVerdict>>): vo
 
 /**
  * One confirm call: the reply when it is valid and its evidence holds; null when not, or when the call failed (the issue counts the
- * failure, the others go on); "halt" when no Task Runner took it or the job stops; "lost" when the call was lost in transit (the
- * model never judged, so it is not counted); "unread" when a diff the call needs could not be read (no call is made).
+ * failure, the others go on); "halt" when the job was cancelled or stops; "lost" when the call was lost in transit (the model never
+ * judged, so it is not counted); "unread" when a diff the call needs could not be read (no call is made). A call no Task Runner
+ * takes (NoTakerError) is thrown to the pool, which counts the unit as skipped for want of a taker rather than as ran, so the
+ * planner parks the job until the Task Runners change instead of queuing it again on every unrelated change.
  */
 async function confirmOne(db: Db, d: GroomDeps, dir: string, runId: string, repo: string, issue: GroomIssue, refs: ShownRef[], log: (l: string) => void): Promise<{ value: GroomReply; model: string } | null | "halt" | "lost" | "unread"> {
   const shown = await confirmInput(repo, issue, refs, d.diffOf);
@@ -272,8 +277,12 @@ async function confirmOne(db: Db, d: GroomDeps, dir: string, runId: string, repo
     }
     return r.ok ? { value: r.value, model: r.model || PROMPT.models[0]! } : null;
   } catch (e) {
-    if (isHalt(e)) {
+    if (e instanceof NoTakerError) {
       log(`  #${issue.number}: no Task Runner took the check; it waits for the next run`);
+      throw e;
+    }
+    if (isHalt(e)) {
+      log(`  #${issue.number}: the job stopped; the check waits for the next run`);
       return "halt";
     }
     log(`  #${issue.number}: the check failed: ${oneLine(e)}`);

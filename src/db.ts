@@ -32,6 +32,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
 import { backfillRunTokensSqlite } from "./db/run-tokens.ts";
+import { backfillItemSessionsSqlite } from "./db/item-session-flags.ts";
 import { builtAfterCopy, copyStateSqlite, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE, RETIRED_BATCH_SIZE_ROWS } from "./db/state-copy.ts";
 
 export const DEFAULT_DB = join(homedir(), ".local/share/autocraft/mirror.db");
@@ -389,6 +390,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   // The workspace whose tools a workspace session's call uses (src/build/workspace-call.ts): the session's own call, or a
   // read-only sibling beside it (a review's specialist passes), which workspaces.remote_call_id does not name.
   ["remote_calls", "workspace_id", "INTEGER"],
+  // When a give-back check first found the call's bound login able to take it or not full (src/runner/core-route.ts
+  // giveBackCheck), so 'stayed full' at the queue limit also counts the looks made before the caller's job parked. NULL: none yet.
+  ["remote_calls", "room_seen_at", "INTEGER"],
   // The turns of a task run whose call ended because its Task Runner's harness login had to be renewed (TurnCut `login`), summed per task against LOGIN_CUTS_MAX.
   ["task_runs", "login_cuts", "INTEGER NOT NULL DEFAULT 0"],
   // The turns of a task run whose call reported no cost (a turn its helper stopped); `cost` holds only the reported costs.
@@ -493,6 +497,9 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
 // Covering indexes on the hash columns let the planner compare stored hashes without reading item rows.
 // The trigger clears the hashes of an item whose hashed fields were edited without bringing its own (sync does).
 const BASE_INDEXES = [
+  // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
+  // answeredQuestionsSince).
+  "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",
   // The PRs that hold a commit a dependency pin names (src/data/deps prsWithCommit).
   "CREATE INDEX IF NOT EXISTS main.pr_commits_oid ON pr_commits(repo, oid)",
   // The refused runs newest first (the Agents page's Refused filter), and the later leases of a refused run's call.
@@ -562,6 +569,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["sync_state", "poll_missed_at", "TEXT"],
   ["sync_state", "poll_missed", "TEXT"],
   ["sync_state", "deliveries_checked_at", "TEXT"],
+  // When a sync request's CI wait started: the CI wait cap counts from it, NULL meaning requested_at (src/data/mirror/sync.ts loadSyncRequests).
+  ["sync_requests", "first_at", "TEXT"],
   // How a Discord link was made: code (dashboard link code) or verify (the public /verify pages).
   ["discord_links", "source", "TEXT NOT NULL DEFAULT 'code'"],
   // Statements, round trips and database time of a job, and the effects (GitHub writes, model calls, builds) it made.
@@ -722,13 +731,24 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "dispatch_rank", "INTEGER"],
   // Since when a job worker's event-loop delay or memory has been at or over its limit (src/jobworker/main.ts); NULL: under both.
   ["job_workers", "over_since", "TEXT"],
+  // The reference folders whose shingle rebuild keeps failing in that job worker's process, as JSON (src/reference-lint.ts referenceRebuildFailures); NULL: none.
+  ["job_workers", "reference_failing", "TEXT"],
   // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
+  // 1 for a turn of an item session (its bundle's itemSession), set when the call is queued, so the queue load reads no bundle.
+  ["remote_calls", "item_session", "INTEGER NOT NULL DEFAULT 0"],
   // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
   // (src/item/contract.ts ItemRow.mergePaused).
   ["item_state", "merge_paused", "TEXT"],
+  // What the failing checks' logs a ci-fix run's session was given showed (src/task/kinds/ci-fix.ts), which a resumed run that
+  // goes on in the workspace holding them takes: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was
+  // read. A session started again with logs read afresh records those. SQL NULL: nothing recorded (no such read, or a run started
+  // before the column).
+  ["task_runs", "no_log_checks", "TEXT"],
+  // When a person last asked for a plain issue review, investigated before or not; `investigate` clears it (src/item/contract.ts ItemRow.reviewAskedAt).
+  ["item_state", "review_asked_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -789,7 +809,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 35;
+const MIGRATION_VERSION = 36;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -829,6 +849,7 @@ function backfill(db: DatabaseSync): void {
   featuresRepoOnlySqlite(db);
   backfillRefusalsSqlite(db);
   backfillRunTokensSqlite(db);
+  backfillItemSessionsSqlite(db);
   sonarOptionalSqlite(db);
   repoSwitchSqlite(db);
   switchOffUnapprovedSqlite(db);

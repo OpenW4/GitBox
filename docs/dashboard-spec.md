@@ -201,7 +201,7 @@ The audit log, newest first, filtered by login and action (`GET /api/audit`). A 
 | Page | Holds |
 |---|---|
 | Users and access (`/admin/users`) | The access list (login, role, note; add, remove, change role), agent limits per login (an operator's own limit of a login's live agent workspaces and agent build pods at once, over the instance settings; set and clear), active sessions with revoke, agent tokens |
-| Health (`/admin/health`) | The pipeline switch and every failing check, each with a link to its cause, or Acknowledge for a job past its deadline and a GitHub App installed where it may not be used. `GET /healthz/checks` serves the same checks |
+| Health (`/admin/health`) | The pipeline switch and every failing check, each with a link to its cause, or Acknowledge for a job past its deadline or ended at the crash limit, and for a GitHub App installed where it may not be used. `GET /healthz/checks` serves the same checks |
 | Instance settings (`/admin/settings`) | The global pipeline switch |
 | Inference (`/admin/inference`) | The accepted model families and the lowest effort per tier; Jev |
 | Storage (`/admin/storage`) | Where model-call transcripts are stored: a local directory (one replica only), an S3-compatible bucket, the environment's bucket, or off |

@@ -259,7 +259,7 @@ export interface Api {
     /** Operator only: lets every item now held for the author through. */
     releaseAuthor(author: string): Promise<{ released: number }>;
     setOutsideLimits(input: Partial<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>): Promise<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>;
-    /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit. */
+    /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit, or that ended at the crash limit. */
     ackDeadline(step: string): Promise<{ ok: true }>;
   };
 

@@ -90,8 +90,9 @@ function shown(s: string): string {
 }
 
 /**
- * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
- * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested), as the view's parts hold it
+ * (an applied suggestion, and every one on a merged or closed PR, is gone from them): the new title, and for each edit the
+ * wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
  * The comment has a size limit, so each text is cut at SUGGESTED_TEXT_MAX and the edits stop once the section is `max` characters;
  * the rest are counted, not shown.
  */

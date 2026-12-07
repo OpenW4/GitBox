@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { EMPTY_TREE, exec, Git } from "../src/github/git.ts";
+import { EMPTY_TREE, exec, Git, type Exec, type ExecResult } from "../src/github/git.ts";
 import { gate, type GateDeps } from "../src/task/gate.ts";
 import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
@@ -420,6 +420,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.match(failed.why, /does not apply cleanly.*a\.txt/);
     assert.equal(failed.cannot?.rule, "fork-workflows");
     assert.match(failed.cannot?.detail ?? "", /a\.txt/);
+    assert.equal(failed.cannot?.onHead, true, "the cannot says no change of AutoCraft's waits to be pushed");
     assert.equal(gated.length, 1);
 
     // A change to lines the merge brought in that the head already holds makes no difference there: the same cannot.
@@ -429,6 +430,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.match(same.why, /makes no difference/);
     assert.equal(same.cannot?.rule, "fork-workflows");
     assert.match(same.cannot?.detail ?? "", /makes no difference/);
+    assert.equal(same.cannot?.onHead, true);
     assert.equal(gated.length, 1);
 
     // A failed end that has nothing to do with the head stays a plain failed end, which a retry follows. The first turn is cut and
@@ -533,6 +535,64 @@ test("a conflict starts a session at the merge commit and pushes the resolved me
     assert.equal(sha, pushed[0]!.commit);
     assert.deepEqual((await r.git.must(["rev-list", "--parents", "-n1", sha])).trim().split(" ").slice(1), [r.conflicting, r.main], "the markers never reach the branch");
     assert.equal(await r.git.must(["cat-file", "blob", `${sha}:a.txt`]), "uno\ntwo\nthree\n");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a conflict run whose local git command is killed at its time limit ends as infra on the github layer; a real non-zero exit still fails as AutoCraft's own try", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await leased(db, "conflict", r.conflicting);
+    const killed: ExecResult = { code: 1, stdout: "", stderr: "", signal: "SIGTERM", ms: 300_000 };
+    const turns: TurnRequest[] = [];
+    const session: SessionDeps = {
+      async turn(o) { turns.push(o); return { callId: "1", report: { outcome: "pushed", summary: "Resolve a.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running",
+      workspace: {
+        workspaceFor: async () => { throw new Error("no workspace is started"); }, placeInputs: async () => {},
+        readChange: async () => { throw new Error("no change is read"); }, releaseWorkspace: async () => {},
+      },
+      recordGate: async () => {},
+      inputs: {
+        item: async () => ({ title: "Spanish numbers", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    /** Runs the conflict with git answering `answer` for the commands `pick` matches, and the real git for the rest; returns the end and every git command's arguments. */
+    const conflictWith = async (pick: (args: string[]) => boolean, answer: ExecResult) => {
+      const seen: string[][] = [];
+      const wrapped: Exec = async (cmd, args, opts) => { seen.push(args); return cmd === "git" && pick(args) ? answer : await exec(cmd, args, opts); };
+      const git = new Git(wrapped, root, "demo");
+      const end = await runConflict(db, task("conflict", r.conflicting), run, {
+        session, gate: gateSeams([], [], r.git), identity: async () => who, source: async () => ({ ...r.side(r.conflicting), git }),
+      });
+      return { end, seen };
+    };
+    const plainMergeBase = (args: string[]) => args.includes("merge-base") && !args.includes("--is-ancestor");
+
+    const base = await conflictWith(plainMergeBase, killed);
+    assert.ok(base.end.end === "infra" && base.end.layer === "github", "a killed merge-base is the github layer's, not a failed try");
+    assert.match(base.end.error, /git merge-base failed: killed by SIGTERM/);
+    assert.equal(turns.length, 0, "no session runs");
+
+    const ancestor = await conflictWith((args) => args.includes("--is-ancestor"), killed);
+    assert.ok(ancestor.end.end === "infra" && ancestor.end.layer === "github", "a killed ancestor check is not read as \"not an ancestor\"");
+    assert.ok(!ancestor.seen.some(plainMergeBase), "no second merge-base starts after a killed ancestor check");
+
+    const tree = await conflictWith((args) => args.includes("merge-tree"), killed);
+    assert.ok(tree.end.end === "infra" && tree.end.layer === "github", "a killed merge-tree is not read as a conflict");
+    assert.equal(turns.length, 0);
+
+    const exit = await conflictWith(plainMergeBase, { code: 128, stdout: "", stderr: "fatal: not a valid object name\n" });
+    assert.ok(exit.end.end === "outcome" && exit.end.outcome === "failed" && exit.end.own, "a real non-zero exit still fails the try as AutoCraft's own");
+    assert.match(exit.end.why, /git merge-base failed: fatal: not a valid object name/);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
@@ -762,7 +822,7 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
 });
 
 /** An approved PR at h1 over the real item and task tables, with GitHub's mergeability `mergeable` and green CI. */
-function conflictWorld(mergeable: "conflicting" | "unknown") {
+function conflictWorld(mergeable: "conflicting" | "unknown", defaultHead: string | null = null) {
   const T0 = "2026-11-29T10:00:00.000Z";
   const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
   const pr: ItemKey = { repo: "org/app", number: 1 };
@@ -787,7 +847,7 @@ function conflictWorld(mergeable: "conflicting" | "unknown") {
         tries: await triesAt(db, item, head, row.triesSince),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
@@ -826,7 +886,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
 
 test("an update that finds the default branch not merging cleanly starts a conflict task while GitHub does not call the PR conflicting", async () => {
   const db = await connectDb(":memory:");
-  const { T0, at, pr, runs, deps } = conflictWorld("unknown");
+  const { T0, at, pr, runs, deps } = conflictWorld("unknown", "m1");
   try {
     await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
     const review = await insertTask(db, { item: pr, kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
@@ -835,13 +895,15 @@ test("an update that finds the default branch not merging cleanly starts a confl
     // The update a CI fix that found the failure not the PR's asked for, ending on an unclean merge of the default branch.
     const update = await insertTask(db, { item: pr, kind: "update", scope: null, pushes: true, instruction: null, trigger: { notOurs: { main: "m1" } }, requestedBy: null, headAtStart: "h1" }, at(2));
     await moveTask(db, update.id, ["queued"], { state: "running", at: at(2) });
-    const unclean = { summary: "main at m1 does not merge cleanly: conflicts in a.txt. A conflict fix merges it.", unclean: { base: "m1", files: ["a.txt"] } };
+    // It fetched main at m2, while the stored default head is still m1.
+    const unclean = { summary: "main at m2 does not merge cleanly: conflicts in a.txt. A conflict fix merges it.", unclean: { base: "m2", files: ["a.txt"] } };
     runs.set(901, { ...run, id: 901, taskId: update.id, runner: null, endedAt: at(3), end: { end: "outcome", outcome: "nothing-to-do", result: unclean } });
     const r = await reduceItem(db, { item: pr, at: at(3), kind: "run-ended", taskId: update.id, runId: 901 }, deps);
     assert.notEqual(r.after, "asking");
     assert.equal(await openQuestion(db, pr), null, "no failed-twice question");
     const conflict = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running"));
     assert.ok(conflict, "a conflict task starts");
+    assert.equal((await triesAt(db, pr, "h1", null)).update?.unclean?.from, "m1", "the unclean end keeps the default head the update was started for");
 
     // The default branch moved on and the conflict task finds the branch holding it: the item goes on, with no second conflict task.
     await moveTask(db, conflict.id, ["queued"], { state: "running", at: at(4) });

@@ -341,7 +341,7 @@ function After() {
         </ol>
         <p className="text-sm">{t("At a blocker the approval stays. A yes resumes the plan.")}</p>
         <p className="text-sm">{t("New commits from the author after the approval are reviewed first, and the approval stays. Fixes, answers to review or CI, a merge of the base branch and small adjustments go on to the merge; the item comes back only when the review finds the commits beyond what was approved. A merge of the base branch that leaves the pull request's own changes as they were keeps the earlier review.")}</p>
-        <p className="text-sm">{t("After the merge, a model reviews the change only if AutoCraft changed code after the approval or the automatic rule merged it. Its findings become follow-up issues; a blocking finding with a class (regression, off-purpose, security or data loss) starts a fix, on a shared Task Runner or the approver's.")}</p>
+        <p className="text-sm">{t("If AutoCraft changed code after the approval or the automatic rule approved the merge, a model reviews the change before the merge, and after it only what the merge landed beyond that review. Its findings become follow-up issues; a blocking finding with a class (regression, off-purpose, security or data loss) starts a fix, on a shared Task Runner or the approver's.")}</p>
       </Part>
       <Part title={t("Messages AutoCraft can't read")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">

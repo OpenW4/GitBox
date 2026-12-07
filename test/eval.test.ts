@@ -252,6 +252,8 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   const issue = (number: number, title: string) => ({ repo: "app", number, kind: "issue", state: "OPEN", title, body: "b", author: BOT, created_at: iso(NOW - 10 * D), updated_at: iso(NOW - D), labels: JSON.stringify(["autocraft-eval"]) });
   await db.run(db.k.insertInto("items").values([
     issue(10, "Fix-up calls wait while a Task Runner idles"), issue(11, "Review calls wait while a Task Runner idles"), issue(12, "Main CI poll fails"), issue(13, "Fix tasks retry"), issue(15, "Quiet poll fails"),
+    // Issues a person commented on after the last sync: the mirror holds no comment on them, the live read does.
+    issue(16, "Other calls wait while a Task Runner idles"), issue(17, "Other poll fails"),
     // A person's eval-labelled issue is not AutoCraft's: never touched.
     { ...issue(14, "Someone's own issue"), author: "dana" },
     // PR 30 closes issue 12 and was merged before the second deploy; PR 31 mentions issue 13.
@@ -267,15 +269,17 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
     // Quiet since 4 days, with the deploy of 2 days ago since: closes with no pull request.
     groomCause("quiet:poll", NOW - 4 * D, 15),
     groomCause("running-jobs-wait-on-calls", NOW - H, null),
+    groomCause("queued-call:other", NOW - 3 * H, 16), groomCause("quiet:other", NOW - 4 * D, 17),
   ]);
 
   const actions: GroomAction[] = [
-    { action: "consolidate", canonical: 10, duplicates: [11], reason: "Both wait on the same claim rule." },
+    { action: "consolidate", canonical: 10, duplicates: [11, 16], reason: "Both wait on the same claim rule." },
     { action: "close-fixed", issue: 12, pr: 30, reason: "Pull request 30 fixed the poll." },
     { action: "comment", cause: "running-jobs-wait-on-calls", issue: 10, reason: "The jobs wait on the same refused claims." },
     { action: "close-fixed", issue: 13, pr: 31, reason: "Pull request 31 should have fixed it." },
     { action: "close-fixed", issue: 14, pr: null, reason: "Quiet." },
     { action: "close-fixed", issue: 15, pr: null, reason: "No evidence for days, and a deploy since." },
+    { action: "close-fixed", issue: 17, pr: null, reason: "No evidence for days, and a deploy since." },
   ];
   const asked: number[][] = [];
   const gh: { args: string[]; input: string }[] = [];
@@ -288,7 +292,10 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   const querier = {
     spent: 0, remaining: 5000,
     async query(query: string, vars: Record<string, unknown>) {
-      if (query.includes("issueOrPullRequest")) return { repository: { issueOrPullRequest: { __typename: "Issue", id: `I_${String(vars.n)}`, state: "OPEN" } } };
+      if (query.includes("issueOrPullRequest")) {
+        const comments = vars.n === 16 || vars.n === 17 ? { totalCount: 1, nodes: [{ author: { login: "dana" } }] } : { totalCount: 0, nodes: [] };
+        return { repository: { issueOrPullRequest: { __typename: "Issue", id: `I_${String(vars.n)}`, state: "OPEN", comments } } };
+      }
       if (query.includes("closeIssue")) closes.push(vars as { id: string });
       return {};
     },
@@ -300,7 +307,7 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   };
   const s = await runEval(db, { repo: "app", by: { operator: OPERATOR } }, () => {}, deps);
 
-  assert.deepEqual(asked, [[10, 11, 12, 13, 15]], "the call sees only AutoCraft's own open eval issues");
+  assert.deepEqual(asked, [[10, 11, 12, 13, 15, 16, 17]], "the call sees only AutoCraft's own open eval issues");
   const causes = await loadEvalCauses(db);
   const commentsOn = (n: number) => gh.filter((c) => c.args[0] === "issue" && c.args[1] === "comment" && c.args[2] === String(n)).map((c) => c.input);
 
@@ -327,6 +334,13 @@ test("grooming consolidates a duplicate pair, closes a quiet fixed cause, links 
   // Fresh evidence after the deploy refuses the close, and the person's issue is out of scope.
   assert.ok(!closes.some((c) => c.id === "I_13" || c.id === "I_14"));
   assert.deepEqual([commentsOn(13).length, commentsOn(14).length], [0, 0]);
+
+  // A person's comment since the last sync, seen only by the live read, stops the close as fixed and the close as a duplicate:
+  // neither issue gets a comment, and the duplicate's cause stays on it.
+  assert.ok(!closes.some((c) => c.id === "I_16" || c.id === "I_17"));
+  assert.deepEqual([commentsOn(16).length, commentsOn(17).length], [0, 0]);
+  assert.equal(causes.get("queued-call:other")!.issueNumber, 16);
+  assert.ok(!commentsOn(10).some((t) => t.includes("queued-call:other")), "the canonical issue does not list a cause that stayed");
   assert.ok(s.grooming && s.grooming.refused >= 2 && s.grooming.closed === 2 && s.grooming.consolidated === 1 && s.grooming.linked === 1);
 });
 

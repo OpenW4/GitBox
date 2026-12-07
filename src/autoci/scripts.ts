@@ -1,8 +1,9 @@
 // The extra scripts of a repo's AutoCraft CI: the repo setting `ci_scripts` lists package.json scripts that run after a Node
-// repo's gate steps, each in its own offline step; `name@postgres` runs beside a Postgres server (src/build/pods.ts), so only an
-// environment with a postgres image takes the run's task. A Node run's offline steps (the gate's and the extra scripts) need only
-// the fetched dependencies and each copies the source for itself, so they form one parallel run after `fetch deps`: build pods
-// run them at the same time.
+// repo's gate steps, each in its own offline step; `name@postgres` runs beside a Postgres server with a database of its own
+// (src/build/pods.ts), so only an environment with a postgres image takes the run's task. A Node run's offline steps (the gate's
+// and the extra scripts) need only the fetched dependencies and each copies the source for itself, so they form one parallel run
+// after `fetch deps`: build pods run them at the same time. They share the pod's one server and its roles and one 127.0.0.1, so
+// fixed ports, fixed database names and server-wide objects can collide.
 import type { Db } from "../db/index.ts";
 import type { TaskStep } from "../../web/src/api/types.ts";
 import { REPO_SETTINGS, loadTrackedRepos, readConfig, saveSettings, settingKey } from "../data/control/index.ts";
@@ -25,7 +26,9 @@ export const CI_PARALLEL = "ci";
 
 /**
  * A run's plan: the repo's gate build in its toolchain, then, for a Node toolchain, the repo's extra scripts; there, the offline
- * steps after `fetch deps`, when there are two or more, share one parallel key (CI_PARALLEL).
+ * steps after `fetch deps`, when there are two or more, share one parallel key (CI_PARALLEL). Each `@postgres` step gets its own
+ * database, but the run's steps share one Postgres server and its roles and one 127.0.0.1: fixed ports, fixed database names and
+ * server-wide objects can collide.
  */
 export async function ciPlanOf(db: Db, repo: string, tc: Pick<ToolchainChoice, "toolchain" | "scripts">): Promise<TaskStep[]> {
   const base = buildTestPlanOf(tc);
