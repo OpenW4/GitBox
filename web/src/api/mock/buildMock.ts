@@ -62,10 +62,27 @@ const PARALLEL_PLAN: TaskStep[] = [
   { name: "test:pg", cmd: ["pnpm", "run", "test:pg:suite"], network: "none", timeoutSec: 1800, parallel: "ci", postgres: true },
 ];
 
-/** The steps the mock task runs now; the mock has no log, so a sequential stage runs its first step without a result. */
-const runningOf = (t: BuildTask): string[] => (t.state === "running" || t.state === "claimed" ? runningSteps(t.plan, t.results, null).map((i) => t.plan[i]!.name) : []);
+/** The steps the mock task runs now; the mock has no log position, so a sequential stage runs its first step without a result. Only a pod runs a parallel run's steps at the same time. */
+const runningOf = (t: BuildTask): string[] =>
+  t.state === "running" || t.state === "claimed" ? runningSteps(t.plan, t.results, null, envs.find((e) => e.id === t.envId)?.kind === "kubernetes").map((i) => t.plan[i]!.name) : [];
 
-const LOG = (t: BuildTask) => `[fetch deps] cargo fetch --locked
+/** The log of the parallel plan's task: its steps' output arrives interleaved while they run. */
+const PARALLEL_LOG = (t: BuildTask) => `[fetch deps] pnpm install --frozen-lockfile
+Lockfile is up to date, resolution step is skipped
+Packages: +1184
+Done in 21.3s
+[check] pnpm run check
+[test] pnpm run test
+[test:pg] pnpm run test:pg:suite
+[check] > ${t.repo}@0.9.3 check /work/src
+[test] > ${t.repo}@0.9.3 test /work/src
+[test:pg] > ${t.repo}@0.9.3 test:pg:suite /work/src
+[check] tsc --noEmit
+[test] ℹ tests 812
+[test:pg] ℹ tests 640
+`;
+
+const LOG = (t: BuildTask) => t.plan === PARALLEL_PLAN ? PARALLEL_LOG(t) : `[fetch deps] cargo fetch --locked
     Updating crates.io index
   Downloaded 214 crates (31.2 MB) in 4.81s
 [build] cargo build --offline --locked

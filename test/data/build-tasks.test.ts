@@ -236,15 +236,19 @@ const SEQUENTIAL_PLAN = ["build", "test", "screenshot"].map((n) => step(n));
 const setResults = async (db: Db, id: number, steps: string[]) =>
   await queryDb(db).run(k(db).updateTable("build_tasks").set({ results: JSON.stringify(steps.map((s) => ({ step: s, exitCode: 0, durationMs: 1, timedOut: false }))) }).where("id", "=", id));
 
-both("the environments and the task detail list every running step of a parallel run and only the log's step of a sequential stage", async (db) => {
-  await env(db, "w1", "remote");
-  const [par, seq] = await createTasks(db, [newTask(1, { plan: PARALLEL_PLAN }), newTask(2, { plan: SEQUENTIAL_PLAN })]);
+both("the environments and the task detail list every running step of a parallel run on pods and only the log's step of a sequential stage or a runtime without pods", async (db) => {
+  await env(db, "w1");
+  const [par, seq, alone] = await createTasks(db, [newTask(1, { plan: PARALLEL_PLAN }), newTask(2, { plan: SEQUENTIAL_PLAN }), newTask(3, { plan: PARALLEL_PLAN })]);
   await claimTasks(db, "w1", [{ id: par! }, { id: seq! }], T0);
   await setResults(db, par!, ["fetch deps"]);
   await appendTaskLogs(db, "w1", par!, "test", ["a\n"]);
   // The pod records results when its stage ends: the log is on `test` while `build` has no result yet.
   await appendTaskLogs(db, "w1", seq!, "build", ["b\n"]);
   await appendTaskLogs(db, "w1", seq!, "test", ["c\n"]);
+  // A remote environment runs a parallel run's steps one after another, so only the step its log is on runs.
+  await env(db, "r1", "remote");
+  await claimTasks(db, "r1", [{ id: alone! }], T0);
+  await appendTaskLogs(db, "r1", alone!, "check", ["e\n"]);
   const fromEnvs = async () => new Map((await loadEnvs(db, { ids: ["w1"] }))[0]!.tasks.map((t) => [t.id, t.runningSteps]));
   const fromDetail = async (id: number, staff: boolean) => (await loadTaskDetail(db, id, { hiddenRepos: [], staff }))!.runningSteps;
   const envs = await fromEnvs();
@@ -254,16 +258,17 @@ both("the environments and the task detail list every running step of a parallel
     assert.deepEqual(await fromDetail(par!, staff), envs.get(par!));
     assert.deepEqual(await fromDetail(seq!, staff), envs.get(seq!));
   }
+  assert.deepEqual((await loadEnvs(db, { ids: ["r1"] }))[0]!.tasks.map((t) => t.runningSteps), [["check"]]);
+  assert.deepEqual(await fromDetail(alone!, false), ["check"]);
   await setResults(db, par!, ["fetch deps", "test"]);
   assert.deepEqual((await fromEnvs()).get(par!), ["check", "test:pg"], "a run step with a result no longer runs");
   await finishTask(db, "w1", seq!, { results: [], summary: null, sandbox: null, failed: false });
   assert.deepEqual(await fromDetail(seq!, true), [], "an ended task runs nothing");
 
   await env(db);
-  const [pod] = await createTasks(db, [newTask(3, { plan: PARALLEL_PLAN })]);
+  const [pod] = await createTasks(db, [newTask(4, { plan: PARALLEL_PLAN })]);
   await claimRun(db, { envId: "pods", taskId: pod!, keyHash: "h", pvc: "pvc", stage: 2, at: T0 });
   await setResults(db, pod!, ["fetch deps"]);
-  await appendTaskLogs(db, "pods", pod!, "check", ["d\n"]);
   const pass = (await loadEnvPass(db, "kubernetes")).envs.find((e) => e.id === "pods")!;
   assert.deepEqual(pass.tasks.map((t) => t.runningSteps), [["check", "test", "test:pg"]]);
   return [[...envs.values()], pass.tasks.map((t) => t.runningSteps)];

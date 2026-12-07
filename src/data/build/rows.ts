@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ONLINE_MS } from "./types.ts";
 import { checkoutsOf } from "../../worker/ext-checkouts.ts";
-import { runningSteps } from "../../build/plan-runs.ts"; // value import of a pure function (R13 exception)
+import { runningSteps } from "../../build/plan-runs.ts"; // value import of a pure function, as sizes.ts does for warm-mount.ts
 import type { BuildEnv, EnvHealth, EnvRecord, EnvTask, IdSource, Requires, SandboxEnv, TaskRecord, TaskResult, TaskState, TaskStep } from "./types.ts";
 
 export const parseJson = <T>(s: string | null | undefined, fallback: T): T => {
@@ -88,11 +88,14 @@ export type EnvDbRow = {
 
 /** The task row of an environment's list of running tasks. */
 export type RunningRow = { id: number; env_id: string | null; step: string; repo: string; number: number | null; plan: string; results: string; started_at: string | null; claimed_at: string | null };
-/** A running task as its environment lists it; `logStep` is the step of its log's newest chunk (lastLogSteps). */
-export function toEnvTask(r: RunningRow, logStep: string | null): EnvTask {
+/**
+ * A running task as its environment lists it; `logStep` is the step of its log's newest chunk (lastLogSteps), null when not read.
+ * `pods`: the environment runs the steps of a parallel run at the same time (a kubernetes one); the others run them one at a time.
+ */
+export function toEnvTask(r: RunningRow, logStep: string | null, pods: boolean): EnvTask {
   const plan = parseJson<TaskStep[]>(r.plan, []);
   const results = parseJson<TaskResult[]>(r.results, []);
-  const steps = Array.isArray(plan) && Array.isArray(results) ? runningSteps(plan, results, logStep).map((i) => plan[i]!.name) : [];
+  const steps = Array.isArray(plan) && Array.isArray(results) ? runningSteps(plan, results, logStep, pods).map((i) => plan[i]!.name) : [];
   return { id: r.id, step: r.step, repo: r.repo, number: r.number, runningSteps: steps, startedAt: r.started_at ?? r.claimed_at ?? "" };
 }
 

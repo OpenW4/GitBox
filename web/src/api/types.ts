@@ -1059,7 +1059,10 @@ export type Requires = Partial<Pick<Capabilities, "os" | "arch" | "display" | "g
 export type EnvKind = "local-sandbox" | "remote" | "kubernetes";
 export type EnvTask = {
   id: number; step: string; repo: RepoName; number: number | null;
-  /** The plan steps running now: every step without a result of a parallel run, else the one step the log is on. */
+  /**
+   * The plan steps running now: the first step without a result, or the step the log is on when that comes later. When that step is in a
+   * parallel run of a kubernetes environment, every step of the run without a result. Empty when every step has a result.
+   */
   runningSteps: string[];
   startedAt: string;
 };
