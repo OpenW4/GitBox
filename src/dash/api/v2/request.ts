@@ -24,8 +24,9 @@ export async function enabled(db: Db): Promise<V2Enabled> {
 const obj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
 
 /**
- * What a request body costs from the login's command-item budget: its number of items, or 1 when the list is missing, empty
- * or not one a request takes (it is refused with a 400 anyway).
+ * What a request body costs from the login's command-item budget before the request reads it: its number of items, or 1 when
+ * the list is missing or empty (the text may name the item, or the composer's message goes to no item) or is not one a request
+ * takes (it is refused with a 400). Items the text lists are charged beyond this when request() reads them.
  */
 export function itemCount(json: unknown): number {
   const raw = obj(json).items;
@@ -67,6 +68,7 @@ export async function send(db: Db, req: Req): Promise<RequestReply> {
   // The dashboard shows a late reply on the item, takes notes, and its sender waits for the outcome; one open item is its chat.
   const result = await request(db, r, {
     canWrite: (repo) => req.user.canWrite(repo), permissionError: async (repo) => (await req.user.permissionError?.(repo)) ?? null, slug: await mentionNames(db), replyLater: true, notes: true, refuseWithoutRunner: true,
+    ...(req.spendItems && { itemBudget: { charged: itemCount(req.json), max: ITEMS_MAX, spend: req.spendItems } }),
   });
   const named = result.kind === "applied" ? result.items.map((i) => i.item) : r.items;
   const one = named.length === 1 ? named[0]! : null;

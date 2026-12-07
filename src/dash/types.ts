@@ -33,6 +33,8 @@ export type Req = {
   /** The client address as the per-address limits see it (trusted proxy depth applied); absent outside the HTTP server. */
   ip?: string;
   nonce: string;                    // put on every <script> and <style> as nonce="..."
+  /** On a route with `items`: spends more of the login's command-item budget, for items the body's text lists; throws a 429 when it has too few. */
+  spendItems?: (n: number) => void;
 };
 
 export type Res = {

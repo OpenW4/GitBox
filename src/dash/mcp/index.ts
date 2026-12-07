@@ -949,7 +949,7 @@ const spend = (env: McpEnv): void => {
 /** Charges a command batch's items before any of them is read or applied. */
 const spendItems = (env: McpEnv, n: number): void => {
   const wait = env.commandItems(n);
-  if (wait) throw new HttpError(429, `too many command items for this login; wait ${wait} seconds`);
+  if (wait) throw new HttpError(429, t("Too many command items for this login; wait {wait} seconds.", { wait }));
 };
 
 /** A BuildError as the tool's error. */
@@ -1235,7 +1235,9 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
   spendItems(env, items.length);
-  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) },
+    // Items the text lists replace the given ones; the ones beyond what was charged are charged when the request reads them.
+    { itemBudget: { charged: items.length, max: ITEMS_MAX, spend: (n) => spendItems(env, n) } });
   return { text: WRITE_REFUSAL.test(text) ? text + PERMISSION_HINT : text };
 }
 

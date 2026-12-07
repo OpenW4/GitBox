@@ -53,3 +53,26 @@ test("a batch uses up the login's command-item budget, and a batch refused for i
   const listing = await call("run_skill", { item: "app#4" });
   assert.equal(listing.isError, false, "listing the skills sends nothing and is not charged");
 });
+
+test("items listed in the command text are charged too, and a list over the budget applies none of them", async () => {
+  const w = (current = await (await (await world()).repo()).acting("op"));
+  for (const n of [1, 2, 3, 4, 5]) await w.issue(n);
+  await coreOn(w.db);
+  await coreRows(w.db);
+  const budget = new TokenBucket(3, 1e-6);
+  const env: McpEnv = {
+    db: w.db, baseUrl: null, credential: "runner", canAnswer: true, expensive: () => 0, commandItems: (n) => budget.take("op", n),
+    user: async () => ({ login: "op", role: "maintainer", canWrite: async () => true, canRead: async () => true }) as never,
+  };
+  const call = async (args: object) => {
+    const r = await handleMcp(env, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "command", arguments: args } }) as { result: { isError?: boolean; content: { text: string }[] } };
+    return { isError: r.result.isError === true, text: r.result.content[0]!.text };
+  };
+  const state = async (n: number) => String((await w.db.prepare("SELECT state FROM item_state WHERE repo = 'app' AND number = ?").get(n))?.state);
+  const kept = [await state(2), await state(3), await state(4), await state(5)];
+  // One item is given, four are listed in the text: the three beyond the one charged do not fit what is left.
+  const listed = await call({ item: "app#1", text: "hold: app#2, app#3, app#4, app#5" });
+  assert.equal(listed.isError, true, listed.text);
+  assert.match(listed.text, /wait \d+ seconds/);
+  assert.deepEqual([await state(2), await state(3), await state(4), await state(5)], kept, "none of the listed items is applied");
+});

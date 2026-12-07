@@ -10,6 +10,7 @@ import { scopeToTracked } from "../src/repos.ts";
 import { apiRoutes } from "../src/dash/api/index.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
 import { startServer } from "../src/dash/server/index.ts";
+import { TokenBucket } from "../src/dash/server/limits.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -48,7 +49,8 @@ before(async () => {
   await addLogin(db, "cli", "batcher", "maintainer", null);
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
-  const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes: apiRoutes() });
+  // A command-item budget that does not refill while the tests run, so a refusal does not depend on how long they take.
+  const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes: apiRoutes(), commandItems: new TokenBucket(200, 1e-6) });
   base = s.url;
   close = s.close;
 });
