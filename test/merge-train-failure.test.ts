@@ -15,6 +15,8 @@ import { recordFlakes } from "../src/data/merge/flakes.ts";
 import { applyVerdict, decideFailure, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
 import { rebuildFrom } from "../src/merge/train/outside.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
+import { repinFailedText } from "../src/merge/train/repin.ts";
+import { insertQuestion } from "../src/data/item/index.ts";
 import type { Car, CarCi, CarCiReading, CarMember, Params, PassCtx, RerunStart, Waiting } from "../src/merge/train/types.ts";
 import { CAR_FIX_NOTE, PAUSED_NOTE } from "../src/merge/train/ci.ts";
 import type { CulpritCalls } from "../src/merge/train/culprit.ts";
@@ -188,6 +190,16 @@ test("a car whose repin failed is rebuilt without the PRs that moved the pins, a
       assert.deepEqual(asked.map((e) => e.item.number), failures >= 2 ? [1] : [], failures >= 2 ? "the second failure asks once" : "the first failure asks nothing");
       await updateCars(db, REPO, after.cars.map((c) => ({ id: c.id, at: LATER, set: { state: "superseded" } })));
     }
+    await insertQuestion(db, {
+      item: { repo: REPO, number: 1 }, kind: "cannot", text: "repin", recommendation: [], options: [],
+      cause: { kind: "cannot", head: "head1", rule: "repin-failed", detail: repinFailedText(plan, "its lockfile rebuild failed") }, taskId: null, askedAt: AT, inbox: [],
+    });
+    const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tip3", below: null, root: "main1", members: [member(2), member(3)], state: "checking" }], AT, "test");
+    const w = worldOf(db, [waiting(2), waiting(3)]);
+    const after = await repinFailed(w.ctx, await loadTrain(db, REPO), 0, car!, { kind: "failed", why: "its lockfile rebuild failed", plan, failures: 3 }, REBUILD);
+    assert.ok(!w.events.some((e) => e.kind === "refused"), "while a question about the upstream is open, no other PR is asked");
+    assert.ok(w.events.some((e) => e.kind === "left-car" && e.item.number === 2), "the PR that moved the pin still leaves the car");
+    assert.deepEqual(after.cars.flatMap((c) => c.members.map((m) => m.number)), [3], "and the rest of the car goes on without waiting for the answer");
   } finally {
     await db.close();
   }

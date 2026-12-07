@@ -464,8 +464,10 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * the review (its UnreadEnd) or the automatic rule's sensitive-content check.
  */
 /**
- * `repin-failed`: the merge train's repin of a car holding the PR failed a second time for the same target commit (MergeRefused
- * `repin`); a yes tries the merge, and so the repin, again.
+ * `repin-failed`: the merge train's repin of a car holding the PR failed a second time, with the same lock command error or to the
+ * same target commit (MergeRefused `repin`; counted since the last done repin of its upstreams and the last yes to any repin-failed
+ * question of the repo that names them, on any PR, src/merge/train/repin.ts); a yes tries the merge, and so the repin, again. A
+ * reason holding REPIN_MANY_TARGETS before the failure failed so for more than one target commit.
  */
 /**
  * `infra-repeats`: a task's runs kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
@@ -490,6 +492,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
  */
 export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout";
+/** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
+export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was

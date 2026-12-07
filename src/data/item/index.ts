@@ -572,6 +572,22 @@ export async function loadQuestion(db: Db, id: number): Promise<Question | null>
   return r ? questionOf(r as QuestionDbRow) : null;
 }
 
+/** The answered questions of `kind` in `repo` answered at or after `since`, newest answer first. 1 statement. */
+export async function answeredQuestionsSince(db: Db, repo: string, kind: Question["kind"], since: string): Promise<Question[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", repo).where("kind", "=", kind).where("state", "=", "answered")
+    .where("answered_at", ">=", since).orderBy("answered_at", "desc"), { label: "item.answeredQuestionsSince" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
+/** The open questions of `kind` in `repo`, oldest first. 1 statement. */
+export async function openQuestionsIn(db: Db, repo: string, kind: Question["kind"]): Promise<Question[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("repo", "=", repo).where("kind", "=", kind).where("state", "=", "open")
+    .orderBy("id"), { label: "item.openQuestionsIn" });
+  return rows.map((r) => questionOf(r as QuestionDbRow));
+}
+
 /** Inserts an open question; the unique index refuses a second open one for the item (the insert throws). */
 export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" | "answer" | "withdrawn">): Promise<Question> {
   const q = queryDb(db);
