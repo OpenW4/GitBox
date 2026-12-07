@@ -254,11 +254,13 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
  * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
  * retry series and tells the item when it answers or the series runs out.
- * `what: "mirror"` with `until`: the checks at `head` are not read yet (CiFacts `unread`), and `until` is when the report bound
+ * `what: "ci-read"`: the checks at `head` are not read yet (CiFacts `unread`) and wait for AutoCraft's CI read (src/item/ci-poll.ts),
+ * which reads heads with no reading first, up to CI_READ_PER_REPO PRs per repo each pass. With `until`: when the report bound
  * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
- * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is.
+ * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is. A `what: "mirror"` wait with `until` stored before
+ * "ci-read" existed is read the same way.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "ci-read" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -327,12 +329,12 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
  * Nor has a wait for the default branch (ci `main`) while the repo's red-main PR is open or opening: that PR and its health
  * check carry the delay. Without one (the repo has no Fix red main approval) nothing of AutoCraft's ends the wait, so it keeps
- * the kind's bound. A mirror wait (github) with `until` in its detail is Delayed at that time instead of the kind's bound.
+ * the kind's bound. A CI-read or mirror wait (github) with `until` in its detail is Delayed at that time instead of the kind's bound.
  */
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
-  if (wait.kind === "github" && wait.detail.what === "mirror" && wait.detail.until) return "until";
+  if (wait.kind === "github" && (wait.detail.what === "ci-read" || wait.detail.what === "mirror") && wait.detail.until) return "until";
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
