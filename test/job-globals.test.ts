@@ -167,6 +167,7 @@ const ALLOWED: Record<string, string> = {
   "mainci/emit.ts:sent": PROCESS,
   "mainci/emit.ts:moved": PROCESS,
   "mainci/emit.ts:unreadSince": KEYED,
+  "mainci/index.ts:fruitless": PROCESS,
   "mainci/no-new.ts:headReads": CACHE,
   "memory/statements.ts:collectedAt": KEYED,
   "merge/changes-requested.ts:reviewIdsClient": SETUP,
