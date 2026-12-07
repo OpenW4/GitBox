@@ -1,7 +1,8 @@
 // The one retry rule (design 3.5): infra failures 1–3 at a head retry after 1, 5, 15 minutes and do not count as tries; the
 // fourth is wait infra, which ends at INFRA_SAME_MAX ends of a task in a row with one error or INFRA_GIVE_UP_MAX since the newest
 // outcome or stop that went on by asking a person `cannot` (infra-repeats), and for a queued or running task a new head or command
-// (a new `triesSince`) does not reset that count; an end that found no room (NO_ROOM) counts toward neither
+// (a new `triesSince`) does not reset that count; an ask past the bound, after the question before it was cleared, is marked
+// `retried`, so a layer recovery does not end it again; an end that found no room (NO_ROOM) counts toward neither
 // (a call given back by its bound Task Runner, or a report lost with its session after a restart, retries at
 // once and counts as neither); a fault of AutoCraft's own (FaultEnd) waits for new code at once and counts as neither. Work
 // failures start try 2 at once in a fresh session; two at one head ask failed-twice. A diff that could not be read backs off
@@ -41,7 +42,9 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
       const same = s !== undefined && s.key === infraErrorKey(end.error) && (taskId === undefined || s.taskId === taskId || s.carries === true) ? s.n + 1 : 1;
       const all = (tries.infraBound ?? 0) + 1;
       if (same >= INFRA_SAME_MAX || all >= INFRA_GIVE_UP_MAX) {
-        return { type: "cannot", block: { rule: "infra-repeats", detail: infraRepeatsText(end, same >= INFRA_SAME_MAX ? same : all, same >= INFRA_SAME_MAX), layer: end.layer } };
+        // Past the bound, the streak carried over a question already cleared: this ask is the one after its extra try.
+        const retried = same > INFRA_SAME_MAX || all > INFRA_GIVE_UP_MAX;
+        return { type: "cannot", block: { rule: "infra-repeats", detail: infraRepeatsText(end, same >= INFRA_SAME_MAX ? same : all, same >= INFRA_SAME_MAX), layer: end.layer, ...(retried && { retried: true as const }) } };
       }
     }
     if (n >= INFRA_FAILURES_MAX) return { type: "infra", layer: end.layer, infraFailures: n };

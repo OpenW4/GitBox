@@ -442,7 +442,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
 /**
  * `infra-repeats`: a task's runs kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
  * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
- * cause's `layer` once (next.ts causeHolds).
+ * cause's `layer` once (next.ts causeHolds). A recovery gives that try once per streak: the question asked after it (Cause
+ * `retried`) ends only on new code, a yes or a new head.
  */
 /**
  * `ci-undiagnosed`: a check that passes on the default branch fails at the head with no failed step's log anyone could read, and
@@ -489,9 +490,10 @@ export type Cause =
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources`, the default branch's head when it was asked. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
-   * accepts the refused head, which carrying needs; the question recommends it.
+   * accepts the refused head, which carrying needs; the question recommends it. `retried`: on `infra-repeats`, asked after the
+   * streak's extra try (CannotBlock.retried), so a recovery of `layer` does not end it (next.ts infraRepeatsCleared).
    */
-  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer; carry?: true };
+  | { kind: "cannot"; head: string | null; rule: CannotRule | "too-large"; detail?: string; taskId?: number; defaultHead?: string; layer?: InfraLayer; carry?: true; retried?: true };
 
 export type QuestionOption = { label: string; commands: Command[] };
 

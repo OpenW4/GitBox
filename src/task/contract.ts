@@ -480,8 +480,12 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
-/** `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds). */
-export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer };
+/**
+ * `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds).
+ * `retried`: for `infra-repeats`, the streak had already gone past the bound, so an earlier question of it was cleared and its
+ * extra try ended the same way (retry.ts); a recovery of `layer` no longer ends this question.
+ */
+export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer; retried?: true };
 /**
  * `movedTo`: on the github end of a run whose diff read found the PR's live head moved from the task's start head
  * (HeadMovedError, headMovedEnd), that live head. The reducer cancels the task on such an end instead of retrying it at the

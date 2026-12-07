@@ -919,9 +919,12 @@ export function mergeHold(facts: PrFacts): Wait {
  * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
  * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
  * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
+ * A recovery gives that try once per streak: the question asked after it (Cause `retried`) ends only on a release, a yes or a
+ * new head, so a check flipping between failing and passing does not ask and withdraw it again on every flip.
  */
 function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
   if (f.released !== undefined && f.released > askedAt) return true;
+  if (c.retried) return false;
   const check = c.layer ? f.layerChecks?.[c.layer] : undefined;
   return check?.healthy === true && check.since !== undefined && check.since > askedAt;
 }
