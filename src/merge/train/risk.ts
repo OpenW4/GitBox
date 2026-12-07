@@ -2,7 +2,9 @@
 // only its own car, and no clean PR is rebuilt for it. A PR is risky when any of these holds:
 // - `failed-in-car`: its head already failed in a car (its newest ejection the train did not find wrong); a PR at a new head stays
 //   risky until one car holding it at a head other than the ejected one runs green;
-// - `ci-red`: its own CI is red at the queued head;
+// - `ci-red`: its own CI is red at the queued head with a failure the default branch's current head does not have, or one that
+//   cannot be compared (either failing set unread, or a failure known only by its check's name); a PR whose red CI carries only the
+//   default branch's own failures rides with the others;
 // - `ci-stale`: the default branch changed files the PR touches after its CI's base (the PR's merge-base with the default branch);
 //   a git read, done by the pass (`staleRisk`), not by the views;
 // - `fork`: a fork branch AutoCraft cannot update (maintainer edits off, or a landing refusal recorded at the head);
@@ -13,10 +15,12 @@
 import { loadQueueRiskRows, type CarHistory } from "../../data/merge/index.ts";
 import { loadLanding } from "../../data/landing/index.ts";
 import { loadLatestReviews } from "../../data/review/index.ts";
+import { loadLatestMainHeads } from "../../data/mirror/index.ts";
 import { latestReviewsAt } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
 import { isFork } from "../../github/pushable.ts";
 import { checksOfAll } from "../../github/pr-checks.ts";
+import { headFailingAtAll, mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
 import { ridesAlone } from "./order.ts";
@@ -40,7 +44,8 @@ export function failedInCar(history: CarHistory | undefined, head: string): Alon
 
 /**
  * The queue `entries` (rank order kept) with each PR's reasons to ride alone read from stored rows: car failures, its CI at the head,
- * its fork and the reviews at its head. A red-main PR gets none (it rides alone at the bottom anyway). 8 statements or so.
+ * its fork and the reviews at its head, and for red CI the stored failing sets of the PR heads and of the default branch's head. A
+ * red-main PR gets none (it rides alone at the bottom anyway). 8 statements or so, a few more (batched) when some PR is red.
  */
 export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[]): Promise<Waiting[]> {
   const open = entries.filter((e) => e.redMain === null);
@@ -54,6 +59,11 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
     latestReviewsAt(db, heads),
     loadLatestReviews(db, open.map((e) => e.item)),
   ]);
+  const redAtHead = (e: Waiting): boolean => {
+    const c = checks.get(refOf(repo, e.item.number));
+    return !!c && c.head_oid === e.head && c.overall === "failure";
+  };
+  const newRed = await newRedFailures(db, repo, open.filter(redAtHead).map((e) => e.head));
   return entries.map((e) => {
     if (e.redMain !== null) return e;
     const ref = refOf(repo, e.item.number);
@@ -61,7 +71,7 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
     const failed = failedInCar(rows.history.get(e.item.number), e.head);
     if (failed) why.push(failed);
     const c = checks.get(ref);
-    if (c && c.head_oid === e.head && c.overall === "failure") why.push({ kind: "ci-red", text: `its CI is red at ${short(e.head)}` });
+    if (redAtHead(e) && newRed(e.head)) why.push({ kind: "ci-red", text: `its CI is red at ${short(e.head)}` });
     const item = rows.heads.get(e.item.number);
     const refusal = landing.get(ref)?.refusal ?? null;
     // Maintainer edits as the item core reads them (facts.ts): the checks row when it is at this head, else the items row; unknown is off.
@@ -75,6 +85,24 @@ export async function queueRisk(db: Db, repo: string, entries: readonly Waiting[
     else if (review && review.head === e.head && review.doubts.length) why.push({ kind: "review", text: `its review left ${review.doubts.length} doubt${review.doubts.length === 1 ? "" : "s"} unsettled` });
     return why.length ? { ...e, alone: [...(e.alone ?? []).filter((w) => !why.some((x) => x.kind === w.kind)), ...why] } : e;
   });
+}
+
+/**
+ * For PR heads whose CI is red, whether each one fails something new against the default branch's current head (data/mirror
+ * loadLatestMainHeads): true when the head's stored failing set or the default branch's is unread, when the head's read names no
+ * failure (its red is not explained by what was read), when a failure is known only by its check's name, or when a test or location
+ * fails that the default branch does not fail (no-new.ts newAgainst). A default branch with no known head, or a green one, fails
+ * nothing, so every red head counts. Stored rows only, no GitHub read; no heads, no statement.
+ */
+async function newRedFailures(db: Db, repo: string, heads: readonly string[]): Promise<(head: string) => boolean> {
+  if (!heads.length) return () => true;
+  const [mains, prs] = await Promise.all([loadLatestMainHeads(db, [repo]), headFailingAtAll(db, repo, heads)]);
+  const main = mains.get(repo);
+  const mainFailing = main ? await mainFailingAt(db, repo, main.head_sha) : [];
+  return (head) => {
+    const pr = prs.get(head) ?? "unread";
+    return pr === "unread" || !pr.length || mainFailing === "unread" || newAgainst(pr, mainFailing).length > 0;
+  };
 }
 
 /** Stale-CI answers by `<repo>#<n>@<head>@<main head>` in this process: the same pair asks git once. */
