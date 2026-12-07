@@ -1,7 +1,8 @@
 // Which queued jobs the runner starts in a pass (src/runner/runner.ts startJobs), by the setting task_admission.
 //
 // `jobs`: job processes up to the job capacity (src/runner/capacity.ts); task jobs leave JOBS_OTHER of them to other work, and a
-// task job whose calls a Task Runner would take starts only while one has room for them.
+// new task job whose calls a Task Runner would take starts only while one has room for them. A resumed task job (woken after a
+// park or a restart) starts without room: its run is bound already and it adopts its call or queues the one it was claimed for.
 // `inflight`: a task job holds a process only while it runs code, since a parked one (src/runner/park.ts) has none, so the number
 // that bounds task work is the task runs in flight: running, parked, or woken and queued to resume. A new task job starts while
 // fewer than task_admission_limit are in flight, with no room check: it queues its call on remote_calls, whose claim order
@@ -81,8 +82,11 @@ export function admit(a: Admission, running: number, job: { task: boolean; resum
   return "start";
 }
 
-/** Whether a job must find a Task Runner with room for its calls before it starts: every Claude job, but task jobs under `inflight`. */
-export const roomGated = (a: Pick<Admission, "mode">, task: boolean): boolean => a.mode === "jobs" || !task;
+/**
+ * Whether a job must find a Task Runner with room for its calls before it starts: every Claude job, but task jobs under `inflight`
+ * and resumed task jobs (`resumed`: woken after a park or a restart) under `jobs`, whose run is in flight and bound already.
+ */
+export const roomGated = (a: Pick<Admission, "mode">, task: boolean, resumed: boolean): boolean => !task || (a.mode === "jobs" && !resumed);
 
 /** The pass's room: under `inflight` the queued task calls hold none of it, so the other steps' jobs see only each other's calls. */
 export const startRooms = (st: RoomState, a: Pick<Admission, "mode">): JobRoom => jobRoom(st, a.mode === "inflight" ? { skipStep: TASK } : {});

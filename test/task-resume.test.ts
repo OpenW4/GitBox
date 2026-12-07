@@ -8,7 +8,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
-import { LOST_REPLY_MESSAGE, runTask, sessionDeps } from "../src/task/session.ts";
+import { itemSessionPrompt, LOST_REPLY_MESSAGE, runTask, sessionDeps, turnCallRequest } from "../src/task/session.ts";
+import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
+import { loadCallOrigin } from "../src/data/runners/index.ts";
 import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../src/task/contract.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
@@ -23,7 +25,7 @@ import { awaitCall, claimCall, submitCall } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../src/remote/protocol.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { endJob, recoverJobs, RUNNER_STOPPED } from "../src/runner/lifecycle.ts";
+import { endJob, recoverJobs, RUNNER_CRASH_LIMIT } from "../src/runner/lifecycle.ts";
 import { RUN_TAKEOVERS_MAX, taskStep } from "../src/runner/core-steps.ts";
 import { claimJob, markSavedVersion } from "../src/data/jobs/index.ts";
 import { NEWER_STATE_EXIT, NewerStateError, OLDEST_READ_VERSION, SAVED_STATE_VERSION } from "../src/runner/saved-state.ts";
@@ -210,6 +212,86 @@ test("a try cut off in a workspace seeded at a merge goes on only when the kind 
   await t.close();
 });
 
+test("a later turn's fresh prompt, for a session its runner cannot resume, holds the task's prompt and the follow-up: a gate refusal or a lint ask", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async placeInputs() {},
+    async readChange(_d, _ws, base) { return { commit: `c${base.slice(1)}`, diff: [{ path: "src/lib.rs", status: "modified", patch: "diff --git a/src/lib.rs b/src/lib.rs\n" }] }; },
+    async releaseWorkspace() {},
+  };
+  let turns: TurnRequest[] = [], call = 10, report: SessionReport = { outcome: "pushed", summary: "Fix the crash" };
+  const DETAIL = "the refused change breaks the frobnicator";
+  let refuse = 1, unreadableAt = 0;
+  const answered: string[] = [];
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      const id = String(++call);
+      answered.push(id);
+      await o.queued?.(id);
+      if (answered.length === unreadableAt) return { callId: id, report: null, error: "no JSON", cost: 0.1 };
+      return { callId: id, report, cost: 0.1 };
+    },
+    workspace,
+    gate: async () => refuse-- > 0
+      ? { pass: false, step: "lint", problems: [{ step: "lint", code: "lint-script", path: "src/lib.rs", line: 3, detail: DETAIL }] }
+      : { pass: true, head: PUSHED, steps: [] },
+    recordGate: async () => {},
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const tryTask = async (number: number, k: KindModule): Promise<Task> => {
+    turns = [];
+    answered.length = 0;
+    const task = await insertTask(db, { item: { repo: "demo", number }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+    await runTask(db, { ...(await loadTask(db, task.id))!, state: "running" }, run, k, deps);
+    return task;
+  };
+
+  // A gate refusal: the follow-up resumes the session, and a new session would get the task's prompt, the tree note and the problems.
+  const refused = await tryTask(21, kind);
+  assert.equal(turns.length, 2);
+  assert.equal(turns[0]!.fresh, undefined, "a session's first turn is the task's prompt already");
+  assert.equal(turns[0]!.resume, null, "a new session's first turn resumes nothing");
+  assert.equal(turns[1]!.resume, answered[0], "the follow-up resumes the first turn's call");
+  assert.ok(turns[1]!.prompt.includes(DETAIL), "the resumed session gets the refusal");
+  const fresh = turns[1]!.fresh ?? "";
+  assert.ok(fresh.includes(`task ${refused.id}`), "a new session gets the task's prompt");
+  assert.ok(fresh.includes(DETAIL), "and the refusal");
+  assert.ok(fresh.includes("git status"), "and is told to look at the tree the earlier session left");
+  assert.ok(!/\bagain\b|You reported/.test(fresh), "and is not told of a report it never wrote");
+
+  // A refusal, then a reply that is not the report: a new session for the report ask still hears of the refusal.
+  refuse = 1;
+  unreadableAt = 2;
+  await tryTask(23, kind);
+  unreadableAt = 0;
+  assert.equal(turns.length, 3);
+  assert.equal(turns[2]!.resume, answered[1], "the report ask resumes the refused turn's call");
+  assert.ok((turns[2]!.fresh ?? "").includes(DETAIL), "a new session for the report ask still hears of the refusal");
+
+  // A lint ask: a new session writes the report itself, with the problems kept out of its texts.
+  const MESSAGE = "name no frobnicator in the summary";
+  report = { outcome: "nothing-to-do", summary: "The frobnicator already does it" };
+  const linted = await tryTask(22, { ...kind, lint: async (_db, _t, _r, o) => o.stage === "first" ? [{ field: "summary", message: MESSAGE, text: "frobnicator" }] : [] });
+  assert.equal(turns.length, 2);
+  assert.equal(turns[1]!.resume, answered[0]);
+  assert.ok(turns[1]!.prompt.includes(MESSAGE));
+  const lintFresh = turns[1]!.fresh ?? "";
+  assert.ok(lintFresh.includes(`task ${linted.id}`) && lintFresh.includes(MESSAGE), "a new session gets the task's prompt and the problems");
+  assert.ok(!/\bagain\b/.test(lintFresh), "and is not asked to reply with a report it never wrote again");
+  await t.close();
+});
+
 test("a review cut off while its passes run takes back their calls, asks none again, and its integrator's verdicts still apply", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
@@ -263,7 +345,7 @@ test("a review cut off while its passes run takes back their calls, asks none ag
     taskState: async () => "running",
     inputs: {
       item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-      reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+      reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
     },
   };
   const base: KindModule = {
@@ -380,7 +462,7 @@ async function leasedRunCall(job: { resumes: number; crashResumes: number; cance
   };
   const inputs: SessionDeps["inputs"] = {
     item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
-    reference: () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
   };
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
@@ -438,7 +520,7 @@ test("a call leased on a Task Runner outlives a runner killed past its job's cra
 
   // A new leader recovers the job (no stop mark: a kill): past its crash limit it fails, and the call its task's open run waits on stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   // The Task Runner answers while no job runs the task.
   const report = { outcome: "replied", summary: "Looks right." };
@@ -473,7 +555,7 @@ test("a review in its passes whose job ended unresumed keeps its leased pass cal
 
   // Recovered past its crash limit, the job fails; the pass call the open run's passes record names stays leased.
   await recoverJobs(db, { skip: () => false, stop: () => {}, log: () => {} });
-  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_STOPPED);
+  assert.equal((await db.get(db.k.selectFrom("jobs").select("error").where("id", "=", first)))!.error, RUNNER_CRASH_LIMIT);
   assert.equal((await call()).state, "leased");
   const report = { outcome: "replied", summary: "Looks right." };
   assert.deepEqual(await submitCall(db, lease.secret, { ok: true, text: JSON.stringify(report), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
@@ -481,6 +563,8 @@ test("a review in its passes whose job ended unresumed keeps its leased pass cal
   // The task's next fresh job takes the run over: its pass takes back the call instead of the run being lost.
   await next();
   assert.deepEqual(asked.map((o) => o.adopt), [String(callId)]);
+  // The call taken back may be one that only asked its session for the report, which a fresh session could not answer.
+  assert.ok(asked[0]!.fresh?.startsWith("pass"), "a fallback of it would get the pass's own prompt");
   const c = await call();
   assert.equal(c.state, "done", c.error ?? "");
   assert.notEqual(c.consumed_at, null, "the pass's reply was read");
@@ -587,11 +671,11 @@ test("a resume its runner could never take starts a fresh session at once, and o
   assert.deepEqual(await freshAfter(alice), [], "a session the runner could never resume is not asked in a fresh call");
   const gone = await parent("bob", 10 * 60_000);
   /** Bob's Task Runner claims until it has withdrawn the follow-up of the session it lost; it is offered nothing else. */
-  const withdraws = async (): Promise<void> => {
+  const withdraws = async (of: string = gone): Promise<void> => {
     for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
       const r = await claimCall(db, bob, { requestId: `ask-${Math.random().toString(36).slice(2, 12)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.6.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet", small: "haiku" }, sessions: [] }, async () => true);
       assert.ok(!r.lease, "no call is offered");
-      const asked = await db.get(db.k.selectFrom("remote_calls").select("state").where("parent_id", "=", Number(gone)));
+      const asked = await db.get(db.k.selectFrom("remote_calls").select("state").where("parent_id", "=", Number(of)));
       if (asked?.state === "failed") return;
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -600,6 +684,40 @@ test("a resume its runner could never take starts a fresh session at once, and o
   const [withdrawn] = await Promise.all([askAgain(gone), withdraws()]);
   assert.ok(reportLost(withdrawn), String(withdrawn));
   assert.deepEqual(await freshAfter(gone), [], "a session the runner no longer holds is not asked in a fresh call");
+
+  // A follow-up queued before a restart and taken back (`adopt`, with no resume, as a read-only task's or a pass's turn is) falls
+  // back like a new one when its session's runner withdraws it, also when it was withdrawn before it was taken back. With no
+  // `fresh`, the fresh call gets the message the follow-up was queued with, not the turn's prompt (the try's first one).
+  const ws0 = { id: String(ws), repo: item.repo, head: HEAD };
+  /** A follow-up of a session bob's runner no longer holds, queued by a run before a restart, and that run. */
+  const cutOff = async (prompt: string) => {
+    const of = await parent("bob", 10 * 60_000);
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
+    const o: TurnRequest = { db, session, task, run, workspace: ws0, prompt, resume: null, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) };
+    const id = String(await queueWorkspaceCall(db, await turnCallRequest(db, await itemSessionPrompt(db, task), o, of)));
+    await noteRun(db, run.id, { callId: id });
+    return { of, run, id, o };
+  };
+  for (const before of [false, true]) {
+    const { of, run, id, o } = await cutOff("go on");
+    if (before) await withdraws(of);
+    const [r, ran] = await Promise.all([sessionDeps.turn({ ...o, prompt: "the task", adopt: id, ...(before ? { freshNote: "and the new commits" } : { fresh: "start" }) }), runner()]);
+    const sent = (await loadCallOrigin(db, ran))!.stdin!;
+    if (before) assert.ok(sent.startsWith("go on") && sent.includes("and the new commits"), sent);
+    else assert.equal(sent, "start");
+    assert.equal(r.callId, String(ran), "the turn ends with the reply of the call that ran");
+    assert.notEqual(String(ran), id, "the follow-up taken back did not run");
+    assert.deepEqual((await calls([String(ran)])).map((c) => c.parent_id), [null], "the call that ran is a fresh one");
+    const [taken] = await calls([id]);
+    assert.equal(taken!.parent_id, Number(of));
+    assert.ok(taken!.error?.startsWith(SESSION_FALLBACK_PREFIX), taken!.error ?? "");
+    assert.equal((await db.get(db.k.selectFrom("task_runs").select("first_call_id").where("id", "=", run.id)))!.first_call_id, String(ran), "the run's first call is the one that ran");
+  }
+  // A report asked again before the restart and taken back is lost with its session: no fresh call is queued.
+  const lostAsk = await cutOff(LOST_REPLY_MESSAGE);
+  const [adoptedAsk] = await Promise.all([sessionDeps.turn({ ...lostAsk.o, adopt: lostAsk.id, askAgain: true }).then(() => null, (e: unknown) => e), withdraws(lostAsk.of)]);
+  assert.ok(reportLost(adoptedAsk), String(adoptedAsk));
+  assert.deepEqual(await freshAfter(lostAsk.id), [], "a report asked again and taken back is not asked in a fresh call");
   await t.close();
 });
 

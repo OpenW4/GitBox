@@ -26,6 +26,7 @@ import type { Db } from "../db/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { envVar } from "../env.ts";
 import { dbReady, PROBE_HEADERS, startHealthServer } from "../health.ts";
+import { referenceRebuildFailures } from "../reference-lint.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
 import { AUTOPILOT_USER } from "../runner/autopilot.ts";
 import { codeVersion } from "../runner/core-health.ts";
@@ -73,7 +74,10 @@ export type JobWorkerOptions = {
   killAfterMs?: number;
   /** How long an ended job's leftover work may run on before the worker drains (default SETTLE_MS). */
   settleMs?: number;
-  /** Jobs another host of this process runs under the same holder (the runner's, in-process mode): the take-back of expired leases leaves them alone. */
+  /**
+   * Jobs another host of this process runs, or has not yet recorded the end of, under the same holder (the runner's, in-process
+   * mode): the take-back of expired leases leaves them alone, and the worker does not claim them.
+   */
   alsoMine?: (id: number) => boolean;
   log?: (line: string) => void;
 };
@@ -153,7 +157,10 @@ export class JobWorker {
     return !this.draining && !this.stuck && !this.host.stopping && this.lagMs < WORKER_LAG_MAX_MS && this.rssMb < workerMaxMb();
   }
 
-  /** Reads its event-loop delay (p99 since the last beat) and memory, and writes its row (with since when either is over its limit). */
+  /**
+   * Reads its event-loop delay (p99 since the last beat) and memory, and writes its row (with since when either is over its limit, and
+   * the reference folders whose shingle rebuild keeps failing in this process).
+   */
   async beat(): Promise<void> {
     if (this.rowGone) return;
     this.lagMs = Math.round(this.lag.percentile(99) / 1e6);
@@ -164,6 +171,7 @@ export class JobWorker {
     await beatJobWorker(this.db, {
       id: this.holder, version: codeVersion(), saved_version: SAVED_STATE_VERSION, started_at: this.startedAt, beat_at: at,
       active: this.host.running.size, room: this.room, rss_mb: this.rssMb, lag_ms: this.lagMs, draining: this.draining || this.stuck, over_since: this.overSince,
+      reference_failing: referenceRebuildFailures(),
     });
   }
 
@@ -197,8 +205,9 @@ export class JobWorker {
       holder: this.holder, limit: free,
       rules: (job) => {
         const step = steps.get(job.step);
-        // An unknown step is the runner's to fail; a job woken right after it parked here waits until its end is recorded.
-        if (!step || host.mine(job.id) || (job.requested_by === AUTOPILOT_USER && !cfg.pipelineEnabled)) return null;
+        // An unknown step is the runner's to fail. A job woken right after it parked here, or in the other host of this process
+        // (the runner's, alsoMine) before that host recorded its end, waits until its end is recorded.
+        if (!step || host.mine(job.id) || this.alsoMine(job.id) || (job.requested_by === AUTOPILOT_USER && !cfg.pipelineEnabled)) return null;
         return claimRulesOf(job, step, steps, cfg.stepParallel, host.logPath(job.id));
       },
     });

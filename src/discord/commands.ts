@@ -71,8 +71,8 @@ export function doHelp(): string[] {
   ];
 }
 
-/** The runnable skills Help lists as command words; the weight has its own line. */
-const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight");
+/** The runnable skills Help lists as command words; the weight has its own line, and `after` is no command alone. */
+const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight" && s.id !== "after");
 
 /** Discord's longest option description. */
 const DESCRIPTION_MAX = 100;

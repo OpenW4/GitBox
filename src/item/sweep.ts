@@ -2,7 +2,9 @@
 // end or reopening the mirror shows for a row in any state, end the try of a task left running with no run, and check
 // invariants I1–I5. A sweep that changes an item's state counts in health as a missed event. T1.3. The re-runs work in slices:
 // a sweep whose job used its time slice stops after the item it is on and returns where it stopped, and the next sweep goes on
-// from there.
+// from there. A sweep's report holds the faults of its own part (the rows it re-ran), of the resting rows with work, I1 and the
+// `reduce` faults of applying the mirror's end or reopening, which can be on any row; the caller keeps the faults the other parts
+// found (src/runner/core-steps.ts sweepStep).
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
@@ -25,11 +27,31 @@ export const STRANDED_GRACE_MS = 30 * 60_000;
 /** `reduce`: the item's reducer step threw; the sweep went on with the other items. */
 export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | "I5" | "I8" | "I10" | "reduce"; detail: string };
 /**
- * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `resumeAfter` is the last
- * item re-run when the sweep stopped at its time slice, the start of the next sweep's re-runs; null when the re-runs reached the
- * last item.
+ * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `start` is the item after
+ * which the re-runs began (null: at the first item). `resumeAfter` is the last item re-run when the sweep stopped at its time
+ * slice, the start of the next sweep's re-runs; null when the re-runs reached the last item. Together they give the part this
+ * sweep re-ran and checked (`reRan`). `violations` holds the faults of that part, of the idle and parked rows with work, I1,
+ * and the `reduce` faults of applying the mirror's end or reopening, which can be on any row. The invariants of the working,
+ * waiting and asking rows outside the part were not checked.
  */
-export type SweepReport = { checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[]; resumeAfter: ItemKey | null };
+export type SweepReport = {
+  checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[];
+  start: ItemKey | null; resumeAfter: ItemKey | null;
+};
+
+/**
+ * Item order as itemsInStates reads the rows (repo, then number). Repos compare by code unit: item_state.repo sorts by code point
+ * on both databases (SQLite's BINARY, Postgres' COLLATE "C"), which is the same order for the ASCII names GitHub allows.
+ */
+function compareItems(a: ItemKey, b: ItemKey): number {
+  if (a.repo !== b.repo) return a.repo < b.repo ? -1 : 1;
+  return a.number - b.number;
+}
+
+/** Whether `item` lies in the part a sweep re-ran: after its `start`, up to and including its `resumeAfter`. */
+export function reRan(item: ItemKey, r: Pick<SweepReport, "start" | "resumeAfter">): boolean {
+  return (r.start === null || compareItems(item, r.start) > 0) && (r.resumeAfter === null || compareItems(item, r.resumeAfter) <= 0);
+}
 /**
  * How far a sweep's re-runs got: the last item re-run (in repo, number order) and the report until then. `start` is the item after
  * which this sweep's re-runs began (null: at the first item).
@@ -69,7 +91,10 @@ export type SweepDeps = {
   /** Idle and parked rows with a live task or an open question: the only ones of them whose invariants the schema does not hold. */
   restingRowsWithWork: typeof itemData.restingRowsWithWork;
   rowsOffMirror: typeof itemData.rowsOffMirror;
-  /** Running tasks with no open run whose newest run ended before a time, or that have none. */
+  /**
+   * Running tasks with no open run whose newest run ended before a time, or that have none; and the ids of those whose newest run
+   * ended since that time (`pendingEnd`).
+   */
   strandedTasks: typeof taskData.strandedTasks;
   reduceItem: (db: Db, event: ItemEvent) => ReturnType<typeof reduceItem>;
 };
@@ -87,15 +112,16 @@ export const SWEEP_DEPS: SweepDeps = {
 /**
  * Applies the end or reopening the mirror shows for a row it contradicts, in any state, and ends the try of every task left
  * running with no open run for STRANDED_GRACE_MS (`task-stranded`: the retry rule queues its next try or ends the task, a
- * correction), then re-runs every working, waiting and asking item after `o.after` (a state or wait either changes is a missed
- * event, `corrected`) until `o.timeUp`, then checks I1–I5 and I10 on every open row that can break one (the working, waiting and
+ * correction; one whose run ended within that time is left to its own end, and its row is no I2 violation meanwhile), then
+ * re-runs every working, waiting and asking item after `o.after` (a state or wait either changes is a missed event,
+ * `corrected`) until `o.timeUp`, then checks I1–I5 and I10 on every open row that can break one (the working, waiting and
  * asking rows this sweep re-ran, since a row it did not reach would show a missed event as a fault; every idle or parked one with
  * a live task or an open question). If the rows after `o.after` are gone, the re-runs start again at the first item. An open
  * mirror item with no row gets one (state idle) and is reported under I1.
  */
 export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: SweepOptions = {}): Promise<SweepReport> {
   const d = deps ? { ...SWEEP_DEPS, ...deps } : SWEEP_DEPS;
-  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], resumeAfter: null };
+  const report: SweepReport = { checked: o.from?.checked ?? 0, corrected: [...o.from?.corrected ?? []], violations: [], start: null, resumeAfter: null };
   // First, so the items a lift resumes are re-run in this pass when they fall inside its slice (after `o.after`, before the time
   // slice ends); the others are re-run by the sweep that reaches them.
   await d.liftPostMergeTrips(db);
@@ -123,8 +149,10 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
 
   // Tasks running with no open run, whose end the reducer never applied: no executor will end them, and their items stay working
   // with nothing behind them (I2). Each try ends on the runner layer, so the item shows the next try's wait or its run. One that
-  // fails is left to the next sweep, and its row is reported under I2 meanwhile.
-  for (const s of await d.strandedTasks(db, new Date(Date.parse(now) - STRANDED_GRACE_MS).toISOString())) {
+  // fails is left to the next sweep, and its row is reported under I2 meanwhile. A task whose run ended within the grace is left
+  // to its own end (`pendingEnd`): a row working only for such tasks is no I2 violation yet.
+  const { stranded, pendingEnd } = await d.strandedTasks(db, new Date(Date.parse(now) - STRANDED_GRACE_MS).toISOString());
+  for (const s of stranded) {
     try {
       const done = await d.reduceItem(db, { item: s.item, at: now, kind: "task-stranded", taskId: s.taskId, runId: s.runId });
       if (done.changed) report.corrected.push({ item: s.item, waitKind: null });
@@ -170,6 +198,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   };
   await rerunFrom(o.from?.after ?? from);
   if (from && !report.checked) { from = undefined; await rerunFrom(from); }
+  report.start = from ?? null;
 
   const runsByTask = new Map<number, number>();
   for (const run of await d.liveRuns(db)) runsByTask.set(run.taskId, (runsByTask.get(run.taskId) ?? 0) + 1);
@@ -207,7 +236,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       const q = questions.get(itemId(item));
       const mergeInFlight = row.mergeStarted ? await d.mergeCallLive(db, row.mergeStarted) : false;
       const claimedRuns = live.reduce((n, t) => n + (runsByTask.get(t.id) ?? 0), 0);
-      report.violations.push(...invariants(row, { tasks: live, claimedRuns, mergeInFlight, questions: q ? [q] : [] }));
+      report.violations.push(...invariants(row, { tasks: live, claimedRuns, pendingEnd, mergeInFlight, questions: q ? [q] : [] }));
     }
   }
 
@@ -253,10 +282,12 @@ export function mainWaitViolation(wait: Wait | null, redMainPr: boolean): string
 /**
  * I1–I5 and I10 for one row and what is live on it. Pure. I2–I5 are checked on open rows only: a post-merge review's claimed
  * run on a `merged` row is no violation (SWEPT_STATES). `mergeInFlight` is `mergeCallLive` (src/merge/adapter.ts) of the
- * row's `mergeStarted`, never the column alone: a row left working by a lost merge call is an I2 violation. A row working only
- * for a task left running with no run is one only when the sweep could not correct it (`task-stranded`, before the checks).
+ * row's `mergeStarted`, never the column alone: a row left working by a lost merge call is an I2 violation. `pendingEnd` holds
+ * the running tasks whose newest run ended within STRANDED_GRACE_MS: a row working only for such tasks is no violation (their
+ * own end may still apply, or a later sweep corrects them with `task-stranded`). A row working for a task left running past the
+ * grace, which the sweep tried and failed to correct, or for no running task at all, is one.
  */
-export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: number; mergeInFlight: boolean; questions: Question[] }): Violation[] {
+export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: number; pendingEnd: ReadonlySet<number>; mergeInFlight: boolean; questions: Question[] }): Violation[] {
   const out: Violation[] = [];
   const add = (invariant: Violation["invariant"], detail: string) => out.push({ item: row.item, invariant, detail });
   const tasks = live.tasks.filter(isLive);
@@ -269,7 +300,9 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
   const p = pushing[0];
   const runningReadOnly = tasks.some((t) => !t.pushes && t.state === "running");
   const runs = p ? p.state === "running" : runningReadOnly;
-  if (row.state === "working" && !(live.claimedRuns > 0 || live.mergeInFlight)) add("I2", "working with no claimed run and no merge call in flight");
+  const running = tasks.filter((t) => t.state === "running");
+  const endPending = running.length > 0 && running.every((t) => live.pendingEnd.has(t.id));
+  if (row.state === "working" && !(live.claimedRuns > 0 || live.mergeInFlight || endPending)) add("I2", "working with no claimed run and no merge call in flight");
   if (row.state === "waiting" && live.mergeInFlight) add("I2", "waiting while a merge call is in flight");
   if (row.state === "waiting" && runs && live.claimedRuns > 0) add("I2", `waiting while task ${p?.id ?? tasks.find((t) => t.state === "running")?.id} runs`);
 

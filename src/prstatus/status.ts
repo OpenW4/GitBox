@@ -90,8 +90,9 @@ function shown(s: string): string {
 }
 
 /**
- * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
- * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested), as the view's parts hold it
+ * (an applied suggestion, and every one on a merged or closed PR, is gone from them): the new title, and for each edit the
+ * wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
  * The comment has a size limit, so each text is cut at SUGGESTED_TEXT_MAX and the edits stop once the section is `max` characters;
  * the rest are counted, not shown.
  */
@@ -115,9 +116,9 @@ export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, m
 
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
-  if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+  if (q.car) return t("In car {index} of the landing queue.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
-  return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
+  return q.place <= QUEUE_EXACT ? t("Place {place} in the landing queue.", { place: q.place }) : t("In the landing queue.");
 }
 
 /** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */

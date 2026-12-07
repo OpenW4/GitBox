@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { loadCarChecks, loadCars, loadTrain, openBurst, updateCars } from "../src/data/merge/index.ts";
 import { savePrHeadFailures, type CheckFailures } from "../src/data/merge/index.ts";
 import { REPO_SETTINGS, saveSettings } from "../src/data/control/index.ts";
@@ -12,8 +12,8 @@ import type { Querier } from "../src/mirror.ts";
 import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.ts";
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
-import { githubCarCi, judgeTip, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
-import { STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
+import { githubCarCi, judgeTip, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { recordRuns, STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
@@ -179,6 +179,20 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   assert.equal(judge({ checks: [failed, build] }).ended, true);
 });
 
+test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI check and only its success passes", () => {
+  const at = "2026-12-01T10:05:00Z";
+  const facts = (checks: TipFacts["checks"]): TipFacts => ({ sha: sha("f"), checks, statuses: [], runs: [], jobs: new Map() });
+  const lockfile = { name: "Lockfile is in sync", status: "completed", conclusion: "success", at, runId: null };
+  const own = (conclusion: string) => ({ name: CI_CHECK_NAME, status: "completed", conclusion, at, runId: null });
+  const ours = { optional: () => false, required: new Set<string>(), expected: [CI_CHECK_NAME] };
+  assert.equal(judgeTip(facts([lockfile]), { ...ours, expected: [] }, NOW).state, "green", "without AutoCraft CI the fast check alone is green");
+  const early = judgeTip(facts([lockfile]), ours, NOW);
+  assert.equal(early.state, "pending", "AutoCraft CI has not been created yet");
+  assert.equal(early.unreported, undefined, "a check still to come is not one that never reports");
+  assert.notEqual(judgeTip(facts([lockfile, own("neutral")]), ours, NOW).state, "green");
+  assert.equal(judgeTip(facts([lockfile, own("success")]), ours, NOW).state, "green");
+});
+
 test("the line a car waits on follows its checks: the first check that reports replaces the note that none had", async () => {
   const tip = sha("a");
   const tips: Record<string, Tip> = { [tip]: {} };
@@ -204,13 +218,17 @@ test("the line a car waits on follows its checks: the first check that reports r
 
 test("a rerun GitHub did not start gives the rerun back (also when other runs started) unless the refusal is final or has gone on too long", async () => {
   const RATE = "HTTP 429: API rate limit exceeded";
-  const cases: { name: string; first: string | null; refuse: Record<number, string>; reruns: number; returned: RerunStart }[] = [
+  const DENIED = "HTTP 403: Resource not accessible by integration";
+  const ago = (ms: number) => new Date(Date.parse(NOW) - ms).toISOString();
+  const cases: { name: string; first: string | null; refusedAt?: string; refuse: Record<number, string>; reruns: number; returned: RerunStart }[] = [
     { name: "a permission refusal at the first try is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 0, returned: "again" },
     { name: "a run that could not be read is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "HTTP 404: Not Found" }, reruns: 0, returned: "again" },
     { name: "one run started and another was rate limited: the refused one is asked again", first: "2026-12-01T10:05:00.000Z", refuse: { 2: RATE }, reruns: 0, returned: "again" },
     { name: "a final refusal is the rerun used", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old", 2: "run 2 cannot be retried: it is over a month old" }, reruns: 1, returned: "used" },
     { name: "a final refusal beside a run that started waits for that run", first: "2026-12-01T10:05:00.000Z", refuse: { 1: "run 1 cannot be retried: it is over a month old" }, reruns: 1, returned: "started" },
-    { name: "a refusal that went on past the bound is the rerun used", first: "2026-12-01T08:00:00.000Z", refuse: { 1: "HTTP 403: Resource not accessible by integration", 2: "HTTP 403: Resource not accessible by integration" }, reruns: 1, returned: "used" },
+    { name: "a first refusal long after the first failure is asked again: the bound counts from the first refusal", first: "2026-12-01T08:00:00.000Z", refuse: { 1: DENIED, 2: DENIED }, reruns: 0, returned: "again" },
+    { name: "a refusal that went on past the bound since the first refusal is the rerun used", first: "2026-12-01T08:00:00.000Z", refusedAt: ago(RERUN_REFUSED_MAX_MS), refuse: { 1: DENIED, 2: DENIED }, reruns: 1, returned: "used" },
+    { name: "a refusal within the bound since the first refusal is asked again", first: "2026-12-01T08:00:00.000Z", refusedAt: ago(RERUN_REFUSED_MAX_MS / 2), refuse: { 1: DENIED, 2: DENIED }, reruns: 0, returned: "again" },
     { name: "every run started", first: "2026-12-01T10:05:00.000Z", refuse: {}, reruns: 1, returned: "started" },
   ];
   for (const c of cases) {
@@ -233,7 +251,7 @@ test("a rerun GitHub did not start gives the rerun back (also when other runs st
     };
     const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
     const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
-    await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW, firstFailedAt: c.first, failedJob: "test" } }]);
+    await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW, firstFailedAt: c.first, failedJob: "test", rerunRefusedAt: c.refusedAt ?? null } }]);
     const before = (await loadCars(db, [car!.id])).get(car!.id)!;
     const took = await githubCarCi(db, deps).rerunFailed(before, [1, 2]);
     const after = (await loadCars(db, [car!.id])).get(car!.id)!;
@@ -241,8 +259,9 @@ test("a rerun GitHub did not start gives the rerun back (also when other runs st
     assert.equal(after.ciReruns, c.reruns, c.name);
     if (!c.reruns) {
       assert.equal(after.ciRerunAt, null, `${c.name}: the stamp is taken back`);
-      assert.equal(after.firstFailedAt, c.first, `${c.name}: the failure the bound counts from stays`);
-    }
+      assert.equal(after.firstFailedAt, c.first, `${c.name}: the first failure stays`);
+      assert.equal(after.rerunRefusedAt, c.refusedAt ?? NOW, `${c.name}: the first refusal, which the bound counts from, is kept or recorded`);
+    } else assert.equal(after.rerunRefusedAt, null, `${c.name}: a rerun that started or counts as used ends the refusals`);
     await db.close();
   }
 });
@@ -327,4 +346,42 @@ test("a fork run GitHub keeps at action_required after it stopped accepting appr
   tips[tip] = { runs: [{ ...run(1, "completed", "success"), ...fork }], checks: [check("test", "completed", "success")] };
   assert.equal((await read()).state, "green");
   assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, null, "the note is gone once nothing waits for approval");
+});
+
+test("a fork run GitHub answered 'not waiting' for is not approved again at the same tip after the approved list expires", async () => {
+  const tip = sha("a"), member = sha("5");
+  const w = await world();
+  const db = w.db;
+  await coreOn(db);
+  await w.pr(5, { head: member });
+  await w.pr(9, { head: tip });
+  const row = await ensureItemRow(db, { repo: "app", number: 5 }, "pr", NOW);
+  const by = { login: "op", at: NOW, via: "github" as const };
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "merge", started: by, approved: by, weight: 5, mergeQueued: { head: member, at: NOW } }, row.version));
+  const fork = { head_repository: { full_name: "pipeline-bot/app" }, repository: { full_name: "o/app" } };
+  const gh = fakeGh({ [tip]: { runs: [{ ...run(1, "completed", "action_required"), ...fork }] } });
+  let approvals = 0;
+  const exec = async (cmd: string, args: string[]): Promise<ExecResult> => {
+    if (args.some((a) => /actions\/runs\/\d+\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "This workflow run is not waiting for approval (HTTP 403)" }; }
+    return gh(cmd, args);
+  };
+  const deps: TrainDeps = { exec, querier: w.gh.querier, now: () => new Date(NOW), root: tmpdir("train-ci-git"), mainHead: async () => null };
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members: [{ number: 5, head: member, resolved: false }], state: "open" }], NOW, "t");
+  await updateCars(db, "app", [{ id: car!.id, at: NOW, set: { pr: { number: 9, url: "https://github.com/o/app/pull/9" }, prAt: NOW } }]);
+  const ci = githubCarCi(db, deps);
+  const read = async () => ci.read((await loadCars(db, [car!.id])).get(car!.id)!);
+
+  assert.equal((await read()).state, "approval");
+  assert.equal(approvals, 1, "the waiting run is approved");
+  // Past the approved list's TTL, a checks sync still sees the run's suite at action_required at the same tip.
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 3_600_000 + 60_000 });
+  try {
+    await recordRuns(db, [{ repo: "app", number: 9, head_oid: tip, state: "OPEN", cross_repo: true, suites: [{ id: 1, name: "CI", event: "pull_request", status: "COMPLETED", conclusion: "ACTION_REQUIRED" }] }]);
+    assert.equal((await read()).state, "approval", "GitHub still shows the run as waiting");
+    assert.equal(approvals, 1, "the run GitHub answered 'not waiting' for at this tip is not approved again");
+    assert.equal((await loadCars(db, [car!.id])).get(car!.id)!.summary, STALE_RUNS_NOTE, "the car still says a person acts on the run");
+  } finally {
+    mock.timers.reset();
+    await db.close();
+  }
 });

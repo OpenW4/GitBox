@@ -141,8 +141,9 @@ export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"
  * noted; the prompt of a fresh call a follow-up falls back to always has it. When a turn returns, a call that took no note of the
  * record then in force and is not among its steered calls (it ran while the record was being written) marks that record `untaken`;
  * a turn whose calls all took the note marks it `informed`. The marks are kept in the record, so a run that parked or restarted
- * in between still knows them. An adopted call (queued before a restart) is informed only when the record steered it. A record
- * that cannot be read or marked counts as not covered: `steeredTo` then claims nothing.
+ * in between still knows them. An adopted call (queued before a restart) is informed only when the record steered it; the fresh
+ * call it falls back to gets the note, so a turn that ran as that one is informed. A record that cannot be read or marked counts
+ * as not covered: `steeredTo` then claims nothing.
  *
  * `steeredTo`: the record's new head when its writing ended (`done`) and the commits leave the own diff as it was, or else nothing was
  * missed, no call ran past it uninformed, every steered call's message was delivered to the lease that produced the call's reply
@@ -165,11 +166,12 @@ export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
   };
   const wrap = (inner: SessionDeps["turn"]): SessionDeps["turn"] => async (o: TurnRequest) => {
     const r = await active();
-    const ids: number[] = o.adopt !== undefined ? [Number(o.adopt)] : [];
+    const adopted = o.adopt === undefined ? null : Number(o.adopt);
+    const ids: number[] = adopted === null ? [] : [adopted];
     let req: TurnRequest = { ...o, queued: async (id) => { ids.push(Number(id)); await o.queued?.(id); } };
     // The record each call of this turn is informed of; null: none.
     let at: number | null = null;
-    if (r && o.adopt !== undefined) at = steered(r, Number(o.adopt)) ? r.at : null;
+    if (r && adopted !== null) req = { ...req, freshNote: steerNote(r, task.scope) };
     else if (r) {
       at = r.at;
       const note = steerNote(r, task.scope);
@@ -181,6 +183,8 @@ export function steerTracker(db: Db, task: Task, runId: number): SteerTracker {
     }
     const reply = await inner(req);
     ids.push(Number(reply.callId));
+    // Another call than the adopted one replied: the adopted one fell back to a fresh call, which got the note.
+    if (r && adopted !== null) at = steered(r, adopted) || Number(reply.callId) !== adopted ? r.at : null;
     const now = await active();
     let late = false;
     for (const id of new Set(ids)) {

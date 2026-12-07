@@ -44,8 +44,8 @@ function parse(args: string[]): Args {
 export const commands = {
   merge: {
     summary: "merge queue --repo R: the repo's queued PRs in merge order, its cars (car n, its integration PR, CI minutes left) and what the next car waits for; "
-      + "merge report --repo R [--days N] [--json]: its merge report per day with the train's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
-      + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]: show or set its train settings and the hours after which AutoCraft takes over a standing changes-requested review (0: off); "
+      + "merge report --repo R [--days N] [--json]: its merge report per day with the landing queue's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
+      + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]: show or set its landing queue settings and the hours after which AutoCraft takes over a standing changes-requested review (0: off); "
       + "merge dry-run --repo R [on|off]: show or set its dry run; merge flakes --repo R forget E: forget one known flake",
     async run(args: string[]): Promise<void> {
       const a = parse(args);

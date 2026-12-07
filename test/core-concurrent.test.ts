@@ -40,6 +40,7 @@ import { savePick } from "../src/data/runners/picks.ts";
 import { submitLease } from "../src/data/runners/calls-submit.ts";
 import { withdrawCalls, withdrawItemCalls, withdrawWorkCalls } from "../src/data/runners/calls-queue.ts";
 import { endJob } from "../src/runner/lifecycle.ts";
+import { request } from "../src/commands/request.ts";
 import { sha256hex } from "../src/data/runners/calls-shared.ts";
 import type { LiveLease } from "../src/data/runners/types.ts";
 import { seedCall, seedRunners } from "./data/runners-helpers.ts";
@@ -556,6 +557,75 @@ test("random histories on 4 connections keep the item invariants under item doma
   const t = await testDatabase();
   try {
     await randomHistory(t, { domains: "item" });
+  } finally {
+    await t.close();
+  }
+});
+
+// A person's command (request(), src/commands/request.ts) sent while the pipeline writes the same item: its write declares the
+// item's domain, so it waits for the item's other writers instead of failing on conflicts with them, and is recorded.
+test("serializable mode, item domain: commands sent while 3 connections write the same item are all recorded", { skip: needsPg, timeout: 120_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const sender = await t.open({ app: true });
+    const writers: Db[] = [];
+    for (let i = 0; i < 3; i++) writers.push(await t.open({ app: true }));
+    await sender.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await sender.prepare("INSERT INTO settings (key, value) VALUES ('pg_write_mode', 'serializable') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await setDomains(sender, "item");
+    // Items are keyed by the repo's short name, which is what request() finds among the tracked repos.
+    const item: ItemKey = { repo: "app", number: 1 };
+    let clock = Date.parse(T0);
+    const now = () => new Date((clock += 1000)).toISOString();
+    const by = (at: string) => ({ login: "mira", at, via: "github" as const });
+    await reduceItem(sender, { item, at: now(), key: "comment:start", kind: "command", by: by(T0), commands: [{ word: "review" }], text: "review" }, deps);
+
+    let running = true;
+    const pressure = COMMANDS.filter((c) => ["hold", "resume", "weight 8", "review"].includes(c.text));
+    // The pipeline's writes of the item: declared steps, undeclared rechecks, and undeclared writes that reduce inside, as the claim does.
+    const write = async (db: Db, w: number): Promise<void> => {
+      for (let i = 0; running; i++) {
+        const at = now();
+        const c = pressure[(w + i) % pressure.length]!;
+        const event: ItemEvent = { item, at, key: `comment:p${w}-${i}`, kind: "command", by: by(at), commands: c.commands, text: c.text };
+        try {
+          if (i % 3 === 0) await reduceItem(db, event, deps);
+          else if (i % 3 === 1) await db.write(() => recheckItem(db, item, at, "recheck", { deps }));
+          else await db.write(async () => { await sleep(Math.random() * 4); await reduceItem(db, event, deps); });
+        } catch (e) {
+          // The pressure's own writes may give up; the commands may not.
+          if (!isLockTimeout(e)) throw e;
+        }
+      }
+    };
+    const sent: { said: string; kind: string }[] = [];
+    const send = async (): Promise<void> => {
+      try {
+        for (let i = 0; i < 16; i++) {
+          const r = await request(sender, { actor: { login: "mira", githubId: 1 }, on: item, items: [], text: `weight ${1 + (i % 9)}`, via: "github", replyTo: `comment:sent-${i}` }, {
+            readers: false, now,
+            store: {
+              tracked: async () => new Set([item.repo]),
+              refusal: async () => null,
+              facts: deps.loadFacts!,
+              reduce: (db, e) => reduceItem(db, e, deps, { afterCommit: "background" }),
+            },
+          });
+          sent.push({ said: r.kind === "applied" ? r.said : "", kind: r.kind === "applied" && r.items.every((x) => x.ok) ? "applied" : r.kind });
+        }
+      } finally {
+        running = false;
+      }
+    };
+    // All of them end before the database closes, also when one fails.
+    const ends = await Promise.allSettled([send(), ...writers.map((db, w) => write(db, w))]);
+    for (const end of ends) if (end.status === "rejected") throw end.reason;
+    await sender.settled();
+
+    assert.deepEqual(sent.map((x) => x.kind), sent.map(() => "applied"), "every command applied");
+    const recorded = new Set((await sender.prepare("SELECT event_key FROM item_events WHERE repo = ? AND number = ?").all(item.repo, item.number)).map((r) => String(r.event_key)));
+    assert.deepEqual(sent.filter((x) => !recorded.has(x.said)).map((x) => x.said), [], "every command's event is recorded");
+    assert.ok([...recorded].some((k) => k.startsWith("comment:p")), "the pipeline wrote the item meanwhile");
   } finally {
     await t.close();
   }
@@ -1110,16 +1180,23 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     // The outbox's own writes (claims, settles, give-backs) take only their row locks: the runs end while an undeclared
     // write holds the writer lock exclusive.
     const first = await enqueue(db, outboxEffects("a", 6, 5), now());
+    // The runs start once the held write's INSERT is in: the write took the writer lock at its BEGIN. The hold ends after 20 s
+    // at the latest, so runs that wait for the lock end only then and fail the check below.
     let release!: () => void;
+    let locked!: () => void;
+    const writing = new Promise<void>((r) => { locked = r; });
     let holding = true;
     const held = db.write(async () => {
       await db.prepare("INSERT INTO settings (key, value) VALUES ('outbox_test_hold', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+      locked();
       await new Promise<void>((r) => { release = r; setTimeout(r, 20_000).unref(); });
       holding = false;
     });
-    await sleep(100);
+    await Promise.race([writing, held]);
     const sent: Sent[] = [];
     await Promise.all(runners.map((r) => runOutbox(r, now(), { send: recorder(sent), limit: 7 })));
+    // A row one run gave back after the others had passed over it waits for the next run.
+    await runOutbox(runners[0]!, now(), { send: recorder(sent) });
     assert.ok(holding, "the runs ended only after the writer lock was free");
     release();
     await held;
@@ -1136,16 +1213,24 @@ test("concurrent outbox runs send each effect once and an item's effects in orde
     await runOutbox(runners[0]!, now(), { send: recorder(sent) });
     assert.deepEqual(sendProblems(sent, [...second, ...added]), []);
 
-    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice. The time counts from
-    // the run's start, so its reads and claim before the first send come out of it: on a busy machine they alone can take
-    // 40 ms. The budget adds several times what a run with nothing to send takes here, and each send a quarter of the budget,
-    // so the run starts a send and stops well before the twelfth.
-    const idleStart = performance.now();
-    await runOutbox(runners[1]!, now(), { send: recorder([]) });
-    const budgetMs = 40 + Math.ceil(4 * (performance.now() - idleStart));
+    // A run past its time gives back what it did not send; the next run sends the rest, nothing twice. The first send takes
+    // the whole budget from its own start, and the run started before it, so the run's time is over once that send is done,
+    // however long its reads and claim took.
+    const budgetMs = 2_000;
     sent.length = 0;
     const third = await enqueue(db, outboxEffects("d", 3, 4), now());
-    await runOutbox(runners[1]!, now(), { send: recorder(sent, () => Math.max(30, Math.ceil(budgetMs / 4))), budgetMs, atOnce: 1 });
+    const quick = recorder(sent, () => 1);
+    let firstSend = true;
+    const slowFirst: EffectSender = async (d, row, batch) => {
+      if (firstSend) {
+        firstSend = false;
+        // The outbox counts its time with Date.now(), and a timer may fire a little early.
+        const start = Date.now();
+        while (Date.now() - start < budgetMs) await sleep(budgetMs - (Date.now() - start));
+      }
+      return await quick(d, row, batch);
+    };
+    await runOutbox(runners[1]!, now(), { send: slowFirst, budgetMs, atOnce: 1 });
     assert.ok(sent.length > 0 && sent.length < third.length, `sent ${sent.length} of ${third.length} before the time was over`);
     await runOutbox(runners[2]!, now(), { send: recorder(sent, () => 1) });
     assert.deepEqual(sendProblems(sent, third), []);

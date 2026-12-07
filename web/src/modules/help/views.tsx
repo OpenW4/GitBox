@@ -298,7 +298,7 @@ function After() {
       <Part title={t("Following progress")}>
         <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and what ends the wait. Below it is the chat with AutoCraft: what people said on every surface and AutoCraft's replies, one row per task it ran, and the open question last, with its numbered findings and what a yes runs. The message box under the chat takes commands, answers, questions and notes. The GitHub tab shows the item's text and conversation; Events lists everything that happened, with each task's tries and cost.")}</p>
         <p>{t("Home lists the questions for you, notes people wrote to you, the items that wait longer than expected, the repos and what runs now. The Home entry in the sidebar counts your questions and unread notes.")}</p>
-        <p>{t("The Work queue shows the tasks running and waiting. The Merge train page shows when the queued pull requests land: each repo's merge train, car by car, with who queued each pull request, the landing estimate of each car and filters for your own pull requests.")}</p>
+        <p>{t("The Work queue shows the tasks running and waiting. The Landing queue page shows when the queued pull requests land: each repo's landing queue, car by car, with who queued each pull request, the landing estimate of each car and filters for your own pull requests.")}</p>
       </Part>
       <Part title={t("When AutoCraft asks you")}>
         <p>{t("AutoCraft asks one question with one recommendation, with the findings numbered, on the item's page and in its status comment on GitHub. The question reaches whoever started the item, whoever approved its merge and the people who wrote in its chat; anyone with write access to the repo may answer.")}</p>
@@ -341,7 +341,7 @@ function After() {
         </ol>
         <p className="text-sm">{t("At a blocker the approval stays. A yes resumes the plan.")}</p>
         <p className="text-sm">{t("New commits from the author after the approval are reviewed first, and the approval stays. Fixes, answers to review or CI, a merge of the base branch and small adjustments go on to the merge; the item comes back only when the review finds the commits beyond what was approved. A merge of the base branch that leaves the pull request's own changes as they were keeps the earlier review.")}</p>
-        <p className="text-sm">{t("After the merge, a model reviews the change only if AutoCraft changed code after the approval or the automatic rule merged it. Its findings become follow-up issues; a blocking finding with a class (regression, off-purpose, security or data loss) starts a fix, on a shared Task Runner or the approver's.")}</p>
+        <p className="text-sm">{t("If AutoCraft changed code after the approval or the automatic rule approved the merge, a model reviews the change before the merge, and after it only what the merge landed beyond that review. Its findings become follow-up issues; a blocking finding with a class (regression, off-purpose, security or data loss) starts a fix, on a shared Task Runner or the approver's.")}</p>
       </Part>
       <Part title={t("Messages AutoCraft can't read")}>
         <ul className="flex list-disc flex-col gap-1 pl-5">
@@ -502,7 +502,7 @@ function Examples() {
 
 function Roles() {
   const rows: [string, string[]][] = [
-    [t("Viewer"), [t("Reads items, Work queue, Merge train, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
+    [t("Viewer"), [t("Reads items, Work queue, Landing queue, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
     [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Writes notes to people on an item, and asks the model about it."), t("Turns the repo's automatic work on or off, approves Fix red main, edits the repo's guidance for reviews, resumes paused steps and releases outside authors' items."), t("Connects a Task Runner.")]],
     [t("Operator"), [t("Everything a maintainer can, on every repo where they have write access."), t("Admin: users and access, health, instance settings, inference, storage, GitHub App, Discord and limits.")]],
     [t("Outside contributor"), [t("Sees the status of their own issues and pull requests.")]],

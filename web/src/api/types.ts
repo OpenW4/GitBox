@@ -1057,7 +1057,15 @@ export type Requires = Partial<Pick<Capabilities, "os" | "arch" | "display" | "g
   services?: string[];
 };
 export type EnvKind = "local-sandbox" | "remote" | "kubernetes";
-export type EnvTask = { id: number; step: string; repo: RepoName; number: number | null; current: string | null; startedAt: string };
+export type EnvTask = {
+  id: number; step: string; repo: RepoName; number: number | null;
+  /**
+   * The plan steps running now: the first step without a result, or the step the log is on when that comes later. When that step is in a
+   * parallel run of a kubernetes environment, every step of the run without a result. Empty when every step has a result.
+   */
+  runningSteps: string[];
+  startedAt: string;
+};
 export type BuildEnv = {
   id: string; label: string; kind: EnvKind;
   enabled: boolean; online: boolean; lastSeenAt: string | null;
@@ -1181,7 +1189,7 @@ export type TaskBatch = { id: number; branch: string; fork: string | null; commi
 /** `checkouts`: the CI gate's extra checkouts, in the instance's configured order, with the commit each step got (null: none). */
 export type SandboxEnv = { image: string; baseImage: string; packages: string[]; checkouts: { repo: string; ref: string | null }[] };
 /** Worker-sent text: shown as plain text only, never as markup. */
-export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean };
+export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean; /** The plan steps running now, as in EnvTask; empty unless the task is claimed or running. */ runningSteps: string[] };
 export type TaskFilter = { state?: TaskState | "active"; env?: string; repo?: string; cursor?: string; limit?: number };
 export type TaskPage = { tasks: BuildTask[]; next: string | null };
 /** Queued and running tasks and the slots left over the online, enabled environments (the flowchart's Verify node). */
@@ -1203,7 +1211,7 @@ export type BuildSummary = { queued: number; running: number; slots: number; fre
 // ---- Health (GET /api/health) ---------------------------------------------------
 
 /** A thing that needs attention; `to` is the page where it is fixed. `info` problems do not break "all healthy". */
-export type HealthProblem = { id: string; area: "pipeline" | "runner" | "workers" | "breaker" | "limit" | "account" | "jev" | "main-ci" | "jobs" | "sync" | "deadline" | "liveness" | "database"; tone: "bad" | "warn"; text: string; to: string; since: string | null; /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear the warning. */ ackStep?: string; /** Another warning an operator clears by acknowledging it. */ ack?: "app-foreign-install"; /** `to` is a server page (an authorization flow), opened with a full page load that returns here. */ fullPage?: true };
+export type HealthProblem = { id: string; area: "pipeline" | "runner" | "workers" | "breaker" | "limit" | "account" | "jev" | "main-ci" | "jobs" | "sync" | "deadline" | "liveness" | "database"; tone: "bad" | "warn"; text: string; to: string; since: string | null; /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear the warning. */ ackStep?: string; /** Another warning an operator clears by acknowledging it. */ ack?: "app-foreign-install"; /** `to` is a server page (an authorization flow), opened with a full page load that returns here. */ fullPage?: true };
 export type Health = {
   pipeline: { enabled: boolean; by: string | null; at: string | null };
   problems: HealthProblem[];

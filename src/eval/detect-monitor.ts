@@ -2,7 +2,7 @@
 // and flip-flopping questions, stale CI waits, stalled train cars, infrastructure retries and merge droughts. detectAll runs both
 // sets; `autocraft monitor` (src/eval/monitor.ts) and the hourly eval (src/eval/run.ts) read the same groups. Pure.
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
-import { isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { cancelledRun, isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
 import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
@@ -291,9 +291,10 @@ type TaskRunRow = EvalFacts["taskRuns"][number];
 const noRoom = (r: TaskRunRow): boolean => r.endKind === "infra" && (r.error ?? "").startsWith(NO_ROOM);
 /**
  * A run end that says nothing about a failure, as the retry rule counts (src/data/task triesAt): a progress stop (kept as
- * `infra`), a source over its size limit (kept so too), no room, a call given back by its Task Runner or a report lost with its session.
+ * `infra`), a source over its size limit (kept so too), a run whose task was cancelled while it ran (cancelledRun), no room, a call
+ * given back by its Task Runner or a report lost with its session.
  */
-const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || noRoom(r)
+const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || cancelledRun(r.endKind, r.layer, r.error) || noRoom(r)
   || (r.layer === "runner" && ((r.error ?? "").startsWith(GIVEN_BACK) || (r.error ?? "").startsWith(REPORT_LOST))));
 
 function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {
@@ -324,7 +325,8 @@ function repeatedAsks(out: Out, m: MonitorFacts): void {
       const ref = { repo: q.repo, number: q.number };
       out.add(`asks:${q.kind}:${hash8(`${q.taskKind ?? ""}\u0000${causeOf(q)}`)}`, "repeated-asks", {
         id: `question:${q.id}`, at: q.askedAt, ref,
-        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h): ${(q.taskError ?? q.text).slice(0, 200)}`,
+        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h)${q.taskError !== null ? "" : `: ${q.text.slice(0, 200)}`}`,
+        ...(q.taskError !== null && { detail: q.taskError.slice(0, 200) }),
       }, { blocked: [ref], causes });
     }
   }
@@ -368,7 +370,7 @@ function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): voi
     if (rows.length < L.infraPerLayer || !hour.some((r) => r.endKind === "outcome" && !failing.has(r.taskId))) continue;
     for (const r of rows) {
       const ref = { repo: r.repo, number: r.number };
-      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally): ${(r.error ?? "").slice(0, 200)}` }, { blocked: [ref] });
+      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally)`, detail: (r.error ?? "").slice(0, 200) }, { blocked: [ref] });
     }
   }
 }

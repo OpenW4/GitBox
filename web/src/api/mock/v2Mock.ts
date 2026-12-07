@@ -2,7 +2,7 @@
 import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
-import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
+import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
 import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
@@ -11,6 +11,13 @@ const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Wa
 const question: QuestionShape = {
   id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
+};
+/** The question of a planned issue's plan: words that are no command change the plan at once. */
+const planQuestion: QuestionShape = {
+  id: 9, askedAt: "2026-11-29T03:00:00Z", kind: "recommendation", text: "Plan revision 2 is ready (size S). Implement it as planned? Or reply with changes to the plan.",
+  yesRuns: [{ word: "implement", thenMerge: false }], yesLine: "Implement plan revision 2.",
+  options: [{ label: "Implement", commands: [{ word: "implement", thenMerge: false }] }, { label: "Implement and merge", commands: [{ word: "implement", thenMerge: true }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+  planFeedback: true,
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
 const rowFacts = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [] as string[], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
@@ -22,6 +29,8 @@ const task = (id: number, kind: "review" | "implement" | "ci-fix" | "fix", runne
 const rows: ItemsRow[] = [
   row("photocraft", 12031, "pr", "Fix trailing byte in the PNG chunk reader", "mira", { state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
     { asksYou: true, priority: "P1", size: "S", ci: "green", comments: 6, reactions: 2, discord: 3, linked: 12029, labels: ["bug", "png"], updatedAt: "2026-11-29T10:31:00Z" }),
+  row("designcraft", 1497, "issue", "CSV export has no header row", "ana", { state: "asking" as never, label: "Needs answer", goal: "review", line: "Needs an answer: implement plan revision 2.", question: planQuestion, people: { ...base.people, startedBy: "mira" } },
+    { asksYou: true, priority: "P2", comments: 2, labels: ["export"], updatedAt: "2026-11-29T10:25:00Z" }),
   row("photocraft", 12040, "pr", "Add a crop tool shortcut", "lee", { state: "working" as never, label: "Working", line: "mira's Task Runner is reviewing 3f2a1c0", task: task(3, "review", "mira") },
     { priority: "P3", size: "S", ci: "pending", comments: 1, labels: ["enhancement"], team: true, updatedAt: "2026-11-29T10:20:00Z" }),
   row("designcraft", 1484, "issue", "Palette export loses alpha", "sam", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
@@ -151,9 +160,19 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
     v2: {
       enabled: () => wait({ on: true }, 10),
       items: (q) => {
-        // The mock applies the label and the search's words; qualifiers are the server's (src/data/views/core-query.ts).
-        const words = q.q ? parseItemQuery(q.q).text.toLowerCase() : "";
-        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)));
+        // The mock applies the label, the search's words, `updated:` and `sort:activity`; the other qualifiers are the server's (src/data/views/core-query.ts).
+        const query = q.q ? parseItemQuery(q.q) : null;
+        const words = query ? query.text.toLowerCase() : "";
+        const inRange = (at: string | null, v: string) => {
+          const { gte, lt } = updatedRange(v);
+          return at !== null && (!gte || at >= gte) && (!lt || at < lt);
+        };
+        const updated = (r: ItemsRow) => (query?.terms ?? []).every((t) => t.key !== "updated" || t.values.some((v) => inRange(r.updatedAt, v)) !== t.not);
+        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)) && updated(r));
+        if (query?.sort.by === "activity") {
+          const dir = query.sort.asc ? 1 : -1;
+          shown.sort((a, b) => dir * (a.updatedAt ?? "").localeCompare(b.updatedAt ?? "") || a.item.repo.localeCompare(b.item.repo) || b.item.number - a.item.number);
+        }
         const presets = Object.fromEntries(PRESETS.map((p) => [p.id, p.id === "needs" ? rows.filter((r) => r.question).length : rows.length]));
         return wait<ItemsResponse>({ rows: shown, counts, presets, unknown: [], repos: [...new Set(rows.map((r) => r.item.repo))], next: null });
       },
@@ -378,7 +397,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
     },
     train: [{
-      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      repo: "photocraft", link: "/landing-queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
       rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
       waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
     }],

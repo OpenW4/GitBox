@@ -32,7 +32,7 @@ import { labelText } from "./StateLine";
 
 const STATUSES: ViewLabel[] = ["Needs answer", "Working", "Waiting", "Waiting for author", "Not started", "On hold", "Backlog", "Merged", "Closed"];
 const SORT_OPTIONS: [string, string][] = [
-  ["updated", "Recently changed"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
+  ["updated", "Recently changed"], ["activity", "Recently updated on GitHub"], ["created", "Newest"], ["created-asc", "Oldest"], ["comments", "Most discussed"], ["priority", "Priority"], ["discord", "Discord mentions"],
 ];
 const githubState = (r: ItemsRow) => (r.label === "Merged" ? "merged" : r.label === "Closed" ? "closed" : "open") as "open" | "merged" | "closed";
 
@@ -318,7 +318,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
             <TextButton onClick={() => setPicked(new Set())}>{t("Clear")}</TextButton>
           </div>
           <RequestBox items={chosen} label={t("Command for the selected items")} placeholder={t("merge, review, hold, backlog")} onDone={() => refetch()}
-            quick={[{ text: "review", label: t("Review all") }, { text: "merge", label: t("Merge all") }]} />
+            quick={[{ text: "review", label: t("Review all") }, { text: "merge", label: t("Merge all"), confirm: chosen.length === 1 ? t("Merge 1 item") : t("Merge {n} items", { n: chosen.length }) }]} />
         </section>
       )}
     </div>

@@ -23,7 +23,7 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
   const locks = new Set<string>();
   let refused = 0, locked = 0;
   const auth = `Basic ${Buffer.from("w:secret").toString("base64")}`;
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => void (async () => {
     const path = decodeURIComponent(new URL(req.url!, "http://x").pathname).replace(/^\/+/, "").replace(/\/+$/, "");
     const parent = path.split("/").slice(0, -1).join("/");
     const write = ["PUT", "DELETE", "MKCOL", "MOVE"].includes(req.method!);
@@ -79,7 +79,7 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
       return send(207, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">${rows.join("")}</D:multistatus>`, { "content-type": "application/xml" });
     }
     send(405);
-  });
+  })());
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, files, puts, refusedMoves: () => refused, lockedAnswers: () => locked })));
 }
 

@@ -37,7 +37,7 @@ function pr(tries: Tries): PrFacts {
     landing: { to: "branch", why: null, resolution: null },
     redMain: null,
     ci: { head: HEAD, state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
-    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 12, recommendation: null },
+    review: { headAccepted: true, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 12, recommendation: null, recommendationTaskId: null },
     merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
   };
 }
@@ -99,6 +99,19 @@ test("ends that found no room never end the task, and the infra-repeats question
   const streak: Tries = { head: HEAD, since: null, work: 0, infra: INFRA_SAME_MAX, infraBound: INFRA_SAME_MAX, sameInfra: { key: "boom", n: INFRA_SAME_MAX, taskId: fix.id, carries: true } };
   assert.equal(retryRule(streak, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id + 1).type, "cannot", "the same end after the extra try asks again");
   assert.equal(retryRule({ ...streak, sameInfra: { ...streak.sameInfra!, carries: undefined } }, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id + 1).type, "infra", "another task starts its own streak");
+
+  // The ask after the extra try is marked, so a layer whose check keeps flipping does not ask and withdraw it again and again.
+  const again = retryRule(streak, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id + 1);
+  assert.ok(again.type === "cannot" && again.block.retried, "the ask past the bound is marked as the one after a cleared question");
+  const below: Tries = { ...streak, infra: INFRA_SAME_MAX - 1, infraBound: INFRA_SAME_MAX - 1, sameInfra: { ...streak.sameInfra!, n: INFRA_SAME_MAX - 1 } };
+  const firstAsk = retryRule(below, { end: "infra", layer: "github", error: "boom" }, NOW, 0, fix.id);
+  assert.ok(firstAsk.type === "cannot" && !firstAsk.block.retried, "the first ask, at the bound, is not marked");
+  const retried = { ...question, cause: { ...question.cause, retried: true } } as Question;
+  assert.ok(causeHolds(retried, facts({ layerChecks: { github: { healthy: true, at: later, since: later } } })), "a flip back to passing does not end the question asked after the extra try");
+  assert.ok(!causeHolds(retried, facts({ released: later })), "new code released after it still ends it");
+  const reduced = lost({ ...fix, id: fix.id + 1 }, 1, "boom", streak, "github");
+  const ask = reduced.asks[0];
+  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "infra-repeats" && ask.cause.retried, "the question's cause keeps the mark");
 });
 
 test("infra ends before the newest outcome do not count toward the overall cap, at a head and for an issue", async () => {
@@ -256,11 +269,18 @@ test("a live task's infra bound is not reset by a moved `since` or by a stop its
 
 test("an outcome end or a stop the next run went on from still resets a live task's infra bound", async () => {
   const errors = ["GitHub answered 502 Bad Gateway", "GitHub API timed out"];
-  for (const which of ["a stop that went on", "a failed outcome"]) {
+  for (const which of ["a stop that went on", "a failed outcome", "a second stop after one that went on"]) {
     const t = await testDatabase();
     const db = await t.open({ app: true });
     const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
     let at = 0;
+    if (which === "a second stop after one that went on") {
+      // The task went on from its first stop once, so its second stop is past the limit: a failed work try, left unmarked as
+      // the session leaves it.
+      const first = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+      await endRun(db, first.id, { end: "stopped", limit: "idle", error: "no progress", note: "" }, { at: minute(++at) });
+      await markStop(db, first.id, true);
+    }
     for (let i = 0; i < INFRA_GIVE_UP_MAX - 1; i++) {
       const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
       await endRun(db, run.id, { end: "infra", layer: "github", error: errors[i % 2]! }, { at: minute(++at) });
@@ -269,7 +289,7 @@ test("an outcome end or a stop the next run went on from still resets a live tas
     const progress = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
     const end: RunEnd = which === "a failed outcome" ? { end: "outcome", outcome: "failed", why: "the tests still fail" } : { end: "stopped", limit: "idle", error: "no progress", note: "" };
     await endRun(db, progress.id, end, { at: minute(++at) });
-    if (end.end === "stopped") await markStop(db, progress.id, true);
+    if (which === "a stop that went on") await markStop(db, progress.id, true);
     const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
     await endRun(db, run.id, { end: "infra", layer: "github", error: errors[0]! }, { at: minute(++at) });
     const next = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
@@ -281,7 +301,7 @@ test("an outcome end or a stop the next run went on from still resets a live tas
   }
 });
 
-test("a stop that went on stays so when a later run marks the same stop dropped", async () => {
+test("a stop that went on and is then dropped still resets the infra bound", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
@@ -300,4 +320,69 @@ test("a stop that went on stays so when a later run marks the same stop dropped"
   const tries = (await triesAt(db, item, HEAD, null)).fix!;
   await t.close();
   assert.equal(tries.infraBound, 1, "the bound counts only the end after the stop that went on");
+});
+
+test("after an infra-repeats question, the next task at the head backs off on a different infra error and asks again only on the same one", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const spec = { item, kind: "fix" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD };
+  const first = await insertTask(db, spec, NOW);
+  // The streak's error A ends the run of ends, B breaks it up before: the overall bound asks, not the same-error streak.
+  const A = "GitHub answered 502 Bad Gateway", B = "GitHub API timed out";
+  const errorAt = (i: number) => (i >= INFRA_GIVE_UP_MAX - INFRA_SAME_MAX + 1 ? A : i === INFRA_GIVE_UP_MAX - INFRA_SAME_MAX ? B : [A, B][i % 2]!);
+  let at = 0, ends = 0, asked: ReturnType<typeof lost> | null = null;
+  while (!asked && ends < INFRA_GIVE_UP_MAX + 2) {
+    const run = await insertRun(db, { taskId: first.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+    const error = errorAt(ends);
+    const it = lost(first, run.id, error, (await triesAt(db, item, HEAD, null)).fix!, "github");
+    ends++;
+    await endRun(db, run.id, { end: "infra", layer: "github", error }, { at: minute(++at) });
+    if (it.asks.length) asked = it;
+  }
+  assert.ok(asked, `the first task still retried after ${ends} infra ends`);
+  const ask = asked.asks[0];
+  assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "infra-repeats", "the first task asks at the bound");
+  assert.ok(!ask.text.includes("with the same error"), "through the overall bound, not the same-error streak");
+  const done = asked.moves.find((m) => m.id === first.id)?.patch;
+  assert.ok(done?.state === "done" && done.result?.cannot?.rule === "infra-repeats", "the first task ends at the bound");
+  await moveTask(db, first.id, ["queued"], done);
+
+  // The question cleared (new code or a recovered layer): a new task at the same head gets its extra try.
+  const second = await insertTask(db, spec, minute(++at));
+  const run = await insertRun(db, { taskId: second.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+  const tries = (await triesAt(db, item, HEAD, null)).fix!;
+  await t.close();
+  const other = lost(second, run.id, B, tries, "github");
+  const moved = other.moves.find((m) => m.id === second.id)?.patch;
+  assert.ok(!other.asks.length, "a different infra error does not ask again");
+  assert.ok(moved?.state === "queued" && (moved.notBefore ?? "") > NOW, "it backs off instead");
+  const same = lost(second, run.id, A, tries, "github");
+  const again = same.asks[0];
+  assert.ok(again?.kind === "cannot" && again.cause.kind === "cannot" && again.cause.rule === "infra-repeats", "the streak's own error asks again at once");
+});
+
+test("a proof-only retry of a review takeover goes on with the streak of the takeover task that ended at the infra bound, and no other takeover does", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const reviews = [{ id: "r1", login: "mira" }] as never;
+  const clock = "2026-12-05T08:00:00.000Z";
+  const spec = (takeover: NonNullable<Task["trigger"]["takeover"]>) => ({ item, kind: "do" as const, scope: "push" as const, pushes: true, instruction: null, trigger: { preset: "takeover" as const, takeover }, requestedBy: null, headAtStart: HEAD });
+  const first = await insertTask(db, spec({ reviews, clock }), NOW);
+  const error = "GitHub answered 502 Bad Gateway";
+  let at = 0;
+  for (let i = 0; i < INFRA_SAME_MAX; i++) {
+    const run = await insertRun(db, { taskId: first.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+    await endRun(db, run.id, { end: "infra", layer: "github", error }, { at: minute(++at) });
+  }
+  await moveTask(db, first.id, ["queued"], { state: "done", at: minute(at), outcome: "failed", result: { summary: "asked", cannot: { rule: "infra-repeats", detail: "x", layer: "github" } } as never });
+  const proof = { taskId: first.id, commit: HEAD, points: ["one"] };
+  const retry = await insertTask(db, spec({ reviews, clock, proof }), minute(at));
+  await moveTask(db, retry.id, ["queued"], { state: "cancelled", at: minute(at) });
+  const other = await insertTask(db, spec({ reviews, clock: "2026-12-05T09:00:00.000Z", proof }), minute(at));
+  const tries = await triesAt(db, item, HEAD, null);
+  await t.close();
+  const carried = tries[`do:${retry.id}`]!;
+  assert.ok(carried.sameInfra?.n === INFRA_SAME_MAX && carried.sameInfra.carries === true && carried.infraBound === undefined, "the retry starts with the bound's streak and its own overall count");
+  assert.equal(retryRule(carried, { end: "infra", layer: "github", error }, NOW, 0, retry.id).type, "cannot", "the same error ends the retry after its one more try");
+  assert.equal(tries[`do:${other.id}`]!.sameInfra, undefined, "a takeover of other reviews' clock starts its own");
 });
