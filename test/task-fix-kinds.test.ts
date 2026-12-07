@@ -9,6 +9,7 @@ import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
+import { insertRun, insertTask, loadRun, pinNoLogChecks } from "../src/data/task/index.ts";
 import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
@@ -283,13 +284,16 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
     const trigger: TaskTrigger = { failingChecks: ["Workers Builds"], failingTests: ["check:Workers Builds"] };
     const report: SessionReport = { outcome: "nothing-to-do", summary: "Not caused by this PR", notThePrs: true };
     const unread = async () => [{ check: "Workers Builds", text: "(no failed step's log could be read)\n", unread: true as const }];
-    const run = async (o: { logs?: () => Promise<{ check: string; text: string; unread?: true }[]>; redOnDefault?: () => Promise<boolean> } = {}) => {
+    const pinned: (string[] | null)[] = [];
+    const run = async (o: { logs?: () => Promise<{ check: string; text: string; unread?: true }[]>; redOnDefault?: () => Promise<boolean>; run?: Partial<TaskRun> } = {}) => {
       const w = world("ci-fix", trigger);
       const task = w.add(w.spec(), T0);
       task.state = "running";
       const deps = sessionDeps([structuredClone(report)], [], []);
       if (o.logs) deps.inputs = { ...deps.inputs, ciLogs: o.logs };
-      return await runCiFix(db, task, runOf(task, 1), { session: deps, tested: async () => ({ merge: false, base: null }), ...(o.redOnDefault && { redOnDefault: o.redOnDefault }) });
+      return await runCiFix(db, task, { ...runOf(task, 1), ...o.run }, {
+        session: deps, tested: async () => ({ merge: false, base: null }), pinNoLog: async (_db, _id, checks) => { pinned.push(checks); }, ...(o.redOnDefault && { redOnDefault: o.redOnDefault }),
+      });
     };
     // No log, and an empty default branch fails nothing: the end names the checks, with no evidence that they are not the PR's.
     const none = await run({ logs: unread });
@@ -305,6 +309,41 @@ test("ci-fix: an end with no readable log of any failing check says so, with whe
     // A readable log: no mark.
     const read = await run();
     assert.ok(read.end === "outcome" && read.outcome === "nothing-to-do" && read.result.noLog === undefined, JSON.stringify(read));
+    // The first execution records what its read found, for a run resumed later.
+    assert.deepEqual(pinned, [["Workers Builds"], ["Workers Builds"], ["Workers Builds"], null]);
+
+    // A resumed run (its call set) takes what its first read found, not the logs as a later read finds them.
+    pinned.length = 0;
+    let reads = 0;
+    const resumedRead = await run({ run: { callId: "c1", noLogChecks: null }, logs: async () => (reads++, await unread()) });
+    assert.ok(resumedRead.end === "outcome" && resumedRead.outcome === "nothing-to-do" && resumedRead.result.noLog === undefined, JSON.stringify(resumedRead));
+    assert.equal(reads, 1, "only the session's inputs read the logs");
+    assert.deepEqual(pinned, [], "a resumed run records nothing again");
+    const resumedNone = await run({ run: { callId: "c1", noLogChecks: ["Workers Builds"] } });
+    assert.ok(resumedNone.end === "outcome" && resumedNone.outcome === "nothing-to-do", JSON.stringify(resumedNone));
+    assert.deepEqual(resumedNone.result.noLog, { checks: ["Workers Builds"] }, "a first read with no log keeps the mark, though the logs are readable now");
+    // A resumed run that recorded nothing (it started before the record) reads again; a failed or empty read gives no mark.
+    let calls = 0;
+    const throwsFirst = async () => {
+      if (calls++ === 0) throw new Error("the logs expired");
+      return await unread();
+    };
+    const thrown = await run({ run: { callId: "c1" }, logs: throwsFirst });
+    assert.ok(thrown.end === "outcome" && thrown.outcome === "nothing-to-do" && thrown.result.noLog === undefined, JSON.stringify(thrown));
+    const emptyAgain = await run({ run: { callId: "c1" }, logs: async () => [] });
+    assert.ok(emptyAgain.end === "outcome" && emptyAgain.outcome === "nothing-to-do" && emptyAgain.result.noLog === undefined, JSON.stringify(emptyAgain));
+    const unreadAgain = await run({ run: { callId: "c1" }, logs: unread });
+    assert.ok(unreadAgain.end === "outcome" && unreadAgain.result?.noLog?.checks.includes("Workers Builds"), JSON.stringify(unreadAgain));
+
+    // On the database: a recorded list and a recorded read log stay apart from a run that recorded nothing.
+    const stored = await insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger, requestedBy: null, headAtStart: HEAD }, T0);
+    const runs = await Promise.all([1, 2, 3].map((n) => insertRun(db, { taskId: stored.id, try: n, runner: null, callId: null, workspaceId: null, claimedAt: at(n) })));
+    await pinNoLogChecks(db, runs[0]!.id, ["Workers Builds"]);
+    await pinNoLogChecks(db, runs[1]!.id, null);
+    const back = await Promise.all(runs.map(async (r) => (await loadRun(db, r.id))!));
+    assert.deepEqual(back[0]!.noLogChecks, ["Workers Builds"]);
+    assert.equal(back[1]!.noLogChecks, null);
+    assert.ok(!("noLogChecks" in back[2]!), "a run that recorded nothing has no record");
   } finally {
     await t.close();
   }

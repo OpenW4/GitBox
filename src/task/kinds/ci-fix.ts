@@ -21,6 +21,7 @@ import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type K
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
+import { pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
@@ -75,6 +76,8 @@ export type CiFixDeps = {
   now?: () => string;
   /** Whether the default branch fails these checks too (`checksRedOnDefault`), for an end with no log to judge by (TaskResult.noLog). */
   redOnDefault?: (db: Db, repo: string, checks: readonly string[]) => Promise<boolean>;
+  /** Records what the run's first log read found (TaskRun.noLogChecks); `pinNoLogChecks` when absent. */
+  pinNoLog?: (db: Db, runId: number, checks: string[] | null) => Promise<void>;
 };
 
 /** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
@@ -188,8 +191,19 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   if ("end" in first) return first.end;
   const deps: CiFixDeps = { ...depsIn, session: first.deps };
   if (task.trigger.carFix) return await runCarFix(db, task, run, deps, task.trigger.carFix);
-  // Whether the session had any failed step's log to judge by: a resumed run reads them again only for this.
-  const unread = noLogNeeded(task) ? unreadChecks(task, "logs" in first ? first.logs : await logsAgain(db, task, deps)) : null;
+  // Whether the session had any failed step's log to judge by. The first execution records what its read found on the run,
+  // before the session starts, so a run resumed after a restart takes that instead of the logs as they are later.
+  let unread: string[] | null = null;
+  if (noLogNeeded(task)) {
+    if ("logs" in first) {
+      unread = unreadChecks(task, first.logs);
+      try {
+        await (deps.pinNoLog ?? pinNoLogChecks)(db, run.id, unread);
+      } catch (e) {
+        return harnessError(e);
+      }
+    } else unread = run.noLogChecks !== undefined ? run.noLogChecks : await logsAgain(db, task, deps);
+  }
   const end = await runCiFixOn(db, task, run, deps);
   return unread ? await withNoLog(db, task, end, unread, deps) : end;
 }
@@ -197,13 +211,20 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
 /** Whether a CI fix's end can count as not the PR's (notOursEnd), and so needs to say when it had no log to judge by. */
 const noLogNeeded = (task: Task): boolean => !onRedMain(task) && !task.trigger.failedBatch && task.trigger.buildTask === undefined;
 
-/** The failing checks' logs read once more for a resumed run; none when the read fails, which counts as no log read. */
-async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<CiLogs> {
+/**
+ * The checks with no readable log, from the failing checks' logs read once more, for a resumed run that recorded no first read
+ * (it started before TaskRun.noLogChecks). A read that fails or finds no entry says nothing of what the session read when it
+ * began, so it gives null: no noLog mark.
+ */
+async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<string[] | null> {
+  let logs: CiLogs;
   try {
-    return await (deps.session.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
-  } catch {
-    return [];
+    logs = await (deps.session.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
+  } catch (e) {
+    console.error(`task ${task.id}: the failing checks' logs could not be read again for a resumed run: ${(e as Error).message}`);
+    return null;
   }
+  return logs.length ? unreadChecks(task, logs) : null;
 }
 
 /**

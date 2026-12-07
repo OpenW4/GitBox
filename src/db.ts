@@ -726,6 +726,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
+  // What a ci-fix run's first read of the failing checks' logs found (src/task/kinds/ci-fix.ts), which a resumed run takes instead
+  // of reading them again: JSON, the checks with no readable log (unreadChecks), or JSON null when a log was read. SQL NULL:
+  // nothing recorded (no such read, or a run started before the column).
+  ["task_runs", "no_log_checks", "TEXT"],
 ];
 
 const STATE_INDEXES = [
