@@ -1726,9 +1726,7 @@ CREATE TABLE IF NOT EXISTS merge_batches (
   fix_at TEXT,                        -- when the car's triage was asked (a ci-fix of the car); null: none
   fix_task INTEGER,                   -- the ci-fix task that makes it, once the item core started one
   car_fixes TEXT,                     -- JSON [car_fixes.id]: the car CI fixes it was built with; null: none
-  moved INTEGER NOT NULL DEFAULT 0,   -- 1: a red car's PRs moved to the top of the train while its failure is diagnosed; never moved again
-  rerun_refused_at TEXT               -- when the car's first refused rerun of its failed jobs was taken back; the refusal bound counts
-                                      -- from it; null: none refused, or a rerun started or counts as used since
+  moved INTEGER NOT NULL DEFAULT 0    -- 1: a red car's PRs moved to the top of the train while its failure is diagnosed; never moved again
 );
 CREATE INDEX IF NOT EXISTS merge_batches_repo ON merge_batches(repo, state);
 CREATE TABLE IF NOT EXISTS merge_batch_prs (
