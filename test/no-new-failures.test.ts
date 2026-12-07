@@ -302,6 +302,74 @@ test("a node:test log that does not name every failure cannot be compared; a fai
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
 });
 
+test("node:test tests of one name in one file are keyed by their suite paths: a PR failing another one's than main is new", async () => {
+  const { report } = await import("../scripts/test-report.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const { headFailures } = await import("../src/mainci/no-new.ts");
+  // The reporter writes its JSON where this names; these logs are not the run's.
+  delete process.env.TEST_REPORT_JSON;
+  const file = "test/d.test.ts";
+  /** A failed run's log as scripts/test.ts prints it: `suite > works` fails, with its parent and a failing TODO, then the spec section. */
+  const log = async (suite: string, line: number): Promise<string> => {
+    const counts = { tests: 2, passed: 0, failed: 1, skipped: 0, todo: 1, cancelled: 0 };
+    async function* events() {
+      yield { type: "test:start", data: { name: suite, file, nesting: 0 } };
+      yield { type: "test:start", data: { name: "works", file, nesting: 1 } };
+      yield { type: "test:fail", data: { name: "works", file, nesting: 1, details: { type: "test", error: { failureType: "testCodeFailure", message: "boom" } } } };
+      yield { type: "test:fail", data: { name: suite, file, nesting: 0, details: { type: "suite", error: { failureType: "subtestsFailed", message: "1 subtest failed" } } } };
+      yield { type: "test:start", data: { name: "later", file, nesting: 0 } };
+      yield { type: "test:fail", data: { name: "later", file, nesting: 0, todo: true, details: { type: "test", error: { failureType: "testCodeFailure", message: "not yet" } } } };
+      yield { type: "test:summary", data: { counts, duration_ms: 1000 } };
+    }
+    let text = "";
+    for await (const s of report(0)(events())) text += s;
+    return `${text}\n✖ failing tests:\n\ntest at ${file}:${line}:23\n✖ works (1.5ms)\n  Error: boom\n\ntest at ${file}:9:1\n⚠ later (1ms) # TODO\n`;
+  };
+  const mainLog = await log("A", 2), prLog = await log("B", 3);
+  const mainKeys = summaryTests(mainLog)!, prKeys = summaryTests(prLog)!;
+  assert.ok(mainKeys.length > 0 && prKeys.length > 0);
+  assert.ok(prKeys.every((k) => !mainKeys.includes(k)), `${mainKeys} and ${prKeys} share a key`);
+  for (const [suite, keys] of [["A", mainKeys], ["B", prKeys]] as const) {
+    assert.ok(keys.some((k) => k.includes(suite) && k.includes("works")), `a key names the suite path: ${keys}`);
+    assert.ok(!keys.some((k) => k.endsWith(`: ${suite}`) || k.includes("later")), `no key for the parent or the TODO test: ${keys}`);
+  }
+  assert.equal(missedTests(mainLog), null);
+  assert.equal(missedTests(prLog), null);
+
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values(mainRow(main, "red", at)));
+  const reading = (head: string, tail: string) => ({ kind: "failure" as const, failure: { head, checks: [{ name: "unit", conclusion: "failure", runId: 3, steps: [{ job: "j", step: "test", tail }] }] } });
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: headFailures(reading(main, mainLog).failure), reason: null, readAt: at });
+  const byCheck = [{ id: "check:unit", check: "unit" }];
+  const now = Date.parse(at) + 1000;
+  assert.equal(await noNewFailures(db, "app", { head: "s1", base: main }, byCheck, null, now, async () => reading("s1", await log("A", 4))), true);
+  assert.equal(await noNewFailures(db, "app", { head: "s2", base: main }, byCheck, null, now, async () => reading("s2", prLog)), false);
+});
+
+test("a node:test log from the spec output alone that fails one name at two places in a file, or whose list is short or bad, cannot be compared", async () => {
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
+  const spec = (...at: string[]) => `✖ failing tests:\n\n${at.map((a) => `test at ${a}\n✖ works (1ms)\n  Error: boom\n`).join("\n")}`;
+  assert.ok(missedTests(spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), "two tests named `works` in one file share a key");
+  assert.equal(missedTests(spec("test/d.test.ts:2:23") + "\n" + spec("test/d.test.ts:2:23")), null, "one test in two sections");
+  assert.equal(missedTests(spec("test/d.test.ts:2:23", "test/e.test.ts:3:23")), null, "one name in two files");
+  const list = (n: number, ...entries: string[]) => `failing tests (${n}):\n${entries.map((e) => `  ${e}\n`).join("")}\n`;
+  assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works")), null);
+  assert.ok(missedTests(list(3, "test/d.test.ts: A > works", "test/d.test.ts: B > works")), "a list with fewer entries than it counts");
+  assert.ok(missedTests(list(1, "test/d.test.ts: A > wo\u0007rks")), "a control character");
+  assert.ok(missedTests(list(1, "test/a@b.test.ts: A > works")), "a path that is no plain repo path");
+  // With the list there, the spec section's leaf names are not read.
+  assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works") + spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), null);
+  assert.ok(missedTests(list(2, "test/d.test.ts: works", "test/d.test.ts: works")), "two tests of one suite path in a file share a key");
+  assert.equal(missedTests(list(1, "test/d.test.ts: works") + list(1, "test/d.test.ts: works")), null, "one test in two lists");
+  const leaf = "x".repeat(199);
+  assert.equal(missedTests(list(1, `test/d.test.ts: runner > ${leaf}`)), null, "a path longer than a name, with each name short enough");
+  assert.ok(missedTests(list(1, `test/d.test.ts: runner > ${leaf}xx`)), "a name in the path too long");
+  // The same header inside an indented error message of the spec output is no list.
+  const inError = `✖ failing tests:\n\ntest at test/d.test.ts:2:23\n✖ works (1ms)\n  Error: boom\n\n  failing tests (1):\n    test/x.test.ts: A > y\n  \n  end\n`;
+  assert.deepEqual(summaryTests(inError), ["test/d.test.ts: works"]);
+});
+
 test("scripts/test-report.ts leaves a file whose only failure is a failing TODO out of `failures by file`", async () => {
   const { report } = await import("../scripts/test-report.ts");
   const { summaryTests } = await import("../src/core/failure-locations.ts");
@@ -325,7 +393,7 @@ test("scripts/test-report.ts leaves a file whose only failure is a failing TODO 
   assert.ok(list.includes("test/zz-a.test.ts"), "the real failure's file is listed");
   assert.ok(!list.includes("test/zz-b.test.ts") && !list.includes("test/zz-c.test.ts"), "a file with only a failing TODO is not");
   const keys = summaryTests(out) ?? [];
-  assert.ok(keys.includes("test/zz-a.test.ts"));
+  assert.deepEqual(keys, ["test/zz-a.test.ts: real failure"]);
   assert.ok(!keys.some((k) => k.startsWith("test/zz-b.test.ts") || k.startsWith("test/zz-c.test.ts")), "no bare-path key for a TODO-only file");
 });
 

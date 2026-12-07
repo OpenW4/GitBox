@@ -2,8 +2,9 @@
 // (`panicked at file:line`), and the failing tests of test summaries (cargo, nextest, node:test). Read by the batch trace, the CI
 // fix, Fix red main and No new failures. The log is untrusted: only paths that look like plain repo paths are kept, a test name
 // only when it is a Rust path, and a node:test one (`<file>: <name>`) only when it is short and free of control characters. A
-// node:test file that failed as a whole (killed at its timeout), or that only scripts/test.ts's `failures by file` list names, is
-// keyed by its path.
+// node:test name is the test's suite path (`<suite> > ... > <name>`) where scripts/test.ts's `failing tests (N):` list gives it, else
+// the leaf name of node:test's spec output. A node:test file that failed as a whole (killed at its timeout), or that only
+// scripts/test.ts's `failures by file` list names, is keyed by its path.
 
 export type Location = { file: string; line: number; what: "error" | "panic" };
 /** A location with the test whose thread panicked there (`thread '<test>' panicked at`), when the log names one. */
@@ -151,7 +152,7 @@ export const isNodeTest = (id: string): boolean => /^[^\s:]+: /.test(id) || (!is
 // node:test's closing section (`✖ failing tests:`): each failure as `test at <file>:<line>:<col>`, then `✖ <name> (<n>ms)` within two
 // lines. Its stack lines (`at TestContext.<anonymous> (file:///…:73:10)`) move between runs and are never read.
 const NODE_FAILING = /^\s*✖ failing tests:\s*$/;
-const NODE_AT = /^\s*test at (\S+?):\d+:\d+\s*$/;
+const NODE_AT = /^\s*test at (\S+?):(\d+:\d+)\s*$/;
 // The duration after a name, matched against the line's last ` (` alone: one regex over the whole line backtracks quadratically.
 const NODE_DURATION = /^\([\d.]+m?s\)$/;
 // scripts/test.ts prints this after a failing-tests section it cut short.
@@ -162,8 +163,13 @@ const FILE_FAILURES = /^\s*failures by file \(\d+ files?\):\s*$/;
 // which `.` does not match and which lines are not split on.
 const FILE_LINE = /^\s*\d+\s+(\S+)(?:\s+--\s|\s*$)/;
 const FILE_ENTRY = /^\s*\d+\s+\S/;
-/** The longest node:test name kept: keys are shown in item text. */
+// scripts/test.ts's `failing tests (N):` list: `<file>: <suite> > ... > <name>` per failing test, up to a blank line. The reporter
+// prints its header at column 0, while the spec output indents error text, so a header inside an error message is not read.
+const FAIL_LIST = /^failing tests \((\d+)\):\s*$/;
+/** The longest node:test name kept, and the longest suite or test name in a list entry's suite path: keys are shown in item text. */
 const NODE_NAME_MAX = 200;
+/** The longest suite path of a `failing tests (N):` list entry kept. */
+const NODE_PATH_MAX = 1000;
 // Control characters (C0, DEL and C1): a name with one is dropped.
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
@@ -194,32 +200,69 @@ function nameRunsOn(lines: readonly string[], j: number): boolean {
 }
 
 /**
- * node:test's failing tests in every `✖ failing tests:` section, as `<file>: <name>` (the line and column left out, since they
- * move with edits; a test named after its file, which is how a whole file fails, as the bare path), and each file a `failures by
- * file` list names that has no test there, as its bare path. `missed`: why these are not all the failures (a section cut short,
- * or a failure with no key, such as a name that runs onto another line), else null. Null when the log has neither section nor list.
+ * node:test's failing tests as `<file>: <name>` (a test named after its file, which is how a whole file fails, as the bare path):
+ * from every `failing tests (N):` list of scripts/test.ts, whose names are suite paths, or, when the log has none, from every
+ * `✖ failing tests:` section of the spec output, whose names are leaf names (the line and column left out, since they move with
+ * edits). Then each file a `failures by file` list names that has no test there, as its bare path. `missed`: why these are not all
+ * the failures (a section or list cut short, a failure with no key, such as a name that runs onto another line, or two failures that share a key: of one name at two positions in
+ * a file in the spec output, or one entry twice in a list), else null. Null when the log has neither section nor list.
  */
 function nodeTests(lines: readonly string[]): { tests: string[]; missed: string | null } | null {
   const out = new Set<string>();
   const files = new Set<string>();
-  let cut = false, dropped = false;
+  let cut = false, dropped = false, repeated = false;
+  // `path`: the name is a list entry's suite path, whose each name is held to NODE_NAME_MAX and the whole to NODE_PATH_MAX.
+  const key = (rawFile: string, name: string, path = false): string | null => {
+    const file = repoPath(rawFile);
+    const long = path ? name.length > NODE_PATH_MAX || name.split(" > ").some((s) => s.length > NODE_NAME_MAX) : name.length > NODE_NAME_MAX;
+    if (!file || !name || long || CONTROL.test(name)) { dropped = true; return null; }
+    files.add(file);
+    const k = repoPath(name) === file ? file : `${file}: ${name}`;
+    out.add(k);
+    return k;
+  };
+  let lists = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const head = FAIL_LIST.exec(lines[i]!);
+    if (!head) continue;
+    lists++;
+    let n = 0;
+    // The reporter lists each failing test once, so a key repeated in one list is two tests of one suite path in a file. Two lists
+    // (two suites in one log) may each name the same test.
+    const seen = new Set<string>();
+    for (i++; i < lines.length && lines[i]!.trim(); i++, n++) {
+      const entry = lines[i]!.trim();
+      const colon = entry.indexOf(": ");
+      if (colon < 0) { dropped = true; continue; }
+      const k = key(entry.slice(0, colon), entry.slice(colon + 2).trim(), true);
+      if (k === null) continue;
+      if (seen.has(k)) repeated = true;
+      seen.add(k);
+    }
+    if (n < Number(head[1])) cut = true;
+    else if (n > Number(head[1])) dropped = true;
+  }
   const section = lines.findIndex((l) => NODE_FAILING.test(l));
-  for (let i = section + 1; section >= 0 && i < lines.length; i++) {
+  // Each key's position (`line:col`), to tell two failures of one name in a file apart.
+  const at = new Map<string, string>();
+  for (let i = section + 1; !lists && section >= 0 && i < lines.length; i++) {
     if (NODE_CUT.test(lines[i]!)) cut = true;
-    const at = NODE_AT.exec(lines[i]!);
-    if (!at) continue;
+    const m = NODE_AT.exec(lines[i]!);
+    if (!m) continue;
     // A failing TODO test has a `⚠` line instead: it is no failure.
     const j = [i + 1, i + 2].find((k) => /^\s*✖ /.test(lines[k] ?? ""));
     if (j === undefined) continue;
     const { name, timed } = nodeNameAndDuration(lines[j]!);
-    const file = repoPath(at[1]!);
     // A name that runs onto another line, which its first line alone does not key, shows as a `✖` line with no duration (the
     // duration ends the name's last line, whether the next line is indented, blank or not), or one followed by an unindented line.
     // A cancelled test also has no duration, but an error line follows it: that name is whole.
     const more = timed ? /^\S/.test(lines[j + 1] ?? "") : nameRunsOn(lines, j);
-    if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name) || more) { dropped = true; continue; }
-    files.add(file);
-    out.add(repoPath(name) === file ? file : `${file}: ${name}`);
+    if (more) { dropped = true; continue; }
+    const k = key(m[1]!, name);
+    if (k === null) continue;
+    const place = at.get(k);
+    if (place !== undefined && place !== m[2]) repeated = true;
+    at.set(k, m[2]!);
   }
   let list = false, inList = false;
   for (const line of lines) {
@@ -231,8 +274,10 @@ function nodeTests(lines: readonly string[]): { tests: string[]; missed: string 
     if (!file) dropped ||= FILE_ENTRY.test(line);
     else if (!files.has(file)) out.add(file);
   }
-  if (section < 0 && !list) return null;
-  const missed = cut ? "its log cuts the node:test failures short" : dropped ? "its log has a node:test failure that cannot be keyed" : null;
+  if (section < 0 && !list && !lists) return null;
+  const missed = cut ? "its log cuts the node:test failures short"
+    : dropped ? "its log has a node:test failure that cannot be keyed"
+    : repeated ? "its log has two node:test failures of one name in a file" : null;
   return { tests: [...out], missed };
 }
 
@@ -241,9 +286,10 @@ export const missedTests = (text: string): string | null => nodeTests(text.repla
 
 /**
  * The failing tests of a log's test summaries: cargo's `failures:` list right before `test result: FAILED` and nextest's failed-test
- * lines (Rust paths), and node:test's failing-tests sections (`<file>: <name>`) with the files only scripts/test.ts's `failures by file`
- * list names (by path). Null when the log has none of them. The log is untrusted: cargo and nextest names are kept only when they are
- * Rust paths, node:test names only when short and free of control characters, and files only when they are plain repo paths.
+ * lines (Rust paths), and node:test's failing tests (`<file>: <name>`, the name a suite path where scripts/test.ts lists one) with the
+ * files only scripts/test.ts's `failures by file` list names (by path). Null when the log has none of them. The log is untrusted:
+ * cargo and nextest names are kept only when they are Rust paths, node:test names only when short and free of control characters,
+ * and files only when they are plain repo paths.
  */
 export function summaryTests(text: string): string[] | null {
   const lines = text.replace(ANSI, "").split(/\r?\n/);
