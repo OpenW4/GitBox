@@ -805,8 +805,9 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
-  // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since.
-  const held = sourceHeld(task, tries, f);
+  // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since; an
+  // incomplete clone: the last run found AutoCraft's clone lacks objects of the commit after a repair, and the head has not moved.
+  const held = sourceHeld(task, tries, f) ?? cloneHeld(task, tries, f);
   if (held) return held;
   // infra. AutoCraft's own fault has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
@@ -944,9 +945,13 @@ export function carDetail(head: string, batch: CarFacts, held: { held?: string; 
  * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
  * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
  * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
+ * A recovery gives that try only while the streak's counts are not past the bound: a question asked past it (Cause `retried`)
+ * ends only on a release, a person's answer or command, or a new head, so a check flipping between failing and passing does not
+ * ask and withdraw it again on every flip.
  */
 function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
   if (f.released !== undefined && f.released > askedAt) return true;
+  if (c.retried) return false;
   const check = c.layer ? f.layerChecks?.[c.layer] : undefined;
   return check?.healthy === true && check.since !== undefined && check.since > askedAt;
 }
@@ -1012,13 +1017,19 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // Not while the default branch fails the same checks: that wait (check 17) comes first, as for any red CI it has too.
       if (c.task === "ci-fix" && f.kind === "pr" && !f.ci.onDefault && !f.ci.fromDefault && notOursAsk(f)) return true;
       // The CI fix of an ejection on the car's base (its question names the failed batch) gives way to the one on the moved default
-      // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before.
+      // branch, which has tries of its own. The PR's own red CI has no batch in its question, and that question holds as before;
+      // one of the ejection's stored before `batch` was written is taken as the ejection's once the PR's own CI is green (below).
       if (c.task === "ci-fix" && !c.onMain && c.batch !== undefined && f.kind === "pr" && f.merge.ejected?.onMain) return false;
       // The PR's own red CI: the question stays while the same checks fail at its head or at one AutoCraft's own update made from
       // it, and while CI runs again there, so a default-branch move, that update or a rerun does not withdraw it. Not once new code
       // released AutoCraft's own faults after it was asked (Facts.released): that withdraws it, as the count below does at its head.
       const released = f.released !== undefined && f.released > question.askedAt;
       if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && !released && sameChecksHold(f, c.head, c.trigger)) return true;
+      // A question stored before failedTwiceAsk wrote `batch` has none even when it was the ejection's. With no failures of the PR's
+      // own (CI green, or red only where the train still takes it: no new failures, or the default branch's) it can only be the
+      // ejection's (the line above keeps one of the PR's own red CI), so it gives way to the CI fix on the moved default branch as
+      // one with `batch` does; otherwise the ejection would keep it holding below until a person answers.
+      if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && f.kind === "pr" && f.merge.ejected?.onMain && noOwnFailures(f.ci)) return false;
       // A fix whose fix-up checks found a part not made twice (Part.checkFailed): its tries never failed, so the question holds
       // while such a part stays planned. Only the question asked for that: another fix question goes by its tries and the release.
       if (c.task === "fix" && c.checked === true && f.row.parts.some((p) => p.state === "planned" && (p.checkFailed ?? 0) >= 2)) return true;
@@ -1061,7 +1072,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
-        // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
+        // As diff-unread, and until new code or the layer's recovery (not for a `retried` question) gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).
         case "lint-timeout": return f.github.head === c.head && !lintTimeoutCleared(question.askedAt, f);
@@ -1087,6 +1098,14 @@ function sameChecksHold(f: PrFacts, askedHead: string | null, checks: string): b
   // The question names the checks without AutoCraft CI when that ended without a verdict (afterUndiagnosed, the CI fix's trigger).
   const failing = ci.ownCiUnrun ? ci.failingChecks.filter((c) => c !== CI_CHECK_NAME) : ci.failingChecks;
   return ci.running > 0 || joinsTo(failing, checks);
+}
+
+/**
+ * Whether CI at the head shows no failure of the PR's own: green, or red only with failures that are not new (optional checks,
+ * noNewFailures) or are the default branch's (onDefault, fromDefault), as sameChecksHold reads them.
+ */
+function noOwnFailures(ci: PrFacts["ci"]): boolean {
+  return ci.state === "green" || (ci.state === "red" && (ci.noNewFailures === true || !!ci.onDefault || !!ci.fromDefault));
 }
 
 /**
@@ -1317,11 +1336,13 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 
 /**
  * Tries.unclean while the default branch is still at the head the update could not merge (or the mirror has not read it): once it
- * moved, GitHub's mergeability and the update rules decide again.
+ * moved, GitHub's mergeability and the update rules decide again. It also counts while the stored default head is still the one
+ * the update was started for (`from`): the update may have fetched a newer head than the poll has read yet.
  */
 function uncleanAtDefault(f: PrFacts): boolean {
   const u = f.tries.update?.unclean;
-  return !!u && (f.github.defaultHead === null || f.github.defaultHead === u.base);
+  const at = f.github.defaultHead;
+  return !!u && (at === null || at === u.base || (!!u.from && at === u.from));
 }
 
 /** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
@@ -1834,14 +1855,31 @@ function infraWait(f: Facts, layer: HealthLayer, taskId: number | undefined, err
 function sourceHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): PausedWait | null {
   const s = tries?.lastSource;
   if (!s || f.sourceMaxBytes === undefined || s.bytes <= f.sourceMaxBytes) return null;
-  if (s.on === "pr") {
-    if ((task.headAtStart ?? (f.kind === "pr" ? f.github.head : f.github.defaultHead)) !== s.head) return null;
-  } else {
-    const mirror = f.github.defaultHead;
-    if (mirror !== null && mirror !== s.head && mirror !== task.headAtStart) return null;
-  }
+  if (!seedsAt(task, s, f)) return null;
   const ref = refs.sourceSize(f.item.repo);
   return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "source-size", head: s.head, bytes: s.bytes, limitBytes: f.sourceMaxBytes, setting: f.sourceSetting ?? s.setting } };
+}
+
+/**
+ * Whether the task still seeds at the commit a run refused (`head`, `on` as in Tries.lastSource): sourceHeld's head rule, which
+ * cloneHeld shares.
+ */
+function seedsAt(task: Task | TaskSpec, s: { head: string; on: "pr" | "default" }, f: Facts): boolean {
+  if (s.on === "pr") return (task.headAtStart ?? (f.kind === "pr" ? f.github.head : f.github.defaultHead)) === s.head;
+  const mirror = f.github.defaultHead;
+  return mirror === null || mirror === s.head || mirror === task.headAtStart;
+}
+
+/**
+ * The clone wait of a task whose newest run ended on a commit AutoCraft's clone lacks objects of after a repair (Tries.lastClone),
+ * while the task still seeds at that commit (seedsAt, as sourceHeld); null otherwise. Each try would make a workspace whose seed
+ * fails the same way, so only a new head ends it.
+ */
+function cloneHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): PausedWait | null {
+  const c = tries?.lastClone;
+  if (!c || !seedsAt(task, c, f)) return null;
+  const ref = refs.clone(f.item.repo);
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "clone-incomplete", head: c.head, missing: c.missing, lacks: c.lacks } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

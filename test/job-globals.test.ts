@@ -38,6 +38,7 @@ const SCRIPT = "text of a script run elsewhere, not module state";
 const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
   "autoci/index.ts:failures": KEYED,
+  "build/clone-repair.ts:running": PROCESS,
   "build/launcher.ts:pendingPods": KEYED,
   "build/workspace-build.ts:helperBuilds": CACHE,
   "build/workspace-build.ts:lanes": KEYED,

@@ -764,7 +764,7 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
 });
 
 /** An approved PR at h1 over the real item and task tables, with GitHub's mergeability `mergeable` and green CI. */
-function conflictWorld(mergeable: "conflicting" | "unknown") {
+function conflictWorld(mergeable: "conflicting" | "unknown", defaultHead: string | null = null) {
   const T0 = "2026-11-29T10:00:00.000Z";
   const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
   const pr: ItemKey = { repo: "org/app", number: 1 };
@@ -789,7 +789,7 @@ function conflictWorld(mergeable: "conflicting" | "unknown") {
         tries: await triesAt(db, item, head, row.triesSince),
         runner: { review: route, fix: route, "ci-fix": route, conflict: route, implement: route, do: route }, ownRunners: {}, repins: {},
         pods: { workspace: true, build: true }, paused: {}, infra: {},
-        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+        github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
         landing: { to: "branch", why: null, resolution: null },
         redMain: null,
         ci: { head, state: "green", total: 1, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
@@ -828,7 +828,7 @@ test("a conflicting PR whose update fails starts a conflict task and asks nothin
 
 test("an update that finds the default branch not merging cleanly starts a conflict task while GitHub does not call the PR conflicting", async () => {
   const db = await connectDb(":memory:");
-  const { T0, at, pr, runs, deps } = conflictWorld("unknown");
+  const { T0, at, pr, runs, deps } = conflictWorld("unknown", "m1");
   try {
     await reduceItem(db, { item: pr, at: T0, key: "comment:m1", kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
     const review = await insertTask(db, { item: pr, kind: "review", scope: "final", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
@@ -837,13 +837,15 @@ test("an update that finds the default branch not merging cleanly starts a confl
     // The update a CI fix that found the failure not the PR's asked for, ending on an unclean merge of the default branch.
     const update = await insertTask(db, { item: pr, kind: "update", scope: null, pushes: true, instruction: null, trigger: { notOurs: { main: "m1" } }, requestedBy: null, headAtStart: "h1" }, at(2));
     await moveTask(db, update.id, ["queued"], { state: "running", at: at(2) });
-    const unclean = { summary: "main at m1 does not merge cleanly: conflicts in a.txt. A conflict fix merges it.", unclean: { base: "m1", files: ["a.txt"] } };
+    // It fetched main at m2, while the stored default head is still m1.
+    const unclean = { summary: "main at m2 does not merge cleanly: conflicts in a.txt. A conflict fix merges it.", unclean: { base: "m2", files: ["a.txt"] } };
     runs.set(901, { ...run, id: 901, taskId: update.id, runner: null, endedAt: at(3), end: { end: "outcome", outcome: "nothing-to-do", result: unclean } });
     const r = await reduceItem(db, { item: pr, at: at(3), kind: "run-ended", taskId: update.id, runId: 901 }, deps);
     assert.notEqual(r.after, "asking");
     assert.equal(await openQuestion(db, pr), null, "no failed-twice question");
     const conflict = (await tasksOf(db, pr)).find((t) => t.kind === "conflict" && (t.state === "queued" || t.state === "running"));
     assert.ok(conflict, "a conflict task starts");
+    assert.equal((await triesAt(db, pr, "h1", null)).update?.unclean?.from, "m1", "the unclean end keeps the default head the update was started for");
 
     // The default branch moved on and the conflict task finds the branch holding it: the item goes on, with no second conflict task.
     await moveTask(db, conflict.id, ["queued"], { state: "running", at: at(4) });
