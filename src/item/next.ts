@@ -311,6 +311,10 @@ export function nextPr(f: PrFacts): Next {
   // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
   const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
   if (goal === "review" && f.review.reviewDone && !planned.length) return authorRoute(f) ?? { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
+  // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
+  // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review).
+  const fixCheck = goal === "merge" ? f.review.fixCheck : undefined;
+  if (fixCheck) return start(f, "review", "fix-check", { fixTask: fixCheck.fixTask, parts: fixCheck.parts }, `AutoCraft's fix-up (task ${fixCheck.fixTask}) of parts ${fixCheck.parts.join(", ")} is not checked yet`);
   // 11
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
@@ -359,6 +363,13 @@ export function nextPr(f: PrFacts): Next {
   const late = settledLate(f);
   if (late) f = late.facts;
   const ci = f.ci;
+  // The pre-merge review (ReviewFacts.preMerge): the post-merge review's check of an approved PR whose code AutoCraft changed after
+  // the approval, at its head, before the merge. It starts before the CI wait, so it runs while CI does; a live review holds the
+  // item (liveDecision), and no path below reaches the merge until a done one covers the head.
+  const pre = f.review.preMerge;
+  if (pre?.due && !pre.covered && !(f.redMain && f.redMainChange?.change === "none")) {
+    return start(f, "review", "pre-merge", {}, `The merge waits for the pre-merge review of ${short(head)}; it runs while CI runs`);
+  }
   // A landing on AutoCraft's side means the PR's own CI tested a default branch the branch cannot take, so its car tests the PR on
   // the current one instead (19). Its own red CI starts no CI fix; a failure in the car does (18a). A resolved PR's own CI still
   // has to pass, except a fork's with no CI at its head (GitHub runs none on a conflicting PR): its car's own run tests the exact
@@ -490,7 +501,7 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
   if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
-  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the read, and
+  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the CI read, and
   // asks a person only once the report bound passed with none (unreadCi).
   if (ci.state === "unread") return unreadCi(f);
   if (ci.state === "pending" || ci.state === "unreported") {
@@ -1000,6 +1011,9 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // released AutoCraft's own faults after it was asked (Facts.released): that withdraws it, as the count below does at its head.
       const released = f.released !== undefined && f.released > question.askedAt;
       if (c.task === "ci-fix" && !c.onMain && c.batch === undefined && c.trigger !== undefined && f.kind === "pr" && !released && sameChecksHold(f, c.head, c.trigger)) return true;
+      // A fix whose fix-up checks found a part not made twice (Part.checkFailed): its tries never failed, so the question holds
+      // while such a part stays planned. Only the question asked for that: another fix question goes by its tries and the release.
+      if (c.task === "fix" && c.checked === true && f.row.parts.some((p) => p.state === "planned" && (p.checkFailed ?? 0) >= 2)) return true;
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
@@ -1295,11 +1309,13 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
 
 /**
  * Tries.unclean while the default branch is still at the head the update could not merge (or the mirror has not read it): once it
- * moved, GitHub's mergeability and the update rules decide again.
+ * moved, GitHub's mergeability and the update rules decide again. It also counts while the stored default head is still the one
+ * the update was started for (`from`): the update may have fetched a newer head than the poll has read yet.
  */
 function uncleanAtDefault(f: PrFacts): boolean {
   const u = f.tries.update?.unclean;
-  return !!u && (f.github.defaultHead === null || f.github.defaultHead === u.base);
+  const at = f.github.defaultHead;
+  return !!u && (at === null || at === u.base || (!!u.from && at === u.from));
 }
 
 /** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
@@ -1555,7 +1571,7 @@ export const KIND_WORDS: Record<TaskKind, string> = {
  * changes to the plan. Its Try again (Batch again) option is that yes (a do or plan task's own command), so the goal, approval and weight stay. `own`: every try
  * failed for AutoCraft's own fault, so the question also ends when new code is deployed (Tries.own).
  */
-export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false): Ask {
+export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction" | "trigger" | "headAtStart">, taskId: number, why?: string, own = false, checked = false): Ask {
   const again: Command[] = !task.instruction ? []
     : task.kind === "do" ? [{ word: "do", instructions: task.instruction, form: task.scope === "push" ? "push" : "read-only" }]
     : task.kind === "plan" ? [{ word: "plan", instructions: task.instruction }]
@@ -1573,7 +1589,7 @@ export function failedTwiceAsk(task: Pick<Task, "kind" | "scope" | "instruction"
       : `${what} failed twice at ${at}${why ? `: ${why}` : ""}.${whose} Try again, or answer with instructions?`,
     recommendation: again,
     options: [{ label: batch ? "Batch again" : "Try again", commands: again.length ? again : [{ word: "yes" }] }, { label: "Hold", commands: [{ word: "hold" }] }],
-    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}), ...(batch ? { batch: batch.id } : {}) },
+    cause: { kind: "failed-twice", head: task.headAtStart, task: task.kind, taskId, ...(checks?.length ? { trigger: checks.join(", ") } : {}), ...(task.kind === "ci-fix" && task.trigger.onMain ? { onMain: true as const } : {}), ...(batch ? { batch: batch.id } : {}), ...(checked ? { checked: true as const } : {}) },
   };
 }
 
@@ -1707,7 +1723,7 @@ function unreported(f: PrFacts): Next {
 
 /**
  * Check 15 while the checks at the head are not read (CiFacts `unread`): nothing is known of its CI, so nothing is restarted. The
- * item waits `github` on the mirror for the report bound (as `unreported`) counted from when the head was seen, or from a person's
+ * item waits `github` on AutoCraft's CI read (`ci-read`) for the report bound (as `unreported`) counted from when the head was seen, or from a person's
  * answer or command after it (`triesSince`), so a yes waits one more bound; the wait's `until` re-plans it then. Past the bound a
  * person is asked `cannot` (ci-unread), naming the repo's last failed CI read when there is one. A reading at the head or a new
  * head ends it. Without `seenAt` no bound applies and the item only waits.
@@ -1715,14 +1731,14 @@ function unreported(f: PrFacts): Next {
 function unreadCi(f: PrFacts): Next {
   const ci = f.ci, head = f.github.head, at = short(head);
   const reason = `CI at ${at} is not read yet`;
-  if (!ci.seenAt) return githubWait(f, { what: "mirror", head, reason }, `The checks at ${at} are not read yet`);
+  if (!ci.seenAt) return githubWait(f, { what: "ci-read", head, reason }, `The checks at ${at} are not read yet`);
   const bound = ciReportBoundMs(ci.medianMs);
   const minutes = Math.round(bound / 60_000);
   const answered = f.row.triesSince;
   const from = Math.max(Date.parse(ci.seenAt), answered !== null ? Date.parse(answered) : -Infinity);
   const due = from + bound;
   if (Date.parse(f.now) < due) {
-    return githubWait(f, { what: "mirror", head, reason, until: iso(due) }, `The checks at ${at} are not read yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
+    return githubWait(f, { what: "ci-read", head, reason, until: iso(due) }, `The checks at ${at} are not read yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
   }
   const error = ci.readError ? `: the last read of the repo's checks failed with ${oneLineText(ci.readError)}` : "";
   const what = `The checks at ${at} could not be read from GitHub within ${minutes} minutes`;

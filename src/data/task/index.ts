@@ -137,7 +137,7 @@ export async function tasksOf(db: Db, item: ItemKey, o?: { limit?: number; atMos
 }
 
 /**
- * The newest done code review (kind `review`, no post-merge, issue or investigation scope, not failed) of each PR that started at
+ * The newest done code review (kind `review`, no post-merge, fix-check, issue or investigation scope, not failed) of each PR that started at
  * the given head, by `<repo>#<n>`; a PR with none is absent. The merge train's risk read takes its uncovered files. 1 statement per
  * chunk of heads.
  */
@@ -149,7 +149,7 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
     const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
       .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
       .where("kind", "=", "review").where("state", "=", "done").where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
-      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
+      .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
     // Oldest first: the newest of each PR stays.
     for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
   }
@@ -269,10 +269,11 @@ const OWN_CHAIN_MAX = 5;
  * counting, so its tries reach failed-twice, and so does the task a failed-twice question names after its last run. Infra
  * failures are the infra ends since `since` of those tasks and of every live task, whatever head it started at: a task
  * queued before an author's push keeps retrying, and its backoff series must still rise to the `infra` wait. The retry rule's
- * bound counts those ends since the newest outcome or stop that went on (`infraBound`) and the newest same-error streak of one
- * task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or running task it counts its ends before
- * `since` too, so a new head or command does not reset the bound of a task that stays live, and a stop that was dropped or
- * is still pending does not reset it either. Not counted:
+ * bound counts those ends since the newest outcome, stop that went on, or stop counted as a failed work try (`infraBound`) and
+ * the newest same-error streak of one task (`sameInfra`), without the ends that found no room (NO_ROOM); for a queued or
+ * running task it counts its ends before `since` too, so a new head or command does not reset the bound of a task that stays
+ * live, and a stop that was dropped or is still pending does not reset it either, unless a run had gone on from it before it
+ * was dropped (StoppedData.wentOnBefore). Not counted:
  * AutoCraft's own faults (FaultEnd), progress stops, ends at a head the PR had left (InfraEnd.movedTo), and the newest run of
  * a running task, whose end the reducer is applying now. A progress stop the retry rule did not let go on (its task had a stop
  * that went on already) was a failed work try.
@@ -331,7 +332,11 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
     const shape = { kind: t.kind as TaskKind, scope: t.scope as Task["scope"], pushes: Number(t.pushes) === 1, trigger };
     if (t.kind === "update" && trigger.notOurs) (e.updatedFor ??= []).push(trigger.notOurs.main);
     if (t.kind === "update" && t.state === "done") {
-      if (result?.unclean) e.unclean = { taskId: Number(t.id), base: result.unclean.base };
+      if (result?.unclean) {
+        e.unclean = { taskId: Number(t.id), base: result.unclean.base };
+        // The default head the poll had stored when the update started: the mirror may not have read `base` yet.
+        if (trigger.notOurs?.main) e.unclean.from = trigger.notOurs.main;
+      }
       else delete e.unclean;
     }
     if (t.kind === "conflict" && t.state === "done" && t.outcome !== "failed" && out.update?.unclean) delete out.update.unclean;
@@ -386,9 +391,12 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
         e.sameInfra = { key: k, n: goesOn ? s.n + 1 : 1, taskId, ...(atBound.has(taskId) && { carries: true as const }) };
       }
     } else if (r.end_kind === "infra" && unread && !givenBack && inWindow) e.unread = (e.unread ?? 0) + 1;
-    // Only an outcome or a stop the next run went on from ends the bound: a dropped stop started over at the seed, and a pending
-    // one may still be dropped.
-    else if ((r.end_kind === "outcome" || (stopped && wentOnOfLayer(r.layer as string) === true)) && boundWindow) {
+    // Only an outcome, a stop a run went on from, or a stop past STOPS_CONTINUED_MAX (a failed work try, as a failed outcome
+    // is) ends the bound: a dropped stop started over at the seed, and a pending one may still be dropped. A stop dropped after
+    // a run had gone on from it (StoppedData.wentOnBefore) still ends it, though it no longer counts among the task's stops
+    // that went on.
+    else if ((r.end_kind === "outcome" || countedStop || (stopped && (wentOnOfLayer(r.layer as string) === true
+      || (r.layer === STOP_LAYERS.dropped && parse<StoppedData | null>(r.end_data as string | null, null)?.wentOnBefore === true)))) && boundWindow) {
       delete e.sameInfra;
       delete e.infraBound;
     }
@@ -485,7 +493,7 @@ type RunDbRow = {
   id: number | string; task_id: number | string; try: number | string; runner_login: string | null; runner_helper: string | null; call_id: string | null;
   workspace_id: string | null; requested_workspace_id: string | null; claimed_at: string; ended_at: string | null; end_kind: string | null; outcome: string | null; layer: string | null;
   fault: string | null; error: string | null; end_data: string | null; gate: string | null; turns: number | string; cost: number | string; cost_unreported: number | string; transcript: string | null;
-  merged_default: string | null;
+  merged_default: string | null; no_log_checks: string | null;
 };
 /** Every column but pass_record, which only a resumed try reads (loadPassRecord), and steer_record, which only a review run's steering reads, before and after each of its turns and at its end (loadSteerRecord). */
 const RUN_COLS = kx.cols("task_runs").filter((c) => c !== "pass_record" && c !== "steer_record");
@@ -513,7 +521,11 @@ const movedEnd = (r: { end_kind: string | null; end_data: string | null }): bool
   r.end_kind === "infra" && typeof parse<InfraData>(r.end_data, {}).movedTo === "string";
 
 /** What `end_data` holds for a progress stop (src/data/task/stops.ts STOP_LAYERS); readers go through `endOf`. */
-type StoppedData = { limit: SessionLimit; note: string; fromStop?: true };
+type StoppedData = {
+  limit: SessionLimit; note: string; fromStop?: true;
+  /** A stop a run went on from and a later run dropped, its workspace or session gone (markStop); endRun never sets it. */
+  wentOnBefore?: true;
+};
 
 /**
  * Whether a run failed on AutoCraft's own fault: fault `own`, or layer `harness`, the only mark of a release before the fault
@@ -548,6 +560,8 @@ const runOf = (r: RunDbRow): TaskRun => ({
   claimedAt: r.claimed_at, endedAt: r.ended_at, end: endOf(r), gate: parse<GateRecord[]>(r.gate, []), turns: Number(r.turns), cost: Number(r.cost),
   ...(Number(r.cost_unreported) > 0 && { costUnreported: Number(r.cost_unreported) }), transcript: r.transcript,
   ...(r.merged_default !== null && { mergedDefault: r.merged_default }),
+  // SQL NULL is nothing recorded; the JSON text 'null' is a first read that found a log.
+  ...(r.no_log_checks !== null && { noLogChecks: parse<string[] | null>(r.no_log_checks, null) }),
 });
 
 export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
@@ -655,6 +669,12 @@ export async function pinMergedDefault(db: Db, runId: number, sha: string): Prom
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ merged_default: sha }).where("id", "=", runId).where("ended_at", "is", null))));
 }
 
+/** Records what the logs an open ci-fix run's session was given showed (TaskRun.noLogChecks): the unread checks, or null when a log was read. 1 statement. */
+export async function pinNoLogChecks(db: Db, runId: number, checks: string[] | null): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ no_log_checks: json(checks) }).where("id", "=", runId).where("ended_at", "is", null))));
+}
+
 /** The runs of each task, oldest first; one statement. */
 export async function runsOfTasks(db: Db, taskIds: readonly number[]): Promise<Map<number, TaskRun[]>> {
   const out = new Map<number, TaskRun[]>();
@@ -685,13 +705,31 @@ export async function taskStops(db: Db, taskId: number, exclude: number | null =
 }
 
 /**
- * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). A stop that went on stays so: the run
- * after an infra end looks at the same pending stop again, and its workspace may be gone by then. 1 statement.
+ * Marks whether the task's next run went on from a stop's workspace (StoppedEnd.wentOn). The run after an infra end looks at
+ * the same pending stop again: when it finds the workspace or session gone, it starts at the kind's seed and the stop counts
+ * as dropped (not pending, not among the stops that went on), and a stop that had gone on keeps that in its end_data
+ * (StoppedData.wentOnBefore), so triesAt still ends the infra bound at it. A stop already dropped stays as it is. Marking
+ * went on: 1 statement; marking dropped: 2 statements.
  */
 export async function markStop(db: Db, runId: number, wentOn: boolean): Promise<void> {
   const q = queryDb(db);
-  await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: wentOn ? STOP_LAYERS.wentOn : STOP_LAYERS.dropped })
-    .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
+  if (wentOn) {
+    await db.write(async () => await q.run(q.k.updateTable("task_runs").set({ layer: STOP_LAYERS.wentOn })
+      .where("id", "=", runId).where("end_kind", "=", "infra").where(kx.inList(db, "layer", STOPPED_LAYERS.filter((l) => l !== STOP_LAYERS.wentOn)))));
+    return;
+  }
+  await db.write(async () => {
+    const r = await q.get(q.k.selectFrom("task_runs").select(["layer", "end_data"]).where("id", "=", runId).where("end_kind", "=", "infra"));
+    if (r?.layer === STOP_LAYERS.stopped) {
+      await q.run(q.k.updateTable("task_runs").set({ layer: STOP_LAYERS.dropped })
+        .where("id", "=", runId).where("end_kind", "=", "infra").where("layer", "=", STOP_LAYERS.stopped));
+    } else if (r?.layer === STOP_LAYERS.wentOn) {
+      // The layer guard keeps a mark made since the read from being overwritten with stale end_data.
+      const d = parse<StoppedData>(r.end_data as string | null, { limit: "cap", note: "" });
+      await q.run(q.k.updateTable("task_runs").set({ layer: STOP_LAYERS.dropped, end_data: json({ ...d, wentOnBefore: true as const } satisfies StoppedData) })
+        .where("id", "=", runId).where("end_kind", "=", "infra").where("layer", "=", STOP_LAYERS.wentOn));
+    }
+  });
 }
 
 /** The tasks of the runs claimed by a Task Runner, not ended and with no workspace recorded yet, by id. 1 statement; joins a wave. */
@@ -719,14 +757,16 @@ export const FIRST_CALL_WAIT_MS = 3 * 60_000;
  * and it has made no call yet, or it was claimed within FIRST_CALL_WAIT_MS and has neither (so one routing pass after another does
  * not bind the same room again while its pod starts). A run in its passes (no main call, and a pass record that names calls) is
  * calling only while one of its pass calls is queued on its own login: a leased pass call is counted among the leases, a finished
- * one takes no slot, and one queued on another login is not this login's. The workspace rule applies only to a run with neither a
- * main call nor pass calls. A run whose call is leased (counted among the leases), whose pod is slow to start, or that works
- * between calls (a build, a check, a push) is not calling.
+ * one takes no slot, and one queued on another login is not this login's: it holds a slot of the login it waits on, and
+ * `elsewhere` names that login once for each such call (empty for a run with a main call or no pass calls). The workspace rule
+ * applies only to a run with neither a main call nor pass calls. A run whose call is leased (counted among the leases), whose pod
+ * is slow to start, or that works between calls (a build, a check, a push) is not calling. `taskId`: the run's task. `ownQueued`:
+ * how many of its pass calls are queued on its own login (0 for a run with a main call or no pass calls).
  */
-export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean }[]> {
+export async function liveRunLanes(db: Db, nowMs: number): Promise<{ taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[]; ownQueued: number }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
-    .select((eb) => ["r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
+    .select((eb) => ["r.task_id as task_id", "r.runner_login as login", "t.kind as kind", "t.pushes as pushes", "t.requested_by as requested_by", "r.call_id as call_id", "r.workspace_id as workspace_id", "r.claimed_at as claimed_at",
       // The record holds the whole saved plan; only a run with no main call reads it, so no other run's is fetched.
       eb.case().when("r.call_id", "is", null).then(eb.ref("r.pass_record")).else(null).end().as("pass_record")])
     .where("r.ended_at", "is", null).where("r.runner_login", "is not", null));
@@ -745,11 +785,15 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<{ login: stri
   }
   return rows.map((r, i) => {
     const own = (r.login as string).toLowerCase(), passes = passCalls[i]!;
+    const waiting = passes.filter((c) => queued.has(c.id));
+    const ownLogin = (c: { login: string | null }) => c.login === null || c.login.toLowerCase() === own;
     return {
-      login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
+      taskId: Number(r.task_id), login: r.login as string, kind: r.kind as TaskKind, pushes: Number(r.pushes) === 1, requestedBy: r.requested_by ? { login: r.requested_by as string } : null,
       calling: r.call_id ? queued.has(Number(r.call_id))
-        : passes.length ? passes.some((c) => queued.has(c.id) && (c.login === null || c.login.toLowerCase() === own))
+        : passes.length ? waiting.some(ownLogin)
         : r.workspace_id !== null || nowMs - Date.parse(r.claimed_at as string) < FIRST_CALL_WAIT_MS,
+      elsewhere: waiting.flatMap((c) => (ownLogin(c) ? [] : [c.login!])),
+      ownQueued: waiting.filter(ownLogin).length,
     };
   });
 }
