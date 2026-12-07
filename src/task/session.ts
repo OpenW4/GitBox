@@ -963,10 +963,21 @@ function passBook(db: Db, runId: number, record: PassRecord, earlier = false): P
   };
 }
 
-/** Withdraws a run's open call and its passes' open calls, before its try starts again elsewhere. */
-async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<void> {
-  const ids = [...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c.call)];
-  await withdrawCalls(db, ids.map((id) => ({ id: Number(id), reason })));
+/**
+ * Withdraws a run's open call and its passes' open calls: before its try starts again elsewhere, and when the run is lost
+ * (src/runner/core-steps.ts lose). Returns the ids it asked to withdraw, whatever their state, so the caller can clear their
+ * unread replies too.
+ */
+export async function withdrawRunCalls(db: Db, callId: string | null, record: PassRecord | null, reason: string): Promise<number[]> {
+  const ids = runCallIds(callId, record);
+  await withdrawCalls(db, ids.map((id) => ({ id, reason })));
+  return ids;
+}
+
+/** The ids of a run's last call and of the calls its passes record names, as numbers: the ones withdrawRunCalls asks to withdraw. */
+export function runCallIds(callId: string | null, record: PassRecord | null): number[] {
+  return [...new Set([...(callId === null ? [] : [callId]), ...Object.values(record?.calls ?? {}).map((c) => c?.call)]
+    .filter((c): c is string => typeof c === "string").map(Number).filter((id) => Number.isSafeInteger(id)))];
 }
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
@@ -1040,7 +1051,8 @@ type First = { adopt: string } | { ask: string } | { gate: GateStageRow };
 
 /**
  * A run that bound a session (one it noted its workspace in, or one started since its claim) was begun by an executor that is
- * gone: its job resumed after a restart, or the task's next job found the run's call still open (owner rule: deploys restart
+ * gone: its job resumed after a restart, or the task's next job found the run's call, or a pass call its passes record names,
+ * still open (src/runner/core-steps.ts openCallLeft; owner rule: deploys restart
  * without a drain, and jobs resume, reusing the calls already leased or submitted). The try goes on in that session, which a later
  * try's fresh session or a read-only form would otherwise leave live. Its last call (noted on the run when queued) still open: the try takes that call's reply, in the workspace as its
  * tree is. Read, its reply lost before the try used it: the same harness session is asked for the report again; that session
