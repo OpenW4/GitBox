@@ -161,6 +161,7 @@ both("releases: readings upsert assets, add increases to their bucket, mark gone
   await saveReleaseReadings(db, [reading("app", [1], { delta: 1, downloads: 15, app: { name: "APP", stars: 7 } })], "2026-01-01T11:10:00Z");
   st = await loadReleaseState(db, ["app"]);
   assert.equal(st.assets.get(1)!.downloads, 15);
+  assert.deepEqual([st.assets.get(1)!.name, st.assets.get(1)!.releaseId, st.assets.get(1)!.prerelease], ["a1.zip", 1, 0], "an asset's name, release and pre-release flag are read back");
   assert.equal(st.lastStars.get("app"), 7);
   const q = queryDb(db);
   assert.equal((await q.all(q.k.selectFrom("main.star_samples").select("t").where("repo", "=", "app"))).length, 2, "an unchanged count adds no sample");

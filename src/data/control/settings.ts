@@ -118,9 +118,10 @@ export const SETTINGS = {
    */
   callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
-   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
-   * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
-   * processes, with no room check. Read at every start pass.
+   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and,
+   * for a new task job, a Task Runner's room for its calls (a resumed one, woken after a park or a restart, starts without room);
+   * `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active processes, with no room check. Read at
+   * every start pass.
    */
   taskAdmission: reg<"jobs" | "inflight">("task_admission", "text", "jobs", { live: true, owner: "jobs", shown: false }, (r) => (r === "inflight" ? "inflight" : "jobs")),
   /** With task_admission `inflight`: the most task runs in flight at once (running, parked, or woken to resume). */
@@ -154,13 +155,14 @@ export const SETTINGS = {
   agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
-   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
-   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   * runs a cargo check, clippy, test or `fmt --check` on another node, from a snapshot of the working tree over that node's warm
+   * cache (src/build/workspace-move.ts, which also says what comes back of the files it writes into the tree). "off" keeps every such command waiting for the workspace's node. Read at each look.
    */
   workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /**
    * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
    * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * When no schedulable node could take the head even when empty, no room is held and smaller tasks still take any free room.
    * 0 holds the room at once. Read at every launcher pass.
    */
   buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
@@ -229,6 +231,11 @@ export const SETTINGS = {
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
+  /**
+   * The most follow-up issues AutoCraft files in each repo per UTC day (src/effects/followups.ts followUpCapHold), higher severity
+   * first; the rest wait in the outbox for the next day. Classed blocking post-merge findings, which are fixed at once, are not counted.
+   */
+  followupDailyMax: reg("followup_daily_max", "int", 15, { owner: "review" }, (r) => intIn(r, 0, 1000, 15)),
   /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
   flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
   /** Days a known flake counts after it last flaked; then it is forgotten and a failure of it counts as real again. */
@@ -248,7 +255,8 @@ export const SETTINGS = {
   sessionCapMinutes: reg("session_cap_minutes", "int", SESSION_LIMIT_DEFAULTS.capMinutes, { owner: "core" }, (r) => intIn(r, 5, 12 * 60, SESSION_LIMIT_DEFAULTS.capMinutes)),
   /**
    * The full review's variant (src/task/review/variant.ts): `auto` (a plan by the diff's size, src/task/review/plan.ts), `baseline`
-   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval.
+   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval. A value that names no
+   * variant (a typo, bad JSON) is logged and the full review runs `auto`.
    */
   reviewVariant: reg("review_variant", "text", "auto", { owner: "core" }, (r) => r?.trim() || "auto"),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),

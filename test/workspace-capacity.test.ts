@@ -11,7 +11,7 @@ import { envSettings, createEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import type { CapacityApi, ExecResult, KNode, KPod, KResourceQuota, KubeApi } from "../src/build/kube-api.ts";
 import { launcherPass, LauncherState, PassReads, runLauncherLoops, sharedCapacity, workspaceLauncherPass, workspaceReads } from "../src/build/launcher.ts";
 import { createTask } from "../src/build/tasks.ts";
-import { workspacePvcSpec, workspaceRequest } from "../src/build/workspace-pods.ts";
+import { WORKSPACE_APP, workspacePvcSpec, workspaceRequest, WS_CONTAINER } from "../src/build/workspace-pods.ts";
 import { workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, getWorkspace } from "../src/build/workspaces.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
@@ -292,4 +292,38 @@ test("a pod the scheduler placed but that is not ready yet keeps its room, so th
   });
   assert.deepEqual(r.states.slice(1), ["requested", "requested"], "nothing starts on the room the first pod holds");
   assert.equal(r.after, r.size, "the stored size does not grow");
+});
+
+test("a workspace pod of another namespace counts at its raised CPU request, not its idle one", async () => {
+  await createEnv(db, { id: "builds-ns", label: "Builds", kind: "kubernetes", slots: 4, settings: { ...SETTINGS, namespace: "craft-builds-a" } }, "op");
+  await createEnv(db, { id: "ws-ns", label: "Workspaces", kind: "kubernetes", slots: 4, settings: { ...SETTINGS, namespace: "craft-workspaces-a" } }, "op");
+  const s = envSettings(await stored("builds-ns"));
+  const probe = workspaceRequest(s);
+  kube.nodes = [node("node-d", "8")];
+  const lstate = new LauncherState();
+  const room = async () => (await sharedCapacity(deps, lstate, s) as { cap: { countFit(r: typeof probe): number } }).cap.countFit(probe);
+
+  const ws = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "ws-ns", owner: "cli" }, clock);
+  const name = `ws-${ws}`;
+  await db.run(db.k.updateTable("workspaces").set({ state: "ready", node: "node-d", pod: name }).where("id", "=", ws));
+  const cpuRequest = (cpu: string): KPod => ({
+    metadata: { name, labels: { "app.kubernetes.io/name": WORKSPACE_APP } },
+    spec: { nodeName: "node-d", containers: [{ name: WS_CONTAINER, resources: { requests: { cpu, memory: "1Gi" } } }] },
+    status: { phase: "Running" },
+  });
+
+  kube.pods.set(name, cpuRequest("1"));
+  await launcherPass(deps, lstate);
+  const idle = await room();
+  assert.ok(idle > 0);
+
+  // A heavy command raised the pod's CPU request in place: builds and the workspace pool see that room gone.
+  kube.pods.set(name, cpuRequest("6"));
+  await launcherPass(deps, lstate);
+  assert.ok(await room() < idle, "the raised request is off the node");
+
+  kube.pods.delete(name);
+  await db.run(db.k.updateTable("workspaces").set({ state: "ended" }).where("id", "=", ws));
+  await disable("builds-ns");
+  await disable("ws-ns");
 });

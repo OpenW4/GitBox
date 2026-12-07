@@ -149,7 +149,14 @@ export type ClaimInputs = {
   startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
 };
-export type EnvPassState = { envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[] };
+/**
+ * `runs`: every pod run, placed on a node or not, with its current pod and what it reserved (limits null on runs of before
+ * they were stored), so the quota can count the share a run holds beyond its current pod (src/build/launcher.ts readView).
+ */
+export type EnvPassState = {
+  envs: EnvRecord[]; tasks: Map<string, EnvTasks>; reservations: { node: string; cpuM: number; memBytes: number }[];
+  runs: { envId: string; pod: string | null; cpuM: number; memBytes: number; limCpuM: number | null; limMemBytes: number | null }[];
+};
 /** `step`: the step of the newest chunk read (null without one). */
 export type LogTail = { text: string; bytes: number; truncated: boolean; step: string | null };
 
@@ -191,10 +198,13 @@ export type WarmNote = { warm: string | null; warmCommit: string | null };
 export type WorkspaceRequest = { repo: string; baseSha: string; envId: string; app?: string | null; limits?: { deadlineSec?: number }; owner: string | null; ciCheckout: boolean; toolchain: string };
 export type WorkspaceMove = { id: number; from: WorkspaceStateName[]; to: WorkspaceStateName; set?: Partial<Omit<WorkspaceRow, "id">> };
 export type WorkspaceSource = { ids: number[] } | { env: string; states: WorkspaceStateName[] } | { remoteCallIds: number[] } | { idsFrom: SelectQueryBuilder<any, any, { id: number }> };
-/** `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod was created, with the bookkeeping of `result.acct`. */
+/**
+ * `running`: calls in `running` state within their deadline. `background`: the done shell, shell_status and shell_kill calls since the pod
+ * was created, with the bookkeeping of `result.acct` (`later` 1: the command's build pod is made later, while it waits in line).
+ */
 export type CallActivity = {
   running: { id: number; tool: string; deadlineAt: string }[];
-  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null }[];
+  background: { id: number; tool: string; startedAt: string | null; finishedAt: string | null; bg: number | null; limit: number | null; ref: number | null; ended: number | null; later: number | null }[];
 };
 /** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };

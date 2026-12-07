@@ -1,19 +1,20 @@
 // Landing: the default branch moves only by fast-forward to a car tip whose own run is green (or has no new failures against its
-// base), with a compare-and-swap on the expected head; every car below lands with it. A lone PR whose green head already descends
-// from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
+// base), with a compare-and-swap on the expected head; every car below lands with it, so none of them may have failed. A lone PR
+// whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
 // before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
+import { openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
-import { guardLand, liveOf } from "../../github/guard.ts";
+import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
-import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
+import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
-import { rebuildUnder, stackOf } from "./outside.ts";
+import { heldForTriage } from "./ci.ts";
+import { pausedMembers, rebuildUnder, stackOf, triageMoved } from "./outside.ts";
 import type { Car, CarMember, LandPlan, MainMark, PassCtx, Train } from "./types.ts";
 
 const ACTOR = "merge";
@@ -44,11 +45,17 @@ function landable(train: Train, mainHead: string): Car[] {
   return out;
 }
 
-/** The next landing: the highest car in `green` (ids whose run counts green), or none. Pure. */
-export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: string): LandPlan {
+/**
+ * The next landing: the highest car in `green` (ids whose run counts green) with no car in `failed` (ids whose own latest reading
+ * failed and does not count green) below it, or none. A failed car is ejected or rebuilt, never carried in under a green car. Pure.
+ */
+export function planLanding(train: Train, green: ReadonlySet<number>, mainHead: string, failed: ReadonlySet<number> = new Set()): LandPlan {
   const stack = landable(train, mainHead);
   let top = -1;
-  for (const [i, c] of stack.entries()) if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
+  for (const [i, c] of stack.entries()) {
+    if (failed.has(c.id) && !green.has(c.id)) break;
+    if (c.state === "open" && green.has(c.id) && c.tip !== c.base) top = i;
+  }
   if (top < 0) return { kind: "none" };
   return { kind: "car", car: stack[top]!.id, tip: stack[top]!.tip, expected: mainHead, carried: stack.slice(0, top).map((c) => c.id) };
 }
@@ -76,21 +83,64 @@ export async function singleLanding(ctx: PassCtx, train: Train, mainHead: string
 /**
  * A landing whose push went through but whose records were not written (the pass stopped in between): `mainHead` is the tip of a car
  * of the stack. That car and every car below are recorded landed with no push. A car of one left from a landing that never pushed
- * is superseded, so its PR goes back to the queue. Returns the train after.
+ * is superseded, so its PR goes back to the queue. Then a merge check left as success on a commit that is not on the default branch,
+ * of a PR that is not merged (a stop between the post and the push, or a reopen that failed), goes back in progress
+ * (reopenUnlanded). Returns the train after.
  */
 export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string): Promise<Train> {
+  if (ctx.dryRun) return train;
   const stack = stackOf(train);
   const top = stack.findIndex((c) => c.tip === mainHead && c.tip !== c.base);
-  if (top >= 0 && !ctx.dryRun) {
+  let after = train;
+  if (top >= 0) {
     ctx.log(`merge ${ctx.repo}: ${stack[top]!.branch} is on the default branch; recorded as landed`);
-    return await record(ctx, train, stack.slice(0, top + 1), mainHead);
+    after = await record(ctx, train, stack.slice(0, top + 1), mainHead);
+  } else {
+    const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
+    if (stale.length) {
+      const at = ctx.now.toISOString();
+      await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
+      for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
+      after = { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
+    }
   }
-  const stale = stack.filter((c) => c.summary === SINGLE_NOTE && !c.pr);
-  if (!stale.length || ctx.dryRun) return train;
-  const at = ctx.now.toISOString();
-  await updateCars(ctx.db, ctx.repo, stale.map((c) => ({ id: c.id, at, set: { state: "superseded", summary: "the car of one did not land", rebuildReason: "unlanded" }, onlyIf: ACTIVE_BATCH })));
-  for (const c of stale) for (const m of c.members) await ctx.emit({ kind: "left-car", item: { repo: ctx.repo, number: m.number }, car: c.id, reason: "the car of one did not land" });
-  return { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
+  // Cleanup only: a failure here never ends the pass.
+  try {
+    await reopenUnlanded(ctx, mainHead);
+  } catch (e) {
+    ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
+  }
+  return after;
+}
+
+/**
+ * Puts back in progress each of the repo's merge checks left as success (src/data/merge/checks.ts openSuccessMergeChecks) whose
+ * commit is not on the default branch: no landing in a pass runs now, so none of them is about to be pushed. A commit already on
+ * the default branch landed (its PR may only wait for the mirror to show it merged) and is left alone. A write that fails is logged
+ * and left for the next pass.
+ */
+async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
+  const open = await openSuccessMergeChecks(ctx.db, ctx.repo);
+  if (!open.length) return;
+  const repo = ctx.repo;
+  const left: typeof open = [];
+  await ctx.git.init();
+  for (const c of open) {
+    if (c.head === mainHead) continue;
+    // A check that cannot tell (a commit missing from the cache) reopens: an in-progress check on a landed commit is only cosmetic.
+    if ((await ctx.git.git(["merge-base", "--is-ancestor", c.head, mainHead])).code === 0) continue;
+    left.push(c);
+  }
+  if (!left.length) return;
+  // Taking back AutoCraft's own success is cleanup: no switch holds it.
+  const g = await guardRepo(ctx.db, repo, "close-own", "pipeline");
+  if ("refused" in g) throw new Error(g.refused);
+  const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
+  for (const c of left) {
+    if (!(await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: c.number, head: c.head, details: { unlanded: true } }, ctx.log))) continue;
+    ctx.log(`  ${repo}#${c.number}: the "${MERGE_CHECK_NAME}" check was success on ${short(c.head)}, which did not land; put back in progress`);
+    await noteTakenBack(ctx.db, ctx.now.toISOString(), { repo, number: c.number });
+  }
 }
 
 /** Carries out the plan: the fast-forward, the cars below cancelled and recorded merged, the member events. Returns the train after. */
@@ -103,6 +153,17 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   const cars = plan.kind === "car" ? stack.slice(0, top + 1) : [];
   const members: CarMember[] = plan.kind === "car" ? cars.flatMap((c) => c.members) : [{ number: plan.item.number, head: plan.head, resolved: false }];
   const tip = plan.kind === "car" ? plan.tip : plan.head;
+  // The lowest car above the landing that waits for its triage, or is paused for one. A car below it whose member the landing refuses
+  // is left in its car until the triage ends, as pass.ts leftQueue leaves it: rebuilding it would close the triage car. Not under an
+  // unstarted moved car whose triage still runs (outside.ts triageMoved), which rebuildUnder rebuilds on top with its triage kept.
+  // A car the landing would carry does not count: it is green, or under a green car, so it waits for no verdict any more, and a green
+  // car keeps its wait note (only a red car's triage ends it, failure.ts carFixed). `from` indexes `cars`, the bottom of the stack.
+  const held = stack.findIndex((c, i) => i > top && heldForTriage(c));
+  const keptForTriage = async (from: number, text: string): Promise<boolean> => {
+    if (held < 0 || (await triageMoved(ctx, stack[held]!))) return false;
+    ctx.log(`  ${cars[from]!.branch}: ${text}; left in its car until the triage of ${stack[held]!.branch} ends`);
+    return true;
+  };
   if (ctx.dryRun) {
     for (const m of members) await ctx.emit({ kind: "dry-run", item: { repo, number: m.number }, head: m.head, would: `land: the default branch fast-forwards from ${short(plan.expected)} to ${short(tip)}` });
     return train;
@@ -113,11 +174,18 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     ctx.log(`  ${repo}: not landed: ${g.refused}`);
     // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it; under a
     // moved car waiting for its triage they are repacked and the moved car is rebuilt on top, its triage going on (rebuildUnder),
-    // as when the next pass finds the member gone (pass.ts leftQueue).
+    // as when the next pass finds the member gone (pass.ts leftQueue). Under any other car above the landing that waits for its
+    // triage, or is paused for one, its car is left as it is until the triage ends (keptForTriage).
+    // One held out of the queue only by a merge pause or unread pins at its car head (pausedMembers) stays: the landing waits for it.
     // `cars` is the bottom of the stack: `from` indexes both.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
-    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
+    if ((await pausedMembers(ctx, cars[from]!.members)).some((m) => m.number === g.number)) {
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; the landing waits until it is back in the merge queue`);
+      return train;
+    }
+    if (await keptForTriage(from, `${repo}#${g.number} cannot land`)) return train;
+    return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the landing queue: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) }, true);
   }
 
   // A fix-up or CI fix pushing to a member would move its head under the landing: the members' leases are held until it ended.
@@ -142,7 +210,8 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     const topCar = landing[landing.length - 1]!;
     // A writer's changes-requested review keeps a PR out, read live as late as possible. A read that fails leaves the landing for
     // the next pass, until it failed REVIEW_READ_FAILURES times in a row; then that PR leaves, so the rest lands. A PR that leaves
-    // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends.
+    // does so as an ejected one does: the cars from its own are rebuilt without it, and a car of one ends. Not under a car held for
+    // its triage (keptForTriage): the PR stays in its car and nothing lands until the triage ends.
     const reviews = await reviewBlocks(ctx, members);
     if (reviews.unread.length || reviews.out.size) {
       const out = [...reviews.out];
@@ -157,18 +226,21 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
       }
       if (reviews.unread.length) return train;
       const from = Math.min(...out.map(([n]) => cars.findIndex((c) => c.members.some((m) => m.number === n))));
-      // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder).
-      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the train: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
+      // As for the guard above: under a moved car waiting for its triage, its triage goes on (rebuildUnder); under any other car
+      // above the landing that waits for its triage, the car is left as it is until the triage ends.
+      if (await keptForTriage(from, `${out.map(([n]) => `${repo}#${n}`).join(", ")} cannot land`)) return train;
+      return await rebuildUnder(ctx, train, from, cars[from]!.base, { text: out.map(([n, why]) => `${repo}#${n} left the landing queue: ${why}`).join("; "), cause: "left" }, { drop: new Set(reviews.out.keys()) }, true);
     }
     const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
     // The check a ruleset may require, as success on exactly the tip that lands now (src/merge/check.ts). Without it the landing
     // waits: a refusal of the app's permissions asks a person, any other failure is tried again by the next pass.
     const checked = (await mergeCheckOn(ctx.db, repo)) ? { number: plan.kind === "single" ? plan.item.number : topCar.pr?.number ?? topCar.members[topCar.members.length - 1]!.number } : null;
-    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out before a
-    // push that went through puts the check back in progress.
+    // A success left on a tip that did not land would let anyone's merge of that commit through the ruleset: every way out of this
+    // call before a push that went through tries to put the check back in progress. A reopen that fails, or a stop between the post
+    // and the push, leaves the success to the status pass (src/merge/check.ts wantedCheck) and to the next pass's landedAlready.
     const reopen = async () => { if (checked) await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, details: { car: topCar.branch } }, ctx.log); };
     if (checked) {
-      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's merge train lands this commit"), details: { car: topCar.branch } });
+      const posted = await postMergeSuccess(ctx.db, w, g, ctx.deps.exec, { repo, number: checked.number, head: tip, text: t("AutoCraft's landing queue lands this commit"), details: { car: topCar.branch } });
       if (!posted.ok) {
         const why = `the "${MERGE_CHECK_NAME}" check could not be posted: ${posted.reason}`;
         ctx.log(`  ${topCar.branch}: not landed: ${why}`);
@@ -230,9 +302,11 @@ async function reviewBlocks(ctx: PassCtx, members: readonly CarMember[]): Promis
  * The members GitHub shows at another head after the push (a push to the PR between guardLand and the fast-forward): their commits
  * up to the landed head are on the default branch, the newer ones are not. A PR GitHub shows merged, or still at the landed head (it
  * marks it merged shortly), landed; so does one whose read failed, which the sweep and the mirror revive if GitHub keeps it open.
+ * The reads go through the client for reads after a push (`afterLanding`), which the pass's reserve does not hold back: only
+ * GitHub's own limit fails them.
  */
 async function movedOff(ctx: PassCtx, members: readonly CarMember[]): Promise<Map<number, string>> {
-  const live = liveOf(ctx.db, ctx.deps.querier);
+  const live = liveOf(ctx.db, ctx.deps.afterLanding ?? ctx.deps.querier);
   const out = new Map<number, string>();
   for (const m of members) {
     let r: Awaited<ReturnType<typeof live>>;

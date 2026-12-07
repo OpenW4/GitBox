@@ -9,8 +9,10 @@ import { NO_ROOM, type CannotBlock, type GateInput, type GateProblem, type Infra
 import type { TreeReader } from "./protected.ts";
 import { BuildError } from "../build/envs.ts";
 import { createTask, createTaskOnce, MAX_PATCH_BYTES, sourceRefusalOf, warmKeyOf, type SourceRefusal } from "../build/tasks.ts";
-import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
+import { SOURCE_SUMMARY_MAX } from "../worker/tarball.ts";
+import { BUILD_CHECK_STEP, cancelTasks, markTaskRead, type NewTask, loadLogTails, loadOpenTasks, loadStepTasks, loadTasks, TERMINAL, type TaskRecord } from "../data/build/index.ts";
 import { onTaskEnded } from "../data/build/index.ts";
+import { tasksOf } from "../data/task/index.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_LOOK_MS, parkBackoffMs, parkPoint, parkWith, wakeKey } from "../runner/park.ts";
 import { scoped } from "../runner/job-scope.ts";
 import { currentStage } from "./journal.ts";
@@ -18,7 +20,7 @@ import { loadLatestMainHeads } from "../data/mirror/index.ts";
 import { InfraError } from "../effects/infra.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "./review/diff.ts";
-import { artifactText, changedRsFiles, FETCH_STEP, lintPlan, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
+import { artifactText, capText, changedRsFiles, FETCH_STEP, lintPlan, lintTimeoutOf, LOCKED_REFUSAL, readLint, STEP_TAIL_BYTES } from "./lint/index.ts";
 import { buildManifestOf, buildTestPlanOf, DEFAULT_TOOLCHAIN, isNodeToolchain, isRustToolchain, repoToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import {
   licenceKey, LOCK_SOURCE_EXIT, NODE_LICENCES_ARTIFACT, NODE_LICENCES_ERR_ARTIFACT, NODE_LINT_SCRIPTS, nodeLicencePlan, nodeLintCode, nodeLintLog, nodeLintPlan, nodePlan,
@@ -270,7 +272,8 @@ export async function readBuildTest(db: Db, t: TaskRecord, o: { tail?: boolean }
   if (t.state === "done") return { kind: "passed" };
   if (t.results.length === 0) {
     const source = sourceRefusalOf(t);
-    return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, ...(source && { source }) };
+    // A refused source keeps its whole summary, which ends with the setting that raises the limit.
+    return { kind: "lost", layer: "pod", reason: `build task ${t.id} ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, ...(source && { source }) };
   }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "lost", layer: "pod", reason: `build task ${t.id}: the ${oom.step} step ran out of memory` };
@@ -393,8 +396,10 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * Step 4: rustfmt on the changed `.rs` files and clippy on the patched tree, on a fresh build pod. A file rustfmt would change is
  * a `fmt` problem; a clippy diagnostic on a line the session changed, a build the change broke or a step it made fail is a
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
- * is the lint layer's failure. A Node repo runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build
- * task is a `too-large` problem.
+ * is the lint layer's failure; a step stopped at its time cap is too the first time, so a busy node gets one backoff, but when an
+ * earlier lint task of the item at the same pod base and PR head was stopped for time as well (earlierLintTimeout), another try stops the
+ * same way, and the gate ends with GateCannot rule `lint-timeout` for a person. A Node repo
+ * runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build task is a `too-large` problem.
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
   return await lint(db, input, tree).catch(tooLargeProblem);
@@ -414,6 +419,13 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
   // Findings count on the session's own lines: for a conflict those of its resolution, not the merge's.
   const r = await readLint(db, id, { against: own });
   if (r.kind === "pending") throw new InfraError("lint", `lint task ${id} ended without a result`);
+  if (r.kind === "infra-failed" && r.timedOut) {
+    const earlier = await earlierLintTimeout(db, input, id);
+    if (earlier !== null) {
+      const at = (input.task.headAtStart ?? podBaseOf(input)).slice(0, 8);
+      throw new GateCannot({ rule: "lint-timeout", detail: `the ${r.timedOut.step} step of lint task ${id} hit its ${capText(r.timedOut.timeoutSec)} at ${at}, as lint task ${earlier} did before`.slice(0, 1000) });
+    }
+  }
   if (r.kind === "infra-failed") throw notRun(r.infra === "network" ? "network" : "lint", `lint task ${id}: ${r.reason}`, r.source);
   const out: GateProblem[] = [];
   for (const path of r.formatDiff ? formatPaths(r.formatDiff) : [])
@@ -422,6 +434,22 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
     out.push({ step: "lint", code: "clippy", path: f.file, line: f.line, detail: (f.rendered || f.message).slice(0, 2000) });
   return out;
 }
+
+/**
+ * The newest gate lint task of the item other than `id`, at the same pod base (podBaseOf) and, when the task knows its start
+ * head, queued by a task of the item that started at that head too (a merge's pod base is the default-branch commit, which two
+ * heads can share), that was stopped for time (lintTimeoutOf); null when there is none.
+ */
+async function earlierLintTimeout(db: Db, input: GateInput, id: number): Promise<number | null> {
+  const head = input.task.headAtStart;
+  const sameHead = head === null ? [] : [input.task, ...(await tasksOf(db, input.task.item)).filter((t) => t.id !== input.task.id && t.headAtStart === head)];
+  const atHead = (queuedAt: string): boolean => head === null || sameHead.some((t) => t.createdAt <= queuedAt && (t.endedAt === null || queuedAt <= t.endedAt));
+  const tasks = [...(await loadStepTasks(db, LINT_STEP, [input.task.item], LINT_TIMEOUT_LOOK, podBaseOf(input))).values()].flat();
+  return tasks.find((t) => t.id !== id && TERMINAL.includes(t.state) && lintTimeoutOf(t) !== null && atHead(t.queuedAt))?.id ?? null;
+}
+
+/** How many of the item's gate lint tasks at one pod base earlierLintTimeout looks through, newest first. */
+const LINT_TIMEOUT_LOOK = 50;
 
 /**
  * Step 4 in a Node repo: the `check` and `lint` scripts of the default branch's package.json (NODE_LINT_SCRIPTS, those it

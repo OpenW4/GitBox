@@ -455,11 +455,43 @@ test("the runner tick wakes a parked job whose time came, and only that one", as
   const now = new Date().toISOString();
   const other = Number((await s.db.get(s.db.k.insertInto("jobs").values({ step: "task", params: "{}", requested_by: "core", requested_at: now, state: "waiting", wake_key: "|call:999|", wake_at: new Date(Date.now() + 3_600_000).toISOString() }).returning("id")))!.id);
   await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", wake_key: "|call:998|", wake_at: new Date(Date.now() - 1000).toISOString() }).where("id", "=", s.jobId));
+  // A call of the job a Task Runner runs keeps its stamp: the wake moves only queued calls'.
+  await s.db.run(s.db.k.insertInto("remote_calls").values({ job_id: s.jobId, step: "task", stage: 7, prompt_id: "x", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: "leased", items: "[]", repo: "app", since: 1, seen_at: 1, max_attempts: 2, timeout_ms: 60_000 }));
   assert.deepEqual(await wakeDueJobs(s.db), [s.jobId]);
   assert.equal((await s.job()).state, "queued");
   assert.equal((await s.db.get(s.db.k.selectFrom("jobs").select("state").where("id", "=", other)))!.state, "waiting");
+  assert.equal(Number((await s.calls())[0]!.seen_at), 1, "the leased call's stamp is left alone");
   await s.t.close();
 });
+
+for (const take of ["claim", "adoption"] as const) {
+  test(`a job woken at its time and held back from starting keeps its queued call offered past the caller-stale window (${take})`, async () => {
+    const s = await setup(true);
+    const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
+    assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+    assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+    const [call] = await s.calls();
+    // The park's time came long ago: its stamp has gone stale.
+    const old = Date.now() - 10 * CALLER_STALE_MS;
+    await s.db.run(s.db.k.updateTable("jobs").set({ wake_at: new Date(old).toISOString() }).where("id", "=", s.jobId));
+    await s.db.run(s.db.k.updateTable("remote_calls").set({ seen_at: old, queued_since: old, queued_ms: 0 }).where("id", "=", call!.id));
+    const wokeAt = Date.now();
+    assert.deepEqual(await wakeDueJobs(s.db, wokeAt), [s.jobId]);
+    assert.equal((await s.job()).state, "queued");
+    // The job waits for a job process (the process cap) past the caller-stale window, and nothing polls its call meanwhile.
+    const at = wokeAt + 2 * CALLER_STALE_MS;
+    assert.ok(Number((await s.calls())[0]!.seen_at) >= at - CALLER_STALE_MS, "the wake stamped the queued call ahead");
+    if (take === "claim") {
+      const claim = await claimCall(s.db, s.bob, { requestId: "c-woken", protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true, at);
+      assert.equal(claim.lease?.id, call!.id, "a Task Runner takes the woken job's call before the job starts");
+    } else {
+      assert.ok(await adoptCall(s.db, call!.id, at));
+      const row = (await s.db.get(s.db.k.selectFrom("remote_calls").select(["queued_ms", "queued_since"]).where("id", "=", call!.id)))!;
+      assert.ok(Number(row.queued_ms) >= at - old, "the wait to start counts toward the call's wait");
+    }
+    await s.t.close();
+  });
+}
 
 test("a wake of a dispatched parked job, by its key or at its time, keeps it dispatched at its rank and tells the job workers", async () => {
   const s = await setup(true);
@@ -500,7 +532,7 @@ test("a task's stop wakes its parked job, which loses the run; a cancel ends a p
   const asked: TurnRequest[] = [];
   await resumedRun(s, asked);
   assert.deepEqual(asked, [], "nothing goes on from a stopped task's run");
-  assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "infra");
+  assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "cancelled", "the cancelled task's run is no infra failure");
   assert.equal((await s.calls())[0]!.state, "failed", "the run's call is withdrawn");
 
   // A parked job is cancelled like a queued one: no process to stop, its calls withdrawn.
@@ -596,32 +628,84 @@ for (const how of ["park", "restart"] as const) {
   });
 }
 
-test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace", async () => {
+test("a run woken from a park while its pod started keeps the default head its workspace was requested at, so it is not reseeded and no second seed fetch starts", async () => {
+  const s = await setup(true);
+  const made: string[] = [];
+  const ws = await startingWorkspace(s.db, made);
+  // An issue's review: seeded at the default branch head, which moves while the pod starts.
+  const issueKind: KindModule = { ...review, seed: () => ({ at: "default-head", ref: null }) };
+  let moved = false;
+  const io: SessionDeps["inputs"] = { ...inputs, defaultHead: async () => (moved ? "2".repeat(40) : HEAD) };
+  const task = (await loadTask(s.db, s.task.id))!;
+  const first = await parksOn(s, () => runTask(s.db, task, s.run, issueKind, { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs: io, taskState: async () => "running" }));
+  const wsId = (await loadRun(s.db, s.run.id))!.requestedWorkspaceId!;
+  assert.ok(first.includes(`workspace:${wsId}`), first.join(", "));
+  assert.equal(await parkJob(s.db, s.jobId, { on: first, until: Date.now() + 60_000 }), "waiting");
+  moved = true;
+  // The launcher seeds the pod, runs its seed fetch to its end, and the workspace gets ready.
+  const { recordSeedFetch } = await import("../src/build/workspace-fetch.ts");
+  const row = await recordSeedFetch(s.db, Number(wsId), "/work/src");
+  await s.db.run(s.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ output: "" }), finished_at: new Date().toISOString() }).where("id", "=", row));
+  await s.db.run(s.db.k.updateTable("workspaces").set({ state: "ready" }).where("id", "=", Number(wsId)));
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString(), wake_key: null, wake_at: null }).where("id", "=", s.jobId));
+  const { resumes } = await s.job();
+  const again = await parksOn(s, () => taskStep(s.db, new Date().toISOString(), { kinds: { review: issueKind }, session: { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs: io, taskState: async () => "running" } },
+    { taskId: s.task.id, job: { id: s.jobId, resumes: Number(resumes) } }));
+  assert.ok(again.some((k) => k.startsWith("call:")), `waits for its model call: ${again.join(", ")}; log: ${made.join(" | ")}`);
+  const rows = await s.db.all(s.db.k.selectFrom("workspaces").select(["id", "base_sha"]));
+  assert.deepEqual(rows.map((r) => String(r.id)), [wsId], made.join(" | "));
+  assert.equal(rows[0]!.base_sha, HEAD, "the tree stays at the head it was requested at");
+  assert.ok(made.some((l) => l.includes("goes on for the run that requested it")), made.join(" | "));
+  assert.ok(!made.some((l) => l.includes("reseeded")), made.join(" | "));
+  const seeds = await s.db.all(s.db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", Number(wsId)).where("tool", "=", "seed"));
+  assert.deepEqual(seeds.map((r) => Number(r.id)), [row], "only the launcher's seed fetch");
+  assert.equal((await loadRun(s.db, s.run.id))!.workspaceId, wsId, "the run works in the workspace it requested");
+  await s.t.close();
+});
+
+test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace, and one of the login a pass call is queued on", async () => {
   const s = await setup(false);
   const { liveRunLanes } = await import("../src/data/task/index.ts");
   const { noteRun, savePassRecord } = await import("../src/data/task/sessions.ts");
-  const { loadRouteView } = await import("../src/runner/core-route.ts");
+  const { loadPassView, loadRouteView } = await import("../src/runner/core-route.ts");
   const call = async (state: string) => String((await s.db.get(s.db.k.insertInto("remote_calls").values({
     step: "review", stage: 1, prompt_id: "task.review", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state,
     since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
   }).returning("id")))!.id);
-  const slots = async () => ({ calling: (await liveRunLanes(s.db, Date.now())).map((l) => l.calling), pending: (await loadRouteView(s.db, Date.now())).pending.get("bob") ?? 0 });
+  const slots = async () => {
+    const lanes = await liveRunLanes(s.db, Date.now()), { pending } = await loadRouteView(s.db, Date.now());
+    return { calling: lanes.map((l) => l.calling), elsewhere: lanes.map((l) => l.elsewhere), bob: pending.get("bob") ?? 0, eve: pending.get("eve") ?? 0 };
+  };
   // The workspace is ready and the run has made no main call: before its passes it is about to call.
   await noteRun(s.db, s.run.id, { workspaceId: "1" });
-  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
+  assert.deepEqual(await slots(), { calling: [true], elsewhere: [[]], bob: 1, eve: 0 });
   // Its pass calls are leased (counted among the leases) or done: it holds none of bob's free slots.
   const leased = await call("leased"), done = await call("done");
-  const calls: Record<string, { call: string; login?: string }> = { a: { call: leased, login: "bob" }, b: { call: done } };
+  const calls: Record<string, { call: string; login?: string }> = { a: { call: leased, login: "bob" }, b: { call: done, login: "eve" } };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
-  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  assert.deepEqual(await slots(), { calling: [false], elsewhere: [[]], bob: 0, eve: 0 });
   // A pass call still queued on bob's runner holds one.
   calls.c = { call: await call("queued") };
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
-  assert.deepEqual(await slots(), { calling: [true], pending: 1 });
-  // Queued on another login's runner, it is not bob's.
-  calls.c.login = "eve";
+  assert.deepEqual(await slots(), { calling: [true], elsewhere: [[]], bob: 1, eve: 0 });
+  // Queued on another login's runner, it holds one of that login's, not bob's.
+  calls.c.login = "Eve";
   await savePassRecord(s.db, s.run.id, { plan: null, calls });
-  assert.deepEqual(await slots(), { calling: [false], pending: 0 });
+  assert.deepEqual(await slots(), { calling: [false], elsewhere: [["Eve"]], bob: 0, eve: 1 });
+  // The pass router counts the review's queued call on eve once: the view already holds it, and the session's placed calls name it again.
+  const task = (await loadTask(s.db, s.task.id))!;
+  const routed = await loadPassView(s.db, task, new Map([["eve", 1]]));
+  assert.deepEqual({ bob: routed.pending.get("bob") ?? 0, eve: routed.pending.get("eve") ?? 0 }, { bob: 0, eve: 1 });
+  // A call the session placed that its pass record does not name yet is counted on top.
+  assert.equal((await loadPassView(s.db, task, new Map([["eve", 2]]))).pending.get("eve"), 2);
+  // Two pass calls its record names queued on bob, of which the session has placed only one (after a restart): both count.
+  calls.d = { call: await call("queued") };
+  calls.e = { call: await call("queued"), login: "bob" };
+  await savePassRecord(s.db, s.run.id, { plan: null, calls });
+  // The general view, with no placed calls, counts both on bob as well.
+  assert.deepEqual({ ...await slots(), calling: undefined, elsewhere: undefined }, { calling: undefined, elsewhere: undefined, bob: 2, eve: 1 });
+  const both = await loadPassView(s.db, task, new Map([["bob", 1], ["eve", 1]]));
+  assert.deepEqual({ bob: both.pending.get("bob") ?? 0, eve: both.pending.get("eve") ?? 0 }, { bob: 2, eve: 1 });
   await s.t.close();
 });
 

@@ -143,12 +143,21 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
 /**
  * Wakes the parked jobs whose `wake_at` has come (the runner tick, or a job worker's pass), or with `all` every parked job (`runner
  * unpark`); returns their ids. When it woke a dispatched job (see woken), a NOTIFY on JOBS_READY_CHANNEL follows the write.
+ * `stampAt` (ms): the queued calls of the jobs it wakes get their caller stamp (`seen_at`) moved to it, in the same transaction
+ * and round trip as the wake, so a failure leaves neither the wake nor the stamp and the next pass tries both again.
  */
-export async function wakeDue(db: Db, o: { now: string } | { all: true }): Promise<number[]> {
+export async function wakeDue(db: Db, o: { now: string; stampAt?: number } | { all: true }): Promise<number[]> {
   const q = queryDb(db);
-  const [r] = await q.batch([q.k.updateTable("jobs").set(woken(new Date().toISOString())).where("state", "=", "waiting")
-    .$if("now" in o, (b) => b.where("wake_at", "<=", (o as { now: string }).now)).returning(["id", "dispatched_at"])], { rows: true });
-  const rows = r!.rows as { id: number; dispatched_at: string | null }[];
+  const due = "now" in o ? o.now : null;
+  const stampAt = "now" in o ? o.stampAt : undefined;
+  // The stamp goes first, over the same due jobs, while they are still `waiting`; leased calls keep their own stamp.
+  const stamp = due !== null && stampAt !== undefined
+    ? [q.k.updateTable("main.remote_calls").set({ seen_at: stampAt }).where("state", "=", "queued")
+      .where("job_id", "in", (eb) => eb.selectFrom("jobs").select("id").where("state", "=", "waiting").where("wake_at", "<=", due))]
+    : [];
+  const wake = q.k.updateTable("jobs").set(woken(new Date().toISOString())).where("state", "=", "waiting");
+  const out = await q.batch([...stamp, (due === null ? wake : wake.where("wake_at", "<=", due)).returning(["id", "dispatched_at"])], { rows: true });
+  const rows = out[out.length - 1]!.rows as { id: number; dispatched_at: string | null }[];
   if (rows.some((x) => x.dispatched_at !== null)) await jobsReady(db);
   return rows.map((x) => Number(x.id));
 }

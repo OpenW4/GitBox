@@ -42,6 +42,26 @@ export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersio
   return { promptVersion: r.prompt_version, system: typeof system === "string" ? system : null };
 }
 
+/**
+ * The session call `id` continues (`parentId`, null for a fresh call) and the prompt it was queued with (`stdin`: as queued, before
+ * a lease rewrote it), or null when the call is gone. 1 statement.
+ */
+export async function loadCallOrigin(db: Db, id: number): Promise<{ parentId: number | null; stdin: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["parent_id", "base_stdin", "bundle"]).where("id", "=", id), { alone: true, label: "runners.loadCallOrigin" });
+  if (!r) return null;
+  let stdin = r.base_stdin;
+  if (stdin === null) {
+    try {
+      const s = (JSON.parse(r.bundle) as { stdin?: unknown }).stdin;
+      stdin = typeof s === "string" ? s : null;
+    } catch {
+      stdin = null;
+    }
+  }
+  return { parentId: r.parent_id === null ? null : Number(r.parent_id), stdin };
+}
+
 /** The reply and its call; `alone` because the reply is up to 4 MB. */
 export async function loadCallReply(db: Db, id: number): Promise<{ promptId: string; items: { repo: string; number: number }[]; reply: string | null; state: string; runId: number | null } | null> {
   const q = queryDb(db);
@@ -68,7 +88,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
   const [rows, stamp, lost, gone, parentLive] = await db.together(async () => await Promise.all([
     // The reply only of a done call: it is up to 4 MB and every poll would carry it.
     q.all(q.k.selectFrom("main.remote_calls").select((eb) => ["id", "state", eb.case().when("state", "=", "done").then(eb.ref("reply")).end().as("reply"), "error", "progress", "run_id", "leased_at", "attempt", "consumed_at", "usage", "turns", "session_id", "stop",
-      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos"])
+      "parent_id", "queued_ms", "queued_since", "since", "prompt_id", "tier", "items", "repo", "repos", "room_seen_at"])
       .where(inList(db, "id", ids, "bigint"))),
     q.get(q.k.selectFrom("main.remote_liveness").select(["alive_at", "since"]).where("id", "=", 1)),
     q.all(q.k.selectFrom("main.remote_calls").select("id").where(inList(db, "id", ids, "bigint")).where((eb) => lostLeaseExpr(db, eb, nowMs))),
@@ -91,7 +111,7 @@ export async function loadCallPolls(db: Db, ids: number[], nowMs: number): Promi
     const call: PollRow = { id, state: r.state as CallState, reply: r.reply, error: r.error, progress: r.progress, runId: r.run_id, leasedAt: r.leased_at, attempt: Number(r.attempt), consumedAt: r.consumed_at, usage: r.usage, turns: r.turns, sessionId: r.session_id, stop: r.stop };
     const queued: QueuedWait | null = r.state !== "queued" ? null : {
       parentId: r.parent_id === null ? null : Number(r.parent_id), queuedMs: Number(r.queued_ms), queuedSince: r.queued_since === null ? null : Number(r.queued_since), since: Number(r.since),
-      promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }),
+      promptId: r.prompt_id, tier: r.tier as Tier, repos: callRepos({ repos: r.repos, refs: items(r.items), repo: r.repo }), roomSeenAt: r.room_seen_at === null ? null : Number(r.room_seen_at),
     };
     out.set(id, { call, liveness, lost: lostIds.has(id), gone: goneIds.has(id), parentLive: parentIds.has(id), queued });
   }

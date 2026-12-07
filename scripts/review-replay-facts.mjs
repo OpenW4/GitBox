@@ -44,7 +44,7 @@ try {
     ownLogins: [...own].sort(), staff: [...staff].sort(),
     settings: { session_idle_minutes: cfg.sessionIdleMinutes, session_cap_minutes: cfg.sessionCapMinutes },
     promptRevisions: rows,
-    reference: referenceDir(repo) !== undefined,
+    reference: (await referenceDir(repo)) !== undefined,
   };
   process.stdout.write(`${JSON.stringify(facts, null, 1)}\n`);
 } finally {

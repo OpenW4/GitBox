@@ -1,22 +1,26 @@
 // The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, in a loop of its own beside the
 // build-task pass (src/build/launcher.ts runLauncherLoops), so a long build pass never holds up requested workspaces.
 //
-//   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first; any other
-//                          one also leaves free the slots that claims promised to runs whose workspace is not requested yet
-//                          (src/build/slot-promises.ts)
+//   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first, each group
+//                          in the order they were requested (state_at, then id: a resumed parked row queues behind a
+//                          workspace requested before it); any other one also leaves free the slots that claims promised
+//                          to runs whose workspace is not requested yet (src/build/slot-promises.ts)
 //   starting   → seeding   the pod runs and its container is ready; the node is recorded
 //   seeding    → ready     `git archive <base_sha>` from AutoCraft's clone streamed into `ws untar`, which commits it
 //                          and, when the tree needs its dependencies fetched, records that fetch before ready and starts
-//                          it after (freshVolumeFetch)
+//                          it after (freshVolumeFetch). A clone that lacks objects of the commit is repaired once
+//                          (src/build/clone-repair.ts, withArchive); objects still missing fail the seed at once.
 //   ready      → parked    no call for IDLE_PARK_MS, or at once for a pushing item session whose item has no queued or
 //                          running task; no bound remote call queued or leased and no background command running:
 //                          checkpoint, pod deleted, volume kept (PARKED_VOLUME_MS, then deleted). With workspace_wait_park, also
 //                          an item session's workspace whose run waits on something that does not use it (waitParks).
 //   ready      → parked    a requested workspace waits for a slot and this one is idle (src/build/workspace-idle.ts holdsSlot):
-//                          as many as wait, least recently used first, the same way
+//                          as many as wait, less the parks already in flight in that environment (whatever started
+//                          them), least recently used first, the same way
 //   parked     → requested its bound remote call is queued or leased, or a session asks for it (resumeWorkspace). With
 //                          workspace_wait_park, an item session's workspace whose call is only queued waits while the pool has
-//                          requests waiting (waitHolds), and comes back when the call is leased. The new
+//                          requests waiting (waitHolds), and comes back when the call is leased. The claim's slot count
+//                          counts a parked row this rule resumes as holding a slot (resumePending). The new
 //                          pod uses the kept volume, which seeding only checks (never seeds again); without one, seeding
 //                          fills a new volume from the base and applies the checkpoint, and when the tree needs its
 //                          dependencies fetched (the new volume holds none), records that fetch before ready and starts it
@@ -33,6 +37,7 @@
 // While ready, a checkpoint (`git diff --binary` against the base commit) is stored every CHECKPOINT_EVERY_MS. Seeding,
 // checkpoints and parking run in the background, at most one per workspace, so a slow exec never holds up the pass.
 // Stateless between passes apart from what is in flight: after a restart a `seeding` row seeds again (from an empty tree).
+// A ready workspace's seed fetch a launcher that restarted left running is fetched again on its row (adoptLauncherFetches).
 // A pod of a resumed workspace has a new name (workspaceName with an incarnation), and so has a volume it rebuilds on.
 // A layout-2 workspace (src/build/workspace-layout.ts) first reads its CI gate at the base commit (`prepared`, in the
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
@@ -48,7 +53,8 @@
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
-import { exec, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { exec, failReason, fixupDir, GIT_ENV, gitDirEnv, Git, HARDENING } from "../github/git.ts";
+import { CloneIncompleteError, repairClone, SourceArchiveError, type RepairFetch } from "./clone-repair.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { failStuckCalls, loadEnvPass, loadWorkspaces, loadWorkspacePass, patchWorkspaces, reportWorkspaceSlots, reviewWorkspaceJob } from "../data/build/index.ts";
@@ -74,7 +80,8 @@ import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
-import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { REPLY_CHANNEL } from "./workspace-relay.ts";
+import { CALL_GRACE_MS, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -83,7 +90,7 @@ import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { workspaceSlotWaiters } from "../data/item/index.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { workspaceFreed, workspaceReady } from "./core-events.ts";
-import { backgroundRunning, boundCall, callRunning, idleReady, lastActive } from "./workspace-idle.ts";
+import { backgroundRunning, boundCall, callRunning, idleReady, jobKeepsWorkspace, lastActive, resumePending, resumesFor } from "./workspace-idle.ts";
 import { syncAgentBuildSlots } from "./agent-build-slots.ts";
 import { sourceLimit, SourceTooLargeError, type SourceLimit } from "./source-limit.ts";
 import { loadPromisedSlots, sessionEnvs } from "./slot-promises.ts";
@@ -148,6 +155,7 @@ const CHECKPOINT_SH = diffScript("checkpoint");
  * What is in flight between passes. One state is shared by every environment's pass: each per-workspace entry swept at the end
  * of a pass carries the environment it belongs to, so a pass drops only its own environment's entries (sweepOwn), also when the
  * pass fails; the entries of an environment that gets no pass (deleted, or a warm writer) are dropped by workspacePass (sweepUnpassed).
+ * `parking` is not swept by sweepOwn: park() removes its own entry when it ends, on every way out, so no sweep drops it.
  */
 export class WorkspaceState {
   busy = new Map<number, Promise<void>>();
@@ -161,8 +169,13 @@ export class WorkspaceState {
   prepareTries = new Map<number, { tries: number; next: number; env: string }>();
   /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
   seedTries = new Map<number, { tries: number; next: number; env: string }>();
-  /** The idle ready workspaces being parked for a requested one that waits for their slot. */
-  yielding = new Set<number>();
+  /** The parked workspaces with resumes left whose bound call was gone when the launcher saw them, and their environment: it sent the capacity re-check for each once per bound call (remote_call_id). */
+  parkedFree = new Map<number, { env: string; call: WorkspaceRow["remote_call_id"] }>();
+  /**
+   * Every park in flight, whatever started it (a yield, a wait park, a session release, the idle time), with its workspace's
+   * environment. Set and cleared by park() itself, so a checkpoint or seed that runs on the same workspace later is not counted.
+   */
+  parking = new Map<number, { env: string }>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has, and its environment. */
   resizeNoted = new Map<number, { pending: string; env: string }>();
   /** Per workspace, the last failure of lowering its CPU request that the log has, and its environment. */
@@ -192,12 +205,16 @@ export class WorkspaceState {
 }
 
 /**
- * Fails the calls still marked running past their deadline (their time limit plus CALL_GRACE_MS): the process that ran them
- * died (a runner or dashboard pod replaced mid-call), so nothing will settle them. A claimed tool call's deadline is its
- * claim's until its exec starts (WAIT_LIMIT and CALL_GRACE_MS); rows without a deadline are left alone. Returns the rows failed.
+ * Fails the calls still marked running more than CALL_GRACE_MS past their deadline (their time limit plus CALL_GRACE_MS): the
+ * process that ran them died (a runner or dashboard pod replaced mid-call), so nothing will settle them. A claimed tool call's
+ * deadline is its claim's until its exec starts (WAIT_LIMIT and CALL_GRACE_MS); rows without a deadline are left alone. The
+ * margin is longer than the relay's wait between polls, so a live relay settles its own call first (failStuckCalls). Each row
+ * failed gets a REPLY_CHANNEL notice, so a waiter still listening reads it at once. Returns the ids failed.
  */
-export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
-  return await failStuckCalls(db, new Date(now).toISOString());
+export async function sweepStuckCalls(db: Db, now: number): Promise<number[]> {
+  const failed = await failStuckCalls(db, new Date(now).toISOString(), CALL_GRACE_MS);
+  for (const id of failed) await db.notify(REPLY_CHANNEL, String(id));
+  return failed;
 }
 
 type EnvRow = { id: string; enabled: boolean; settings: unknown; reportedWorkspaceSlots: number | null };
@@ -276,7 +293,26 @@ async function envPass(c: Ctx): Promise<void> {
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
+  // A parked workspace with resumes left and no live call: the claim counted it while a call was bound (src/item/facts.ts
+  // resumingParked), and the call was withdrawn or expired since, which no event tells. The items the claim refused check again, once per row
+  // and bound call: noted with the row's remote_call_id, so a call bound after the note sends its own re-check.
+  const lapsed: WorkspaceRow[] = [];
+  for (const w of c.pass.rows) {
+    if (w.state === "parked" && w.resume_tries < RESUME_TRIES && !resumesOf(c, w)) {
+      // A call bound since the row was noted (remote_call_id moved on) lapsed too, whether or not a pass saw it live.
+      const noted = c.state.parkedFree.get(w.id);
+      if (!noted || noted.call !== w.remote_call_id) lapsed.push(w);
+    } else c.state.parkedFree.delete(w.id);
+  }
+  for (const w of lapsed) c.state.parkedFree.set(w.id, { env: c.env.id, call: w.remote_call_id });
+  if (lapsed.length) await workspaceFreed(c.d.db);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
+  // The seed fetches a launcher that restarted left running, on this machine or another: fetched again on the same rows.
+  const adopt = c.pass.rows.filter((w) => w.state === "ready" && !c.state.busy.has(w.id)).map((w) => w.id);
+  if (adopt.length) {
+    await (await import("./workspace-fetch.ts")).adoptLauncherFetches(c.d.db, api, adopt, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its takeover`), fail: (id, e) => c.d.log(`workspace launcher: ${c.env.id}: workspace ${id}: seed fetch takeover: ${errText(e)}`) })
+      .catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: seed fetch takeover: ${errText(e)}`));
+  }
 
   const back = c.state.backoff.get(c.env.id);
   // The pool's size under cluster capacity; null: the fixed workspaceSlots.
@@ -287,7 +323,7 @@ async function envPass(c: Ctx): Promise<void> {
     const pool = await clusterPool(c, rows, pods);
     if (pool) live = poolRoom(s.workspaceSlots, active, pool.cap, pool.request, pool.stalled);
     const size = live ?? s.workspaceSlots;
-    const order = launchOrder(rows, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
+    const order = launchOrder(rows, (w) => w.state_at, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
     // The requested workspaces left without a slot, a CI layout whose gate is still unread included: it starts once one is free.
     let waiting = 0;
     // The item sessions' requested workspaces this pass leaves requested, which keep their slots from the other rows.
@@ -406,14 +442,14 @@ function placeIn(c: Ctx, pool: { cap: Capacity; request: Res }): Place {
 function sweepOwn(c: Ctx, owned: readonly WorkspaceRow[]): void {
   const live = new Set(owned.map((w) => w.id));
   const { state } = c;
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (t.env === c.env.id && !live.has(id)) m.delete(id);
   }
 }
 
 /** Drops the per-workspace entries of the environments that got no pass this round (deleted, or a warm writer): no pass of theirs will sweep them. */
 function sweepUnpassed(state: WorkspaceState, passed: ReadonlySet<string>): void {
-  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed]) {
+  for (const m of [state.unknownSince, state.checkpointTried, state.prepareTries, state.seedTries, state.resizeNoted, state.lowerFailed, state.parkedFree]) {
     for (const [id, t] of m) if (!passed.has(t.env)) m.delete(id);
   }
 }
@@ -446,19 +482,19 @@ async function sessionRelease(c: Ctx): Promise<Map<number, Release>> {
 
 /**
  * Parks idle ready workspaces (workspace-idle.ts) for the `waiting` requested ones that found no free slot, least recently used
- * first, less those already being parked for them. Each park checks again, after its checkpoint, that the workspace is still idle:
+ * first, less the parks already in flight in this environment, whatever started them (a yield, a wait park, a session release,
+ * the idle time): each frees a slot once it parks. Each park checks again, after its checkpoint, that the workspace is still idle:
  * one that got a call or a running task meanwhile keeps its pod. Its capacity-freed re-check lets the next pass start a waiting one.
  */
 async function yieldSlots(c: Ctx, rows: readonly WorkspaceRow[], waiting: number): Promise<void> {
-  for (const id of c.state.yielding) if (!c.state.busy.has(id)) c.state.yielding.delete(id);
-  const need = waiting - c.state.yielding.size;
-  if (need <= 0) return;
   // Ready by the rows read after this pass's moves, not only by the pass's own read.
   const ready = new Set(rows.filter((w) => w.state === "ready").map((w) => w.id));
+  // A park whose row has left `ready` has already freed its slot, so it no longer counts.
+  const need = waiting - [...c.state.parking].filter(([id, p]) => p.env === c.env.id && ready.has(id)).length;
+  if (need <= 0) return;
   const idle = await idleReady(c.d.db, c.env.id, c.now(), c.pass);
   const take = c.pass.rows.filter((w) => ready.has(w.id) && idle.has(w.id) && !c.state.busy.has(w.id)).sort((a, b) => lastActive(a) - lastActive(b)).slice(0, need);
   for (const w of take) {
-    c.state.yielding.add(w.id);
     background(c, w.id, () => park(c, w.id, "another workspace waits for its slot", async () => (await idleReady(c.d.db, c.env.id, c.now())).has(w.id)));
   }
 }
@@ -525,12 +561,6 @@ function waitParks(c: Ctx, w: WorkspaceRow, now: number, bound: "queued" | "leas
   if (wp.when === "pool-or-long" && gate.queued) return "its run waits for a gate build task that is still queued";
   return null;
 }
-
-/**
- * Whether a parked workspace stays parked though its bound call is queued: an item session's, while the pool has requests waiting
- * (workspace_wait_park). It comes back once a Task Runner leases the call (here, or the call's first tool call), or a session asks.
- */
-const waitHolds = (c: Ctx, w: WorkspaceRow): boolean => !!c.waitPark?.pressure && itemSessionOf(w) !== null;
 
 /** The re-check for a workspace that left its slot; nothing for one that held none (requested, parked). */
 async function freed(c: Ctx, from: string): Promise<void> {
@@ -868,9 +898,9 @@ function podFailure(pod: KPod): string {
 async function reviewWorkspaceDone(c: Ctx, w: WorkspaceRow): Promise<string | null> {
   const job = reviewWorkspaceJob(w);
   if (job === undefined) return null;
-  if (job === null) return w.state === "parked" && !resumesFor(c, w) ? "idle" : null;
+  if (job === null) return w.state === "parked" && !resumesOf(c, w) ? "idle" : null;
   const j = (await loadJobs(c.d.db, [job])).get(job);
-  return !j || !(j.state === "running" || (j.state === "queued" && j.resumes > 0)) ? "its job is gone" : null;
+  return jobKeepsWorkspace(j) ? null : "its job is gone";
 }
 
 async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Promise<void> {
@@ -887,8 +917,9 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     return;
   }
   if (w.state === "parked") {
-    const bound = resumesFor(c, w);
-    if (bound === "queued" && waitHolds(c, w)) return;
+    const bound = resumesOf(c, w);
+    // Held while only queued (waitHolds): the claim's slot count leaves it out by the same rule (resumePending).
+    if (bound && !resumePending(w, bound, !!c.waitPark?.pressure)) return;
     if (bound) {
       if (await resumeWorkspace(c.d.db, w.id, now)) c.d.log(`workspace launcher: workspace ${w.id} resuming for call ${w.remote_call_id} (${bound})${w.pvc ? " on its volume" : "; rebuilding from base and checkpoint"}`);
       return;
@@ -1010,7 +1041,7 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
 }
 
 /** The state of the call a parked workspace resumes for, while it has resumes left, or null. */
-const resumesFor = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => w.resume_tries < RESUME_TRIES ? boundCall(c.pass, w) : null;
+const resumesOf = (c: Ctx, w: WorkspaceRow): "queued" | "leased" | null => resumesFor(w, boundCall(c.pass, w));
 
 /**
  * The CPU request of a ready workspace's pod (workspace-cpu.ts). Logs once a resize the kubelet reports it cannot apply now.
@@ -1106,46 +1137,114 @@ async function lost(c: Ctx, w: WorkspaceRow, reason: string): Promise<void> {
  * The size of the tar of `sha` from AutoCraft's clone of `repo` (fetching the commit first when the clone lacks it), from its tree:
  * a 512-byte header per entry and each blob padded to 512 bytes. What the source size limit (`source_max_mib`) measures.
  */
-export async function sourceBytes(repo: string, sha: string): Promise<number> {
-  return (await measured(repo, sha)).bytes;
+export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {}): Promise<number> {
+  return (await measured(repo, sha, o)).bytes;
 }
 
-async function measured(repo: string, sha: string): Promise<{ g: Git; bytes: number }> {
+/** `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). */
+export type RepairOpts = { fetch?: RepairFetch };
+
+/**
+ * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
+ * blob's size reads `BAD`, a missing blob) has the clone repaired once (repairClone) and is measured again; objects still
+ * missing after it throw CloneIncompleteError.
+ */
+async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
   const g = await cloneWith(repo, sha);
-  let bytes = 1024;
-  for (const e of (await g.must(["ls-tree", "-r", "-t", "-l", "-z", sha])).split("\0")) {
-    const m = /^\d+ \w+ [0-9a-f]+ +(\d+|-)\t/.exec(e);
-    if (m) bytes += 512 + (m[1] === "-" ? 0 : Math.ceil(Number(m[1]) / 512) * 512);
+  let r = await treeBytes(g, sha);
+  if (typeof r !== "number") {
+    const repaired = await repairClone(g, repo, sha, o);
+    if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+    r = await treeBytes(g, sha);
+    if (typeof r !== "number") throw new Error(r.error);
   }
-  return { g, bytes };
+  return { g, bytes: r };
 }
+
+/** The tar size of the tree of `sha`, or why the clone cannot read it whole. */
+async function treeBytes(g: Git, sha: string): Promise<number | { error: string }> {
+  const r = await g.git(["ls-tree", "-r", "-t", "-l", "-z", sha]);
+  if (r.code !== 0) return { error: `git ls-tree failed: ${failReason(r)}` };
+  let bytes = 1024;
+  for (const e of r.stdout.split("\0")) {
+    const m = /^\d+ \w+ ([0-9a-f]+) +(\d+|-|BAD)\t/.exec(e);
+    if (m?.[2] === "BAD") return { error: `git ls-tree cannot read the size of ${m[1]}` };
+    if (m) bytes += 512 + (m[2] === "-" ? 0 : Math.ceil(Number(m[2]) / 512) * 512);
+  }
+  return bytes;
+}
+
+/** A source's tar: its size, a new stream of it for each `open`, and the failure of the newest stream when its git archive failed. */
+export type SourceTar = { bytes: number; open: () => AsyncIterable<Buffer>; failed: () => SourceArchiveError | null };
 
 /**
  * The tar of `sha` from AutoCraft's clone of `repo`, fetching the commit first when the clone lacks it. Refuses a source over
  * `limit` (sourceBytes): over the repo's source size limit (src/build/source-limit.ts) with SourceTooLargeError, over a plain
- * byte count (an extra checkout's) with an Error.
+ * byte count (an extra checkout's) with an Error. A stream whose git archive fails throws SourceArchiveError with git's reason,
+ * which is the input's failure, not an exec connection's (src/build/kube-api.ts LocalInputError); `failed` keeps it.
  */
-export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number): Promise<{ bytes: number; open: () => AsyncIterable<Buffer> }> {
-  const { g, bytes } = await measured(repo, sha);
+export async function sourceArchive(repo: string, sha: string, limit: SourceLimit | number, o: RepairOpts = {}): Promise<SourceTar> {
+  const { g, bytes } = await measured(repo, sha, o);
   if (typeof limit !== "number" && bytes > limit.bytes) throw new SourceTooLargeError(repo, sha, bytes, limit);
   if (typeof limit === "number" && bytes > limit) throw new Error(`the source of ${repo}@${sha.slice(0, 8)} is ${Math.round(bytes / 1024 ** 2)} MiB, over the ${limit / 1024 ** 2} MiB limit`);
   const env = { ...process.env, ...GIT_ENV, ...gitDirEnv(g.dir) };
+  let failure: SourceArchiveError | null = null;
   return {
     bytes,
+    failed: () => failure,
     open: async function* () {
-      const p = spawn("git", [...HARDENING, "archive", "--format=tar", sha], { env, stdio: ["ignore", "pipe", "ignore"] });
-      const closed = new Promise<number | null>((ok) => {
-        p.on("close", (code) => ok(code));
-        p.on("error", () => ok(null));
+      failure = null;
+      const p = spawn("git", [...HARDENING, "archive", "--format=tar", sha], { env, stdio: ["ignore", "pipe", "pipe"] });
+      // Only git's last lines are kept: its reason.
+      let err = "";
+      p.stderr.on("data", (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4096)));
+      // `started` is false when git could not start; a git ended by a signal closes with a null code and that signal.
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null; started: boolean }>((ok) => {
+        p.on("close", (code, signal) => ok({ code, signal, started: true }));
+        p.on("error", () => ok({ code: null, signal: null, started: false }));
       });
       try {
         for await (const chunk of p.stdout) yield chunk as Buffer;
-        if (await closed !== 0) throw new Error("git archive failed");
+        const { code, signal, started } = await closed;
+        if (code !== 0) {
+          failure = new SourceArchiveError(repo, sha, err.trim().split("\n").filter((l) => l.trim()).pop() ?? (!started ? "git could not start" : signal ? `git was killed by ${signal}` : `exit ${code} with no output`));
+          throw failure;
+        }
       } finally {
         if (p.exitCode === null) p.kill();
       }
     },
   };
+}
+
+/**
+ * Runs `send` with the tar of `sha` (sourceArchive, with its refusals). When the stream's git archive failed (`send` threw or
+ * returned), AutoCraft's clone is repaired once (repairClone) and `send` runs again with a new tar: the objects it lacked are
+ * fetched again, or another caller's repair made the clone whole meanwhile. Objects still missing after the repair throw
+ * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason).
+ */
+export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}): Promise<T> {
+  const first = await sourceArchive(repo, sha, limit, o);
+  let out: T;
+  try {
+    out = await send(first);
+  } catch (e) {
+    if (!first.failed()) throw e;
+  }
+  const failure = first.failed();
+  if (!failure) return out!;
+  const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
+  if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+  const again = await sourceArchive(repo, sha, limit, o);
+  let second: T;
+  try {
+    second = await send(again);
+  } catch (e) {
+    throw again.failed() ?? e;
+  }
+  const still = again.failed();
+  if (still) throw still;
+  return second;
 }
 
 /** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
@@ -1201,9 +1300,12 @@ const SEED_RETRY_MS = 15_000;
 /**
  * A seed failure that passes: a git command of AutoCraft's clone ended by its time limit (a stalled share; the same command
  * normally takes a second), the exec connection to the pod failing (WorkspaceInfraError, a cluster API error that passes), or
- * a network failure (push-error.ts infraOf). A source over its size limit never does: the same commit is refused again.
+ * a network failure (push-error.ts infraOf). A source over its size limit never does: the same commit is refused again. Nor does
+ * a failed git archive of AutoCraft's clone (SourceArchiveError, after withArchive's repair), or a commit the clone still lacks
+ * objects of after it (CloneIncompleteError): the same clone fails the same way.
  */
-const seedPasses = (e: unknown): boolean => !(e instanceof SourceTooLargeError) && (infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e)));
+const seedPasses = (e: unknown): boolean => !(e instanceof SourceTooLargeError) && !(e instanceof SourceArchiveError) && !(e instanceof CloneIncompleteError)
+  && (infraOf(e) !== null || /killed by SIG[A-Z]+|error dialing backend|\bEOF\b/.test(errText(e)));
 
 /** The error of a `ws` call that failed: a WorkspaceInfraError when the exec connection failed before the command's exit status. */
 const wsFailure = (r: WsCallResult, message: string): Error => (r.transport ? new WorkspaceInfraError(502, message) : new Error(message));
@@ -1217,23 +1319,35 @@ async function seed(c: Ctx, id: number): Promise<void> {
   // The fetch row recorded for this seed but not yet started or dropped.
   let fetchRow: number | null = null;
   try {
-    // A volume made for this start: an earlier seed cut off by a restart may be wiped. A source over the repo's limit fails the
-    // workspace at once (never tried again, seedPasses): the task that asked for it ends on the named wait (src/task/workspace.ts).
-    const src = await sourceArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo));
-    const untar = async () => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline - c.now()) }, c.now);
-    let r = await untar();
-    if (r.header?.kind === "error" && r.header.code === "conflict") {
+    // A volume made for this start: an earlier seed cut off by a restart (or by a failed archive) may be wiped. A source over the
+    // repo's limit, or a commit AutoCraft's clone lacks objects of that a repair did not bring, fails the workspace at once (never
+    // tried again, seedPasses): the task that asked for it ends on the named wait (src/task/workspace.ts).
+    // The clone repair between the sends (withArchive) is not the untar's time: its limit moves by the time the repair took.
+    let sentAt: number | null = null, repairedMs = 0;
+    const untar = async (src: SourceTar) => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline + repairedMs - c.now()) }, c.now);
+    const sendSeed = async (src: SourceTar) => {
+      const first = await untar(src);
+      if (src.failed() || !(first.header?.kind === "error" && first.header.code === "conflict")) return first;
       // An earlier seed was cut off (a restart): start again from an empty tree. In layout 2 /work/src links to the checkout,
       // whose `target` is a mount point that stays.
       const find = w.layout === LAYOUT_CI ? ["find", "/work/src/", "-mindepth", "1", "-maxdepth", "1", "!", "-name", "target", "-exec", "rm", "-rf", "--", "{}", "+"] : ["find", "/work/src", "-mindepth", "1", "-delete"];
       const wipe = await execWs(db, c.api, id, ["run", "300", "--", ...find], { tool: "seed", args: { wipe: true }, timeoutMs: 310_000 }, c.now);
       if (wipe.header?.kind !== "status" || wipe.header.exit !== 0) throw new Error(`could not empty /work/src: ${describeHeader(wipe.header)}`);
-      r = await untar();
-    }
+      return await untar(src);
+    };
+    const r = await withArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
+      if (sentAt !== null) repairedMs += c.now() - sentAt;
+      try {
+        return await sendSeed(src);
+      } finally {
+        sentAt = c.now();
+      }
+    }, { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
     const commit = untarCommit(r);
     if (!commit) throw wsFailure(r, `ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);
     // Before the checkpoint: the files it changes get newer mtimes when it applies.
-    const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline) : {};
+    // The untar's clone repair is not the checkouts' time either: their limit moves by it too.
+    const ci = w.layout === LAYOUT_CI ? await seedCi(c, w, deadline + repairedMs) : {};
     const checkpoint = w.base_commit ? await applyCheckpoint(c, id) : null;
     const applied = checkpoint !== null;
     const restored = !w.base_commit ? null : applied && w.checkpoint_at ? `checkpoint ${w.checkpoint_at}` : "empty";
@@ -1324,22 +1438,36 @@ async function seedKept(c: Ctx, w: WorkspaceRow, base: string, deadline: number)
 async function seedCi(c: Ctx, w: WorkspaceRow, deadline: number): Promise<Partial<Pick<WorkspaceRow, "warm" | "warm_commit">>> {
   const prepared = preparedOf(w);
   if (!prepared) throw new Error("the workspace's CI layout is missing its gate");
-  for (const x of prepared.checkouts) if (x.ref) await putExt(c, w.id, x.repo, x.ref, deadline);
+  // Each checkout's clone repair moves the limit of the checkouts after it as well.
+  let repairedMs = 0;
+  for (const x of prepared.checkouts) if (x.ref) repairedMs += await putExt(c, w.id, x.repo, x.ref, deadline + repairedMs);
   const warm = warmOf(w);
   return warm ? await warmDone(c, w, warm, true) : {};
 }
 
 const EXT_SH = 'set -e; d=/work/ext/$1; find "$d" -mindepth 1 -delete; tar -x -f "/work/.ws/$1.tar" -C "$d" --no-same-owner --no-same-permissions; rm -f "/work/.ws/$1.tar"';
 
-/** Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. */
-async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<void> {
+/**
+ * Copies a checkout the CI gate mounts at `ref` from AutoCraft's clone into the volume's `ext/<name>`. Returns the time its
+ * clone repair took (0 without one).
+ */
+async function putExt(c: Ctx, id: number, name: string, ref: string, deadline: number): Promise<number> {
   const { db } = c.d;
-  const src = await sourceArchive(name, ref, EXT_ARCHIVE_MAX_BYTES);
-  const left = () => Math.max(10_000, deadline - c.now());
-  const put = await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now);
+  // The clone repair between the sends (withArchive) is not the put's time: its limit moves by the time the repair took.
+  let sentAt: number | null = null, repairedMs = 0;
+  const left = () => Math.max(10_000, deadline + repairedMs - c.now());
+  const put = await withArchive(name, ref, EXT_ARCHIVE_MAX_BYTES, async (src) => {
+    if (sentAt !== null) repairedMs += c.now() - sentAt;
+    try {
+      return await execWs(db, c.api, id, ["put", `/work/.ws/${name}.tar`], { tool: "seed", args: { ext: name, ref, bytes: src.bytes }, stdin: src.open(), timeoutMs: left() }, c.now);
+    } finally {
+      sentAt = c.now();
+    }
+  }, { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
   if (put.header?.kind !== "ok") throw new Error(`${name} could not be copied in: ${put.error ?? describeHeader(put.header)}`);
   const r = await execWs(db, c.api, id, ["run", "300", "--", "sh", "-c", EXT_SH, "ext", name], { tool: "seed", args: { ext: name, unpack: true }, timeoutMs: 310_000 }, c.now);
   if (r.header?.kind !== "status" || r.header.state !== "exited" || r.header.exit !== 0) throw new Error(`${name} could not be unpacked (${r.error ?? describeHeader(r.header)})`);
+  return repairedMs;
 }
 
 /** The row's `warm` with seeding's note (and `more`), and its `warm_commit`. */
@@ -1415,7 +1543,7 @@ async function freshVolumeFetch(c: Ctx, w: WorkspaceRow, checkpoint: Uint8Array 
     c.d.log(`workspace launcher: workspace ${w.id}: seeded on a new volume without its crates: the environment has no crate mirror to fetch them through`);
   }
   if (need !== "fetch") return null;
-  return await f.recordSeedFetch(c.d.db, w.id, SRC_ROOT, { now: c.now });
+  return await f.recordSeedFetch(c.d.db, w.id, SRC_ROOT, { now: c.now, launcher: true });
 }
 
 /** Applies the stored checkpoint to a rebuilt tree: the diff applied, or null when there is none. Throws when it does not apply. */
@@ -1465,14 +1593,23 @@ async function checkpoint(c: Ctx, id: number): Promise<boolean> {
   }
 }
 
+/**
+ * Checkpoints and parks a ready workspace. It counts as a park in flight (WorkspaceState.parking) from its call, before its first
+ * await, so the pass that started it sees it, until it ends, parked or not.
+ */
 async function park(c: Ctx, id: number, why: string, still?: () => Promise<boolean>): Promise<void> {
-  const saved = await checkpoint(c, id);
-  if (still && !await still()) return;
-  if (!saved) c.d.log(`workspace launcher: workspace ${id}: parking without a new checkpoint; its volume is kept until one succeeds`);
-  const w = await getWorkspace(c.d.db, id);
-  if (w?.state !== "ready") return;
-  if (!await moveWorkspace(c.d.db, id, ["ready"], "parked", { pod: null }, c.now())) return;
-  if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${w.pod}: ${e.message}`));
-  c.d.log(`workspace launcher: workspace ${id} parked: ${why}`);
-  await freed(c, "ready");
+  c.state.parking.set(id, { env: c.env.id });
+  try {
+    const saved = await checkpoint(c, id);
+    if (still && !await still()) return;
+    if (!saved) c.d.log(`workspace launcher: workspace ${id}: parking without a new checkpoint; its volume is kept until one succeeds`);
+    const w = await getWorkspace(c.d.db, id);
+    if (w?.state !== "ready") return;
+    if (!await moveWorkspace(c.d.db, id, ["ready"], "parked", { pod: null }, c.now())) return;
+    if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${w.pod}: ${e.message}`));
+    c.d.log(`workspace launcher: workspace ${id} parked: ${why}`);
+    await freed(c, "ready");
+  } finally {
+    c.state.parking.delete(id);
+  }
 }

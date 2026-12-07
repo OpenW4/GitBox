@@ -215,7 +215,9 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
     const source = e instanceof SourceRefusedError ? { source: e.source } : {};
-    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300), ...source } };
+    // A refused source's error has the task's whole summary after its own words (SOURCE_SUMMARY_MAX): the setting at its end stays.
+    const max = e instanceof SourceRefusedError ? 600 : 300;
+    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, max), ...source } };
   }
 }
 

@@ -41,6 +41,13 @@ export const sourceTooLargeText = (repo: string, sha: string, bytes: number, lim
 /** Whether an error text (a failed workspace's) is a source size refusal (sourceTooLargeText). */
 export const isSourceTooLargeText = (text: string): boolean => /, over the [\d.]+ MiB source size limit \(setting source_max_mib/.test(text);
 
+/**
+ * Whether a build task's source refusal (SourceRefusal.detail) is a size refusal against the repo's limit (the worker's archive and
+ * tarball caps, and an unpack over the limit worded with its size, limit and setting: sourceOverLimitText in src/worker/tarball.ts),
+ * which clears once the limit covers the source, not a refusal of the tree for good.
+ */
+export const isSourceSizeRefusal = (detail: string): boolean => /\btoo large\b|, over the [\d.]+ MiB source size limit \(setting /i.test(detail);
+
 /** The repo's source size limit: its own `source_max_mib:<repo>`, else the instance's `source_max_mib`. */
 export async function sourceLimit(db: Db, repo: string): Promise<SourceLimit> {
   const own = settingKey(REPO_SETTINGS.sourceMaxMib.name, repo);
@@ -49,11 +56,14 @@ export async function sourceLimit(db: Db, repo: string): Promise<SourceLimit> {
   return mine !== null ? { bytes: mine * MIB, setting: own } : { bytes: c.sourceMaxMib * MIB, setting: SETTINGS.sourceMaxMib.name };
 }
 
-/** The source size limit of each of `repos` in bytes (sourceLimit), in one read. */
-export async function sourceLimits(db: Db, repos: readonly string[]): Promise<Map<string, number>> {
+/** The source size limit of each of `repos` and the setting it comes from (sourceLimit), in one read. */
+export async function sourceLimits(db: Db, repos: readonly string[]): Promise<Map<string, SourceLimit>> {
   const names = [...new Set(repos)];
   const c = await readConfig(db, [SETTINGS.sourceMaxMib.name, ...names.map((r) => settingKey(REPO_SETTINGS.sourceMaxMib.name, r))]);
-  return new Map(names.map((r) => [r, (c.repo(r).sourceMaxMib ?? c.sourceMaxMib) * MIB]));
+  return new Map(names.map((r): [string, SourceLimit] => {
+    const mine = c.repo(r).sourceMaxMib;
+    return [r, mine !== null ? { bytes: mine * MIB, setting: settingKey(REPO_SETTINGS.sourceMaxMib.name, r) } : { bytes: c.sourceMaxMib * MIB, setting: SETTINGS.sourceMaxMib.name }];
+  }));
 }
 
 /**

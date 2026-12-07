@@ -21,6 +21,9 @@
 // to them: shown on the item, sent to them and put in their inbox, never run, and it needs no runner.
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "../db/index.ts";
+import { itemDomain, JOBS_DOMAIN } from "../db/domains.ts";
+import { isConflict, isLockTimeout } from "../db/errors.ts";
+import { serialBackoffMs } from "../db/write-mode.ts";
 import { t } from "../i18n/index.ts";
 import { canActMany, permKey, PERM_READ_TTL } from "../data/access/index.ts";
 import { loadTrackedRepos, setting, SETTINGS } from "../data/control/index.ts";
@@ -37,14 +40,14 @@ import { taskRoute } from "../item/next.ts";
 import { reduceItem } from "../item/reduce.ts";
 import { loadRouteView, ownRunner, talkFor } from "../runner/core-route.ts";
 import { view } from "../item/view.ts";
-import { itemId, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
-import { COMMAND_TEXT_MAX, type CommandPart, type Parsed } from "./parsed.ts";
+import { itemId, planQuestion, proposalOf, type By, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Part, type Question, type Reduced, type ReplyLine, type RunnerFacts, type RunnerWhy, type Surface, type Talk, type View } from "../item/contract.ts";
+import type { CommandPart, Parsed } from "./parsed.ts";
 import { answersQuestion, applicable, applyCommands, expandAnswer, holdsOf, implementationPrOf, linkedOf, reviewedOf, taskAgain, type Applied } from "./apply.ts";
 import { findCycle, loadWaitGraph, type WaitEdge } from "../data/deps/index.ts";
 import { loadItems, loadRepos } from "../data/mirror/index.ts";
 import { trackedDep } from "../owners.ts";
 import type { Command, ItemResult, ReadRecord, Reading, RefusedCode, Request, RequestResult } from "./contract.ts";
-import { classifyText, type Classified } from "./classify.ts";
+import { classifyText, planChange, type Classified } from "./classify.ts";
 import { parse, withoutMention } from "./parse.ts";
 import { dropsWords, planCommands, validatePlan } from "./plan.ts";
 import { refsIn, readRecordOf, routeMessage, readingRuns, READ_BACKGROUND_WAIT_MS, READ_OWN_MAX, READ_TAKE_WAIT_MS, READ_WAIT_MS, within, type ReadContext, type ReadDeps, type ReadText } from "./read.ts";
@@ -92,8 +95,11 @@ export type RequestStore = {
   applied(db: Db, item: ItemKey, key: string): Promise<boolean>;
   /** What the person's command or answer under `key` on the item came to (its line, whether it ran), or null when there is none. */
   said(db: Db, item: ItemKey, key: string): Promise<{ line: string | null; ran: boolean } | null>;
-  /** Runs `fn` in one write transaction. */
-  write<T>(db: Db, fn: () => Promise<T>): Promise<T>;
+  /**
+   * Runs `fn` in one write transaction under the writer-lock domains `domains` (WriteOptions.locks): the items it reduces and
+   * the job queue when it queues a job, so it waits for those items' other writers instead of failing on conflicts with them.
+   */
+  write<T>(db: Db, fn: () => Promise<T>, domains: readonly string[]): Promise<T>;
   /** The app's mention names, for a reading that runs without its surface. */
   slug(db: Db): Promise<readonly string[]>;
   /**
@@ -166,8 +172,8 @@ const STORE: RequestStore = {
   // The person waits for the answer, not for what the commit started (re-checks of the items waiting on freed workspaces,
   // a stopped gate's build cancel, the step's late reads and the re-step of this item they start): that runs after the step
   // returns. So the view request() reads right after the reduce may show the item before that re-step; do not rely on the
-  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after
-  // (the read job) must await db.settled() first.
+  // answer's view including it. Inside a caller's write it runs after that one commits. A process that exits right after must
+  // await db.settled() first: the read job's own process (execJob), or a pool worker at its stop (src/runner/worker-main.ts).
   reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   view,
   ownRunner: async (db, login, item, form, quiet) => ownRunner(await loadRouteView(db, Date.now()), login, item.repo, "do", form, { quiet, row: item.row }),
@@ -180,7 +186,7 @@ const STORE: RequestStore = {
   message: loadMessage,
   applied: eventApplied,
   said: saidEventOf,
-  write: async (db, fn) => await db.write(fn),
+  write: busyWrite,
   slug: mentionNames,
   afterGraph: async (db, items) => {
     const [known, edges] = await Promise.all([loadItems(db, [...items], "ref"), loadWaitGraph(db)]);
@@ -193,6 +199,45 @@ const STORE: RequestStore = {
     };
   },
 };
+
+/**
+ * How long after its first try a person's command or message write that gave up on contention is still run again: the person
+ * waits a little longer rather than lose the command. That covers the quick give-ups (a serializable write that failed on
+ * conflicts SERIAL_TRIES times, a deadlock). A lock wait that ran out after a longer busy timeout (30 s by default on Postgres)
+ * is past it already, so that write fails after its one try.
+ */
+const BUSY_RETRY_MS = 5_000;
+
+/** Whether `e` says a write gave up on contention: a lock wait that ran out (SerializationGaveUp too), a deadlock or a serialization failure. */
+export const gaveUpOnContention = (e: unknown): boolean => isLockTimeout(e) || isConflict(e);
+
+/** The mark on an error thrown after a command's write for one of its items committed (applyReading). */
+type AfterRecord = { afterRecord?: boolean };
+
+/** The answer when a person's command or message gave up on contention (`e`): whether any of it may have been recorded. */
+export const commandBusyLine = (e?: unknown): string =>
+  (e as AfterRecord | undefined)?.afterRecord
+    ? t("AutoCraft is busy; some items of your command may have run already, so check them before sending it again.")
+    : t("AutoCraft is busy; your command was not recorded, send it again.");
+
+/**
+ * The store's write (RequestStore.write): `fn` under `domains`, run again with backoff while it gives up on contention
+ * (gaveUpOnContention) within BUSY_RETRY_MS of the first try; then its last error is thrown as it is. A failed write rolled
+ * back, and the event keys keep a rerun from recording anything twice. Inside a caller's open write it runs once: that write's
+ * own retry decides.
+ */
+async function busyWrite<T>(db: Db, fn: () => Promise<T>, domains: readonly string[]): Promise<T> {
+  if (db.inTransaction("write")) return await db.write(fn, { locks: domains });
+  const until = Date.now() + BUSY_RETRY_MS;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await db.write(fn, { locks: domains });
+    } catch (e) {
+      if (!gaveUpOnContention(e) || Date.now() >= until) throw e;
+      await new Promise((r) => setTimeout(r, serialBackoffMs(attempt)));
+    }
+  }
+}
 
 /** The job step that reads a message (src/runner/steps.ts `read`), and the prefix of a message's event key before its id. */
 export const READ_STEP = "read";
@@ -357,18 +402,10 @@ export function plannedIssue(f: Facts): boolean {
 
 /** A planned issue whose open question is its plan's (next.ts planAsk): after a plan, free text is feedback on it. */
 export function planAsked(f: Facts): boolean {
-  const q = f.question?.state === "open" ? f.question : null;
-  return plannedIssue(f) && q?.cause.kind === "recommendation" && q.cause.plan !== undefined;
+  return plannedIssue(f) && planQuestion(f.question);
 }
 
-/**
- * Text that answers a plan's question as the change to the plan it is: the sender's own words without the app's mention. Quoted
- * lines, code and HTML comments are not their words (commentLines) and are left out, as the parser leaves them out.
- */
-export function planChange(text: string, slug?: string | readonly string[]): Command[] {
-  const said = commentLines(slug ? withoutMention(text, slug) : text).filter(Boolean).join("\n").trim().slice(0, COMMAND_TEXT_MAX);
-  return said ? [{ word: "plan", instructions: said }] : [];
-}
+export { planChange };
 
 /** The plan change free text on one item makes, when that item's open question is its plan's; else null. */
 const planFeedback = (req: Request, o: RequestOptions, targets: readonly Target[]): Command[] | null => {
@@ -474,8 +511,15 @@ async function modelReading(db: Db, req: Request, s: RequestStore, o: RequestOpt
     : two
     ? t("I read this as `{command}`, or perhaps `{also}`. Nothing runs: send the one you mean.", { command: proposed, also: reading.also! })
     : t("I read this as `{command}`. Nothing runs: send `{command}` to run it.", { command: proposed });
-  // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now.
-  const commands = planCommands(reading.plan, { repo });
+  // The reading becomes the item's open question (applyReading) only when it is valid on the message's one item as it is now. Its
+  // `after` is resolved and checked for that item now, as a typed one is before it is stored; one refused proposes nothing, and
+  // the reply says why instead of asking for the command.
+  const planned = planCommands(reading.plan, { repo });
+  const after = targets.length === 1 && planned.some((c) => c.word === "after")
+    ? await checkAfter(db, s, o, targets[0]!, planned, req.actor.login, o.now?.() ?? new Date().toISOString())
+    : { commands: planned };
+  if ("line" in after) return { kind: "ambiguous", understood: proposed, rest: req.text, reply: t("I read this as `{command}`. Nothing runs. {why}", { command: proposed, why: after.line }), read: record };
+  const commands = after.commands;
   const valid = validatePlan(reading.plan, { message: req.text, items: ctx.choice, named: [...read.own, ...refsIn(req.text, repo)], repo }) === null;
   if (reading.plan.kind === "answer-yes") return { kind: "ambiguous", understood: proposed, rest: req.text, reply, yes: true, read: record };
   if (targets.length !== 1 || reading.fit !== "own" || !commands.length || !valid) return { kind: "ambiguous", understood: proposed, rest: req.text, reply, read: record };
@@ -647,7 +691,7 @@ export async function request(db: Db, req: Request, o: RequestOptions = {}): Pro
       if (await s.applied(db, first, key)) return;
       for (const [i, x] of targets.entries()) await s.reduce(db, { item: x.key, at: now, key, kind: "message", by, text: req.text, ...(i === 0 ? needs : {}) });
       await s.queueReading(db, { item: first, key });
-    });
+    }, [...targets.map((x) => itemDomain(x.key)), JOBS_DOMAIN]);
     const line = talk.state === "busy"
       ? t("Waiting for a Task Runner to read this: {n} calls ahead of yours.", { n: talk.ahead ?? 0 })
       : t("Reading your message.");
@@ -733,7 +777,7 @@ async function proposalLine(db: Db, s: RequestStore, x: Target, p: NonNullable<E
   const offDefault = f.links?.offDefault ?? [];
   if (!applicable(f.row, p.commands, linked, branchesOf(f), offDefault).ok) return null;
   const head = f.kind === "pr" ? f.github.head : null;
-  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), implementationPr: implementationPrOf(f) });
+  const dry = applyCommands(f.row, p.commands, by, { question: null, head, seenHead: head, live: f.live, author: f.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(f), holds: holdsOf(f), implementationPr: implementationPrOf(f) });
   return dry.line ? `${p.reply} ${t("On yes: {line}", { line: dry.line })}` : p.reply;
 }
 
@@ -764,9 +808,12 @@ async function noteOn(db: Db, req: Request, s: RequestStore, o: RequestOptions, 
   const r = await noteReach(db, req, s, o, named, by);
   if (!r.ok) return refused(r.code, r.line);
   const { item, to } = r;
-  await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
   const said = saidKey(req, "note");
-  await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to, read: { reader: "parser" } });
+  // The note's rows and its history event in one write: one that gives up on contention stores neither.
+  await s.write(db, async () => {
+    await s.note(db, { item, from: by.login, to, text: req.text, at: by.at });
+    await s.reduce(db, { item, at: by.at, key: said, kind: "note", by, text: req.text, to, read: { reader: "parser" } });
+  }, [itemDomain(item)]);
   return { kind: "noted", said, to, line: [t("Sent to {people}. AutoCraft runs nothing for a note.", { people: peopleText(to) }), r.cannot].filter(Boolean).join(" ") };
 }
 
@@ -817,6 +864,15 @@ export async function afterRefusal(item: ItemKey, row: ItemRow, on: readonly Ite
   return t("{ref} cannot wait for {other}: the waits would come back to it ({chain}).", { ref: refOf(item), other: on.map(refOf).join(", "), chain: (await Promise.all([...chain, item].map(shown))).join(" → ") });
 }
 
+/** The commands with each `after` resolved for the item (resolveAfter), or the line refusing one that cannot hold its work (afterRefusal). */
+async function checkAfter(db: Db, s: RequestStore, o: RequestOptions, x: Target, commands: readonly Command[], login: string, at: string): Promise<{ commands: Command[] } | { line: string }> {
+  const resolved = resolveAfter(commands, x.key, await s.tracked(db));
+  if ("line" in resolved) return resolved;
+  const on = resolved.commands.flatMap((c) => (c.word === "after" ? c.on : []));
+  const why = await afterRefusal(x.key, x.facts.row, on, await s.afterGraph(db, on), async (repo) => (await s.refusal(db, login, repo, at, o.canWrite)) === null);
+  return why ? { line: why } : resolved;
+}
+
 /** How the message was read, for its item event: the model reading's record, else the reader that read it (the parser for text nobody read closer). */
 const readOf = (r: Reading): ReadRecord => r.read ?? { reader: r.kind === "commands" ? r.reader : "parser" };
 
@@ -846,21 +902,24 @@ type ItemCheck =
 async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: RequestOptions, x: Target, asked: Command[], quietOf: () => Promise<ReadonlySet<string>>): Promise<ItemCheck> {
   const { key, facts } = x;
   const row = facts.row;
-  // `after`: resolved for this item, and refused when it cannot hold the work (afterRefusal).
+  // `after`: resolved for this item, and refused when it cannot hold the work (checkAfter).
+  const afterCheck = (list: readonly Command[]) => checkAfter(db, s, o, x, list, by.login, by.at);
   let commands = asked;
   if (asked.some((c) => c.word === "after")) {
-    const resolved = resolveAfter(commands, key, await s.tracked(db));
-    if ("line" in resolved) return { ok: false, code: "not-applicable", line: resolved.line };
-    commands = resolved.commands;
-    const on = commands.flatMap((c) => (c.word === "after" ? c.on : []));
-    const why = await afterRefusal(key, row, on, await s.afterGraph(db, on), async (repo) => (await s.refusal(db, by.login, repo, by.at, o.canWrite)) === null);
-    if (why) return { ok: false, code: "not-applicable", line: why };
+    const checked = await afterCheck(commands);
+    if ("line" in checked) return { ok: false, code: "not-applicable", line: checked.line };
+    commands = checked.commands;
   }
   const no = await questionRefusal(db, s, req, facts, commands);
   if (no) return { ok: false, ...no };
-  // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs.
+  // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs: an `after` it takes from
+  // the proposal is refused as a typed one is.
   const open = facts.question?.state === "open" ? facts.question : null;
   const runs = proposalOf(open) && answersQuestion(commands) ? expandAnswer(commands, open) : commands;
+  if (runs !== commands && runs.some((c) => c.word === "after")) {
+    const checked = await afterCheck(runs);
+    if ("line" in checked) return { ok: false, code: "not-applicable", line: checked.line };
+  }
   const asks = runs.filter((c): c is Extract<Command, { word: "do" }> => c.word === "do");
   if (asks.length > 0 && o.refuseWithoutRunner === true) {
     const quiet = await quietOf();
@@ -970,19 +1029,28 @@ async function applyReading(db: Db, req: Request, by: By, s: RequestStore, o: Re
 
   const note = readNote(reading);
   const quietOf = quietOnce(db, s, targets);
-  for (const x of targets) {
-    const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
-    if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
-    const { key } = x;
-    const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
-    // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
-    // issue saying the part is on the PR while the PR never got it.
-    await s.write(db, async () => {
-      await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
-      await handToPr(db, s, x, by, now, said, req.text);
-    });
-    const v = await s.view(db, key);
-    results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+  // Each item has a write of its own, so a failure after one committed leaves it recorded: commandBusyLine then says so.
+  let recorded = false;
+  try {
+    for (const x of targets) {
+      const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
+      if (!c.ok) { results.push({ item: x.key, ok: false, code: c.code, line: c.line }); continue; }
+      const { key } = x;
+      const base = { item: key, at: now, key: said, ...(c.seen ? { head: c.seen } : {}), by, text: req.text, commands: c.commands, read: readOf(reading) };
+      // The item's event and the PR's, which carries the instructions handed to it, in one write: a stop between them would leave the
+      // issue saying the part is on the PR while the PR never got it. Under both items' domains.
+      const pr = implementationPrOf(x.facts);
+      await s.write(db, async () => {
+        await s.reduce(db, c.question && answersQuestion(c.commands) ? { ...base, kind: "answer", questionId: c.question.id } : { ...base, kind: "command" });
+        await handToPr(db, s, x, by, now, said, req.text);
+      }, [itemDomain(key), ...(pr !== null ? [itemDomain({ repo: key.repo, number: pr })] : [])]);
+      recorded = true;
+      const v = await s.view(db, key);
+      results.push(v ? { item: key, ok: true, commands: c.commands, line: c.applied.line + note, view: v } : { item: key, ok: false, code: "not-found", line: noRecordLine(key) });
+    }
+  } catch (e) {
+    if (recorded && typeof e === "object" && e !== null) (e as AfterRecord).afterRecord = true;
+    throw e;
   }
   if (!results.some((x) => x.ok)) return refused((results[0] as Extract<ItemResult, { ok: false }>).code, results.map((x) => x.line).join(" "));
   return { kind: "applied", said, reading, items: results };

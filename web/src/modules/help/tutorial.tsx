@@ -349,7 +349,7 @@ function FollowStep() {
           {view("Needs answer")}, {view("Working")}, {view("Waiting")}, {view("Waiting for author")}, {view("On hold")}
         </Term>
         <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("the tasks running and waiting")}</Term>
-        <Term term={<A to="/merge-train">{t("Merge train")}</A>}>{t("when the queued pull requests land: each repo's merge train, car by car, with who queued each one")}</Term>
+        <Term term={<A to="/landing-queue">{t("Landing queue")}</A>}>{t("when the queued pull requests land: each repo's landing queue, car by car, with who queued each one")}</Term>
         <Term term={<A to="/agents">{t("Agents")}</A>}>{t("tasks running, waiting and finished, and on which Task Runner")}</Term>
         <Term term={t("An item's page")}>{t("its state line and the chat with AutoCraft, with the open question last; GitHub and Events beside them")}</Term>
       </Bullets>
