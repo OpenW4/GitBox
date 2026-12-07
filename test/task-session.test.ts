@@ -244,7 +244,7 @@ test("a lint step the change made fail, or cargo stopping before it built, is a 
   const allPassed = [{ step: "fetch deps", exitCode: 0, durationMs: 5, timedOut: false }, { step: "format", exitCode: 0, durationMs: 5, timedOut: false }, { step: "clippy", exitCode: 0, durationMs: 5, timedOut: false }];
   const onlyStderr = async (stderr: string) => {
     const id = await lintTask(source);
-    const tmp = tempPath(id);
+    const tmp = await tempPath(id);
     writeFileSync(tmp, stderr);
     await storeArtifact(db, id, CLIPPY_ERR_ARTIFACT, tmp);
     await finishTask(db, env, id, { results: allPassed, summary: "done" });
