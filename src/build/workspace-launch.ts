@@ -70,7 +70,8 @@ import { gateConfig } from "./gate-settings.ts";
 import { EXT_ARCHIVE_MAX_BYTES, gateStepEnv } from "../worker/environment.ts";
 import { CARGO_MARK_FILE, changedFrom, parseLsTree, type CopyMark } from "../worker/warm-copy.ts";
 import { launchOrder } from "./launch-order.ts";
-import { describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
+import { REPLY_CHANNEL } from "./workspace-relay.ts";
+import { CALL_GRACE_MS, describeHeader, endWorkspace, execInWorkspace, execWs, getCheckpoint, getWorkspace, itemSessionOf, limitsOf, LIVE_STATES, moveWorkspace, POD_STATES, RESUME_TRIES, resumeWorkspace, WorkspaceInfraError, type WorkspaceRow, type WorkspaceStateName, type WsCallResult } from "./workspaces.ts";
 import { infraOf } from "../github/push-error.ts";
 import { effect } from "../db/effects.ts";
 import { liveSessions, liveTasks, liveTasksMany } from "../data/task/index.ts";
@@ -183,12 +184,16 @@ export class WorkspaceState {
 }
 
 /**
- * Fails the calls still marked running past their deadline (their time limit plus CALL_GRACE_MS): the process that ran them
- * died (a runner or dashboard pod replaced mid-call), so nothing will settle them. A claimed tool call's deadline is its
- * claim's until its exec starts (WAIT_LIMIT and CALL_GRACE_MS); rows without a deadline are left alone. Returns the rows failed.
+ * Fails the calls still marked running more than CALL_GRACE_MS past their deadline (their time limit plus CALL_GRACE_MS): the
+ * process that ran them died (a runner or dashboard pod replaced mid-call), so nothing will settle them. A claimed tool call's
+ * deadline is its claim's until its exec starts (WAIT_LIMIT and CALL_GRACE_MS); rows without a deadline are left alone. The
+ * margin is longer than the relay's wait between polls, so a live relay settles its own call first (failStuckCalls). Each row
+ * failed gets a REPLY_CHANNEL notice, so a waiter still listening reads it at once. Returns the ids failed.
  */
-export async function sweepStuckCalls(db: Db, now: number): Promise<number> {
-  return await failStuckCalls(db, new Date(now).toISOString());
+export async function sweepStuckCalls(db: Db, now: number): Promise<number[]> {
+  const failed = await failStuckCalls(db, new Date(now).toISOString(), CALL_GRACE_MS);
+  for (const id of failed) await db.notify(REPLY_CHANNEL, String(id));
+  return failed;
 }
 
 type EnvRow = { id: string; enabled: boolean; settings: unknown; reportedWorkspaceSlots: number | null };
