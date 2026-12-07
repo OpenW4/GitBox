@@ -2,10 +2,12 @@
 // thing its wait names, and keeps its wait without loading its facts while that state says next() would give the same wait.
 // Conservative: a kind or a case not covered here, and any input missing, means the full step.
 import type { Db } from "../db/index.ts";
-import { itemId, type ItemKey, type ItemRow, type PodFacts, type RecheckKey, type Wait } from "./contract.ts";
+import { itemId, type ItemKey, type ItemRow, type PodFacts, type RecheckKey, type Tries, type TriesKey, type Wait } from "./contract.ts";
 import { HARNESS_KINDS, type HealthLayer, type Task, type TaskKind } from "../task/contract.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { liveTasksMany } from "../data/task/index.ts";
+import { loadItemRow } from "../data/item/index.ts";
+import { liveTasksMany, triesAt } from "../data/task/index.ts";
+import { isSessionEnvProblem } from "../build/envs.ts";
 import { loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
 import { loadEnvs } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
@@ -21,9 +23,10 @@ import { redMainHead } from "./red-main.ts";
  * - `item`: the mirror's state of the item waited on (`OPEN`, `MERGED`, `CLOSED`; null: not mirrored).
  * - `pod`: the workspace pool as the facts read it (podsOf, with the item's own held workspace).
  * - `runner`: the item's live tasks, the routing pass ahead (aheadFor), whether the PR is quiet, and whether its branch is a
- *   red-main branch (whose routing the full step reads).
+ *   red-main branch (whose routing the full step reads); and what next() checks before the runner: the workspace pool, the
+ *   pipeline and repo switches, the active trips and the item's tries.
  * - `infra`: whether the layer's check passes, whether it has a stored check, the newest release of new code, and on the pod and
- *   workspace layers the session environment's stalled volume provisioner.
+ *   workspace layers the session environment's stalled volume provisioner and whether the pool is misconfigured.
  * - `paused`: the pipeline switch, the repo's switch, the active trips, whether the item's author is outside (read for a surge
  *   wait only; null: not read), and whether its branch is a red-main branch.
  * - `access`: nothing; no access wait holds (waitHolds).
@@ -31,8 +34,11 @@ import { redMainHead } from "./red-main.ts";
 export type WaitState =
   | { kind: "item"; state: string | null }
   | { kind: "pod"; pods: PodFacts }
-  | { kind: "runner"; live: readonly Task[]; ahead: AheadView; quiet: boolean; redBranch: boolean }
-  | { kind: "infra"; healthy: boolean; checked: boolean; releasedAt: string | null; volumes?: string }
+  | {
+    kind: "runner"; live: readonly Task[]; ahead: AheadView; quiet: boolean; redBranch: boolean;
+    pods: PodFacts; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; tries: Partial<Record<TriesKey, Tries>>;
+  }
+  | { kind: "infra"; healthy: boolean; checked: boolean; releasedAt: string | null; volumes?: string; misconfigured?: string }
   | { kind: "paused"; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; outside: boolean | null; redBranch: boolean }
   | { kind: "access" };
 
@@ -44,6 +50,13 @@ function itemOfRef(ref: string): ItemKey | null {
 }
 
 const POOL_LAYERS: readonly HealthLayer[] = ["pod", "workspace"];
+
+/** The workspace pool as the facts read it, with the item's own held workspace. */
+async function podsFor(db: Db, item: ItemKey, nowMs: number): Promise<PodFacts> {
+  const envs = await sessionEnvironments(db, nowMs);
+  const pool = await workspacePool(db, envs, nowMs);
+  return podsOf(envs, { active: pool.active, holds: pool.holders.has(itemId(item)) });
+}
 
 /**
  * Reads what `on`, the key that woke `item`, names (WaitState): a few statements, issued at once so they join the caller's
@@ -61,13 +74,20 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
     }
     case "pod": {
       if (on.ref !== `workspace:${item.repo}`) return null;
-      const envs = await sessionEnvironments(db, nowMs);
-      const pool = await workspacePool(db, envs, nowMs);
-      return { kind: "pod", pods: podsOf(envs, { active: pool.active, holds: pool.holders.has(itemId(item)) }) };
+      return { kind: "pod", pods: await podsFor(db, item, nowMs) };
     }
     case "runner": {
-      const [live, ahead, quiet, mirror] = await Promise.all([liveTasksMany(db, [item]), aheadFor(db, nowMs), loadQuiet(db, [itemId(item)]), loadItems(db, [item], "pr")]);
-      return { kind: "runner", live: live.get(itemId(item)) ?? [], ahead, quiet: quiet.size > 0, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? "") };
+      const id = itemId(item);
+      const [live, ahead, quiet, mirror, row, pods, cfg, tracked, trips, core] = await Promise.all([
+        liveTasksMany(db, [item]), aheadFor(db, nowMs), loadQuiet(db, [id]), loadItems(db, [item], "pr"), loadItemRow(db, item), podsFor(db, item, nowMs),
+        readConfig(db, ["pipeline_enabled"]), loadTrackedRepos(db, [item.repo]), loadTrips(db, { active: true }), loadCoreHealth(db),
+      ]);
+      const pr = mirror.get(id);
+      const tries = await triesAt(db, item, row?.kind === "pr" ? pr?.head_oid ?? null : null, row?.triesSince ?? null, core.releasedAt ?? null);
+      return {
+        kind: "runner", live: live.get(id) ?? [], ahead, quiet: quiet.size > 0, redBranch: !!redMainHead(pr?.head_ref ?? ""),
+        pods, pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(item.repo)?.on ?? false, trips: new Set(trips.keys()), tries,
+      };
     }
     case "infra": {
       const layer = on.ref;
@@ -75,8 +95,11 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
       const [healthy, core, envs] = await Promise.all([
         layerHealthyNow(layer, db), loadCoreHealth(db), POOL_LAYERS.includes(layer) ? loadEnvs(db, { enabled: true, nowMs }) : Promise.resolve(null),
       ]);
-      const volumes = envs ? podsOf(envs).volumes : undefined;
-      return { kind: "infra", healthy, checked: core.layers[layer] !== undefined, releasedAt: core.releasedAt ?? null, ...(volumes !== undefined && { volumes }) };
+      const { volumes, misconfigured } = envs ? podsOf(envs) : { volumes: undefined, misconfigured: undefined };
+      return {
+        kind: "infra", healthy, checked: core.layers[layer] !== undefined, releasedAt: core.releasedAt ?? null,
+        ...(volumes !== undefined && { volumes }), ...(misconfigured !== undefined && { misconfigured }),
+      };
     }
     case "paused": {
       const by = on.ref.startsWith("switch:") || on.ref === "surge" || on.ref.startsWith("breaker:");
@@ -101,13 +124,16 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
 
 /**
  * Whether next() over the item's full facts would give the row's wait again, as far as `state` (read for key `on`) tells: the row
- * waits on `on`, and the thing it names has not moved. Only true where that is certain from `state` and the row; a change to an
- * earlier hold of next() sends events of its own. Pure.
+ * waits on `on`, and the thing it names has not moved. Only true where that is certain from `state` and the row. A key reaches an
+ * item only through its stored wait's kind and ref, so a change to an earlier hold of next() does not wake a wait of a later
+ * kind: the runner check reads those holds too (nothingEarlierHolds). Pure.
  * - item: the item waited on (an implementation PR, a blocker, an upstream PR) is open in the mirror.
  * - pod: the session environment is set up, has no free slot for a pushing or a read-only task, and is as healthy as the wait says.
- * - runner: the waiting task is still queued and its route, rebuilt as the facts build it, gives the same wait.
+ * - runner: the waiting task is still queued, nothing next() checks before the runner holds it, and its route, rebuilt as the
+ *   facts build it, gives the same wait.
  * - infra: a wait with no end while the layer's check still fails (on the pod and workspace layers, with the same stalled
- *   provisioner); a wait that ends at a time on another layer while that time is ahead, the layer passes and has the same kind of
+ *   provisioner), before its `until` when it names one; a misconfigured session pool's wait while the pool is still misconfigured
+ *   the same way; a wait that ends at a time on another layer while that time is ahead, the layer passes and has the same kind of
  *   check, and no new code came since it began. A deploy wait takes the full step.
  * - paused: the switch, surge or breaker pause covering the wait's step is still the one the wait names.
  * - access: never: no step makes an access wait any more, so the full step leaves it.
@@ -128,6 +154,7 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
       const id = w.detail.taskId;
       const task = id === undefined ? undefined : state.live.find((t) => t.id === id);
       if (!task || task.state !== "queued" || task.kind !== w.detail.task || HARNESS_KINDS.includes(task.kind)) return false;
+      if (!nothingEarlierHolds(row, task, state, now)) return false;
       const routes = itemRoutes(state.ahead, row, liveOf(state.live), { quiet: row.kind === "pr" && state.quiet, redMain: false });
       return sameWaitBody(runnerWait(task, { item: row.item, row, now, ...routes }, id), w);
     }
@@ -135,7 +162,13 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
       if (state.kind !== "infra") return false;
       const d = w.detail, pool = POOL_LAYERS.includes(d.layer);
       if (d.layer !== w.ref || d.layer === "harness") return false;
-      if (d.ends === undefined) return !state.healthy && (pool ? state.volumes : undefined) === d.volumes;
+      if (d.ends === undefined) {
+        // A misconfigured session pool's wait ends when the environments are fixed, whatever the stored check says.
+        if (d.layer === "workspace" && d.error !== undefined && isSessionEnvProblem(d.error)) return state.misconfigured === d.error;
+        // A wait that names the time its rerun goes holds only before it.
+        if (d.until !== undefined && !(Date.parse(now) < Date.parse(d.until))) return false;
+        return !state.healthy && (pool ? state.volumes : undefined) === d.volumes;
+      }
       if (d.ends === "deploy" || pool || !state.healthy || d.until === undefined || !(Date.parse(now) < Date.parse(d.until))) return false;
       if (state.checked !== (d.ends === "check")) return false;
       return state.releasedAt === null || state.releasedAt <= w.since;
@@ -153,6 +186,21 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
     default:
       return false;
   }
+}
+
+/**
+ * Whether none of the holds next() (queuedHold) checks before the runner applies to the queued `task`, as far as `state` tells: no
+ * pause covering its kind (a tripped surge takes the full step: who is outside is not read), no hold from its tries (a source
+ * size, an incomplete clone, an infra failure, AutoCraft's own fault), no backoff, no upstream pull request of an autorepin, and
+ * a session environment with a free slot for it.
+ */
+function nothingEarlierHolds(row: ItemRow, task: Task, s: Extract<WaitState, { kind: "runner" }>, now: string): boolean {
+  if (s.trips.has(OUTSIDE_SURGE_KEY)) return false;
+  if (pausesOf({ row, repo: row.item.repo, repoOn: s.repoOn, pipelineOn: s.pipelineOn, outside: false, trips: s.trips, mergeLimit: null })[task.kind]) return false;
+  if (Object.values(s.tries).some((t) => t && (t.lastFault || t.lastLayer !== undefined || t.lastSource || t.lastClone))) return false;
+  if (task.notBefore && task.notBefore > now) return false;
+  if (task.kind === "do" && task.trigger.preset === "autorepin") return false;
+  return !s.pods.misconfigured && !!(task.pushes ? s.pods.workspace : s.pods.readOnly ?? s.pods.workspace);
 }
 
 /** Two waits alike but for their start: kind, ref, time and detail, with absent and undefined fields the same. */

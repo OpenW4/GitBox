@@ -61,7 +61,11 @@ export type ReduceDeps = {
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
   itemKindOf: (db: Db, item: ItemKey) => Promise<ItemKind | null>;
   loadFacts: typeof loadFacts;
-  /** The facts of a single-item load after the step's own writes, from the item's own rows alone; null: load them in full. */
+  /**
+   * The facts of a single-item load after the step's own writes: the item's live tasks, open question, task window, effects and
+   * tries are read again, and assembled over the shared reads of the earlier load (the routing view, the pool, the quiet set,
+   * the mirror rows); null: load them in full.
+   */
   refreshFacts: typeof refreshFacts;
   /** For a re-check woken by its wait's own key: the state of what the key names (src/item/wait-check.ts); runs before the prefetches. */
   readWaitState: typeof readWaitState;

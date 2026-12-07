@@ -13,7 +13,7 @@ import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
 import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, reviewFacts } from "../src/item/facts.ts";
-import { waitHolds, type WaitState } from "../src/item/wait-check.ts";
+import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check.ts";
 import type { AheadView } from "../src/runner/core-route.ts";
 import type { RunnerRow } from "../src/data/runners/types.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
@@ -21,7 +21,7 @@ import { OUTSIDE_SURGE_KEY } from "../src/data/control/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
-import { ensureItemRow, loadItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, itemsWaitingOn, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
 import { endRun, insertRun, insertTask, loadRun, moveTask, newestRunOf, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
@@ -1345,7 +1345,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const routed = (r: RunnerRow) => {
     const base = prFactsOf({ live: liveOf([fix]) });
     const f = { ...base, ...itemRoutes(aheadOf(r), base.row, base.live, { quiet: false, redMain: false }) };
-    return { f, state: { kind: "runner" as const, live: [fix], ahead: aheadOf(r), quiet: false, redBranch: false } };
+    return { f, state: { kind: "runner" as const, live: [fix], ahead: aheadOf(r), quiet: false, redBranch: false, pods: base.pods, pipelineOn: true, repoOn: true, trips: new Set<string>(), tries: {} } };
   };
   const busy = routed(runnerRow({ slots: 2, leased: 1 })), idle = routed(runnerRow());
   assert.equal(agrees(busy.f, busy.f, busy.state), true);
@@ -1356,6 +1356,19 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   // A wait whose task a runner claimed meanwhile does not hold, whatever the route says.
   assert.equal(waitHolds({ ...busy.f.row, state: "waiting", wait: waitOfNext(next(busy.f)) }, { kind: "runner", ref: "login:mira" }, { ...busy.state, live: [{ ...fix, state: "running" }] }, at(10)), false);
 
+  // What next() checks before the runner ends the runner wait too, whichever key woke it: a full pool, a misconfigured one, the
+  // pipeline switch off for an automatic task, an infra failure in the task's tries.
+  const noSlot: PodFacts = { workspace: false, readOnly: false, build: true };
+  const noEnvironment: PodFacts = { workspace: false, build: false, misconfigured: "no kubernetes environment is enabled" };
+  for (const pods of [noSlot, noEnvironment]) assert.equal(agrees(busy.f, { ...busy.f, pods }, { ...busy.state, pods }), false);
+  const autoRow = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
+  const autoBusy = { ...busy.f, row: autoRow, ...itemRoutes(aheadOf(runnerRow({ slots: 2, leased: 1 })), autoRow, busy.f.live, { quiet: false, redMain: false }) };
+  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) };
+  assert.equal(agrees(autoBusy, autoBusy, busy.state), true);
+  assert.equal(agrees(autoBusy, switchedOff, { ...busy.state, pipelineOn: false }), false);
+  const failedLayer = { [triesKey(fix)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
+  assert.equal(agrees(busy.f, { ...busy.f, tries: failedLayer, infra: { runner: T0 } }, { ...busy.state, tries: failedLayer }), false);
+
   // infra: the layer's check fails, then passes; a backoff with no stored check before its time, then after it.
   const failed = (o: Partial<PrFacts>) => prFactsOf({ live: liveOf([fix]), ...o });
   assert.equal(agrees(failed({ infra: { runner: T0 } }), failed({ infra: { runner: T0 } }), { kind: "infra", healthy: false, checked: false, releasedAt: null }), true);
@@ -1365,6 +1378,17 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const ahead = at(10), past = new Date(Date.parse(at(9)) + infraRetryMs(INFRA_FAILURES_MAX) + 60_000).toISOString();
   assert.equal(agrees(backoff(ahead), backoff(ahead), { kind: "infra", healthy: true, checked: false, releasedAt: null }), true);
   assert.equal(agrees(backoff(ahead), backoff(past), { kind: "infra", healthy: true, checked: false, releasedAt: null }), false);
+
+  // A misconfigured session pool's wait ends once the environments are fixed, though the layer's stored check still fails.
+  const misconfigured = failed({ pods: noEnvironment }), fixedPool = failed({ pods: { workspace: true, build: true } });
+  const checkFails = { kind: "infra" as const, healthy: false, checked: true, releasedAt: null };
+  assert.equal(agrees(misconfigured, misconfigured, { ...checkFails, misconfigured: noEnvironment.misconfigured }), true);
+  assert.equal(agrees(misconfigured, fixedPool, checkFails), false);
+  // A pod wait that names the hour's end holds before it, and not after it.
+  const hourly: Wait = { kind: "infra", ref: "pod", since: T0, detail: { layer: "pod", error: "the build could not run", until: at(20) } };
+  const hourlyRow: ItemRow = { ...busy.f.row, state: "waiting", wait: hourly };
+  assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(10)), true);
+  assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(30)), false);
 
   // paused: the repo's switch is off, then on; the outside surge is tripped, then cleared.
   const auto = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
@@ -1411,7 +1435,10 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
     assert.deepEqual(await loadItemRow(db, key(1)), stored, "the row is untouched");
     const full = await db.meter(() => recheckItem(db, key(1), at(1), "recheck"));
     assert.equal(full.value.after, "waiting", "the full step finds the same wait");
-    assert.ok(dry.stats.statements <= 4, `a dry re-check reads a few statements (${dry.stats.statements})`);
+    // The dry step reads the items the key wakes and what the quick check reads (the row and the state of what the key names), nothing more.
+    const woken = await db.meter(() => itemsWaitingOn(db, moved.keys));
+    const quick = await db.meter(() => db.read(() => db.together(() => Promise.all([lockItemRow(db, key(1)), readWaitState(db, key(1), { kind: "item", ref: prRef }, at(1))]))));
+    assert.ok(dry.stats.statements <= woken.stats.statements + quick.stats.statements, `a dry re-check reads no more than the key lookup and the quick check (${dry.stats.statements} against ${woken.stats.statements} and ${quick.stats.statements})`);
     assert.ok(dry.stats.statements * 10 < full.stats.statements, `far fewer than the full step (${dry.stats.statements} against ${full.stats.statements})`);
 
     // A command that queues a task writes, and the step reads its writes back without loading the facts again.
