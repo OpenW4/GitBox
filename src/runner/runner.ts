@@ -696,20 +696,21 @@ export class Runner {
    * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, the merge train's
    * among them, then `task` jobs in claim order, the merge path's first), then the rest by id; `task` jobs only while JOBS_OTHER
    * processes stay free and, under task_admission `inflight`, while fewer task runs than its limit are in flight (src/runner/admission.ts).
-   * A job whose step calls Claude (under `inflight`, one that is not a task job) starts only while a Task Runner
-   * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
-   * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
-   * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
-   * spans repos and is asked about none. Such a job with a repo starts only while a Task Runner may take its calls (the taker
-   * rule, src/remote/takers.ts); a job no Task Runner may take waits queued. The room is read once per pass; each start, and each
-   * Claude job still preparing its call, holds a slot of one user who would take it.
+   * A job whose step calls Claude (but a task job under `inflight`, and a resumed task job under `jobs`, whose run is bound
+   * already: roomGated) starts only while a Task Runner user who would take its calls (its repo, its step's task and, for a lane
+   * job, its item; the people whose started work it is first) has a slot left after the queued calls that user would take
+   * (src/remote/room.ts jobRoom), so processes do not sit waiting for slots, unless no job of its step runs. Calls no free runner
+   * takes hold nobody's room. A job without a repo param spans repos and is asked about none. Such a job with a repo starts only
+   * while a Task Runner may take its calls (the taker rule, src/remote/takers.ts); a job no Task Runner may take waits queued. The
+   * room is read once per pass; each start that needed room, and each such Claude job still preparing its call, holds a slot of
+   * one user who would take it.
    *
    * Under job_host `workers` the pass starts nothing: each job it would start is dispatched to the job workers (dispatchJobs), which
    * claim them in this pass's order. Its job processes are the fresh workers' room (loadDispatchRoom), not the job cap, and with no
    * ceiling of its own: task runs keep the in-flight limit under `inflight`. The running jobs, and the dispatched jobs no worker has
    * claimed yet, take that room. A job already dispatched (a woken or resumed one keeps its dispatch) passes the room check and only
-   * takes its place in the order; each unclaimed Claude one holds a slot of the model queue's room, as a start does, and each new
-   * unclaimed task job is in flight. One whose step this build lacks is failed.
+   * takes its place in the order; each unclaimed Claude one that needs room holds a slot of the model queue's room, as a start
+   * does, and each new unclaimed task job is in flight. One whose step this build lacks is failed.
    */
   private async startJobs(read: TickReads): Promise<void> {
     this.admissionIdle = null;
@@ -779,7 +780,7 @@ export class Runner {
         // A new task job is in flight from its dispatch; taskCounts counts a queued one only once it has resumed.
         admitted(adm, { task: q.step === "task", resumed: q.resumes > 0 });
         const step = steps.get(q.step);
-        if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task")) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
+        if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task", q.resumes > 0)) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
       }
     } else {
       // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
@@ -787,7 +788,7 @@ export class Runner {
       for (const j of running) {
         const r = this.running.get(j.id), step = steps.get(j.step);
         if (!r || calling.get(j.id) !== false || nowMs - r.startedAt > PREPARING_MS || !step) continue;
-        if (isClaude(step, j.params) && roomGated(adm, j.step === "task")) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
+        if (isClaude(step, j.params) && roomGated(adm, j.step === "task", j.resumes > 0)) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
       }
     }
     const pids: Promise<unknown>[] = [];
@@ -832,8 +833,8 @@ export class Runner {
           if (why) failed.push({ id: q.id, error: why });
           continue;
         }
-        // Nothing of the step runs: it starts anyway, and takes a slot of the room.
-        const gated = claude && roomGated(adm, job.task);
+        // Nothing of the step runs: it starts anyway, and takes a slot of the room. A resumed task job takes none (roomGated).
+        const gated = claude && roomGated(adm, job.task, job.resumed);
         if (gated && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
         if (workers) {
           picked.add(q.id);
