@@ -54,8 +54,10 @@ export const takeoverDeps: TakeoverDeps = {
   async classify(db, task, input) {
     return readClassification((await askTaskRunner(db, task, "takeover.classify", [input], "review takeover's reading")).text);
   },
+  // The proof runs after the session's push, and takeoverRun keeps its failure as the result's error instead of ending the try: a
+  // call given back would not be retried and would leave every point unproven, so it waits for the runner instead (askTaskRunner).
   async prove(db, task, input) {
-    return readProof((await askTaskRunner(db, task, "takeover.proof", [input], "review takeover's proof")).text, input.points.length);
+    return readProof((await askTaskRunner(db, task, "takeover.proof", [input], "review takeover's proof", { giveBack: false })).text, input.points.length);
   },
   async tree(_db, task, from, head) {
     const { repo } = task.item;

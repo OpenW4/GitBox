@@ -6,15 +6,16 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
-  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
+import { isSourceSizeRefusal } from "../build/source-limit.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, questionsOf } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
@@ -669,10 +670,20 @@ function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiF
   const skipped = (e: EffectRow): boolean => e.state === "done" && typeof (e.result as { skipped?: unknown } | null)?.skipped === "string";
   const last = [...sent].reverse().find((e) => !skipped(e));
   if (!last) return { sent: sent.length, last: null };
-  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown } | null;
+  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown; ours?: unknown } | null;
   // `ciRun`: the AutoCraft CI run the restart ran again, beside the workflow runs it reran.
   const ci = typeof r?.ciRun === "number" ? 1 : 0;
-  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error } };
+  const ours = r?.ours === true ? { ours: true as const } : {};
+  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error, ...ours } };
+}
+
+/** Marks a restart that reran nothing once a person answered the head's ci-silent question after it (CiFacts.restart `answered`). */
+async function answeredAt(db: Db, item: ItemKey, head: string, restart: CiFacts["restart"]): Promise<CiFacts["restart"]> {
+  const last = restart?.last;
+  if (!restart || !last || !fruitlessRestart(last)) return restart;
+  const answered = (await questionsOf(db, item)).some((q) => q.cause.kind === "cannot" && q.cause.rule === "ci-silent" && q.cause.head === head
+    && q.answer !== undefined && Date.parse(q.answer.by.at) > Date.parse(last.at));
+  return answered ? { ...restart, last: { ...last, answered: true } } : restart;
 }
 
 /**
@@ -1327,7 +1338,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     loadEnvs(db, { enabled: true, nowMs }),
     mergeLimit === null ? Promise.resolve(null) : countMerges(db, { since: limitSince }),
     Promise.all(present.map(async (k) => {
-      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: 500 }), effectsOf(db, k)]);
+      const [question, tasks, effects] = await Promise.all([openQuestion(db, k), tasksOf(db, k, { limit: TASK_WINDOW }), effectsOf(db, k)]);
       return { k, question, tasks, effects };
     })),
     loadItemReads(db, prKeys),
@@ -1691,7 +1702,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       seenAt,
       medianMs: noCheckReported(ciSum) || ciSum.state === "unread" ? await medianOf(k.repo) : null,
       ...(ciSum.state === "unread" ? await readErrorOf(k.repo).then((readError) => (readError !== undefined ? { readError } : {})) : {}),
-      restart: restartAt(effects, head),
+      restart: await answeredAt(db, k, head, restartAt(effects, head)),
       ...(build ? { build } : {}),
     };
     // A red head with new failures may have taken them in with the default branch, or the default branch may fail them now:
@@ -1730,6 +1741,14 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       changesRequested: changesRequestedOf(k, row, maxIso(pushedAt, commented), tasks),
       reviewsUnread: reviewsUnreadOf(k),
     };
+    // A car base an earlier conflict task found takes no resolution at this head: the questions are read only then. The newest 500
+    // tasks are the facts' window; when it is full and holds no finding, the whole history is read, as runConflict reads it.
+    const onto = r?.conflict?.main;
+    if (onto !== undefined) {
+      const defaultHead = latestMain.get(k.repo)?.head_sha ?? null;
+      const all = unbuildableTask(tasks, onto, head) || tasks.length < TASK_WINDOW ? tasks : await tasksOf(db, k);
+      if (unbuildableTask(all, onto, head)) merge.unbuildable = unbuildableBase(all, await questionsOf(db, k), onto, head, defaultHead);
+    }
     const afterUpdate = afterUpdateOf(row, tasks, edges, head, readAt, question?.state === "open" ? question.taskId ?? null : null);
     const facts: PrFacts = {
       ...base, kind: "pr",
@@ -1755,6 +1774,37 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     out.set(key, facts);
   }
   return out;
+}
+
+/** How many of an item's newest tasks the facts read of a pull request. */
+const TASK_WINDOW = 500;
+
+/**
+ * The newest done conflict task of the item that started at `head` and found car base `base` cannot be built (TaskResult.carBase
+ * `unbuildable`; a `gone` end is read again live, and a size refusal clears once the source size limit covers it).
+ */
+function unbuildableTask(tasks: readonly Task[], base: string, head: string): Task | null {
+  let found: Task | null = null;
+  for (const t of tasks) {
+    const c = t.result?.carBase;
+    if (t.kind === "conflict" && t.state === "done" && t.headAtStart === head && c?.base === base && c.why === "unbuildable" && !isSourceSizeRefusal(c.detail) && (!found || t.id > found.id)) found = t;
+  }
+  return found;
+}
+
+/**
+ * MergeFacts.unbuildable for car base `base` at `head`: the newest done conflict task of the item that started at that head and
+ * whose end found the base takes no resolution, and whether a `cannot` question with rule `base-unbuildable` was already asked
+ * for it (any state) at that head and default branch head `defaultHead` (as causeHolds reads them). Null when no task found it.
+ * Pure.
+ */
+export function unbuildableBase(tasks: readonly Task[], questions: readonly Question[], base: string, head: string, defaultHead: string | null): UnbuildableBase | null {
+  const t = unbuildableTask(tasks, base, head);
+  const found = t?.result?.carBase;
+  if (!t || !found) return null;
+  const asked = questions.some((q) => q.cause.kind === "cannot" && q.cause.rule === "base-unbuildable" && q.cause.base === base && q.cause.head === head
+    && (q.cause.defaultHead === undefined || q.cause.defaultHead === defaultHead));
+  return { base, why: "unbuildable", detail: found.detail, taskId: t.id, asked };
 }
 
 /** The PR's head repository is the pipeline account's fork of the repo: a PR AutoCraft opened on the legacy identity. */

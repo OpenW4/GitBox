@@ -6,9 +6,11 @@ export type EvalVerdict = "defect" | "not-defect" | "detector-wrong" | "failed";
 /**
  * One piece of evidence: a stable id (`job:9`, `call:45`, `run:12` (a task run), `build:30`, `audit:777`, `check:runner`, `item:app#3`,
  * `car:1021`, `agent-run:88`, `question:7`, `task:41`), its time and one line; `ref` the item it is about, `repo` the repo of one about no
- * item; `issue`: an `item:` record's item is an issue, not a pull request.
+ * item; `issue`: an `item:` record's item is an issue, not a pull request. `detail`: the raw error text the line is about, which the
+ * monitor shows to staff only (the hourly eval reads the two joined, see withDetail). A line that sets it keeps the error out of
+ * `note`; some lines still put error text in `note` (rate-drop, which is staff-only, and a stalled car's CI-start error).
  */
-export type EvalEvidence = { id: string; at: string; note: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
+export type EvalEvidence = { id: string; at: string; note: string; detail?: string; ref?: { repo: string; number: number }; repo?: string; issue?: boolean };
 
 export type EvalCause = {
   key: string;
@@ -44,14 +46,17 @@ export type EvalFacts = {
   audit: { rowid: number; at: string; action: string; target: string | null; error: string | null }[];
   merged: { repo: string; number: number; mergedAt: string; calls: number; costUsd: number; byPrompt: Record<string, number> }[];
   /**
-   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `steps` (each plan step's
-   * reported time) only for those that ended since `sinceMs`.
+   * Build tasks that ended done or failed since `buildsSinceMs`, and those claimed or running now; `plan` (the names of the steps
+   * the task planned, sorted) for each of them, `steps` (each plan step's reported time) only for those that ended since `sinceMs`.
    */
-  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; steps: { step: string; durationMs: number }[] | null }[];
-  /** Item core task runs claimed since `sinceMs`, with their task's kind and item; `firstCallId` is the run's first model call. */
+  builds: { id: number; step: string; repo: string; number: number | null; state: string; queuedAt: string; claimedAt: string | null; endedAt: string | null; plan: string[]; steps: { step: string; durationMs: number }[] | null }[];
+  /**
+   * Item core task runs claimed since `sinceMs`, with their task's kind and item; `taskState` is the task's state now (queued,
+   * running, done or cancelled), not when the run ended; `firstCallId` is the run's first model call.
+   */
   taskRuns: {
     id: number; taskId: number; kind: string; repo: string; number: number; try: number; claimedAt: string; endedAt: string | null; endKind: string | null; outcome: string | null;
-    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null;
+    layer: string | null; error: string | null; workspaceId: number | null; firstCallId: number | null; taskState: string;
   }[];
   /** The first model calls of those runs (remote_calls; times in epoch ms). */
   firstCalls: { id: number; state: string; since: number; leasedAt: number | null; startedAt: number | null }[];

@@ -240,10 +240,14 @@ test("node:test output: each failing test is keyed by file and name, a killed fi
 
 test("a node:test log that does not name every failure cannot be compared; a failing TODO is no failure", async () => {
   const { headFailures } = await import("../src/mainci/no-new.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
   const bad = (extra: string) => headFailures({ head: "h", checks: [{ name: "unit", conclusion: "failure", runId: 1, steps: [{ job: "j", step: "test", tail: nodeLog({ ms: "1", line: 62, stack: 73, extra }) }] }] })["unit"]!.bad;
   assert.equal(bad("test at test/a.test.ts:1:1\n⚠ not done yet (2ms) # TODO"), null);
   assert.ok(bad("(cut short: the whole output is in /tmp/spec.log)"), "cut short by scripts/test.ts");
   assert.ok(bad(`test at test/a.test.ts:1:1\n✖ x${" ".repeat(100_000)}y (2ms)`), "an over-long name");
+  const spaced = `failures by file (1 files):\n    1  test/a.test.ts -- x${" ".repeat(100_000)} y`;
+  assert.ok(summaryTests(spaced)?.includes("test/a.test.ts"), "a list line whose comment has a long run of spaces before U+2028");
+  assert.equal(missedTests(spaced), null, "such a line does not leave the log uncomparable");
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ a\u0007b (2ms)"), "a control character");
   assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");

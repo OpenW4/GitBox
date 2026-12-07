@@ -49,7 +49,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { movedFrom, movedOnTop, pausedMembers, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -189,10 +189,10 @@ async function newOf(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): P
  * it, each from its own old car (`parentId`), so the red car the PRs were ejected from is the parent or a car below it.
  */
 async function lineageOf(ctx: PassCtx, car: Car): Promise<Ejection[]> {
-  // A moved car (moveRed) holds the PRs of the red car it moved: it has that car's lineage.
-  let from: Car | undefined = car;
-  for (let steps = 0; from?.moved && from.parentId !== null && steps < 64; steps++) from = (await loadCars(ctx.db, [from.parentId])).get(from.parentId);
-  if (!from || from.parentId === null) return [];
+  // A moved car (moveRed) holds the PRs of the red car it moved: it has that car's lineage, however often it was rebuilt meanwhile
+  // (a moved car it could not be traced back from has none).
+  const from = await movedFrom(ctx.db, car);
+  if (from.moved || from.parentId === null) return [];
   const open = await loadEjections(ctx.db, ctx.repo, { open: true });
   if (!open.length) return [];
   let id: number | null = from.parentId;
@@ -630,18 +630,13 @@ function movable(ctx: PassCtx, train: Train, car: Car): boolean {
  * null when the car is not in the stack and nothing moved.
  */
 async function moveRed(ctx: PassCtx, train: Train, car: Car, o: FailureOptions): Promise<{ train: Train; car: Car | null } | null> {
-  const row = (await loadCars(ctx.db, [car.id])).get(car.id) ?? car;
   const idx = stackOf(train).findIndex((c) => c.id === car.id);
   if (idx < 0) return null;
-  const task = row.fixTask !== null ? await loadTask(ctx.db, row.fixTask) : null;
-  const triaged = (m: CarMember): boolean => !!task && isLive(task) && task.item.number === m.number && task.headAtStart === m.head;
-  const members = row.members.filter((m) => queuedAt(ctx, m) || triaged(m));
-  // The wait note on the red car (applyVerdict, carFixed) goes with it. Not its first failed job: the moved car runs fresh CI, and a
-  // car with a first failed job reads as failed; the hold counts from the red car's (redSince).
-  const carry = { moved: true, fixAt: row.fixAt, fixTask: row.fixTask, culpritCall: row.culpritCall, ciReruns: row.ciReruns, ciRerunAt: row.ciRerunAt, summary: row.summary };
+  // The wait note on the red car (applyVerdict, carFixed) goes with it (outside.ts carryOf).
+  const onTop = await movedOnTop(ctx, car);
   const reason = `its CI failed, and its PRs move to the top of the train while the failure is diagnosed; the other PRs are rebuilt on its base`;
   ctx.log(`  ${car.branch}: ${reason}`);
-  const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "below" }, { ...o.rebuild, pack: true, onTop: { members, car: carry } });
+  const after = await rebuildFrom(ctx, train, idx, car.base, { text: `Closing: ${reason}.`, cause: "below" }, { ...o.rebuild, pack: true, onTop });
   const top = stackOf(after).at(-1);
   return { train: after, car: top?.moved && top.parentId === car.id ? top : null };
 }
@@ -757,6 +752,13 @@ export async function applyVerdict(ctx: PassCtx, train: Train, car: Car, reading
       await note(cancelled
         ? `its CI failed (${why}); its runs still going are cancelled, and its failed jobs are rerun once they ended`
         : `its CI failed (${why}); its runs still going could not be cancelled, and its failed jobs are rerun once they ended on their own`);
+      return train;
+    }
+    // A paused member's car gets no grant for the rerun. That is no refusal of GitHub's: the rerun is not asked, so it neither
+    // counts as used nor runs out of time while the pause holds.
+    const held = await pausedMembers(ctx, car.members);
+    if (held.length) {
+      await note(`its CI failed (${why}); its failed jobs are rerun once ${list(held.map((m) => m.number))} ${held.length === 1 ? "is" : "are"} back in the merge queue after the merge pause`);
       return train;
     }
     const started = await ctx.ci.rerunFailed(car, verdict.runIds);
@@ -929,12 +931,7 @@ export const redHoldMs = (ciMs: number): number => Math.max(RED_HOLD_MIN_MS, 2 *
  * until its fresh CI fails.
  */
 async function redSince(ctx: PassCtx, car: Car): Promise<string> {
-  let from = car;
-  for (let steps = 0; from.moved && from.parentId !== null && steps < 64; steps++) {
-    const up = (await loadCars(ctx.db, [from.parentId])).get(from.parentId);
-    if (!up) break;
-    from = up;
-  }
+  const from = await movedFrom(ctx.db, car);
   return from.firstFailedAt ?? from.updatedAt;
 }
 const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.getTime() < Date.parse(await redSince(ctx, car)) + redHoldMs(ctx.params.ciMs);

@@ -158,7 +158,9 @@ const NODE_DURATION = /^\([\d.]+m?s\)$/;
 const NODE_CUT = /^\(cut short: the whole output is in /;
 // scripts/test.ts's `failures by file (N files):` list: `<count>  <file>[  -- <first error or why it was killed>]` per file.
 const FILE_FAILURES = /^\s*failures by file \(\d+ files?\):\s*$/;
-const FILE_LINE = /^\s*\d+\s+(\S+?)(?:\s+--\s.*)?\s*$/;
+// The text after ` -- ` is not matched: matching it backtracks quadratically on a run of spaces before U+2028 or a lone CR,
+// which `.` does not match and which lines are not split on.
+const FILE_LINE = /^\s*\d+\s+(\S+)(?:\s+--\s|\s*$)/;
 const FILE_ENTRY = /^\s*\d+\s+\S/;
 /** The longest node:test name kept: keys are shown in item text. */
 const NODE_NAME_MAX = 200;

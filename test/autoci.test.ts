@@ -4,7 +4,8 @@
 // verdict on the code is told from a failure a CI fix reads, and the default branch's such run runs again a bounded number of times.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { ciPass } from "../src/autoci/index.ts";
+import { ACTIVE_MAX, ciPass } from "../src/autoci/index.ts";
+import { openBurst } from "../src/data/merge/index.ts";
 import { finalOutput, liveOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
 import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
@@ -205,4 +206,19 @@ test("the steps of a parallel run show together, each with its own time, and all
     assert.ok(live.title.includes(step));
   }
   assert.ok(!/done: (check|test)/.test(live.summary), "no step of the run is done before its result");
+});
+
+test("a merge train car's run starts first and past the repo's cap of runs going at once", async () => {
+  const w = (current = await (await world()).repo());
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft')").run();
+  for (let n = 1; n <= ACTIVE_MAX + 2; n++) await w.pr(n, { head: `${n}`.padStart(40, "a") });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app'").run();
+  // The newest PR is the integration PR of a car.
+  const car = ACTIVE_MAX + 2;
+  const [c] = await openBurst(w.db, [{ repo: "app", base: sha("0"), tip: `${car}`.padStart(40, "a"), below: null, root: sha("0"), members: [{ number: 1, head: sha("1"), resolved: false }] }], T0, "t");
+  await w.db.prepare("UPDATE merge_batches SET pr_number = ?, pr_url = 'https://github.invalid/pr' WHERE id = ?").run(car, c!.id);
+  await pass(w, []);
+  const started = (await tasks(w)).map((t) => t.number);
+  assert.ok(started.includes(car), "the car's run has a build");
+  assert.ok(!started.includes(car - 1), "an older PR run waits for room");
 });
