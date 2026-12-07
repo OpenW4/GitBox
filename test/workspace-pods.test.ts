@@ -514,7 +514,7 @@ test("under cluster capacity the pool is what fits below its ceiling, and holds 
     id: "roomy", label: "Roomy", kind: "kubernetes", slots: 1,
     settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, capacity: "cluster", workspaceSlots: 4, workspaceCpuRequest: "1", workspaceMemoryRequest: "1Gi" },
   }, "op");
-  // The build pass's shared view: one node, with room for one such workspace at first.
+  // The workspace pass's capacity view: one node, with room for one such workspace at first.
   let room = { cpu: 1500, mem: 8 * GI };
   state.capacity = async () => ({
     cap: computeCapacity({ nodes: [{ name: "node-a", ready: true, unschedulable: false, arch: "amd64", labels: {}, allocatable: room }], pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } }),

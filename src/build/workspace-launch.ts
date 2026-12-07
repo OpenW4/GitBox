@@ -39,10 +39,12 @@
 // while seeding also copies in the gate's extra checkouts and sets the checkout's mtimes.
 // The pool's size: `workspaceSlots` under capacity `fixed`. Under `cluster`, the workspaces holding a pod plus how many more
 // fit on the nodes and in the quota, read from a capacity view read fresh each workspace pass, never older than the pass
-// (src/build/launcher.ts sharedCapacity over workspaceReads), which books build runs by the reservations stored on them, so
-// builds and workspaces book the same room, with `workspaceSlots` as the ceiling; it stays where it is while one of the
-// pool's pods is Unschedulable. The pass stores it on the environment (reported_workspace_slots, read by the claim's slot
-// check through workspaceSlotsOf) and sends a capacity-freed re-check when it grows.
+// (src/build/launcher.ts sharedCapacity over workspaceReads), with `workspaceSlots` as the ceiling. So that builds and
+// workspaces book the same room, the view takes build runs' stored reservations off their nodes and holds the room of the
+// build queue's waiting heads, and each loop's pod comes off the other's views while it is created (launcher.ts book). The
+// pool stays where it is while one of its pods is Unschedulable. The pass stores it on the environment
+// (reported_workspace_slots, read by the claim's slot check through workspaceSlotsOf) and sends a capacity-freed re-check
+// when it grows.
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
@@ -176,9 +178,11 @@ export class WorkspaceState {
   warm: WarmStatus | null = null;
   /**
    * This pass's capacity view for an environment's settings, read fresh for the pass (src/build/launcher.ts sharedCapacity over
-   * workspaceReads), with build runs booked by their stored reservations; null: every pool runs its fixed slots.
+   * workspaceReads), with build runs and held queue heads taken off; null: every pool runs its fixed slots.
    */
   capacity: ((s: KubeSettings) => Promise<CapView | null>) | null = null;
+  /** Takes a pod about to be created off the build pass's views (src/build/launcher.ts book); the returned call ends that, once the create returned. */
+  book: ((ns: string, node: string, request: Res) => () => void) | null = null;
   /** Per environment, why its capacity view could not be read, logged when it changes. */
   capacityError = new Map<string, string>();
   /** Resolves when nothing runs in the background (tests). */
@@ -308,10 +312,19 @@ async function envPass(c: Ctx): Promise<void> {
         if (session) sessionLeft++;
         continue;
       }
-      if (!await start(c, w)) break;
+      // Taken before the create, so an environment that shares the view later in the pass, and a build claim made beside it,
+      // see this pod. No node: a build claim took the room since the pool was sized.
+      const node = pool?.cap.take(pool.request) ?? null;
+      if (pool && node === null) {
+        waiting++;
+        continue;
+      }
+      const created = pool && node !== null ? c.state.book?.(c.s.namespace, node, pool.request) : undefined;
+      if (!await start(c, w).finally(created)) {
+        if (node !== null) pool?.cap.release(pool.request, node);
+        break;
+      }
       active++;
-      // Taken off the shared view, so an environment that shares it later in the pass sees this pod.
-      pool?.cap.take(pool.request);
     }
     if (waiting) await yieldSlots(c, rows, waiting);
   }
@@ -340,7 +353,7 @@ async function envPass(c: Ctx): Promise<void> {
 }
 
 /**
- * Under capacity `cluster`, this pass's capacity view (its free room, with the build runs' stored reservations taken off), one
+ * Under capacity `cluster`, this pass's capacity view (its free room, with build runs and held queue heads taken off), one
  * workspace pod's request, and whether one of the pool's pods sits Unschedulable. A pod pinned to one node (a resume onto its
  * kept volume, a warm copy from its node) is left out of that: no room there says nothing of the others. Null under `fixed`,
  * or when the view cannot be read (logged when the reason changes): the pool then runs its fixed slots.
