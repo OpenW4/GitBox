@@ -272,7 +272,7 @@ async function envPass(c: Ctx): Promise<void> {
   // The seed fetches a launcher that restarted left running, on this machine or another: fetched again on the same rows.
   const adopt = c.pass.rows.filter((w) => w.state === "ready" && !c.state.busy.has(w.id)).map((w) => w.id);
   if (adopt.length) {
-    await (await import("./workspace-fetch.ts")).adoptLauncherFetches(c.d.db, api, adopt, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its takeover`) })
+    await (await import("./workspace-fetch.ts")).adoptLauncherFetches(c.d.db, api, adopt, { now: c.now, defaultImage: c.d.defaultImage, log: (line) => c.d.log(`workspace launcher: ${line} after its takeover`), fail: (id, e) => c.d.log(`workspace launcher: ${c.env.id}: workspace ${id}: seed fetch takeover: ${errText(e)}`) })
       .catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: seed fetch takeover: ${errText(e)}`));
   }
 

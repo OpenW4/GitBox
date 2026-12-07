@@ -24,7 +24,7 @@
 // `seed` row is the record that a fetch is in flight; a job that restarts takes the row over and fetches again on it
 // (adoptSeedFetches), which finds its fetch pod again when that still runs. A row the launcher recorded carries its mark: the
 // launcher's pass takes it over from a launcher that restarted, on any machine (adoptLauncherFetches), and a job's relay takes
-// it over when its holder exited on the relay's machine, which drops the mark. A reseed of the workspace for the next task waits
+// it over when its holder exited on the relay's machine, which drops the mark, as does a reseed's release of a row. A reseed of the workspace for the next task waits
 // for a running seed fetch first (seedFetchSettled), so the tree is never swapped under a fetch pod or `pnpm install --offline`.
 // A row whose job has exited (its holder is gone, or is this process's own id on a row this process does not run) usually does
 // not hold the reseed until its deadline: the reseed claims the row, deletes its fetch pod and, once no offline install still
@@ -473,11 +473,13 @@ export async function startSeedFetch(db: Db, api: KubeApi, w: Pick<WorkspaceRow,
  * process has exited (a runner restart; src/build/holder.ts) was left behind, while one another live process runs (the job that
  * seeded the workspace, under a workspace tool host) is left to it. `gone`: a holder known to be gone, whose rows are taken over
  * too wherever it ran (mayTakeOver). The newest such row is fetched again on the same row, which waits for its fetch pod when that
- * still runs; older ones, and all of them when this process runs a later fetch, were superseded and are failed. A job's takeover of
- * a row the launcher recorded drops the launcher's mark, so the launcher leaves the row to the job from then on.
+ * still runs; older ones, and all of them when this process runs a later fetch or a later seed row of the workspace exists (its
+ * fetch may have succeeded already), were superseded and are failed. The claim names the holder the row was read with, so of two
+ * processes that read the row only one takes it. A job's takeover of a row the launcher recorded drops the launcher's mark, so the
+ * launcher leaves the row to the job from then on.
  *
  * `launcher` (adoptLauncherFetches): the workspace launcher's takeover. Only rows with the launcher's mark count, never one this
- * process runs a fetch for, and the newest is taken only while the workspace is ready; the row keeps its mark.
+ * process runs a fetch for, and a workspace that is not ready is left alone, its rows included; the row keeps its mark.
  */
 export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number, o: SeedFetchOptions & { gone?: string; launcher?: boolean } = {}): Promise<void> {
   const now = o.now ?? Date.now;
@@ -486,25 +488,33 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
     && (!o.launcher || (launcherSeedFetch(r.args) && !ownRows.has(r.id))));
   if (!left.length) return;
   const newest = left.at(-1)!;
-  const take = mine && (!mine.settled || mine.row > newest.id) ? undefined : newest;
+  let take: (typeof left)[number] | undefined = mine && (!mine.settled || mine.row > newest.id) ? undefined : newest;
+  // A later seed row of the workspace, whatever became of it (a fetch that succeeded leaves no entry in seedFetches), supersedes the row.
+  if (take && ((await latestSeedFetch(db, workspaceId))?.id ?? 0) > take.id) take = undefined;
+  const w = await getWorkspace(db, workspaceId);
+  // The launcher's pass read the workspace as ready; one parked or ended since has no pod to fetch beside, and keeps its rows.
+  if (o.launcher && w?.state !== "ready") return;
   const old = left.filter((r) => r !== take);
   const iso = new Date(now()).toISOString();
   if (old.length) {
-    await markCalls(db, old.map((r) => ({ id: r.id, where: ["running"], set: { state: "failed", result: JSON.stringify({ output: "failed: a later fetch of the workspace took its place after the job restarted" }), finished_at: iso } })));
+    await markCalls(db, old.map((r) => ({
+      id: r.id, where: ["running"],
+      set: { state: "failed", result: JSON.stringify({ output: `failed: a later fetch of the workspace took its place after the ${launcherSeedFetch(r.args) ? "launcher" : "job"} restarted` }), finished_at: iso },
+    })));
   }
-  if (!take) return;
-  const w = await getWorkspace(db, workspaceId);
-  if (!w) return;
-  // The launcher's pass read the workspace as ready; one parked or ended since has no pod to fetch beside, and keeps its row.
-  if (o.launcher && w.state !== "ready") return;
+  if (!take || !w) return;
   const dir = seedFetchDir(take.args)!;
   // Registered before the row names this process, so a reseed's wait in this process never reads it as a row left behind.
   ownRows.add(take.id);
   const set = { deadline_at: new Date(now() + DEPENDENCIES_CALL_MS + CALL_GRACE_MS).toISOString(), held_by: holderId(), ...(!o.launcher && launcherSeedFetch(take.args) && { args: JSON.stringify({ fetch: dir }) }) };
-  if (!(await markCalls(db, [{ id: take.id, where: ["running"], set }])).has(take.id)) {
-    ownRows.delete(take.id);
-    return;
+  // Only while the row still names the holder it was read with: another process's takeover, or a release's claim, wins.
+  let claimed = false;
+  try {
+    claimed = (await markCalls(db, [{ id: take.id, where: ["running"], heldBy: take.held_by, set }])).has(take.id);
+  } finally {
+    if (!claimed) ownRows.delete(take.id);
   }
+  if (!claimed) return;
   runSeedFetch(db, api, w, take.id, dir, o);
 }
 
@@ -513,15 +523,23 @@ export async function adoptSeedFetches(db: Db, api: KubeApi, workspaceId: number
  * in workspaces `workspaceIds` (those it reads as ready): a launcher restarted mid-fetch, on this machine or another. Only the
  * runner that holds the launcher's lease runs the launcher, so a launcher row another holder still names was left by a launcher
  * that is gone, even where holderGone cannot tell (another machine): the holder of the workspace's newest such row is taken as
- * gone (adoptSeedFetches `gone`), and that row is fetched again on the same row. Rows a job recorded or took over carry no mark and
- * are left to the job's relay.
+ * gone (adoptSeedFetches `gone`), and that row is fetched again on the same row. Rows a job recorded, took over or claimed for a
+ * reseed's release carry no mark and are left to that job.
  */
-export async function adoptLauncherFetches(db: Db, api: KubeApi, workspaceIds: number[], o: SeedFetchOptions = {}): Promise<void> {
+export async function adoptLauncherFetches(db: Db, api: KubeApi, workspaceIds: number[], o: SeedFetchOptions & { fail?: (workspaceId: number, e: unknown) => void } = {}): Promise<void> {
   const left = new Map<number, string | null>();
   for (const r of await loadRunningSeeds(db, workspaceIds)) {
     if (seedFetchDir(r.args) !== null && launcherSeedFetch(r.args) && !ownRows.has(r.id)) left.set(r.workspace_id, r.held_by);
   }
-  for (const [id, heldBy] of left) await adoptSeedFetches(db, api, id, { ...o, launcher: true, ...(heldBy !== null && { gone: heldBy }) });
+  for (const [id, heldBy] of left) {
+    try {
+      await adoptSeedFetches(db, api, id, { ...o, launcher: true, ...(heldBy !== null && { gone: heldBy }) });
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      // One workspace's error does not skip the rest of the pass; the next pass tries it again.
+      o.fail?.(id, e);
+    }
+  }
 }
 
 /** What a call that needs the dependencies returns when its wait for the seed's fetch ran out (seedFetchWait's `signal`). */
@@ -609,7 +627,7 @@ export async function seedFetchSettled(db: Db, workspaceId: number, o: { api?: K
     for (const r of rows) {
       const orphan = !!o.api && r.held_by !== null && !ownRows.has(r.id) && (r.held_by === holderId() || holderGone(r.held_by));
       if (orphan) {
-        const released = await releaseOrphanSeed(db, o.api!, workspaceId, r.id, r.held_by!, pollMs, now);
+        const released = await releaseOrphanSeed(db, o.api!, workspaceId, r, pollMs, now);
         if (released === true) continue;
         if (typeof released === "string" && told.get(r.id) !== released) {
           told.set(r.id, released);
@@ -649,20 +667,23 @@ exit 1`,
 ];
 
 /**
- * Releases seed fetch row `row` of workspace `workspaceId`, whose holder `heldBy` has exited (or is an earlier process of this
- * one's id), for a reseed: claims the row for this process, so a takeover by another process stops here and its fetch pod is not
- * deleted under it; deletes the row's fetch pods (named after the workspace's pod, or an earlier one, and the row) and waits until
+ * Releases seed fetch row `r` of workspace `workspaceId`, whose holder `r.held_by` has exited (or is an earlier process of this
+ * one's id), for a reseed: claims the row for this process and drops the launcher's mark, so a takeover by another process (a job's
+ * relay, the launcher's pass) stops here and its fetch pod is not deleted under it; deletes the row's fetch pods (named after the workspace's pod, or an earlier one, and the row) and waits until
  * they are gone; in a Node workspace checks that no offline install still runs in the workspace pod, which the dead job's exec may
  * have left; then fails the row, unless another process took it over meanwhile. Returns true when the row no longer holds the
  * reseed; false when it still does for a reason that is no fault (the row ended, was taken over, or an install still runs); a
  * string, why it could not be released. Either keeps the wait, and the next poll reads the row again.
  */
-async function releaseOrphanSeed(db: Db, api: KubeApi, workspaceId: number, row: number, heldBy: string, pollMs: number, now: () => number): Promise<boolean | string> {
+async function releaseOrphanSeed(db: Db, api: KubeApi, workspaceId: number, r: { id: number; args: string; held_by: string | null }, pollMs: number, now: () => number): Promise<boolean | string> {
+  const row = r.id;
   try {
     const w = await getWorkspace(db, workspaceId);
     if (!w) return false;
     const me = holderId();
-    if (!(await markCalls(db, [{ id: row, where: ["running"], heldBy, set: { held_by: me } }])).has(row)) return false;
+    // The claim drops the launcher's mark: the release runs in a live job for a minute or more, and the launcher's pass must not take the row from it.
+    const claim = { held_by: me, ...(launcherSeedFetch(r.args) && { args: JSON.stringify({ fetch: seedFetchDir(r.args) }) }) };
+    if (!(await markCalls(db, [{ id: row, where: ["running"], heldBy: r.held_by, set: claim }])).has(row)) return false;
     const ns = envSettings((await loadEnvs(db, { ids: [w.env_id] }))[0] ?? { settings: null }).namespace;
     const pods = (await api.listPods(ns, fetchSelector(w.id))).map((p) => p.metadata.name).filter((n) => n.endsWith(`-fetch-${row}`));
     const stuck = await removePods(api, ns, w.id, pods, pollMs, now);
