@@ -151,6 +151,11 @@ both("a bound call whose runner holds for its usage limit until a known time nam
   const held = await why();
   assert.match(held, /olga's Task Runner \(usage limit until \d\d:\d\d UTC\)/, "the hold and when it ends");
   assert.doesNotMatch(held, /not ready/);
+  // An end past the turn's queue limit: the turn gives the call back instead of waiting, so the hold is not named.
+  await status({ readiness: "quota-held", until: new Date(Date.now() + 3 * 60 * 60_000).toISOString() });
+  const far = await why();
+  assert.match(far, /not ready/, "a hold ending hours away: the runner is not ready");
+  assert.doesNotMatch(far, /usage limit/);
 });
 
 both("a turn whose bound runner stays full until its queue limit is given back and retried at once; one whose runner had room ends at the wait limit naming its state", async ({ db }) => {

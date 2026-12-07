@@ -159,8 +159,7 @@ function loginRead(v: RouteView, login: string, repo: string, tiers: readonly Ti
     // The readiness the runners report names the reason; the runners not cooling off name it, and when all of them cool off, the
     // readiness they report does (a cooled-off runner that reports ready is not ready). So a cooled runner does not change what
     // the login's other runners are given back for.
-    const named = fresh.filter((r) => !s.cooled.has(r.tokenId)), by = named.length ? named : fresh;
-    const why = by.some((r) => r.readiness === "quota-held") ? "quota-held" : by.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
+    const why = unreadyWhy(s, fresh);
     return no(why, why !== "login-refresh" ? { fault: fault(fresh) } : {});
   }
   // A harness login that renews soon leaves every core turn (an hour's limit) for after its refresh (src/remote/view.ts LOGIN_CUT_MIN_MS).
@@ -199,6 +198,16 @@ function loginRead(v: RouteView, login: string, repo: string, tiers: readonly Ti
   // No free slot; free slots, but each runner's own Max calls at once is used up by calls and runs about to make one; or free slots
   // that the runs bound to the login without a call yet will take.
   return { state: { ok: false, why: slotsFree(person, false) - pending > 0 ? "at-limit" : free > 0 ? "reserved" : "busy" }, numbers };
+}
+
+/**
+ * Why a login whose fresh runners that take calls (`fresh`, none of them ready) cannot take a task, as loginState names it: the
+ * readiness of the runners not cooling off, or of all of them when every one cools off; quota-held before login-refresh before
+ * not-ready. Pure.
+ */
+export function unreadyWhy(s: RunnerSnapshot, fresh: readonly RunnerRow[]): "quota-held" | "login-refresh" | "not-ready" {
+  const named = fresh.filter((r) => !s.cooled.has(r.tokenId)), by = named.length ? named : fresh;
+  return by.some((r) => r.readiness === "quota-held") ? "quota-held" : by.some((r) => r.readiness === "login-refresh") ? "login-refresh" : "not-ready";
 }
 
 /** Why each of a login's runners that takes calls is or is not room for a task needing `tiers` on `lane` (RunnerSkip), in loginRead's order. Pure. */
@@ -882,6 +891,8 @@ export async function loadPassRouter(db: Db, task: Task, own: string | null, pla
 
 /** How long a bound runner must stay unable to take its queued call before the call is given back. */
 export const GIVE_BACK_AFTER_MS = 2 * 60_000;
+/** The most a turn waits in the call queue for its Task Runner. */
+export const TURN_QUEUE_WAIT_MS = 30 * 60_000;
 const GIVE_BACK_CHECK_MS = 15_000;
 
 /**
@@ -925,7 +936,7 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
   return Object.assign(async (nowMs: number, queuedMs = 0) => {
     if (nowMs - checked >= GIVE_BACK_CHECK_MS) await look(nowMs);
     const holds = why === "login-refresh" || why === "quota-held";
-    const end = holds && until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs ? until : null;
+    const end = holds && keepsForHold(until, nowMs, queuedMs, holdMs) ? until : null;
     kept = end;
     if (end !== null) {
       // The wait for its end is no give-back wait: one starts only once the end has passed.
@@ -954,6 +965,14 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
     },
   });
 }
+
+/**
+ * Whether a call queued `queuedMs` so far, with a hold limit of `holdMs`, is kept for a runner's hold that ends at `until`
+ * (heldUntil; null: no known end) rather than given back: the end is after `nowMs`, the call is still within the limit, and the end
+ * comes before its time in the queue reaches the limit. giveBackCheck's keep rule. Pure.
+ */
+export const keepsForHold = (until: number | null, nowMs: number, queuedMs: number, holdMs: number): until is number =>
+  until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs;
 
 /** The give-back reasons that count toward a cool-off, as its reason names them. */
 const WHY_WORDS: Partial<Record<RunnerWhy, string>> = { offline: "offline", "not-ready": "not ready", "quota-held": "holding for its reserve" };
