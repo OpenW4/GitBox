@@ -89,18 +89,21 @@ export const STOPPED_STREAK = 3;
  * Whether the workspace stopped answering a model call whose tool calls, in order, are `rows`: its last STOPPED_STREAK calls
  * all failed in the workspace's infrastructure (the pod, the exec connection to it, or no job serving it; marked `infra` on the
  * row). Returns the last failure's text and the layer that failed: `cluster` when every one of them is marked so (their exec into
- * the pod never started: the cluster's exec), else `workspace`; null when the workspace did not stop.
+ * the pod never started: the cluster's exec), else `workspace`; null when the workspace did not stop. fetch_dependencies calls
+ * that failed in AutoCraft's infrastructure are left out (they are dependencyFetchDown's), so they neither make nor break a
+ * streak; a fetch that worked still breaks one.
  */
-export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" | "cluster" } | null {
-  if (rows.length < STOPPED_STREAK) return null;
-  const tail = rows.slice(-STOPPED_STREAK).map((r) => {
+export function workspaceStopped(rows: readonly { tool?: string; result: string | null }[]): { text: string; layer: "workspace" | "cluster" } | null {
+  const parsed = rows.map((r) => {
     try {
       const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown; layer?: unknown };
-      return o.infra === true && typeof o.text === "string" ? { text: o.text, cluster: o.layer === "cluster" } : null;
+      return { tool: r.tool, infra: o.infra === true && typeof o.text === "string" ? { text: o.text, cluster: o.layer === "cluster" } : null };
     } catch {
-      return null;
+      return { tool: r.tool, infra: null };
     }
-  });
+  }).filter((r) => !(r.tool === "fetch_dependencies" && r.infra !== null));
+  if (parsed.length < STOPPED_STREAK) return null;
+  const tail = parsed.slice(-STOPPED_STREAK).map((r) => r.infra);
   if (!tail.every((t) => t !== null)) return null;
   return { text: tail.at(-1)!.text, layer: tail.every((t) => t.cluster) ? "cluster" : "workspace" };
 }
