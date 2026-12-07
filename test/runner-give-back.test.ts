@@ -181,6 +181,15 @@ both("a bound call whose runner holds for its usage limit until a known time wit
   const far = await why();
   assert.match(far, /not ready/, "a hold ending hours away: the runner is not ready");
   assert.doesNotMatch(far, /usage limit/);
+  // A sooner end reported by runners that would not take the turn (another harness, or without its tier) is not the turn's hold.
+  for (const [n, other] of [["codex", { harness: "codex", models: { top: "gpt-6-astra" } }], ["haiku", { harness: "claude", models: { small: "claude-haiku-4" } }]] as const) {
+    const otherId = (await createToken(db, "olga", `helper-${n}`, { kind: "runner" })).row.id;
+    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, ...other, readiness: "quota-held", until: new Date(Date.now() + 20 * 60_000).toISOString() }));
+    const text = await why();
+    assert.match(text, /not ready/, `${n}: the hold the turn waits for ends hours away`);
+    assert.doesNotMatch(text, /usage limit/, `${n}: the other runner's end is not named`);
+    await storeStatus(db, otherId, "olga", parseStatus({ slots: 2, busy: 0, reserve: { fiveHour: 0, weekly: 0 }, ...other, readiness: "paused" }));
+  }
 });
 
 both("a turn whose bound runner stays full until its queue limit is given back and retried at once; one whose runner had room ends at the wait limit naming its state", async ({ db }) => {
