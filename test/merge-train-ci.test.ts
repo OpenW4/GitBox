@@ -179,6 +179,20 @@ test("a failed tip has ended only when nothing on it still goes, waits for appro
   assert.equal(judge({ checks: [failed, build] }).ended, true);
 });
 
+test("in a repo whose CI AutoCraft runs, the tip waits for its AutoCraft CI check and only its success passes", () => {
+  const at = "2026-12-01T10:05:00Z";
+  const facts = (checks: TipFacts["checks"]): TipFacts => ({ sha: sha("f"), checks, statuses: [], runs: [], jobs: new Map() });
+  const lockfile = { name: "Lockfile is in sync", status: "completed", conclusion: "success", at, runId: null };
+  const own = (conclusion: string) => ({ name: CI_CHECK_NAME, status: "completed", conclusion, at, runId: null });
+  const ours = { optional: () => false, required: new Set<string>(), expected: [CI_CHECK_NAME] };
+  assert.equal(judgeTip(facts([lockfile]), { ...ours, expected: [] }, NOW).state, "green", "without AutoCraft CI the fast check alone is green");
+  const early = judgeTip(facts([lockfile]), ours, NOW);
+  assert.equal(early.state, "pending", "AutoCraft CI has not been created yet");
+  assert.equal(early.unreported, undefined, "a check still to come is not one that never reports");
+  assert.notEqual(judgeTip(facts([lockfile, own("neutral")]), ours, NOW).state, "green");
+  assert.equal(judgeTip(facts([lockfile, own("success")]), ours, NOW).state, "green");
+});
+
 test("the line a car waits on follows its checks: the first check that reports replaces the note that none had", async () => {
   const tip = sha("a");
   const tips: Record<string, Tip> = { [tip]: {} };
