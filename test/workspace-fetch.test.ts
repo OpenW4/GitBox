@@ -15,6 +15,7 @@ import type { ExecOptions, ExecResult, KPod, KubeApi } from "../src/build/kube-a
 import { WorkspaceSession } from "../src/build/workspace-tools.ts";
 import { createWorkspace, getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import { NO_MIRROR_NOTE, recordNoMirror, recordSeedFetch, seedFetchIdle, seedFetchNeed, seedFetchSettled, seedFetchWait, startSeedFetch, touchesCargoLock } from "../src/build/workspace-fetch.ts";
+import { holderId } from "../src/build/holder.ts";
 import { markCalls } from "../src/data/build/index.ts";
 import { fetchIfNeeded } from "../src/task/workspace.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -258,6 +259,59 @@ test("a reseed waits for the workspace's running seed fetch, in this process or 
   await assert.rejects(seedFetchSettled(db, other, { pollMs: 5, stop }), /cancelled/);
   assert.ok(calls > 1, "the stop is checked again on a later poll");
   await markCalls(db, [{ id: live, set: { state: "done", finished_at: new Date().toISOString() } }]);
+});
+
+test("a reseed does not wait for a seed fetch whose job exited: its fetch pod is deleted and its row failed; a live job's fetch still holds it", async () => {
+  const polls = () => new Promise((r) => setTimeout(r, 40));
+  const deadPid = spawnSync("true").pid!;
+  const seedRow = async (ws: number, heldBy: string) => Number((await db.get(db.k.insertInto("workspace_calls")
+    .values({ workspace_id: ws, tool: "seed", args: JSON.stringify({ fetch: "/work/src" }), state: "running", created_at: new Date().toISOString(), deadline_at: new Date(Date.now() + 60 * 60_000).toISOString(), held_by: heldBy }).returning("id")))!.id);
+  const rowOf = async (row: number) => (await db.get(db.k.selectFrom("workspace_calls").select(["state", "result"]).where("id", "=", row)))!;
+  const fakePod = (ws: number, row: number) => {
+    const name = `ws-${ws}-fetch-${row}`;
+    kube.live.set(name, { metadata: { name, labels: { "craft.build/workspace-fetch": String(ws) } }, spec: { volumes: [], containers: [] } });
+    return name;
+  };
+
+  // A Rust workspace's row left by a job that exited on this machine.
+  const id = await workspace("mirrored");
+  const orphan = await seedRow(id, holderId(deadPid));
+  const pod = fakePod(id, orphan);
+  assert.equal(await seedFetchSettled(db, id, { api, pollMs: 5 }), false, "the reseed does not wait for it");
+  assert.equal(kube.live.has(pod), false, "its fetch pod is deleted");
+  const ended = await rowOf(orphan);
+  assert.equal(ended.state, "failed");
+  assert.match(ended.result ?? "", /exited before the workspace was reseeded/);
+
+  // A row this live process holds still holds the wait.
+  const held = await seedRow(id, holderId());
+  let settled = false;
+  const wait = seedFetchSettled(db, id, { api, pollMs: 5 }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "a live job's fetch holds the reseed");
+  await markCalls(db, [{ id: held, set: { state: "done", finished_at: new Date().toISOString() } }]);
+  assert.equal(await wait, true);
+
+  // A Node workspace's orphan row holds the wait while an offline install still runs in the workspace pod.
+  const node = await workspace("plain");
+  await moveWorkspace(db, node, ["ready"], "ready", { toolchain: "node-24" });
+  let installing = true;
+  const probes: string[] = [];
+  const probing = Object.create(api) as KubeApi;
+  probing.exec = async (_ns, _pod, _c, argv) => {
+    probes.push(argv.join(" "));
+    return { exitCode: installing ? 0 : 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false };
+  };
+  const nodeOrphan = await seedRow(node, holderId(deadPid));
+  settled = false;
+  const nodeWait = seedFetchSettled(db, node, { api: probing, pollMs: 5 }).finally(() => { settled = true; });
+  await polls();
+  assert.equal(settled, false, "the install still running holds the reseed");
+  assert.equal((await rowOf(nodeOrphan)).state, "running");
+  assert.ok(probes.length > 0 && probes.every((p) => /install --offline/.test(p)), "the workspace pod is checked for the install");
+  installing = false;
+  assert.equal(await nodeWait, true);
+  assert.equal((await rowOf(nodeOrphan)).state, "failed", "once the install has ended, the row is failed");
 });
 
 test("a cold tree with a Cargo.lock needs its crates fetched; one warm at the same Cargo.lock does not, unless its checkpoint changed one", async () => {

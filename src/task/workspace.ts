@@ -92,7 +92,8 @@ export async function sessionEnv(db: Db): Promise<string> {
 /**
  * A workspace ready at `seed.ref` for the session, recorded on the session as its workspace and head. The session's live one is
  * resumed when parked and reseeded at the seed, so every task starts from a clean tree (follow-up turns of a task keep theirs,
- * as they call this once); the reseed first waits for a seed fetch still running on the workspace (seedFetchSettled). A lost
+ * as they call this once); the reseed first waits for a seed fetch still running on the workspace, except one whose job has
+ * exited, which it fails (seedFetchSettled). A lost
  * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
  * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet. A source over the repo's
@@ -153,10 +154,11 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     e.log(`item session ${session.id}: workspace ${cur!.id} goes on for the run that requested it (${cur!.state})`);
   }
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
-  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree.
+  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree;
+  // one whose job has exited loses its fetch pod and is failed instead.
   if (usable && !own) {
     await seedFetchSettled(db, id, {
-      stop, now, ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
+      api: e.api, stop, now, ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
       onWait: () => e.log(`item session ${session.id}: workspace ${id} waits for its seed fetch to end before the reseed`),
     });
   }
