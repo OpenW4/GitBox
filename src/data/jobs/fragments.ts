@@ -57,7 +57,7 @@ export const openRunCall = (db: Db, eb: kx.AnyEb, callIdRef: kx.Ex): AliasableEx
   const pass = kx.jsonObjectValues(db, "trp.pass_record", "$.calls", "call", "trc");
   return eb.or([
     eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as tro").select("tro.call_id").where("tro.ended_at", "is", null).where("tro.call_id", "is not", null)),
-    eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as trp").crossJoin(pass.from).select(kx.bytewise(db, pass.value).as("call")).where("trp.ended_at", "is", null).where("trp.pass_record", "is not", null)),
+    eb(id, "in", kx.schemaEb(eb).selectFrom("main.task_runs as trp").crossJoin(pass.from).select(kx.bytewise(db, pass.value).as("call")).where("trp.ended_at", "is", null).where("trp.pass_record", "is not", null).where(pass.value, "is not", null)),
   ]);
 };
 

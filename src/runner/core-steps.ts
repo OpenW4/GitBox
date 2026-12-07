@@ -24,7 +24,7 @@ import { sweep, type SweepCursor } from "../item/sweep.ts";
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
-import { earlierCallOf, HarnessFault, withdrawRunCalls } from "../task/session.ts";
+import { earlierCallOf, HarnessFault, runCallIds, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
@@ -404,9 +404,11 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
  * stopTasks) or no longer runs.
  */
 async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): Promise<boolean> {
-  const record = await loadPassRecord(db, run.id).catch(() => null);
-  const ids = await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(() => []);
-  if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(() => undefined);
+  const failed = (what: string) => (e: unknown) => console.error(`core: ${what} of task ${task.id}'s run ${run.id} failed: ${e instanceof Error ? e.message : String(e)}`);
+  const record = await loadPassRecord(db, run.id).catch((e: unknown) => (failed("reading the passes record")(e), null));
+  const ids = runCallIds(run.callId, record);
+  await withdrawRunCalls(db, run.callId, record, `its task's run ended: ${why}`).catch(failed("withdrawing the calls"));
+  if (ids.length) await takeReplies(db, ids, Date.parse(at)).catch(failed("clearing the replies"));
   if (task.state !== "running") await cancelGateBuildTasks(db, task).catch((e: unknown) => console.error(`core: gate build tasks of task ${task.id} not cancelled: ${e instanceof Error ? e.message : String(e)}`));
   return await finish(db, task, run.id, { end: "infra", layer: "runner", error: why }, at);
 }
