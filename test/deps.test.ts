@@ -330,6 +330,48 @@ test("a pin a PR only inherits from its base (its whole file list touches no man
   assert.equal(asked, 1, "and it is checked again");
 });
 
+test("a cycle through the manifest link of a head that only inherits its pins is no cycle; once the head changes its manifest it is again", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { computeLinks } = await import("../src/deps/links.ts");
+  const { findCycle, loadWaitGraph, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { loadFacts } = await import("../src/item/facts.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), UP = "b".repeat(40), at = "2026-12-01T10:00:00.000Z";
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${at}'), ('lib', 'app', 'm2', '[]', '${at}');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
+      ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''),
+      ('lib', 12, 'pr', 'OPEN', '${UP}', 'feature', 'acme/lib', 'Needs app#5');`);
+  const start = async (item: { repo: string; number: number }) => {
+    await ensureItemRow(db, item, "pr", at);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at, via: "github" } }, r.version);
+  };
+  const app5 = { repo: "app", number: 5 }, lib12 = { repo: "lib", number: 12 };
+  await start(app5);
+  await start(lib12);
+  const r = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${UP}" }\n`]]));
+  await savePrDeps(db, app5, { head: H, ecosystems: r.ecosystems, pins: r.pins, readAt: at });
+  await computeLinks(db, app5, at);
+  await computeLinks(db, lib12, at);
+  const cycles = async () => ({ graph: findCycle(await loadWaitGraph(db), lib12), facts: (await loadFacts(db, lib12, at))!.links?.cycle });
+
+  const unread = await cycles();
+  assert.ok(unread.graph && unread.facts, "while app#5's files are unread its pin waits on lib#12, and the two PRs wait on each other");
+
+  await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'src/main.rs', 1, 0, 'MODIFIED');
+    UPDATE items SET changed_files = 1 WHERE repo = 'app' AND number = 5`);
+  const inherited = await cycles();
+  assert.ok(inherited.graph === null && inherited.facts === undefined, "a head that only inherits its pin waits on nothing through it: no cycle");
+
+  await db.script(`INSERT INTO pr_files (repo, number, head, path, additions, deletions, change_type) VALUES ('app', 5, '${H}', 'Cargo.toml', 1, 1, 'MODIFIED');
+    UPDATE items SET changed_files = 2 WHERE repo = 'app' AND number = 5`);
+  const own = await cycles();
+  assert.ok(own.graph && own.facts, "a head that changes its manifest waits on lib#12 again, and the cycle is back");
+});
+
 test("a pin checked against a newer head than the mirror's counts no move when the mirror catches up", async () => {
   const { connectDb } = await import("./helpers/raw-db.ts");
   const { recheckOffDefault } = await import("../src/deps/links.ts");

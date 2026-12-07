@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "node:test";
+import { NoTakerError } from "../src/agents/call.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { loadGroomMarks, loadGroomRefs, loadReposWithDueRefs, loadReposWithNewMerges, saveGroomMark } from "../src/data/groom/index.ts";
 import type { Exec } from "../src/github/git.ts";
@@ -14,6 +15,7 @@ import { runGroom, type GroomDeps } from "../src/groom/index.ts";
 import type { GroomInput, GroomReply } from "../src/groom/prompt.ts";
 import { GROOM_MAX_FAILURES } from "../src/groom/schedule.ts";
 import type { Querier } from "../src/mirror.ts";
+import { leaseSkipKeys, UNITS_RAN } from "../src/runner/leases.ts";
 import { OPERATOR, T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -212,6 +214,24 @@ test("a failed confirm call counts against its issue only; the other issues are 
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[1, null]]);
 });
 
+test("a check no Task Runner takes waits without a count, and its pool unit is not counted as ran", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", closes: [5] });
+  const f = fake(w, () => DONE);
+  f.deps.confirm = async () => { throw new NoTakerError("no Task Runner takes groom.confirm"); };
+  // Outside a job the counts are the process's, which other tests move too: the count must not grow with this run.
+  const unitsRan = () => Number(leaseSkipKeys().find((k) => k.startsWith(UNITS_RAN))?.slice(UNITS_RAN.length) ?? 0);
+  const before = unitsRan();
+
+  const s = await run(w, f);
+  assert.equal(unitsRan(), before);
+  assert.deepEqual([s.waiting, s.checked, s.noAnswer], [1, 0, 0]);
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.failures, r.checkedAt]), [[0, null]]);
+  assert.equal(f.comments.length, 0);
+  assert.deepEqual(w.gh.writesOf("close"), []);
+});
+
 test("a reference whose diff cannot be read is not judged; the check is made again", async () => {
   const w = await setup();
   await issue(w, 5);
@@ -241,6 +261,29 @@ test("a comment whose record was lost is not posted again", async () => {
   await run(w, f);
   assert.equal(f.comments.length, 1, "the write layer knows the comment");
   assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => r.acted), ["commented"]);
+});
+
+test("a partly comment on a later reference whose record was lost is not posted again", async () => {
+  const w = await setup();
+  await issue(w, 5);
+  await pr(w, 20, { state: "MERGED", body: "Part of #5" });
+  const f = fake(w, () => ({ verdict: "partly", evidence: DONE.evidence, missing: ["A test"] }));
+  f.deps.now = () => new Date("2026-02-02T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 1);
+
+  await pr(w, 22, { state: "MERGED", closes: [5], mergedAt: "2026-01-03T00:00:00Z" });
+  f.deps.now = () => new Date("2026-02-03T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 2);
+  assert.match(f.comments[1]!.body, /#22/);
+  assert.doesNotMatch(f.comments[1]!.body, /#20/);
+
+  await w.db.prepare("UPDATE groom_refs SET acted = 'none', comment_url = NULL WHERE repo = 'app' AND number = 5 AND ref_key = 'pr:22'").run();
+  f.deps.now = () => new Date("2026-02-04T00:00:00.000Z");
+  await run(w, f);
+  assert.equal(f.comments.length, 2, "the write layer knows the comment on #22");
+  assert.deepEqual((await loadGroomRefs(w.db, "app", [5])).map((r) => [r.key, r.acted]).sort(), [["pr:20", "commented"], ["pr:22", "commented"]]);
 });
 
 test("a comment GitHub keeps refusing is tried a few times, then left until a new reference", async () => {
