@@ -78,10 +78,10 @@ export async function overallsAt(db: Db, prs: readonly { repo: string; number: n
  * code, each reviewed at the head it was batched at (guardBatchRuns). Runs of other events are left alone. A refusal of the
  * identity's permission is stored (RUNS_DENIED), so the batch's note says a person approves them, until the installation's
  * permissions change (clearRunDenials) or other runs wait; a run GitHub refused MAX_RUN_FAILURES times is left to a person too.
- * Each run is approved at most once per head: one GitHub accepted or answered 'not waiting for approval' for is in `approved`, which a
- * checks sync empties once `approved_at` is older than its TTL; one answered 'not waiting' for also carries its notWaitingKey mark in the
- * head's `failed` map, which stays until the head moves. When only such runs still show `action_required` it returns STALE_RUNS_NOTE,
- * which leaves them to a person.
+ * A run GitHub accepted is approved at most once per TTL window, and one it answered 'not waiting for approval' for at most once per head.
+ * Both go into `approved`, which a checks sync empties once `approved_at` is older than its TTL; one answered 'not waiting' for also
+ * carries its notWaitingKey mark in the head's `failed` map, which stays until the head moves. When only runs so held still show
+ * `action_required` it returns STALE_RUNS_NOTE, which leaves them to a person.
  * The batch pass calls it each time it finds runs waiting at the tip. Returns what it did, for the pass's log.
  */
 export async function approveBatchRuns(db: Db, d: { w: Writer; exec: Exec; live: Live }, batch: { repo: string; number: number; head: string }, members: { number: number; head: string }[]): Promise<string> {
