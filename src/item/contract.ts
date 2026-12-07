@@ -1505,7 +1505,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * Resource events. `keys` are the re-check keys the emitter knows are affected:
  * - `item-moved`: `{ kind: "item", ref: "<repo>#<n>" }` of the item that moved (its dependants wait on it).
  * - `batch-changed`: `{ kind: "ci", ref: "batch:<id>" }` and `{ kind: "item", ref: "batch:<id>" }` (members and the cars
- *   behind it), and `{ kind: "ci", ref: "queue:<repo>" }` when a batch forms.
+ *   behind it). A batch that forms wakes no PR waiting on `queue:<repo>`: its members come by their `joined-car` merge events,
+ *   and a queued PR whose place changed by its `car-place` event.
  * - `main-ci`: `{ kind: "ci", ref: "main:<repo>" }`; also opens or closes the repo's red-main PR (src/item/red-main.ts).
  * - `main-moved`: `{ kind: "ci", ref: "main:<repo>" }`, once per new default-branch head whose CI has not ended (its `main-ci`
  *   follows when it does): a PR red with an older head's failures goes on at once (CiFacts.onDefault `newer`).
