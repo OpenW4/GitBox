@@ -4,7 +4,7 @@
 // pushing to a local bare repository standing in for GitHub); GitHub's reads and the car CI are faked.
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
@@ -252,6 +252,10 @@ test("with the merge check on, a car of one whose check cannot be posted, or who
       assert.equal((await loadMergeCheck(w.db, REPO, 1))?.status, "success", "the failed reopen leaves the success");
       fixed = true;
       const from = posted.length;
+      // A git command that cannot run leaves the success for a later pass and does not end this one.
+      const noGit: Exec = async (cmd, args, opts) => { if (args.includes("merge-base")) throw new Error("spawn git ENOENT"); return exec(cmd, args, opts); };
+      await landedAlready({ ...ctx, git: new BatchGit(noGit, dirname(ctx.git.dir), REPO) }, await loadTrain(w.db, REPO), await w.remoteMain());
+      assert.equal(posted.length, from);
       await landedAlready({ ...ctx, deps: { ...ctx.deps, exec, writer: { mint: async () => "installation-token" } } }, await loadTrain(w.db, REPO), await w.remoteMain());
       assert.deepEqual(posted.slice(from), [{ head: pr1, status: "in_progress", conclusion: undefined }], "the next pass puts it back in progress on the head that did not land");
       assert.equal((await loadMergeCheck(w.db, REPO, 1))?.status, "in_progress");

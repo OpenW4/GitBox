@@ -10,7 +10,7 @@ import { ghFastForward, type Writer } from "../../github/write.ts";
 import { ownerOf } from "../../owners.ts";
 import { leaseItem } from "../../runner/leases.ts";
 import { liveGateChecked, REVIEW_READ_FAILURES } from "../changes-requested.ts";
-import { MERGE_CHECK_NAME, mergeCheckOn, postMergeSuccess, reopenMergeCheck } from "../check.ts";
+import { MERGE_CHECK_NAME, mergeCheckOn, noteTakenBack, postMergeSuccess, reopenMergeCheck } from "../check.ts";
 import { freeMergeRoom, holdMergeRoom } from "../day-limit.ts";
 import { t } from "../../i18n/index.ts";
 import { rebuildUnder, stackOf } from "./outside.ts";
@@ -97,21 +97,27 @@ export async function landedAlready(ctx: PassCtx, train: Train, mainHead: string
       after = { ...train, cars: train.cars.filter((c) => !stale.includes(c)) };
     }
   }
-  await reopenUnlanded(ctx, mainHead);
+  // Cleanup only: a failure here never ends the pass.
+  try {
+    await reopenUnlanded(ctx, mainHead);
+  } catch (e) {
+    ctx.log(`merge ${ctx.repo}: the "${MERGE_CHECK_NAME}" checks left as success were not all put back in progress: ${String((e as Error).message ?? e).slice(0, 160)}; tried again next pass`);
+  }
   return after;
 }
 
 /**
  * Puts back in progress each of the repo's merge checks left as success (src/data/merge/checks.ts openSuccessMergeChecks) whose
  * commit is not on the default branch: no landing in a pass runs now, so none of them is about to be pushed. A commit already on
- * the default branch landed (its PR may only wait for the mirror to show it merged) and is left alone. A refusal is logged and left
- * for the next pass.
+ * the default branch landed (its PR may only wait for the mirror to show it merged) and is left alone. A write that fails is logged
+ * and left for the next pass.
  */
 async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
   const open = await openSuccessMergeChecks(ctx.db, ctx.repo);
   if (!open.length) return;
   const repo = ctx.repo;
   const left: typeof open = [];
+  await ctx.git.init();
   for (const c of open) {
     if (c.head === mainHead) continue;
     // A check that cannot tell (a commit missing from the cache) reopens: an in-progress check on a landed commit is only cosmetic.
@@ -119,13 +125,14 @@ async function reopenUnlanded(ctx: PassCtx, mainHead: string): Promise<void> {
     left.push(c);
   }
   if (!left.length) return;
-  // Taking back AutoCraft's own success is no new work: neither switch holds it.
-  const g = await guardRepo(ctx.db, repo, "status", "pipeline", undefined, { members: [{ ok: true }] });
-  if ("refused" in g) { ctx.log(`  ${repo}: the "${MERGE_CHECK_NAME}" checks left as success could not be put back in progress: ${g.refused}`); return; }
+  // Taking back AutoCraft's own success is cleanup: no switch holds it.
+  const g = await guardRepo(ctx.db, repo, "close-own", "pipeline");
+  if ("refused" in g) throw new Error(g.refused);
   const w: Writer = { db: ctx.db, login: ACTOR, ...ctx.deps.writer };
   for (const c of left) {
-    ctx.log(`  ${repo}#${c.number}: the "${MERGE_CHECK_NAME}" check is success on ${short(c.head)}, which did not land; put back in progress`);
-    await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: c.number, head: c.head, details: { unlanded: true } }, ctx.log);
+    if (!(await reopenMergeCheck(ctx.db, w, g, ctx.deps.exec, { repo, number: c.number, head: c.head, details: { unlanded: true } }, ctx.log))) continue;
+    ctx.log(`  ${repo}#${c.number}: the "${MERGE_CHECK_NAME}" check was success on ${short(c.head)}, which did not land; put back in progress`);
+    await noteTakenBack(ctx.db, ctx.now.toISOString(), { repo, number: c.number });
   }
 }
 

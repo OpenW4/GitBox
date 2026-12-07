@@ -230,3 +230,49 @@ test("a car's integration PR with a success left on its tip is put back in progr
     current?.close(); current = null;
   }
 });
+
+test("the sweep takes a left success back with both switches off, and a held item's reason follows at the next sweep", async () => {
+  const w = await setup();
+  await w.db.prepare(`UPDATE item_state SET state = 'parked', parked_kind = 'hold', parked_by = 'mira', parked_at = ?, wait_kind = NULL, wait_ref = NULL, wait_since = NULL, wait_detail = NULL,
+    merge_head = NULL, merge_mode = NULL, merge_queued_at = NULL WHERE repo = 'app' AND number = 1`).run(T0);
+  await leftSuccess(w, 1, HEAD, before(SUCCESS_GRACE_MS * 2));
+  await w.pipeline(false);
+  await w.db.prepare("UPDATE tracked_repos SET pipeline = 0 WHERE name = 'app'").run();
+  const calls: Call[] = [];
+  const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(83); };
+  await queueMergeCheckEffects(w.db, T1, { sweep: true, items: [] });
+  await sendAll(w, exec, T1);
+  assert.deepEqual(calls.map((c) => c.body?.status), ["in_progress"], "taking back its own success needs no switch");
+
+  await w.pipeline(true);
+  await w.db.prepare("UPDATE tracked_repos SET pipeline = 1 WHERE name = 'app'").run();
+  await queueMergeCheckEffects(w.db, T1, { sweep: true, items: [] });
+  await sendAll(w, exec, T1);
+  assert.equal(calls.at(-1)!.body?.conclusion, "neutral", "no later change of a row is needed for the reason");
+});
+
+test("a success on a commit that landed is not taken back, and a PR queued at a newer head gets its check there", async () => {
+  const LANDED = "1a4d".padEnd(40, "4");
+  for (const how of ["the train's car", "the mirror shows it merged", "the PR moved while it landed"] as const) {
+    const w = await setup();
+    const number = how === "the PR moved while it landed" ? 1 : 901;
+    if (number === 901) {
+      await w.pr(901, { head: LANDED });
+      await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', 901, 'pr', 'idle', ?)").run(T0);
+      await saveMergeCheck(w.db, { repo: "app", number: 1, head: HEAD, checkId: "60", status: "in_progress", text: "#1 in line", final: false, updatedAt: T1 });
+    }
+    if (how === "the mirror shows it merged") await w.db.prepare("UPDATE items SET state = 'MERGED' WHERE repo = 'app' AND number = 901").run();
+    else await w.db.prepare("INSERT INTO merge_batches (repo, branch, state, base_sha, commit_sha, created_at, updated_at) VALUES ('app', 'integration-app-1', 'merged', ?, ?, ?, ?)").run(HEAD, LANDED, T0, T0);
+    await leftSuccess(w, number, LANDED, before(SUCCESS_GRACE_MS * 2));
+    const calls: Call[] = [];
+    const exec: Exec = async (_cmd, args, opts) => { calls.push({ what: "check", args, body: JSON.parse(opts?.input ?? "{}") as Call["body"] }); return created(84); };
+    for (const scope of [{ changedSince: T0, items: [] }, { sweep: true, items: [] }]) {
+      await queueMergeCheckEffects(w.db, T1, scope);
+      await sendAll(w, exec, T1);
+    }
+    assert.deepEqual(calls.filter((c) => c.body?.head_sha === LANDED), [], how);
+    if (number === 1) assert.deepEqual(calls.map((c) => [c.body?.head_sha, c.body?.status]), [[HEAD, "in_progress"]], how);
+    else assert.equal((await loadMergeCheck(w.db, "app", 901))?.status, "success", how);
+    current?.close(); current = null;
+  }
+});

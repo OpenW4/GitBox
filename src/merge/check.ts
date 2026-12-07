@@ -9,7 +9,7 @@ import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
-import { anyOpenMergeCheck, clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
+import { anyOpenMergeCheck, clearMergeCheckUnseen, landedCarTips, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
 import { enqueue, type OutboxBatch } from "../effects/outbox.ts";
 import { pendingEffectItems } from "../data/effects/index.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
@@ -95,21 +95,23 @@ const reopenText = (): string => t("Not merged yet: AutoCraft tries again");
 
 /**
  * Puts the check back in progress on `head` after a merge call that did not merge, so the success posted for it does not leave
- * the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is only logged, and the row stays success.
- * The effects pass (wantedCheck, whose sweep picks up such a row) and the next train pass (src/merge/train/land.ts landedAlready)
- * put the check back in progress then.
+ * the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is only logged, returns false, and the row
+ * stays success. The effects pass (wantedCheck, whose sweep picks up such a row) and the next train pass (src/merge/train/land.ts
+ * landedAlready) put the check back in progress then.
  */
-export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<void> {
+export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<boolean> {
   try {
     const prev = await loadMergeCheck(db, o.repo, o.number);
     const r = await send(db, w, g, exec, "merge-check-update", prev, { repo: o.repo, number: o.number, head: o.head, status: "in_progress", text: reopenText(), final: false }, o.details ?? {});
-    if (r !== true) log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${r.reason}`);
+    if (r === true) return true;
+    log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${r.reason}`);
   } catch (e) {
     log(`  ${o.repo}#${o.number}: the "${MERGE_CHECK_NAME}" check could not be put back in progress: ${clip(String((e as Error).message ?? e))}`);
   }
+  return false;
 }
 
-/** The check AutoCraft wants on an item now; `final`: no write after it (merged, closed, or the repo's check turned off). */
+/** The check AutoCraft wants on an item now; `final`: no write after it (merged, closed, the repo's check turned off, or a success on a landed commit). */
 export type WantedCheck = { head: string; status: MergeCheckStatus; text: string; final: boolean };
 
 /** The one line of an item in the queue: its car with the CI minutes left, its place, its batch, or its current step. */
@@ -130,17 +132,24 @@ export function queueText(v: Pick<View, "public" | "label"> & { queue: View["que
  * completed when it leaves the queue: success once merged, neutral with the reason otherwise. An item with no check posted yet
  * gets one only while it is in the queue of a repo whose check is on. A success left open on an item that is not merged (posted for
  * a merge that did not go through) goes back in progress at the commit it was posted on, never straight to neutral: a later pass
- * goes on from there as from any other open check.
+ * goes on from there as from any other open check. It is not taken back while the mirror shows the PR merged (`merged`) and the
+ * item has not caught up, nor on a commit the train landed (`landed`): there it stands, and a PR queued at a newer head goes on
+ * with a new check at that head.
  */
-export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null }): WantedCheck | null {
+export function wantedCheck(o: { on: boolean; view: (Pick<View, "state" | "label" | "public" | "goal" | "people"> & { queue: View["queue"] }) | null; head: string; row: MergeCheckRow | null; merged?: boolean; landed?: boolean }): WantedCheck | null {
   const { view: v, row } = o;
   if (!v) return null;
   const open = row && !row.final ? row : null;
   const done = (status: MergeCheckStatus, text: string, final: boolean): WantedCheck | null => (open ? { head: open.head, status, text, final } : null);
   // Success only on the commit that merged: a check open on an earlier head completes neutral there.
   if (v.state === "merged") return open && open.head !== o.head ? done("neutral", t("Merged at a later commit"), true) : done("success", open?.status === "success" ? open.text : t("Merged"), true);
-  // The success would let anyone's merge of that commit through the ruleset.
-  if (open?.status === "success") return { head: open.head, status: "in_progress", text: reopenText(), final: false };
+  if (open?.status === "success") {
+    if (o.merged) return null;
+    // The success would let anyone's merge of that commit through the ruleset.
+    if (!o.landed) return { head: open.head, status: "in_progress", text: reopenText(), final: false };
+    const newer = wantedCheck({ ...o, row: null });
+    return newer && newer.head !== open.head ? newer : { head: open.head, status: "success", text: open.text, final: true };
+  }
   if (v.state === "closed") return done("neutral", t("Closed without merging"), true);
   if (!o.on) return done("neutral", t("The {name} check is off for this repository", { name: MERGE_CHECK_NAME }), true);
   if (v.state === "parked") return done("neutral", v.label === "Backlog" ? t("In the backlog") : v.people.heldBy ? t("On hold by {login}", { login: v.people.heldBy }) : t("On hold"), false);
@@ -221,10 +230,20 @@ async function wantedOf(db: Db, at: string, o: CheckScope, shared?: CheckBatch):
   // The check's line reads the item's state, step and place in the queue, never its history.
   const missing = cands.filter((c) => !shared?.views.has(itemId(c.item))).map((c) => c.item);
   const loaded = missing.length ? await views(db, missing, { now: at, history: false }) : new Map<string, View>();
+  const landed = await landedCarTips(db, cands.flatMap((c) => (c.row && !c.row.final && c.row.status === "success" ? [{ repo: c.item.repo, head: c.row.head }] : [])));
   return cands.map((c) => {
     const view = shared?.views.get(itemId(c.item)) ?? loaded.get(itemId(c.item)) ?? null;
-    return { item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view, head: c.head, row: c.row }), view };
+    return { item: c.item, changedAt: c.changedAt, row: c.row, want: wantedCheck({ on: on.has(c.item.repo), view, head: c.head, row: c.row, merged: c.merged, landed: !!c.row && landed.has(`${c.item.repo}@${c.row.head}`) }), view };
   });
+}
+
+/**
+ * Right after a success was taken back: the check now blocks at that commit, but the item may have more to show (why it left the
+ * queue, or a check at its newer head). Such a row is marked as not looked at since any change, so the next sweep writes it.
+ */
+export async function noteTakenBack(db: Db, at: string, item: ItemKey, shared?: CheckBatch): Promise<void> {
+  const [now] = await wantedOf(db, at, { items: [item] }, shared);
+  if (now?.row && now.want && (now.want.head !== now.row.head || now.want.status !== now.row.status)) await touchMergeCheck(db, item.repo, item.number, { final: false, updatedAt: "" });
 }
 
 /**
@@ -262,16 +281,22 @@ const byPerson = (login: string | null | undefined): boolean => !!login && login
  */
 export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; batch?: OutboxBatch } = {}): Promise<{ posted: boolean; skipped?: string }> {
   const at = (o.now?.() ?? new Date()).toISOString();
-  const [now] = await wantedOf(db, at, { items: [e.item] }, o.batch ? await checkBatch(db, o.batch, at) : undefined);
+  const shared = o.batch ? await checkBatch(db, o.batch, at) : undefined;
+  const [now] = await wantedOf(db, at, { items: [e.item] }, shared);
   if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
   const shown = now.view;
   // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
   // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
-  const g = await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });
+  // Taking back AutoCraft's own success is cleanup instead, which no switch holds.
+  const takesBack = !!now.row && !now.row.final && now.row.status === "success" && now.want.status === "in_progress" && now.want.head === now.row.head;
+  const g = takesBack
+    ? await guardRepo(db, e.item.repo, "close-own", "pipeline")
+    : await guardRepo(db, e.item.repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(shown?.people.startedBy) || byPerson(shown?.people.approvedBy) }] });
   if ("refused" in g) throw new Error(g.refused);
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}), ...(o.now ? { now: () => o.now!().getTime() } : {}) };
   const r = await send(db, w, g, o.exec ?? realExec, "merge-check-update", now.row, { ...now.want, repo: e.item.repo, number: e.item.number }, { run: `effect:${row.id}` });
   if (r !== true) throw new Error(r.reason);
+  if (takesBack) await noteTakenBack(db, at, e.item, shared);
   return { posted: true };
 }
 
