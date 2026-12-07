@@ -85,7 +85,8 @@ const SHA = /^[0-9a-f]{40}$/;
 /**
  * One model turn asked of the runner seam. `resume`: the call whose harness session the turn continues. `adopt`: the turn is the
  * reply of that call, which the run queued before a restart and is still open or answered: it is waited for, not asked again; a
- * follow-up among them that its session's runner does not take falls back to a fresh call (`fresh`, else `prompt`) like a new one.
+ * follow-up among them that its session's runner does not take falls back to a fresh call like a new one, with `fresh`, else the
+ * message it was queued with (`prompt` is the try's first one, not necessarily that call's).
  * `queued`: told the id of the call as soon as it is queued, so a restart finds it on the run.
  */
 export type TurnRequest = {
@@ -93,6 +94,8 @@ export type TurnRequest = {
   prompt: string; resume: string | null; readOnly: boolean; adopt?: string;
   /** The prompt of the fresh call a resumed turn falls back to when its session's runner never takes the resume (`prompt` continues a session; this one starts it). */
   fresh?: string; queued?: (callId: string) => Promise<void>;
+  /** Added to the prompt of the fresh call a turn taken back (`adopt`) falls back to, when that prompt does not hold it already. */
+  freshNote?: string;
   /**
    * The turn asks the session of `resume` again for a report it gave before a restart lost it, or takes back (`adopt`) a call
    * that asked so. It never falls back to a fresh call, which would hold neither the task nor the report: a resume the runner
@@ -1422,8 +1425,8 @@ export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs): Promis
  * their own runner runs in its own lane, outside its limit; their question bound to another user runs on that user's Interactive
  * slots, on the interactive lane; anything else in a slot: src/runner/core-route.ts runLane), continuing `resume` when given. A follow-up the runner could
  * never take (src/remote/calls.ts resumeRefusal) is queued as a fresh call at once; one whose harness session its helper turns out not to hold is
- * withdrawn as a fallback and sent once as a fresh call, a follow-up taken back after a restart (`adopt`, by its own parent) too,
- * also when it was withdrawn before it was taken back; a report asked again (`askAgain`) never is: either ends the try as infra
+ * withdrawn as a fallback and sent once as a fresh call, a follow-up taken back after a restart (`adopt`, by its own parent and
+ * with its own message) too, also when it was withdrawn before it was taken back; a report asked again (`askAgain`) never is: either ends the try as infra
  * with REPORT_LOST. A runner that takes no call, or a call that fails, is infra.
  */
 /** The Task Runner login a turn runs on, and its lane: a person's own do task, or their question on another user's Interactive slots. */
@@ -1501,10 +1504,13 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   try {
     // The session the call continues: a follow-up withdrawn for a fresh session falls back once, as a fresh call.
     let parent: string | null;
+    // The message a call taken back was queued with.
+    let taken: string | null = null;
     if (o.adopt !== undefined) {
       id = Number(o.adopt);
       const origin = await loadCallOrigin(db, id);
       parent = origin?.parentId == null ? null : String(origin.parentId);
+      taken = origin?.stdin ?? null;
       if (await adoptCall(db, id)) out = await awaitCall(db, id, wait(id));
       else {
         // Withdrawn for a fresh session between the run's read of it and now (a claim found its runner no longer holds the
@@ -1528,7 +1534,8 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     if (out.state === "unclaimed" && parent !== null) {
       if (o.askAgain) throw new InfraError("runner", `${REPORT_LOST} call ${id}, which asked the session of call ${parent} for it again, was withdrawn (${out.why}); the task tries again`);
       const from = id;
-      id = await queued(null, o.fresh);
+      const text = o.fresh ?? taken ?? o.prompt;
+      id = await queued(null, o.freshNote === undefined || text.includes(o.freshNote) ? text : `${text}\n\n${o.freshNote}`);
       console.log(`task ${o.task.id}: follow-up call ${from} was withdrawn (${out.why}); asked again as call ${id} in a fresh session`);
       // The run's first call is the one that ran, not the withdrawn one.
       await noteRun(db, o.run.id, { fellBack: { from: String(from), to: String(id) } });

@@ -10,6 +10,7 @@ import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessi
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
 import { itemSessionPrompt, LOST_REPLY_MESSAGE, runTask, sessionDeps, turnCallRequest } from "../src/task/session.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
+import { loadCallOrigin } from "../src/data/runners/index.ts";
 import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../src/task/contract.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
@@ -603,7 +604,8 @@ test("a resume its runner could never take starts a fresh session at once, and o
   assert.deepEqual(await freshAfter(gone), [], "a session the runner no longer holds is not asked in a fresh call");
 
   // A follow-up queued before a restart and taken back (`adopt`, with no resume, as a read-only task's or a pass's turn is) falls
-  // back like a new one when its session's runner withdraws it, also when it was withdrawn before it was taken back.
+  // back like a new one when its session's runner withdraws it, also when it was withdrawn before it was taken back. With no
+  // `fresh`, the fresh call gets the message the follow-up was queued with, not the turn's prompt (the try's first one).
   const ws0 = { id: String(ws), repo: item.repo, head: HEAD };
   /** A follow-up of a session bob's runner no longer holds, queued by a run before a restart, and that run. */
   const cutOff = async (prompt: string) => {
@@ -617,7 +619,10 @@ test("a resume its runner could never take starts a fresh session at once, and o
   for (const before of [false, true]) {
     const { of, run, id, o } = await cutOff("go on");
     if (before) await withdraws(of);
-    const [r, ran] = await Promise.all([sessionDeps.turn({ ...o, adopt: id, fresh: "start" }), runner()]);
+    const [r, ran] = await Promise.all([sessionDeps.turn({ ...o, prompt: "the task", adopt: id, ...(before ? { freshNote: "and the new commits" } : { fresh: "start" }) }), runner()]);
+    const sent = (await loadCallOrigin(db, ran))!.stdin!;
+    if (before) assert.ok(sent.startsWith("go on") && sent.includes("and the new commits"), sent);
+    else assert.equal(sent, "start");
     assert.equal(r.callId, String(ran), "the turn ends with the reply of the call that ran");
     assert.notEqual(String(ran), id, "the follow-up taken back did not run");
     assert.deepEqual((await calls([String(ran)])).map((c) => c.parent_id), [null], "the call that ran is a fresh one");

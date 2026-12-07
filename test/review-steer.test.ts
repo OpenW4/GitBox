@@ -201,6 +201,14 @@ test("a follow-up that falls back to a fresh call, and a failed read of the reco
   assert.ok(asked[0]!.fresh?.startsWith("Review the pull request.") && asked[0]!.fresh.includes(NEW_COMMITS_PATH), "the fallback call is told");
   assert.equal(await tracker.steeredTo(), B);
 
+  // A call taken back after a restart, queued before the steer record, falls back too: the fresh call gets the note and counts.
+  const idle = await review({ calls: false });
+  await steerReview(db, idle.task.id, B, deps().d);
+  const resumed = steerTracker(db, idle.task, idle.run.id);
+  await resumed.wrap(seen)({ ...turnOf(idle.task, idle.run), adopt: "900009" });
+  assert.ok(asked[1]!.freshNote?.includes(NEW_COMMITS_PATH), "the fallback call of a call taken back is told");
+  assert.equal(await resumed.steeredTo(), B);
+
   // A record that cannot be read when a turn ends is not covered, though a read at the run's end works.
   let broken = false;
   const flaky = new Proxy(db, {
