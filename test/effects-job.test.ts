@@ -21,7 +21,7 @@ import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import type { Effect } from "../src/effects/contract.ts";
-import { resumeWritesForTests, stopWrites } from "../src/github/write.ts";
+import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/write.ts";
 import { setRepoSwitches } from "../src/data/control/index.ts";
 import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
 import { openBurst } from "../src/data/merge/train.ts";
@@ -228,6 +228,19 @@ test("a round books the write budget once: it sends what the minute has room for
     assert.equal(d.state, "done");
     assert.equal(d.paceOwner, "", "a write made on the booking still counts toward its key");
   }
+});
+
+test("a booked slot is not used while another writer's secondary-limit failure pauses its key", async () => {
+  const w = await setup(1);
+  const pace = { identity: "legacy", owner: "" };
+  const budget = writeBudget(w.db, async () => [{ target: "app#1" }]);
+  const now = Date.now();
+  assert.equal(await budget.pausedFor(pace, now), 0, "nothing pauses the key yet");
+  // Another job's write on the key fails with the secondary limit after the booking.
+  await w.db.prepare("INSERT INTO audit (at, login, action, target, details) VALUES (?, 'core', 'core-comment', 'app#99', ?)")
+    .run(new Date(now + 1500).toISOString(), JSON.stringify({ identity: "legacy", paceOwner: "", state: "failed", error: "You have exceeded a secondary rate limit" }));
+  assert.ok(await budget.pausedFor(pace, now + 2000) > 0, "the pause is seen by the writes on the booking");
+  assert.equal(await budget.pausedFor({ identity: "legacy", owner: "other" }, now + 2000), 0, "another key is not paused");
 });
 
 test("a stop waits until a sent comment's audit row and its effect's settle are recorded", async () => {

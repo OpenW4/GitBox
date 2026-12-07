@@ -298,6 +298,27 @@ export async function reservePace(db: Db, pace: { identity: string; owner: strin
   });
 }
 
+/**
+ * How long the key is paused by a secondary-limit failure now (0: not paused): one cheap read of the key's failed rows of the
+ * last SECONDARY_PAUSE_MS, as paceWait counts the pause. A write on a booked slot (reservePace) asks it, as the booking
+ * checked the key's room only once, and another writer of the key may have hit the limit since.
+ */
+export async function secondaryPause(db: Db, pace: { identity: string; owner: string }, now: number): Promise<number> {
+  const q = queryDb(db);
+  const since = new Date(now - SECONDARY_PAUSE_MS).toISOString();
+  const rows = await q.all(q.k.selectFrom(AUDIT)
+    .select((eb) => ["at", kx.jsonText(db, valid(db, eb), "$.error").as("error")])
+    .where("at", ">=", since)
+    .where((eb) => eb.and([
+      eb(kx.jsonText(db, valid(db, eb), "$.identity"), "=", pace.identity),
+      eb(kx.jsonText(db, valid(db, eb), "$.paceOwner"), "=", pace.owner),
+      eb(kx.jsonText(db, valid(db, eb), "$.state"), "=", "failed"),
+    ])));
+  const last = rows.filter((r) => SECONDARY_LIMIT.test(r.error ?? "")).map((r) => Date.parse(r.at)).sort((a, b) => a - b).at(-1);
+  const wait = last === undefined ? 0 : last + SECONDARY_PAUSE_MS - now;
+  return wait > 0 ? Math.max(wait, 1) : 0;
+}
+
 /** Deletes a booking reservePace made at `at`. */
 export async function releasePace(db: Db, pace: { identity: string; owner: string }, at: string): Promise<void> {
   const q = queryDb(db);

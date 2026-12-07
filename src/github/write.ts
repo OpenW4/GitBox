@@ -30,7 +30,7 @@ import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, type WritePace } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -198,6 +198,11 @@ export type WriteBudget = {
   take(pace: WritePace, now: number): Promise<boolean>;
   /** GitHub answered a write of the key with its secondary rate limit: the round makes no more writes of it on its booking. */
   spoil(pace: { identity: string; owner: string }): void;
+  /**
+   * How long the key is paused by a secondary-limit failure another writer of it recorded since the booking (0: not paused).
+   * Read from the audit rows at most once per PAUSE_CHECK_MS per key, so a write on a slot costs no statement of its own.
+   */
+  pausedFor(pace: { identity: string; owner: string }, now: number): Promise<number>;
   release(): Promise<void>;
 };
 
@@ -208,6 +213,8 @@ export type WriteBudget = {
  * of the key little or no room for the round.
  */
 const BOOKING_MS = 45_000;
+/** How long a read of a key's secondary-limit pause (WriteBudget.pausedFor) holds for the writes on its booking. */
+const PAUSE_CHECK_MS = 1000;
 /** The latest booking time per key in this process, so two rounds never book a key at the same time (releasePace deletes by it). */
 const bookedAt = new Map<string, number>();
 
@@ -223,6 +230,7 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
   // Per key, the writes the round has asked a slot for: what a renewal no longer books.
   const asked = new Map<string, { normal: number; bulk: number }>();
   let expected: Promise<readonly BudgetTarget[]> | undefined;
+  const checked = new Map<string, { at: number; wait: Promise<number> }>();
   const book = async (pace: WritePace, now: number, old: Booking | null): Promise<Booking | null> => {
     const key = `${pace.identity}\t${pace.owner}`;
     try {
@@ -275,6 +283,19 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
     },
     spoil(pace) {
       spoiled.add(`${pace.identity}\t${pace.owner}`);
+    },
+    async pausedFor(pace, now) {
+      const key = `${pace.identity}\t${pace.owner}`;
+      let c = checked.get(key);
+      if (!c || now - c.at >= PAUSE_CHECK_MS || now < c.at) {
+        const wait = secondaryPause(db, pace, now);
+        c = { at: now, wait };
+        checked.set(key, c);
+        // A read that failed is made again by the next write.
+        wait.catch(() => { if (checked.get(key) === c) checked.delete(key); });
+      }
+      const wait = await c.wait;
+      return Math.max(0, wait - (now - c.at));
     },
     async release() {
       const all = made.splice(0);
@@ -337,7 +358,8 @@ export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
 
 /**
  * Adds the `started` row of a write, when the key is under budget. A write on a slot of the round's booking (EffectSend budget)
- * is inserted at once, with no count: the key's budget was checked when the slot was booked. Any other write of a paced key is
+ * is inserted at once, with no count: the key's budget was checked when the slot was booked. The key's secondary-limit pause is read
+ * again (WriteBudget.pausedFor), as another writer may have started one since. Any other write of a paced key is
  * added after counting the key's rows of the last hour under the key's lock; else it returns how long to wait before the window frees.
  */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
@@ -348,6 +370,12 @@ async function tryBegin(w: Writer, action: string, target: string, details: Deta
   const at = new Date(now).toISOString();
   // A slot of the outbox round's booking: the key's budget was checked when it was booked.
   const budget = sending.getStore()?.budget;
+  if (pace && budget) {
+    // The booking checked the key's room once; another writer of the key may have hit the secondary limit since. The write
+    // then waits as an unbooked one does (and takes no slot), and is left paced if the pause outlasts the wait.
+    const wait = await budget.pausedFor(pace, now);
+    if (wait > 0) return { wait };
+  }
   if (pace && budget && await budget.take(pace, now)) {
     const r = await beginWrite(w.db, { at, login: w.login, action, target, details: { ...details, paceOwner: owner }, pace: null });
     return "id" in r ? { id: r.id, paceOwner: owner } : r;
