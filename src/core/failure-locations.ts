@@ -166,7 +166,7 @@ const NODE_NAME_MAX = 200;
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
 /** The name on a `✖ <name> (<n>ms)` line, without the duration. */
-function nodeName(line: string): string {
+export function nodeName(line: string): string {
   const text = line.trimStart().slice(1).trim();
   const at = text.lastIndexOf(" (");
   return at >= 0 && NODE_DURATION.test(text.slice(at + 1)) ? text.slice(0, at).trim() : text;
