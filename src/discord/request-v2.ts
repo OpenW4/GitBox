@@ -59,8 +59,9 @@ export function shownOf(result: RequestResult): Shown {
  * `messageId` (the message, or the interaction of a slash command) keys what the request records, so a replayed gateway event
  * records and applies it once. `replyLater`: text only a model can read is recorded as a message and read by a job, whose answer
  * comes as one late reply to the message (@-commands); without it the request waits for the reading and the outcome stays in the
- * caller's reply (the slash command's private interaction reply). `author`: the sender's keyed hash, which the late reply's thread
- * follow records.
+ * caller's reply (the slash command's private interaction reply). With `replyLater` the reply is public, so a write permission that
+ * could not be read is refused with a fixed reason; the raw one (an API path naming the repo's owner, an internal error) goes to `log`.
+ * `author`: the sender's keyed hash, which the late reply's thread follow records.
  */
 export async function discordRequest(db: Db, o: {
   login: string; text: string; items: readonly { repo: string; number: number }[]; messageId: string;
@@ -70,8 +71,20 @@ export async function discordRequest(db: Db, o: {
   /** The pull request head the person is taken to have seen: the mirror's head when the thread's post about the item was written (context.ts commandHead). */
   head?: string | null;
   read?: ReadDeps; permission?: PermissionFn;
+  /** Where the raw reason of an unreadable write permission goes when the reply is public (`replyLater`). */
+  log?: (line: string) => void;
 }): Promise<Shown> {
   const access = writeAccess(db, o.login, o.permission);
+  const logged = new Set<string>();
+  const permissionError = !o.replyLater ? access.writeError : async (repo: string): Promise<string | null> => {
+    const why = await access.writeError(repo);
+    if (why === null) return null;
+    if (!logged.has(repo)) {
+      logged.add(repo);
+      o.log?.(`discord: write access of ${o.login} to ${repo} could not be read: ${why}`);
+    }
+    return t("GitHub could not be asked; send it again shortly");
+  };
   const result = await request(db, {
     actor: { login: o.login, githubId: null },
     on: null,
@@ -82,7 +95,7 @@ export async function discordRequest(db: Db, o: {
     ...(o.author ? { replyAuthor: o.author } : {}),
     ...(o.head ? { head: o.head } : {}),
   // Its sender waits for the outcome.
-  }, { canWrite: access.canWrite, permissionError: access.writeError, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
+  }, { canWrite: access.canWrite, permissionError, replyLater: o.replyLater, refuseWithoutRunner: true, ...(o.read ? { readers: o.read } : {}) });
   return shownOf(result);
 }
 
