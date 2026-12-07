@@ -442,8 +442,9 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
 /**
  * `infra-repeats`: a task's runs kept ending on infrastructure (INFRA_SAME_MAX in a row with one error, or
  * INFRA_GIVE_UP_MAX in all, src/task/contract.ts); a yes or a new head tries again, and so does new code or the recovery of the
- * cause's `layer` once (next.ts causeHolds). A recovery gives that try once per streak: the question asked after it (Cause
- * `retried`) ends only on new code, a yes or a new head.
+ * cause's `layer` once (next.ts causeHolds). A recovery gives that try only while the streak's counts are not past the bound: a
+ * question asked past it (Cause `retried`), after an earlier question was cleared, ends only on new code, a person's answer or
+ * command, or a new head.
  */
 /**
  * `ci-undiagnosed`: a check that passes on the default branch fails at the head with no failed step's log anyone could read, and
@@ -1441,7 +1442,7 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`, sent when a layer's check flips to failing and at each check that
  *   passes (src/runner/core-steps.ts healthFlips); new code's release of AutoCraft's own faults (layer `harness`, healthy)
  *   also re-checks every infra wait and the open failed-twice and cannot questions. A check that flips to passing
- *   (`recovered`) also re-checks the open cannot questions: an infra-repeats question on that layer ends (next.ts causeHolds).
+ *   (`recovered`) also re-checks the open cannot questions: an infra-repeats question on that layer ends, unless it is marked `retried` (next.ts causeHolds).
  * - `permissions-changed`: `{ kind: "github", ref: "item:<repo>#<n>" }` of the owner's items that wait on GitHub.
  * - `github-budget`: `{ kind: "github", ref }` (`rate-limit` or `budget:<action>`), sent by the GitHub write wrapper or the
  *   registered poll when the limit resets.

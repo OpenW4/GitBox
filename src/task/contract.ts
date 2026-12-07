@@ -482,7 +482,7 @@ export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result
 /** A person-only blocker found during a task. */
 /**
  * `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds).
- * `retried`: for `infra-repeats`, the streak had already gone past the bound, so an earlier question of it was cleared and its
+ * `retried`: for `infra-repeats`, the streak's counts are already past the bound, so an earlier question of it was cleared and its
  * extra try ended the same way (retry.ts); a recovery of `layer` no longer ends this question.
  */
 export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer; retried?: true };

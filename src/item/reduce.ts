@@ -160,7 +160,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     items.push(...(await d.itemsWithOpenQuestion(db, "failed-twice")));
     items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   }
-  // A layer whose check passes again ends the infra-repeats questions on it: the task gets one more try.
+  // A layer whose check passes again ends the infra-repeats questions on it, except one marked `retried`: the task gets one more try.
   if (event.kind === "health-changed" && event.recovered) items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   const seen = new Set<string>();
   const out: Reduced[] = [];

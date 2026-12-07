@@ -919,8 +919,9 @@ export function mergeHold(facts: PrFacts): Wait {
  * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
  * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
  * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
- * A recovery gives that try once per streak: the question asked after it (Cause `retried`) ends only on a release, a yes or a
- * new head, so a check flipping between failing and passing does not ask and withdraw it again on every flip.
+ * A recovery gives that try only while the streak's counts are not past the bound: a question asked past it (Cause `retried`)
+ * ends only on a release, a person's answer or command, or a new head, so a check flipping between failing and passing does not
+ * ask and withdraw it again on every flip.
  */
 function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
   if (f.released !== undefined && f.released > askedAt) return true;
@@ -1021,7 +1022,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
-        // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
+        // As diff-unread, and until new code or the layer's recovery (not for a `retried` question) gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
