@@ -19,6 +19,14 @@ export const SOURCE_MAX_MIB_DEFAULT = 2048;
 export const SOURCE_MAX_SETTING = "source_max_mib";
 /** How an over-limit refusal names a standalone worker's own cap (src/worker/config.ts maxSourceMb), which no setting write raises. */
 export const WORKER_SOURCE_SETTING = "maxSourceMb in the worker's config";
+/** The label that names both of a repo's source size settings, for a limit that may come from either. */
+export const eitherSourceSetting = (repo: string): string => `${SOURCE_MAX_SETTING} or ${SOURCE_MAX_SETTING}:${repo}`;
+/**
+ * The setting a refusal over a task's own limit names. A coordinator from before `sourceSetting` sends the repo's limit without
+ * saying which setting gives it, so both are named; one that sends no limit either leaves the default, named as the instance's.
+ */
+export const taskSourceSetting = (repo: string, task: { sourceMaxBytes?: number; sourceSetting?: string }): string =>
+  task.sourceSetting ?? (task.sourceMaxBytes === undefined ? SOURCE_MAX_SETTING : eitherSourceSetting(repo));
 /**
  * The download cap for a source whose tree may hold `maxBytes`: the tarball is gzip, which makes incompressible data slightly
  * larger than the tar, so the cap leaves 1% over the tree's limit; the unpacked limit is the tree's.
@@ -32,8 +40,9 @@ export class TarError extends Error {}
  */
 export class SourceRefused extends TarError {}
 /**
- * A tree over its unpack limit: `bytes` of file data counted when the unpack stopped (a lower bound of the tree's size), over
- * `limitBytes`. Its message is the plain refusal; sourceFailure words it with the size, the limit and the setting.
+ * A tree over its unpack limit `limitBytes`: `bytes` of file data counted when the unpack stopped (a lower bound of the tree's
+ * size). The tar's pax and long-name records count toward the limit but not toward `bytes`, which is at or under the limit when
+ * they made the difference. Its message is the plain refusal; sourceFailure words it with the size, the limit and the setting.
  */
 export class SourceOverLimit extends SourceRefused {
   readonly bytes: number;
@@ -52,17 +61,24 @@ export class SourceOverLimit extends SourceRefused {
 export const SOURCE_MISSING = "source not found";
 /** How a build task's summary begins when its source was refused for good (SourceRefused); any other source failure is "source failed:". */
 export const SOURCE_REFUSED = "source refused:";
+/**
+ * The most a source failure's summary keeps on its way to the task (the coordinator's own bound, src/build/tasks.ts finish): the
+ * setting an over-limit refusal ends with stays whole for the longest repo name.
+ */
+export const SOURCE_SUMMARY_MAX = 500;
 const MIB = 1024 ** 2;
-/** The size of a tree over its limit, in MiB: what was counted, rounded down to 0.1, so "more than" it always holds. */
-const mibDown = (bytes: number): string => `${Math.floor((bytes / MIB) * 10) / 10}`;
-const mib = (bytes: number): string => `${Math.round((bytes / MIB) * 10) / 10}`;
+/**
+ * The size of a tree over its limit, in MiB: the last 0.1 below what was counted, so "more than" it holds also for a tree of
+ * exactly the counted size.
+ */
+const mibBelow = (bytes: number): string => `${Math.floor((Math.max(bytes - 1, 0) / MIB) * 10) / 10}`;
 
 /**
  * What a build task's unpack over the limit says, worded like the workspace seed's refusal (src/build/source-limit.ts
  * sourceTooLargeText): a lower bound of the size (the unpack stops at the limit), the limit and the setting that gives it.
  */
 export const sourceOverLimitText = (repo: string, sha: string, bytes: number, limitBytes: number, setting: string): string =>
-  `the source of ${repo}@${sha.slice(0, 8)} is more than ${mibDown(bytes)} MiB, over the ${mib(limitBytes)} MiB source size limit (setting ${setting})`;
+  `the source of ${repo}@${sha.slice(0, 8)} is more than ${mibBelow(bytes)} MiB, over the ${limitBytes / MIB} MiB source size limit (setting ${setting})`;
 
 /**
  * The size, limit and setting of a refusal sourceOverLimitText wrote (without the SOURCE_REFUSED prefix), else null. `bytes` is
@@ -195,6 +211,8 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
   const hardlinks: { path: string; target: string }[] = [];
   const symlinks: { path: string; target: string }[] = [];
   let total = 0;
+  // The part of `total` that is no file data: the pax and long-name records' bodies.
+  let meta = 0;
   let entries = 0;
   let pax: Record<string, string> = {};
   let longName: string | null = null;
@@ -208,9 +226,10 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     const type = String.fromCharCode(h[156] || 0x30);
     const size = octal(h, 124, 12);
     total += size;
-    if (total > limits.maxBytes) throw new SourceOverLimit(total, limits.maxBytes);
-    const padded = Math.ceil(size / 512) * 512;
     const isMeta = type === "x" || type === "g" || type === "L" || type === "K";
+    if (isMeta) meta += size;
+    if (total > limits.maxBytes) throw new SourceOverLimit(total - meta, limits.maxBytes);
+    const padded = Math.ceil(size / 512) * 512;
     if (isMeta && size > 1024 * 1024) throw new TarError("oversized header record");
     let name = cstr(h, 0, 100);
     const prefix = cstr(h, 345, 155);
@@ -241,7 +260,7 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
     } else if (type === "0" || type === "7") {
       if (psize !== size) {
         total += psize - size;
-        if (total > limits.maxBytes) throw new SourceOverLimit(total, limits.maxBytes);
+        if (total > limits.maxBytes) throw new SourceOverLimit(total - meta, limits.maxBytes);
       }
       if (!rel) throw new SourceRefused(`file without a path below the root: ${name}`);
       const full = join(ensureDir(dest, rel.slice(0, -1)), rel[rel.length - 1]!);

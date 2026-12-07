@@ -134,9 +134,9 @@ test("a build pod unpacks a source within the task's limit, and refuses one over
   const named = overLimit(summary);
   assert.ok(named.size > named.limit, summary);
   assert.equal(named.setting, `source_max_mib:${REPO}`);
-  // From a coordinator that sends no setting: the instance's.
+  // From a coordinator that sends a limit and no setting: it may be the instance's or the repo's own, so both are named.
   const older = await podSource("older", 1024 ** 2);
-  assert.equal(overLimit(older.report.summary ?? "").setting, "source_max_mib", older.report.summary ?? "");
+  assert.equal(overLimit(older.report.summary ?? "").setting, `source_max_mib or source_max_mib:${REPO}`, older.report.summary ?? "");
   const within = await podSource("within", 4 * 1024 ** 2);
   assert.equal(within.rc, 0, within.report.summary ?? "");
 });
@@ -152,8 +152,8 @@ test("a standalone worker whose maxSourceMb is below the task's limit names its 
 test("a gate build task refused under the repo's setting ends on the source's size; one under a worker's own cap is infra", async () => {
   const head = "bbb2222bbb2222bbb2222bbb2222bbb2222bbb22";
   const task = { item: { repo: REPO, number: 9 }, headAtStart: head };
-  const endOf = (summary: string) => {
-    const source = sourceRefusalOf({ headSha: "a".repeat(40), results: [], summary });
+  const endOf = (summary: string, commit = head) => {
+    const source = sourceRefusalOf({ headSha: commit, results: [], summary, baseSha: "c".repeat(40) });
     assert.ok(source, summary);
     return gateInfraEnd(task, false, { layer: "lint", error: `lint task 1: ${summary}`, source });
   };
@@ -161,7 +161,11 @@ test("a gate build task refused under the repo's setting ends on the source's si
   const sized = endOf(repo.report.summary ?? "");
   assert.ok(sized.end === "source-size", JSON.stringify(sized));
   assert.equal(sized.head, head);
+  assert.equal(sized.on, "pr");
   assert.ok(sized.bytes > sized.limitBytes && sized.setting === `source_max_mib:${REPO}` && sized.error.includes(sized.setting), JSON.stringify(sized));
+  // A merge's build starts from its default-branch parent: the end is keyed on that commit, not on the PR's head.
+  const merge = endOf(repo.report.summary ?? "", "a".repeat(40));
+  assert.ok(merge.end === "source-size" && merge.on === "default" && merge.head === "a".repeat(40) && merge.seen === "c".repeat(40), JSON.stringify(merge));
   // Another repo's setting releases nothing here either.
   const other = gateInfraEnd({ ...task, item: { repo: "other-app", number: 9 } }, false, { layer: "lint", error: "x", source: sourceRefusalOf({ headSha: "a".repeat(40), results: [], summary: repo.report.summary ?? "" })! });
   assert.equal(other.end, "infra");

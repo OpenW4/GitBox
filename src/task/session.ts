@@ -45,6 +45,7 @@ import type { Tier } from "../remote/protocol.ts";
 import { cachedDiff, gh, ghDiff, type DiffResult } from "./review/diff.ts";
 import { prDiffOrGit } from "./review/own-diffs.ts";
 import { exec, fixupDir, Git } from "../github/git.ts";
+import { eitherSourceSetting } from "../worker/tarball.ts";
 import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
@@ -597,8 +598,8 @@ async function ownGateStage(db: Db, task: Task, runId: number, head: string): Pr
 const gateBase = (task: Task, seed: Seed & { ref: string }): string => (seed.at === "default-head" ? seed.ref : task.headAtStart ?? seed.ref);
 
 /**
- * The end of a run whose source at `sha` is over the repo's source size limit, keyed on the item's head the source came from: the
- * default branch's for a seed at its head (the refused commit itself), else the task's head (a merge seed's commit is the
+ * The end of a run whose source at `sha` is over the repo's source size limit, keyed on the head the source came from: with
+ * `atDefault` the refused commit itself, on the default branch's side; else the task's head (a merge seed's commit is the
  * harness's own).
  */
 function sourceSizeEnd(task: Pick<Task, "headAtStart">, atDefault: boolean, sha: string, size: { bytes: number; limitBytes: number; setting: string }, error: string): SourceSizeEnd {
@@ -609,13 +610,16 @@ function sourceSizeEnd(task: Pick<Task, "headAtStart">, atDefault: boolean, sha:
  * The end of a gate pass a layer's failure ended. A gate build task whose source the repo's own setting (`source_max_mib` or
  * `source_max_mib:<repo>`) refused as too large ends `source-size`, as an oversized seed does: a write of the setting releases
  * it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no setting write raises, is
- * the layer's. `atDefault`: the run seeds at the default branch's head.
+ * the layer's. `atDefault`: the run seeds at the default branch's head. A refused commit other than the task's head is a merge's
+ * default-branch parent (build-check.ts podBaseOf), so the end is keyed on it as a default-branch one.
  */
 export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd {
   const s = infra.source;
   const size = s?.size;
-  if (s && size && (size.setting === SETTINGS.sourceMaxMib.name || size.setting === settingKey(REPO_SETTINGS.sourceMaxMib.name, task.item.repo))) {
-    return sourceSizeEnd(task, atDefault, s.commit, size, s.detail);
+  const { repo } = task.item;
+  if (s && size && [SETTINGS.sourceMaxMib.name, settingKey(REPO_SETTINGS.sourceMaxMib.name, repo), eitherSourceSetting(repo)].includes(size.setting)) {
+    const onDefault = atDefault || s.commit !== task.headAtStart;
+    return { ...sourceSizeEnd(task, onDefault, s.commit, size, s.detail), atLeast: true, ...(onDefault && s.main !== undefined && { seen: s.main }) };
   }
   return { end: "infra", layer: infra.layer, error: infra.error };
 }

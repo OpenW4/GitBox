@@ -538,13 +538,17 @@ export type FaultEnd = { end: "fault"; error: string };
  */
 export type UnreadEnd = { end: "unread"; head: string; error: string };
 /**
- * The source the run was to be seeded with is over the repo's source size limit (src/build/source-limit.ts SourceTooLargeError):
- * `bytes` against `limitBytes`, which setting `setting` gives. `head` is the item's head the seed came from: the PR's head (`on:
- * "pr"`), or the default branch's for a seed at its head (`on: "default"`, an issue's task). No work try and no layer's failure,
- * and no backoff: the task stays queued and the item waits on `paused` `source-size:<repo>` while that head is still the item's
- * and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting re-checks it. `error` says all of it.
+ * A source the run needs is over the repo's source size limit: `bytes` against `limitBytes`, which setting `setting` gives. Either
+ * the source the run was to be seeded with (src/build/source-limit.ts SourceTooLargeError), where `bytes` is its measured size, or
+ * the source of a gate's build task (src/task/session.ts gateInfraEnd), where the unpack stopped at the limit and `bytes` is only a
+ * lower bound (`atLeast`). `on: "pr"`: `head` is the task's own head, which the source came from. `on: "default"`: `head` is the
+ * refused commit on the default branch's side: its head for a seed there (an issue's task), or the default-branch parent a merge's
+ * build starts from (build-check.ts podBaseOf); `seen`: the default branch's head when that build was queued, which the mirror may
+ * still show. No work try and no layer's failure, and no backoff: the task stays queued and the item waits on `paused`
+ * `source-size:<repo>` while that head stands and the limit is below `bytes` (src/item/next.ts queuedHold); a write of the setting
+ * re-checks it. `error` says all of it.
  */
-export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string };
+export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "default"; bytes: number; limitBytes: number; setting: string; error: string; atLeast?: true; seen?: string };
 export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd;
 
 /**
@@ -661,8 +665,9 @@ export type GateResult =
 /**
  * A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError);
  * `source.size`: its tree was over the unpack limit, more than `bytes`, against `limitBytes`, which `setting` gives.
+ * `source.main`: the default branch's head when that task was queued.
  */
-export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean; size?: { bytes: number; limitBytes: number; setting: string } } };
+export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean; size?: { bytes: number; limitBytes: number; setting: string }; main?: string } };
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app

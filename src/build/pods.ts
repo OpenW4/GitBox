@@ -21,6 +21,7 @@ import { BuildError } from "./envs.ts";
 import { slugOf } from "../owners.ts";
 import { CACHE_VERSION, MAX_WARM_COMMAND } from "../worker/gate.ts";
 import { checkoutsOf, isMount, MAX_CHECKOUTS, type CheckoutRef } from "../worker/ext-checkouts.ts";
+import { SOURCE_SUMMARY_MAX } from "../worker/tarball.ts";
 import { toolchainIdParts, WARM_COPY_CONTAINER, WARM_MEMORY_FACTOR, WARM_MEMORY_MAX_BYTES, WARM_MOUNT, WARM_VERIFY_CONFIGMAP, warmCopyParts, warmNodeVolume, warmTmpfsBytes, warmVerifyVolume, type WarmUse } from "./warm-mount.ts";
 import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 
@@ -304,7 +305,7 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
     return { ok: false, summary: "source: the source pod ended without a report" };
   }
   if (!o || typeof o !== "object") return { ok: false, summary: "source: the source pod's report is not valid" };
-  if (o.ok !== true) return { ok: false, summary: typeof o.summary === "string" ? o.summary.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 300) : "source failed" };
+  if (o.ok !== true) return { ok: false, summary: typeof o.summary === "string" ? o.summary.replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, SOURCE_SUMMARY_MAX) : "source failed" };
   const env = o.env as Record<string, unknown> | undefined;
   const mounts = o.mounts as { sub?: unknown; target?: unknown }[] | undefined;
   const packages = o.packages as unknown[] | undefined;

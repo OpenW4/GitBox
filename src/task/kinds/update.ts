@@ -178,7 +178,8 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   const g = await gate(db, input, { ...(deps.gate ?? gateDeps), pushCheck: async () => [] });
   await (deps.recordGate ?? addGateRecord)(db, run.id, { at: now(), turn: 0, result: g });
   if (g.pass) return { end: "outcome", outcome: "pushed", result: { summary: `${title}.`, mergedDefault: side.defaultHead }, pushedHead: g.head };
-  // The gate's lint build task starts from the PR's head: a source the repo's setting refused as too large ends on its size.
+  // The gate's lint build task starts from the default-branch parent: a source the repo's setting refused as too large ends on its
+  // size, keyed on that commit.
   if (g.infra) return gateInfraEnd(task, false, g.infra);
   // A fork's branch refuses the push for good: the PR merges through a batch instead, which merges the default branch on
   // AutoCraft's side.

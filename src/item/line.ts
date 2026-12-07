@@ -408,8 +408,12 @@ function waitDraft(wait: Wait): Draft {
         // The size rounds up, so a source a few KiB over a limit of whole MiB never reads as equal to it.
         const mib = (n: number) => String(Math.round((n / 1024 ** 2) * 10) / 10);
         const mibUp = (n: number) => String(Math.ceil((n / 1024 ** 2) * 10) / 10);
-        const vars = { head: d.head.slice(0, 7), size: mibUp(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
-        return said(t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars),
+        // A lower bound (a build's unpack stopped at the limit) is not rounded up, and is not said as the size.
+        const vars = { head: d.head.slice(0, 7), size: d.atLeast ? mib(d.bytes) : mibUp(d.bytes), limit: mib(d.limitBytes), setting: d.setting };
+        const full = d.atLeast
+          ? t("Paused by the source size limit: the source at {head} is more than {size} MiB (its full size was not measured), over the {limit} MiB limit (setting {setting}); ends when the limit is raised above {size} MiB or the head moves.", vars)
+          : t("Paused by the source size limit: the source at {head} is {size} MiB, over the {limit} MiB limit (setting {setting}); ends when the limit is raised above it or the head moves.", vars);
+        return said(full,
           t("Paused by the source size limit ({setting})", vars), t("Paused by the source size limit"));
       }
       if (wait.detail.by === "dry-run") {

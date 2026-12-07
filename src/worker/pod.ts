@@ -33,7 +33,7 @@ import { collectArtifacts, contentTypeOf } from "./executor.ts";
 import { checkoutRefs, checkoutsLine, resolveGate } from "./gate.ts";
 import { gateConfigOf } from "./ext-checkouts.ts";
 import { applyPatch } from "./patch.ts";
-import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_MAX_SETTING, sourceDownloadCap, sourceFailure } from "./tarball.ts";
+import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, taskSourceSetting } from "./tarball.ts";
 import { cargoLockOf, probeReflink, setExtMtimes, setMtimes, warmCopyPhase, writeChanged } from "./warm-copy.ts";
 
 /** Kubernetes keeps at most 4096 bytes of a termination message. */
@@ -73,7 +73,7 @@ function report(e: PodEnv, o: object): void {
 async function sourcePhase(e: PodEnv): Promise<number> {
   const fail = (summary: string) => {
     e.log(summary);
-    report(e, { ok: false, summary: summary.slice(0, 300) });
+    report(e, { ok: false, summary: summary.slice(0, SOURCE_SUMMARY_MAX) });
     return 1;
   };
   let t: PodTask;
@@ -96,7 +96,7 @@ async function sourcePhase(e: PodEnv): Promise<number> {
   try {
     e.log(`unpacked ${await downloadAndExtract(t.sourceUrl, src, sourceDownloadCap(maxBytes), { ...DEFAULT_EXTRACT_LIMITS, maxBytes }, e.fetchImpl)} files`);
   } catch (err) {
-    return fail(sourceFailure(err, { repo: t.repo, sha: t.headSha, setting: t.sourceSetting ?? SOURCE_MAX_SETTING }));
+    return fail(sourceFailure(err, { repo: t.repo, sha: t.headSha, setting: taskSourceSetting(t.repo, t) }));
   }
   if (t.patch !== undefined) {
     const err = await applyPatch(t.patch, src, join(e.work, "scratch"));

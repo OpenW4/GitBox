@@ -242,9 +242,10 @@ const sourceUrl = (repo: string, head: string): string => `https://codeload.gith
  * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
  * `missing`: the download found no such commit (SOURCE_MISSING), which a private repository's commits all are to an anonymous
  * download; otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
- * with the lower bound of its size the unpack counted, the limit and the setting that gives it.
+ * with the lower bound of its size the unpack counted, the limit and the setting that gives it. `main`: the task's `baseSha`, the
+ * default branch's head when the task was queued.
  */
-export type SourceRefusal = { commit: string; detail: string; missing: boolean; size?: SourceOverLimitSize };
+export type SourceRefusal = { commit: string; detail: string; missing: boolean; size?: SourceOverLimitSize; main?: string };
 /** A tree over its unpack limit: more than `bytes` (always above `limitBytes`), against the limit `setting` gives. */
 export type SourceOverLimitSize = { bytes: number; limitBytes: number; setting: string };
 
@@ -253,11 +254,11 @@ export type SourceOverLimitSize = { bytes: number; limitBytes: number; setting: 
  * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
  * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
  */
-export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary">): SourceRefusal | null {
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary"> & Partial<Pick<TaskRecord, "baseSha">>): SourceRefusal | null {
   if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
   const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
   const size = parseSourceOverLimit(detail);
-  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING), ...(size && { size }) };
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING), ...(size && { size }), ...(t.baseSha && { main: t.baseSha }) };
 }
 
 /**

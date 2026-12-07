@@ -9,7 +9,7 @@ import { prepareEnvironment, type PreparedEnv, type SandboxInfo } from "./enviro
 import { removeContainer, runContainer, type RunOutcome } from "./container.ts";
 import { applyPatch } from "./patch.ts";
 import { discardDir, removeTree, STUCK_PREFIX } from "./rmtree.ts";
-import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_MAX_SETTING, sourceDownloadCap, sourceFailure, WORKER_SOURCE_SETTING } from "./tarball.ts";
+import { DEFAULT_EXTRACT_LIMITS, downloadAndExtract, SOURCE_MAX_MIB_DEFAULT, SOURCE_SUMMARY_MAX, sourceDownloadCap, sourceFailure, taskSourceSetting, WORKER_SOURCE_SETTING } from "./tarball.ts";
 import { copyWarm, storeWarm, taskFieldProblem } from "./warm.ts";
 import { downloadWarm, uploadWarm } from "./warm-sync.ts";
 import { slugIn } from "../owners.ts";
@@ -106,13 +106,13 @@ export function collectArtifacts(out: string, globs: string[], taken: Set<string
 
 /**
  * The largest tree a task's source may unpack to and the setting a refusal over it names: the repo's source size limit the task
- * carries with its setting (the default and `source_max_mib` from a coordinator that sends none), or the worker's own
- * `maxSourceMb` when it sets a lower one.
+ * carries with its setting (taskSourceSetting), or the worker's own `maxSourceMb` when it sets one no higher: then a raise of the
+ * setting alone would not help.
  */
-export function sourceLimitOf(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "sourceMaxBytes" | "sourceSetting">): { bytes: number; setting: string } {
+export function sourceLimitOf(cfg: Pick<WorkerConfig, "maxSourceMb">, task: Pick<ClaimedTask, "repo" | "sourceMaxBytes" | "sourceSetting">): { bytes: number; setting: string } {
   const limit = task.sourceMaxBytes ?? SOURCE_MAX_MIB_DEFAULT * 1024 ** 2;
   const own = cfg.maxSourceMb === undefined ? Infinity : cfg.maxSourceMb * 1024 ** 2;
-  return own < limit ? { bytes: own, setting: WORKER_SOURCE_SETTING } : { bytes: limit, setting: task.sourceSetting ?? SOURCE_MAX_SETTING };
+  return own <= limit ? { bytes: own, setting: WORKER_SOURCE_SETTING } : { bytes: limit, setting: taskSourceSetting(task.repo, task) };
 }
 
 export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: TaskSink, signal: AbortSignal, o: { fetchImpl?: typeof fetch; note?: (s: string) => void; crates?: CrateVerifier } = {}): Promise<ExecResult> {
@@ -144,7 +144,7 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
     } catch (e) {
       const why = sourceFailure(e, { repo: task.repo, sha: task.headSha, setting: limit.setting });
       await emit("source", `${why}\n`);
-      return { results, summary: why.slice(0, 300), cancelled: false };
+      return { results, summary: why.slice(0, SOURCE_SUMMARY_MAX), cancelled: false };
     }
     if (task.patch !== undefined) {
       const err = await applyPatch(task.patch, paths.src, dir);

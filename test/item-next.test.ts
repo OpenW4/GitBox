@@ -1729,6 +1729,17 @@ describe("a task whose source was over the repo's size limit", () => {
     assert.ok(!held("eee1111"), "the mirror moved to another head");
   });
 
+  test("a merge build's default-branch parent holds while the mirror still shows the head the build was queued at", () => {
+    const tries = source("ddd0000", "default");
+    const held = (defaultHead: string) => {
+      const h = queuedHold(task("update"), pr({ tries: { update: { ...tries, lastSource: { ...tries.lastSource, seen: "ccc9999" } } }, sourceMaxBytes: 512 * MIB, github: { ...pr().github, defaultHead } }));
+      return h !== "harness" && h.ref === `source-size:${REPO}`;
+    };
+    assert.ok(held("ccc9999"), "the mirror lags behind the commit the run merged");
+    assert.ok(held("ddd0000"), "the mirror shows the refused commit");
+    assert.ok(!held("eee1111"), "the default branch moved on");
+  });
+
   test("names the setting in force now, not the one the run ended under", () => {
     const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB, sourceSetting: "source_max_mib" }));
     assert.ok(h !== "harness" && h.kind === "paused" && h.detail.by === "source-size" && h.detail.setting === "source_max_mib", JSON.stringify(h));

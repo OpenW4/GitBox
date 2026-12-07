@@ -414,7 +414,7 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       else if (unread) e.lastUnread = (r.error as string | null) ?? "";
       else if (sourceSize) {
         const d = parse<Partial<SourceSizeData>>(r.end_data as string | null, {});
-        if (d.head && (d.on === "pr" || d.on === "default") && typeof d.bytes === "number") e.lastSource = { head: d.head, on: d.on, bytes: d.bytes, setting: d.setting ?? "" };
+        if (d.head && (d.on === "pr" || d.on === "default") && typeof d.bytes === "number") e.lastSource = { head: d.head, on: d.on, bytes: d.bytes, setting: d.setting ?? "", ...(d.atLeast && { atLeast: d.atLeast }), ...(d.seen !== undefined && { seen: d.seen }) };
       }
       else if (r.end_kind === "infra" && !stopped) e.lastLayer = r.layer as InfraLayer;
     }
@@ -579,7 +579,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ head: end.head } satisfies UnreadData);
   } else if (end.end === "source-size") {
     error = end.error;
-    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting } satisfies SourceSizeData);
+    endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting, ...(end.atLeast && { atLeast: end.atLeast }), ...(end.seen !== undefined && { seen: end.seen }) } satisfies SourceSizeData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
