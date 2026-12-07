@@ -798,3 +798,21 @@ export async function effectsOf(db: Db, item: ItemKey): Promise<EffectRow[]> {
   const rows = await q.all(q.k.selectFrom("effects").select(EFFECT_COLS).where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
   return rows.map((r) => effectRowOf(r as EffectDbRow));
 }
+
+/** The effects of each item, oldest first, by `repo#number` (effectsOf over a set); an item with none is absent. 1 statement per chunk of 10,000 items. */
+export async function effectsOfMany(db: Db, items: readonly ItemKey[]): Promise<Map<string, EffectRow[]>> {
+  const out = new Map<string, EffectRow[]>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
+    const rows = await q.all(q.k.selectFrom("effects").select([...EFFECT_COLS, "repo", "number"]).where(kx.refIn(db, "effects", part)).orderBy("id"), { label: "item.effectsOfMany" });
+    for (const r of rows) {
+      const e = effectRowOf(r as EffectDbRow);
+      const key = keyOf({ repo: r.repo, number: Number(r.number) });
+      const list = out.get(key);
+      if (list) list.push(e);
+      else out.set(key, [e]);
+    }
+  }
+  return out;
+}
