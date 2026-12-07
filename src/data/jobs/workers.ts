@@ -16,13 +16,24 @@ export const JOB_WORKER_GONE_MS = 10 * 60_000;
 /** A worker that beat within this long counts as running: the runner dispatches only into the room of such workers. */
 export const JOB_WORKER_FRESH_MS = 10_000;
 
-/** A job worker's row. `over_since`: since when its event-loop delay or memory has been at or over its limit; null while under both. */
+/**
+ * A reference folder whose shingle file rebuild keeps failing in a worker's process (src/reference-lint.ts referenceRebuildFailures):
+ * its repo, the first failure for the folder's current stamp, the failures in a row and the last error.
+ */
+export type ReferenceRebuildFailure = { repo: string; since: string; failures: number; error: string };
+
+/**
+ * A job worker's row. `over_since`: since when its event-loop delay or memory has been at or over its limit; null while under both.
+ * `reference_failing`: the reference folders whose shingle rebuild has been failing in its process (stored as JSON); null or absent
+ * when none.
+ */
 export type JobWorkerRow = {
   id: string; version: string | null; saved_version: number | null; started_at: string | null; beat_at: string | null;
   active: number | null; room: number | null; rss_mb: number | null; lag_ms: number | null; draining: boolean; over_since: string | null;
+  reference_failing?: ReferenceRebuildFailure[] | null;
 };
 
-const COLS = ["version", "saved_version", "started_at", "beat_at", "active", "room", "rss_mb", "lag_ms", "draining", "over_since"] as const;
+const COLS = ["version", "saved_version", "started_at", "beat_at", "active", "room", "rss_mb", "lag_ms", "draining", "over_since", "reference_failing"] as const;
 
 /**
  * Writes worker `row.id`'s row (one upsert, its own row's lock), then removes the rows of workers whose beat is older than
@@ -30,7 +41,7 @@ const COLS = ["version", "saved_version", "started_at", "beat_at", "active", "ro
  */
 export async function beatJobWorker(db: Db, row: JobWorkerRow): Promise<void> {
   const q = queryDb(db);
-  const values = { ...row, draining: row.draining ? 1 : 0 };
+  const values = { ...row, draining: row.draining ? 1 : 0, reference_failing: row.reference_failing?.length ? JSON.stringify(row.reference_failing) : null };
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.insertInto("job_workers").values(values).onConflict((oc) => oc.column("id").doUpdateSet(kx.excluded([...COLS]))))));
   const gone = new Date(Date.parse(row.beat_at ?? new Date().toISOString()) - JOB_WORKER_GONE_MS).toISOString();
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("job_workers").where("beat_at", "<", gone).where("id", "<>", row.id))));
@@ -44,6 +55,16 @@ export async function removeJobWorker(db: Db, id: string): Promise<void> {
 
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 
+/** The stored `reference_failing` list; null when there is none or it is not a valid list. */
+function failingOf(v: string | null): ReferenceRebuildFailure[] | null {
+  if (!v) return null;
+  let list: unknown;
+  try { list = JSON.parse(v); } catch { return null; }
+  if (!Array.isArray(list)) return null;
+  const ok = list.filter((x): x is ReferenceRebuildFailure => !!x && typeof x === "object" && typeof x.repo === "string" && typeof x.since === "string" && typeof x.failures === "number" && typeof x.error === "string");
+  return ok.length ? ok : null;
+}
+
 /** Every job worker's row, by id. */
 export async function loadJobWorkers(db: Db): Promise<JobWorkerRow[]> {
   const q = queryDb(db);
@@ -51,6 +72,7 @@ export async function loadJobWorkers(db: Db): Promise<JobWorkerRow[]> {
   return rows.map((r) => ({
     id: r.id, version: r.version, saved_version: num(r.saved_version), started_at: r.started_at, beat_at: r.beat_at,
     active: num(r.active), room: num(r.room), rss_mb: num(r.rss_mb), lag_ms: num(r.lag_ms), draining: Number(r.draining) === 1, over_since: r.over_since,
+    reference_failing: failingOf(r.reference_failing),
   }));
 }
 

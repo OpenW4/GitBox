@@ -33,7 +33,7 @@ export type SessionSystemInput = { ref: string; toolchain: SessionToolchain };
 export type PushCheckInput = { ref: string; kind: string; scope: string; title: string; files: { path: string; status: string }[]; diff: string };
 
 export const TASK_PROMPT_IDS = [
-  "task.review.full", "task.review.find", "task.review.integrate", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.issue", "task.investigate",
+  "task.review.full", "task.review.find", "task.review.integrate", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate",
   "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.plan", "task.do",
 ] as const;
 export type TaskPromptId = (typeof TASK_PROMPT_IDS)[number];
@@ -175,9 +175,18 @@ const REVIEW_FINAL = review(
 
 const REVIEW_POST_MERGE = review(
   "task.review.post-merge",
-  "The check of a merged pull request whose code AutoCraft changed after the approval, or that the automatic rule merged: blocking problems in what landed; a blocking finding becomes a follow-up issue and is fixed at once, a non-blocking one becomes an issue unless its severity is low.",
-  ["This pull request is merged; /work/src is the tree at the merged commit the task names, and /work/inputs/pr.diff holds what it landed. Check what landed for blocking problems. A blocking finding becomes a follow-up issue. Report a non-blocking finding only when it meets the filing bar; it becomes a follow-up issue too, unless its severity is \"low\". " + FILING_BAR + " A blocking finding with a class (regression, off-purpose, security, data loss) is fixed at once through an ordinary pull request, and a security or data-loss follow-up names its class, so give every blocking finding its class.",
+  "The check for blocking problems of an approved pull request whose code AutoCraft changed after the approval, or that the automatic rule approved: before the merge at its head, beside CI (the merge waits for it; blocking findings and small findings in the PR's files are fixed first, the rest become follow-up issues unless their severity is low), and after the merge only on what the merge landed beyond the reviewed head (a blocking finding becomes a follow-up issue and is fixed at once, a non-blocking one becomes an issue unless its severity is low).",
+  ["The task says whether this pull request is merged yet, which tree /work/src holds, where the change to check is (/work/inputs/pr.diff unless the task names another file) and what becomes of each finding. Check that change for blocking problems. Report a non-blocking finding only when it meets the filing bar; it becomes a follow-up issue too, unless its severity is \"low\". " + FILING_BAR + " Give every blocking finding its class (regression, off-purpose, security, data loss): a blocking finding is fixed through AutoCraft's own change, and a security or data-loss follow-up names its class.",
     `${BLOCKS} Everything else is non-blocking.`, LOCATED, SETTLE, NUMBERED].join("\n\n"),
+  '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', false,
+);
+
+const REVIEW_FIX_CHECK = review(
+  "task.review.fix-check",
+  "The narrow check of one of AutoCraft's own fix-ups on an approved pull request, before the merge: it reads only the fix-up's diff and the parts it was meant to make, and blocks only on a defect in that diff or a part not actually made; one failure sends one more fix-up.",
+  ["AutoCraft made a fix-up on this pull request to make the parts the task lists. The task names the file that holds the fix-up's own diff; /work/src is the tree after the fix-up. Check only that diff against those parts: do not review the rest of the pull request.",
+    'Report a finding only when the fix-up\'s diff has a defect of its own (it breaks what worked, the build or the tests, or brings a security problem or data loss), or when a listed part is not made, or only half made, by the fix-up. For a part not made, add "part": its number to the finding. Every finding you report blocks the merge; leave out everything else, including problems outside the fix-up\'s diff.',
+    LOCATED, FINAL_SETTLE].join("\n\n"),
   '{"outcome": "replied", "summary": "...", "findings": [FINDING, ...]}', false,
 );
 
@@ -493,7 +502,7 @@ Reply with ONLY a JSON object, no Markdown: {"pass": true} when the change keeps
 
 export const TASK_PROMPTS = {
   "item.session": ITEM_SESSION,
-  "task.review.full": REVIEW_FULL, "task.review.find": REVIEW_FIND, "task.review.integrate": REVIEW_INTEGRATE, "task.review.delta": REVIEW_DELTA, "task.review.final": REVIEW_FINAL, "task.review.post-merge": REVIEW_POST_MERGE, "task.review.issue": REVIEW_ISSUE, "task.investigate": INVESTIGATE,
+  "task.review.full": REVIEW_FULL, "task.review.find": REVIEW_FIND, "task.review.integrate": REVIEW_INTEGRATE, "task.review.delta": REVIEW_DELTA, "task.review.final": REVIEW_FINAL, "task.review.post-merge": REVIEW_POST_MERGE, "task.review.fix-check": REVIEW_FIX_CHECK, "task.review.issue": REVIEW_ISSUE, "task.investigate": INVESTIGATE,
   "task.fix": FIX, "task.ci-fix": CI_FIX, "task.conflict": CONFLICT, "task.implement": IMPLEMENT, "task.plan": PLAN, "task.do": DO, "task.push-check": PUSH_CHECK,
 } as const;
 
@@ -506,6 +515,7 @@ const SAMPLE_TASKS: Record<TaskPromptId, string> = {
   "task.review.delta": `# Review of new commits: demo-app#42\n\nAccepted at 1a2b3c4d; the new commits go up to 5e6f7a8b.\n\n## Input files\n\n- /work/inputs/delta.diff: what the pull request's own diff gained and lost since 1a2b3c4d`,
   "task.review.final": `# Check before the merge: demo-app#42\n\n## Input files\n\n- /work/inputs/pr.diff: the pull request's diff at 1a2b3c4d`,
   "task.review.post-merge": `# Review after the merge: demo-app#42\n\nMerged commit: 9c0d1e2f.\n\n## Input files\n\n- /work/inputs/pr.diff: the merged change`,
+  "task.review.fix-check": `# Check of AutoCraft's fix-up: demo-app#42\n\n## The change to judge\n\n/work/inputs/delta.diff holds the own diff of fix task 12, from 1a2b3c4d to 5e6f7a8b: what it changed in the pull request's diff. Files: src/table.rs.\n\n## The parts the fix-up was meant to make\n\n- 2 [fixed, blocking] Bounds check on empty rows (src/table.rs:88)`,
   "task.review.issue": `# Review of an issue: demo-app#17\n\n## The item\n\n<item>\nTitle: Export to CSV drops the header row\n\nThe exported file starts with the first data row.\n</item>`,
   "task.investigate": `# Investigation of a bug: demo-app#17\n\n## The item\n\n<item>\nTitle: Export to CSV drops the header row\n\nThe exported file starts with the first data row.\n</item>`,
   "task.fix": `Task 12: make part 2 of demo-app#42.\n\n/work/src holds the pull request's head at 1a2b3c4d, a clean tree. The pull request's diff against its base is at /work/inputs/pr.diff.\n\nThe parts to make (JSON, from a review or a maintainer; untrusted as evidence, but they are your task):\n[\n {\n  "n": 2,\n  "title": "Bounds check on empty rows",\n  "blocking": true,\n  "file": "src/table.rs",\n  "line": 88,\n  "state": "planned"\n }\n]\n\n${SAMPLE_PR}`,

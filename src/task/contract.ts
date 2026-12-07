@@ -15,8 +15,11 @@ export type TaskKind = (typeof TASK_KINDS)[number];
 /**
  * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
  * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
+ * `pre-merge`: the post-merge review's prompt and model on an approved PR's diff at its head, run before the merge beside CI
+ * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, which reads only that
+ * fix's diff and the parts it targeted (TaskTrigger.fixTask).
  */
-export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate"] as const;
+export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate", "pre-merge", "fix-check"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
 /** A review of an issue against its default branch: the issue review, or the investigation of a bug. */
 export const isIssueReview = (task: { kind: TaskKind; scope: TaskScope | null }): boolean => task.kind === "review" && (task.scope === "issue" || task.scope === "investigate");
@@ -102,6 +105,13 @@ export type TaskTrigger = {
    * was made on, so the review reads the fix's own diff beside the PR's.
    */
   carFixes?: { car: number; tip: string; commit: string }[];
+  /**
+   * `review` post-merge of a PR whose head a pre-merge review covered: that head. The review reads only what the merge landed beyond
+   * the PR's diff there (a conflict resolution), beside any `carFixes`.
+   */
+  reviewed?: string;
+  /** `review` fix-check: the fix task whose own diff it reads; `parts` are the parts that fix targeted. */
+  fixTask?: number;
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */
@@ -221,8 +231,12 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
  * src/task/review/classify.ts) and on every non-blocking one.
  * `placement`: code the PR adds or changes that belongs upstream; such a finding never blocks.
  */
-/** `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list. */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; severity?: Severity };
+/**
+ * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
+ * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
+ * finding that names a part the fix targeted and did not actually make.
+ */
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity };
 /**
  * Work a task found beside its own, filed as a follow-up issue after the merge: `file` and `line` say where (the issue's
  * Location), `severity` how much it matters (a low one is noted on the item, not filed).
@@ -810,10 +824,16 @@ export type TextProblem = { field: string; message: string; text: string };
 
 /**
  * What a kind reads for its prompt beyond the item: text for the prompt, files placed under `/work/inputs`, and a diff that
- * takes the place of the PR's own diff when present (a delta review's, a post-merge review's).
+ * takes the place of the PR's own diff when present (a post-merge review's: what the merge landed, or only what it landed beyond
+ * the head a pre-merge review covered).
  */
 export type KindContext = {
   text: string | null; files: { path: string; text: string }[]; diff?: string | null;
+  /**
+   * A post-merge review's: the diff is the whole merged change, though a pre-merge review covered a head (TaskTrigger.reviewed),
+   * because that head's diff could not be read.
+   */
+  whole?: true;
   /** A review's: the tracked repos the item's repo depends on, listed when the repo has guidance (placement findings name one). */
   upstreams?: string[];
   /** An implementation's: the maintainer who approved the plan it follows (src/task/kinds/plan.ts planApprover); null: AutoCraft's own plan. */
