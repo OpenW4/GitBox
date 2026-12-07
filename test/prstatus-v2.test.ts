@@ -89,3 +89,10 @@ test("a suggested description change is cut to fit the comment: long texts are s
   assert.ok(out.length < 30_000, "the comment stays far below GitHub's limit");
   assert.match(out, /Edits not shown here: \d+/);
 });
+
+test("a question whose yes carries the pull request says so in the comment, not that the reader must say what to do", () => {
+  const v: View = { ...base, state: "asking", label: "Needs answer", question: { id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "cannot", text: "AutoCraft cannot push.", yesRuns: [], yesLine: "carry it to a pull request of AutoCraft's own", options: [], carries: true } };
+  const s = statusText(v, o);
+  assert.match(s.body, /@bot yes` to carry it to a pull request/);
+  assert.doesNotMatch(s.body, /with what to do/);
+});

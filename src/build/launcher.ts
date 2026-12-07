@@ -152,7 +152,11 @@ export class LauncherState {
   access = new Map<string, { at: number; missing: string[] }>();
   /** `capacity`: the quota refused a first pod, a capacity wait rather than a fault. */
   backoff = new Map<string, { until: number; why: string; capacity?: boolean }>();
-  unknownSince = new Map<string, number>();
+  /**
+   * Build pods in phase Unknown, by pod name: since when, and their environment. The state is shared by every environment's pass:
+   * each pass sweeps only its own environment's entries, and launcherPass drops those of environments that got no pass.
+   */
+  unknownSince = new Map<string, { since: number; env: string }>();
   /** Runs whose next pod the quota refused, with the health text shown while they wait for the retry. */
   quotaWait = new Map<number, string>();
   /** Why the nodes' CPU use could not be read, logged when it changes (readView). */
@@ -218,6 +222,9 @@ export async function launcherPass(d: LauncherDeps, state: LauncherState): Promi
       d.log(`pod launcher: ${env.id}: ${(e as Error).stack ?? e}`);
     }
   }
+  // No pass of a deleted environment sweeps its entries.
+  const passed = new Set(envs.map((e) => e.id));
+  for (const [name, u] of state.unknownSince) if (!passed.has(u.env)) state.unknownSince.delete(name);
 }
 
 type EnvCtx = {
@@ -413,7 +420,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   // The workspace launcher owns the workspaces' volumes.
   const buildPvcs = ctx.pvcs.filter((v) => v.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"]);
   for (const v of buildPvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => d.log(`pod launcher: delete volume ${v.metadata.name}: ${e.message}`));
-  for (const name of state.unknownSince.keys()) if (!podNames.has(name)) state.unknownSince.delete(name);
+  for (const [name, u] of state.unknownSince) if (u.env === env.id && !podNames.has(name)) state.unknownSince.delete(name);
 
   const backNow = state.backoff.get(env.id);
   const health: Omit<EnvHealth, "since"> | null =
@@ -925,8 +932,8 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
   const deleting = pod.metadata.deletionTimestamp;
   if (deleting && now - Date.parse(deleting) > STUCK_MS) return lose(c, run, "The build pod has been stuck in deletion (its node may be gone).");
   if (phase === "Unknown") {
-    const since = c.state.unknownSince.get(pod.metadata.name) ?? now;
-    c.state.unknownSince.set(pod.metadata.name, since);
+    const since = c.state.unknownSince.get(pod.metadata.name)?.since ?? now;
+    c.state.unknownSince.set(pod.metadata.name, { since, env: c.env.id });
     if (now - since > STUCK_MS) return lose(c, run, "The build pod's node stopped reporting.");
     return;
   }

@@ -4,8 +4,10 @@
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
+import { sqliteOnly } from "./test-db.ts";
 import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
 import type { Db } from "../src/db/index.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
@@ -284,7 +286,7 @@ test("a change too large for a build task is a problem of the change, with no bu
   assert.equal(queued, 0);
 });
 
-test("the gate's wait for its build task ends when any write ends the task, with no timer", { timeout: 10_000 }, async () => {
+test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   const queue = async () => await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
   for (const end of [(id: number) => cancelTasks(db, { ids: [id] }, "mira"), (id: number) => failQueuedTasks(db, [{ id, summary: "no environment" }], AT)]) {
@@ -295,6 +297,42 @@ test("the gate's wait for its build task ends when any write ends the task, with
     assert.equal(ended, false, "a queued task holds the wait");
     await end(id);
     await wait;
+  }
+});
+
+// A job process on SQLite: no NOTIFY reaches it and it holds no IPC channel, so only the wait itself keeps the process alive
+// until another process ends the task; without that Node exits 13 with the wait pending.
+const WAITER = `
+import { connectDb } from ${JSON.stringify(new URL("../src/db/open.ts", import.meta.url).href)};
+import { awaitBuildTask } from ${JSON.stringify(new URL("../src/task/build-check.ts", import.meta.url).href)};
+const db = await connectDb(process.argv[1]);
+const wait = awaitBuildTask(db, Number(process.argv[2]));
+console.log("waiting");
+await wait;
+console.log("ended");
+`;
+
+test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 30_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
+  const file = join(mkdtempSync(join(SCRATCH, "gate-")), "t.db");
+  const db = await connectDb(file);
+  const id = await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
+  const child = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", WAITER, file, String(id)], {
+    stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, AUTOCRAFT_REMOTE_TIME_SCALE: "0.01" },
+  });
+  let out = "", err = "";
+  child.stderr.on("data", (d: Buffer) => { err += String(d); });
+  const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.stdout.on("data", (d: Buffer) => { out += String(d); if (out.includes("waiting")) resolve(); });
+      child.on("close", () => reject(new Error(`the child ended before it waited: ${err}`)));
+    });
+    await cancelTasks(db, { ids: [id] }, "mira");
+    const code = await closed;
+    assert.equal(code, 0, `the child exited ${code}: ${err}`);
+    assert.ok(out.includes("ended"), out);
+  } finally {
+    child.kill();
   }
 });
 

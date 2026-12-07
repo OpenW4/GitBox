@@ -16,6 +16,7 @@ import { cancelTasks, loadArtifactFiles } from "../../data/build/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
 import { addCarRepin, loadCarRepin, loadFailedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
+import { blankCargoRevs } from "../../deps/cargo.ts";
 import { highestNeeded } from "../../deps/history.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { READERS, type DepPin, type DepReader } from "../../deps/reader.ts";
@@ -48,7 +49,8 @@ const CRATE = /^[A-Za-z0-9_-]{1,64}$/;
 /**
  * What the train needs to move an ecosystem's pins beyond its reader's `repin`: the toolchain the lock command runs in, the step
  * that runs it (fixed command lines; the repository's tree is the only input), and how pins and the lockfile's git sources read
- * when their commits are blanked (a conflict that is gone once they are is only in pins).
+ * when their commits are blanked (a conflict that is gone once they are is only in pins). `blankManifest` blanks only the pins
+ * `setPin` moves, and keeps the text's lines (it changes only their insides).
  */
 type Ecosystem = {
   toolchain(repoToolchain: string): string;
@@ -65,7 +67,8 @@ const ECOSYSTEMS: Record<string, Ecosystem> = {
       name: "repin lockfile", network: "fetch", timeoutSec: 900, artifacts: [artifactOf(lock)],
       cmd: ["sh", "-c", fetchScript([command.map(quote).join(" "), `cp ${quote(lock)} ${quote(`/out/${artifactOf(lock)}`)}`])],
     }),
-    blankManifest: (text) => text.replace(/(\brev\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')/g, '$1"_"'),
+    // Only the pins setPin moves: a `rev` elsewhere (package metadata, a source not on GitHub) is not a pin the repin can restore.
+    blankManifest: blankCargoRevs,
     blankLock: (text) => text.split(/(?=^\[\[package\]\]\s*$)/m).filter((b) => !/^source\s*=\s*"git\+/m.test(b)).join("").replace(/git\+[^"\s)]*/g, "git"),
   },
 };
@@ -108,21 +111,31 @@ export type RepinEnv = {
 
 // ---- planning -----------------------------------------------------------------------
 
-async function pinsAt(git: BatchGit, sha: string, reader: DepReader): Promise<DepPin[]> {
+/** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. */
+async function pinsAt(git: BatchGit, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
   const files = new Map<string, string>();
-  for (const path of reader.files) {
+  for (const path of new Set([...reader.files, ...paths])) {
     const f = await git.file(sha, path);
     if (f.ok) files.set(path, f.content);
   }
-  return reader.read(files) ?? [];
+  return reader.repin!.pins(files);
 }
 
-const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? "?"))].sort();
+/** The paths between two commits that `reader` reads pins from: its own files and every manifest its repin edits. */
+async function pinPathsChanged(git: BatchGit, from: string, to: string, reader: DepReader): Promise<string[]> {
+  const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", from, to])).split("\0").filter(Boolean);
+  return changed.filter((p) => reader.files.includes(p) || reader.repin!.manifest(p));
+}
+
+/** The commits `pins` build `slug` at; a pin with no known commit (a short `rev` with no lockfile) stands as `?<ref>`, so a change of it shows. */
+const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
 
 /**
  * What the repin of a car moves: per reader with a repin, per tracked upstream that the base and the members that change its pin
- * (against their merge base with the car base) pin at more than one commit, every one a `rev` pin on a commit of the upstream's
- * default branch, the target its highest needed commit, when the tip does not already pin exactly that. `movers`: the members that
+ * (against their merge base with the car base, in the reader's files or any manifest they change, nested ones included: the
+ * manifests any member changes are read at the base and the tip too) pin at more than one commit, every one a `rev` pin on a
+ * commit of the upstream's default branch, the target its highest needed commit, when the tip does not already pin exactly
+ * that. `movers`: the members that
  * change a moved pin. `uncovered`: car-side members (merged with the car's side of their pin conflicts) whose own pins the plan
  * does not move, so their pins would be lost.
  */
@@ -131,23 +144,27 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
   const moved = new Set<number>();
   const uncovered = new Set<number>();
   for (const reader of movers()) {
-    // One read per car when no member touched the reader's files: a car-side merge may leave them as the base has them.
-    if (!car.carSide.size && !(await git.must(["diff", "--name-only", car.base, car.tip, "--", ...reader.files])).trim()) continue;
+    // One read per car when no member touched the reader's files or manifests: a car-side merge may leave them as the base has them.
+    if (!car.carSide.size && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
     const covered = new Set<string>();
     const members: { number: number; pins: DepPin[]; changes: Set<string> }[] = [];
+    // Every manifest a member changed, nested ones included: their pins are read at the base and the tip as well.
+    const paths = new Set<string>();
     for (const m of car.members) {
       const mb = (await git.git(["merge-base", car.base, m.head])).stdout.trim();
-      // A member that does not touch the reader's files changes no pin.
-      if (mb && !(await git.must(["diff", "--name-only", mb, m.head, "--", ...reader.files])).trim()) continue;
-      const pins = await pinsAt(git, m.head, reader);
-      const before = mb ? await pinsAt(git, mb, reader) : [];
+      const own = new Set(mb ? await pinPathsChanged(git, mb, m.head, reader) : []);
+      // A member that does not touch the reader's files or any manifest changes no pin.
+      if (mb && !own.size) continue;
+      for (const p of own) paths.add(p);
+      const pins = await pinsAt(git, m.head, reader, own);
+      const before = mb ? await pinsAt(git, mb, reader, own) : [];
       const slugs = new Set([...pins, ...before].map((p) => p.repo));
       members.push({ number: m.number, pins, changes: new Set([...slugs].filter((s) => commitsOn(pins, s).join() !== commitsOn(before, s).join())) });
     }
     const slugs = new Set(members.flatMap((m) => [...m.changes]));
     if (!slugs.size) continue;
-    const base = await pinsAt(git, car.base, reader);
-    const tip = await pinsAt(git, car.tip, reader);
+    const base = await pinsAt(git, car.base, reader, paths);
+    const tip = await pinsAt(git, car.tip, reader, paths);
     for (const slug of [...slugs].sort()) {
       const name = up.tracked.get(slug);
       const changers = members.filter((m) => m.changes.has(slug));
@@ -159,6 +176,7 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
         const h = await up.history(name);
         // An upstream whose history cannot be read stays a plain git merge, like one with no target.
         if (!h) continue;
+        // A pin on a commit the upstream cache lacks gets no target either, and so stays a plain git merge.
         target = await highestNeeded(h.git, h.head, [...commits]);
       }
       if (!target) continue;
@@ -348,7 +366,9 @@ export function repinFailedText(plan: RepinPlan, why: string): string {
 
 /**
  * The tree of merging `head` onto `onto` with the car's side of every conflict, when each conflicted file is a manifest or lockfile
- * of a reader with a repin and its conflicts are gone once pins (and the lockfile's git sources) are blanked; null otherwise. The
+ * of a reader with a repin and its conflicts are gone once pins (and the lockfile's git sources) are blanked; null otherwise. Only
+ * the pins the repin moves are blanked (Ecosystem.blankManifest), and planRepin reads them in every manifest a member changes, so a
+ * pin that takes the car's side here is either moved by the car's repin or makes its PR uncovered (the conflict path). The
  * PR's other changes in those files are kept: the car side wins only inside conflicting hunks, and the result must blank to the
  * blanked three-way merge.
  */
@@ -384,12 +404,19 @@ export async function pinOnlyMerge(git: BatchGit, onto: string, head: string): P
   }
 }
 
-/** `merged` (blanked) with every blanked line filled from the first of `sides` that has the same blanked line, each used once. */
+/**
+ * `merged` (blanked) with every blanked line filled from the first of `sides` that has the same blanked line, each used once. Each
+ * side is blanked whole, since whether a line is a pin depends on the table it is in; blanking keeps the lines, so the blanked
+ * text's lines pair with the side's by index.
+ */
 function fillPins(merged: string, sides: readonly string[], blank: (text: string) => string): string {
   const pools = sides.map((text) => {
     const pool = new Map<string, string[]>();
-    for (const line of text.split("\n")) {
-      const key = blank(line);
+    const lines = text.split("\n");
+    const keys = blank(text).split("\n");
+    if (keys.length !== lines.length) throw new Error("blanking a manifest changed its lines");
+    for (const [i, line] of lines.entries()) {
+      const key = keys[i]!;
       if (key !== line) (pool.get(key) ?? pool.set(key, []).get(key)!).push(line);
     }
     return pool;

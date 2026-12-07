@@ -174,3 +174,24 @@ test("an issue review whose recommended commands are over the limit a command ta
   assert.ok(end.end === "outcome" && end.outcome === "failed");
   assert.match(end.why, new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`));
 });
+
+test("a full review's breaks keep the listed consumers with a positive whole number of uses, once each", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const input: SessionInput = {
+    task: fullTask, item: { title: "Rename to_hex", body: "", comments: [] }, diff: "", ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null,
+    consumers: ["photocraft", "soundcraft"],
+  };
+  const report = (breaks?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "Renames to_hex.", recommendation: { text: "Merge.", commands: "merge" }, ...(breaks !== undefined && { breaks }) })) as SessionReport;
+  const end = reviewKind.end(fullTask, report([
+    { consumer: "Storytold/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
+    { consumer: "soundcraft", uses: 0 }, { consumer: "soundcraft", uses: -2 }, { consumer: "soundcraft", uses: 1.5 }, { consumer: "soundcraft", uses: "7" },
+  ]), input);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  assert.deepEqual(end.result?.breaks, [{ consumer: "photocraft", uses: 12 }], "the listed name, the first entry of each consumer; no unlisted consumer or unreadable count");
+  for (const none of [undefined, [], [{ consumer: "unlisted-app", uses: 4 }], "photocraft"]) {
+    const r = reviewKind.end(fullTask, report(none), input);
+    assert.ok(r.end === "outcome" && r.outcome === "replied" && !("breaks" in r.result), `no breaks from ${JSON.stringify(none)}`);
+  }
+  const unlisted = reviewKind.end(fullTask, report([{ consumer: "photocraft", uses: 12 }]), { ...input, consumers: undefined });
+  assert.ok(unlisted.end === "outcome" && unlisted.outcome === "replied" && !("breaks" in unlisted.result), "a task that listed no consumers keeps no breaks");
+});

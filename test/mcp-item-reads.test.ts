@@ -229,3 +229,11 @@ test("get_item on an item AutoCraft has not read yet reads it from GitHub first 
   assert.match(r.text, /photocraft#7/);
   assert.deepEqual(await requests(), []);
 });
+
+test("get_item gives a pull request's head, which command and run_skill take back as the head the user saw; an issue has none", async () => {
+  const pr = await call("get_item", { item: "photocraft#1" });
+  assert.equal(pr.isError, false, pr.text);
+  assert.equal(data(pr.text).head, "a1");
+  const issue = await call("get_item", { item: "photocraft#3" });
+  assert.equal(data(issue.text).head, null);
+});

@@ -3,6 +3,7 @@
 import type { CheckAnnotation } from "../github/write.ts";
 import type { TaskRecord } from "../data/build/index.ts";
 import { parallelRuns } from "../build/pods.ts";
+import { nodeName } from "../core/failure-locations.ts";
 import type { TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { OWN_CI_RERUNS } from "../item/contract.ts";
 import { LOCKED_REFUSAL } from "../task/lint/index.ts";
@@ -209,7 +210,7 @@ export function annotationsOf(log: string): CheckAnnotation[] {
     const at = /^\s*test at (\S+?):(\d+):\d+\s*$/.exec(l);
     if (at) {
       const j = [i + 1, i + 2].find((k) => /^\s*✖ /.test(lines[k] ?? ""));
-      const name = j === undefined ? undefined : /^\s*✖ (.+?)(?: \([\d.]+m?s\))?\s*$/.exec(lines[j]!)?.[1];
+      const name = j === undefined ? undefined : nodeName(lines[j]!);
       if (name) {
         // The failure's message: the lines under the test's name, up to the first blank one.
         const end = lines.findIndex((x, k) => k > j! && !x.trim());
