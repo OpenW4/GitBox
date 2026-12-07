@@ -61,7 +61,7 @@ import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
-import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
+import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
@@ -657,6 +657,22 @@ function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref:
 }
 
 /**
+ * The seed of a run whose job left it before its first call (parked while its workspace pod started, or restarted) at the
+ * default branch head: the commit the workspace it requested was made at, while that workspace is still the session's and
+ * would be taken again. As for a run cut off after its first call (resumedSeed), the tree is the one the workspace was seeded
+ * at, whatever the default branch did since: its unused tree is not reseeded, and the launcher's seed fetch is the run's. Null
+ * otherwise: the seed is read again (seedOf), and a lost workspace is made at the fresh head.
+ */
+async function pinnedSeed(db: Db, task: Task, run: TaskRun, kind: KindModule, session: ItemSession): Promise<(Seed & { ref: string }) | null> {
+  if (run.callId !== null || run.requestedWorkspaceId == null) return null;
+  const s = kind.seed(task);
+  if (s.at !== "default-head" || s.ref != null) return null;
+  const base = await requestedBase(db, session, run.requestedWorkspaceId);
+  if (!base) return null;
+  return { at: s.at, ref: base, ...(s.parents?.length ? { parents: s.parents } : {}), ...(s.upstreams && { upstreams: s.upstreams }) };
+}
+
+/**
  * Runs one try of a task to its end: the session (a fresh one for a later try), the workspace seeded at the kind's seed, the
  * inputs placed, then turns until the session reports. A report the kind ends as `pushed` is checked by the harness: the change is
  * read from the pod and passed through the gate; a refusal at steps 2–5 goes back to the same session, at most
@@ -888,9 +904,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
     }
-    const seed = await seedOf(db, task, kind, d);
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
+    const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
       ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),

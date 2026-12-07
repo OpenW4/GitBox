@@ -628,6 +628,41 @@ for (const how of ["park", "restart"] as const) {
   });
 }
 
+test("a run woken from a park while its pod started keeps the default head its workspace was requested at, so it is not reseeded and no second seed fetch starts", async () => {
+  const s = await setup(true);
+  const made: string[] = [];
+  const ws = await startingWorkspace(s.db, made);
+  // An issue's review: seeded at the default branch head, which moves while the pod starts.
+  const issueKind: KindModule = { ...review, seed: () => ({ at: "default-head", ref: null }) };
+  let moved = false;
+  const io: SessionDeps["inputs"] = { ...inputs, defaultHead: async () => (moved ? "2".repeat(40) : HEAD) };
+  const task = (await loadTask(s.db, s.task.id))!;
+  const first = await parksOn(s, () => runTask(s.db, task, s.run, issueKind, { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs: io, taskState: async () => "running" }));
+  const wsId = (await loadRun(s.db, s.run.id))!.requestedWorkspaceId!;
+  assert.ok(first.includes(`workspace:${wsId}`), first.join(", "));
+  assert.equal(await parkJob(s.db, s.jobId, { on: first, until: Date.now() + 60_000 }), "waiting");
+  moved = true;
+  // The launcher seeds the pod, runs its seed fetch to its end, and the workspace gets ready.
+  const { recordSeedFetch } = await import("../src/build/workspace-fetch.ts");
+  const row = await recordSeedFetch(s.db, Number(wsId), "/work/src");
+  await s.db.run(s.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ output: "" }), finished_at: new Date().toISOString() }).where("id", "=", row));
+  await s.db.run(s.db.k.updateTable("workspaces").set({ state: "ready" }).where("id", "=", Number(wsId)));
+  await s.db.run(s.db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString(), wake_key: null, wake_at: null }).where("id", "=", s.jobId));
+  const { resumes } = await s.job();
+  const again = await parksOn(s, () => taskStep(s.db, new Date().toISOString(), { kinds: { review: issueKind }, session: { turn: firstTurn(s.db, s.jobId), workspace: ws, inputs: io, taskState: async () => "running" } },
+    { taskId: s.task.id, job: { id: s.jobId, resumes: Number(resumes) } }));
+  assert.ok(again.some((k) => k.startsWith("call:")), `waits for its model call: ${again.join(", ")}; log: ${made.join(" | ")}`);
+  const rows = await s.db.all(s.db.k.selectFrom("workspaces").select(["id", "base_sha"]));
+  assert.deepEqual(rows.map((r) => String(r.id)), [wsId], made.join(" | "));
+  assert.equal(rows[0]!.base_sha, HEAD, "the tree stays at the head it was requested at");
+  assert.ok(made.some((l) => l.includes("goes on for the run that requested it")), made.join(" | "));
+  assert.ok(!made.some((l) => l.includes("reseeded")), made.join(" | "));
+  const seeds = await s.db.all(s.db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", Number(wsId)).where("tool", "=", "seed"));
+  assert.deepEqual(seeds.map((r) => Number(r.id)), [row], "only the launcher's seed fetch");
+  assert.equal((await loadRun(s.db, s.run.id))!.workspaceId, wsId, "the run works in the workspace it requested");
+  await s.t.close();
+});
+
 test("a run in its passes holds a slot of its runner only while one of its pass calls is queued on that runner, not for its workspace, and one of the login a pass call is queued on", async () => {
   const s = await setup(false);
   const { liveRunLanes } = await import("../src/data/task/index.ts");
