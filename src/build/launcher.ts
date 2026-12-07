@@ -50,7 +50,7 @@ import {
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
-import { WORKSPACE_APP, workspaceRequest } from "./workspace-pods.ts";
+import { WORKSPACE_APP, WS_CONTAINER, workspaceRequest } from "./workspace-pods.ts";
 import { warmOf } from "./workspace-layout.ts";
 import { claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
@@ -139,6 +139,8 @@ class PassReads {
   cpuUse: Promise<Map<string, number> | null> | null = null;
   quotas = new Map<string, Promise<KResourceQuota[]>>();
   pods = new Map<string, Promise<CapPod[]>>();
+  /** Each namespace's workspace pods by name: their node and their workspace container's current CPU request (readView). */
+  wsPods = new Map<string, Promise<Map<string, { node: string | null; cpu: number }>>>();
   views = new Map<string, Promise<CapView>>();
 }
 
@@ -558,7 +560,7 @@ async function readView(c: CapCtx): Promise<CapView> {
     const reserve: Res = { cpu: Math.round(quantity(c.s.nodeReserveCpu) * 1000) || 0, mem: Math.round(quantity(c.s.nodeReserveMemory)) || 0 };
     const archLabel = ARCH_LABEL[c.s.arch];
     // Every environment's runs reserve on the nodes they were placed on, whatever their namespace, and so does every
-    // workspace pod on its node, with its environment's workspace request.
+    // workspace pod on its node, at its environment's workspace request or the larger CPU request its pod holds now.
     const reservations = new Map<string, Res>(), runs = new Map<string, number>();
     const book = (node: string, cpu: number, mem: number) => {
       const u = reservations.get(node) ?? { cpu: 0, mem: 0 };
@@ -581,23 +583,36 @@ async function readView(c: CapCtx): Promise<CapView> {
     };
     const seen = (w: { envId: string; pod: string | null }): boolean => !!w.pod && nsOf(w) === ns && counted.has(w.pod);
     // A pod takes its node's room from the scheduler's binding on, not only once it is ready (image pull, warm copy): the row's
-    // node, else the warm node it is pinned to, else the node the pod's spec names. The quota already counts every pod it holds.
-    const unplaced = placed.filter((w) => !(w.node ?? warmOf(w)?.use?.node) && w.pod && wsRequest.has(w.envId) && !seen(w));
-    const podNode = new Map<string, string>();
-    if (unplaced.length && c.d.api) {
-      const spaces = new Set(unplaced.map((w) => envSettings(pass.envs.find((e) => e.id === w.envId)!).namespace));
-      for (const ns of spaces) for (const p of await c.d.api.listPods(ns, `app.kubernetes.io/name=${WORKSPACE_APP}`)) if (p.spec?.nodeName) podNode.set(`${ns}/${p.metadata.name}`, p.spec.nodeName);
+    // node, else the warm node it is pinned to, else the node the pod's spec names. Its CPU request is raised in place while a
+    // heavy command runs (workspace-cpu.ts), so it counts at the larger of its environment's request and the one its pod's
+    // spec holds now; a pod the list does not show counts at the environment's. The quota already counts every pod it holds.
+    const uncounted = placed.filter((w) => wsRequest.has(w.envId) && !seen(w));
+    const listed = new Map<string, Map<string, { node: string | null; cpu: number }>>();
+    const kube = c.d.api;
+    if (kube) {
+      for (const wns of new Set(uncounted.filter((w) => w.pod).map((w) => nsOf(w)!))) {
+        let l = reads.wsPods.get(wns);
+        if (!l) {
+          l = kube.listPods(wns, `app.kubernetes.io/name=${WORKSPACE_APP}`).then((ps) => new Map(ps.map((p) => [p.metadata.name, {
+            node: p.spec?.nodeName || null,
+            cpu: podRequest({ containers: (p.spec?.containers ?? []).filter((k) => k.name === WS_CONTAINER) }).cpu,
+          }])));
+          reads.wsPods.set(wns, l);
+        }
+        listed.set(wns, await l);
+      }
     }
-    for (const w of placed) {
-      const r = wsRequest.get(w.envId);
-      if (!r || seen(w)) continue;
+    for (const w of uncounted) {
+      const r = wsRequest.get(w.envId)!;
       const wns = nsOf(w);
-      const node = w.node ?? warmOf(w)?.use?.node ?? (wns && w.pod ? podNode.get(`${wns}/${w.pod}`) : undefined);
-      if (node) book(node, r.cpu, r.mem);
+      const pod = wns && w.pod ? listed.get(wns)?.get(w.pod) : undefined;
+      const node = w.node ?? warmOf(w)?.use?.node ?? pod?.node;
+      if (node) book(node, Math.max(r.cpu, pod?.cpu ?? 0), r.mem);
     }
     // The build namespace's other pods (workspaces at their current, possibly raised, requests) come off their nodes' room;
-    // build pods are counted by their runs' reservations. Pods in other namespaces are not readable: the scheduler places
-    // a task pod (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
+    // build pods are counted by their runs' reservations, and workspace pods of other namespaces by the bookings above, at
+    // their current CPU requests too. Other pods of other namespaces are not readable: the scheduler places a task pod
+    // (pods.ts taskPod: a preferred node), so a node full of those still takes no task.
     const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: BUILD_CLASS_FLOOR } });
     // The bound counts every node of the arch, Ready or not, cordoned or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
