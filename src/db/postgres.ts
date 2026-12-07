@@ -557,10 +557,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   // mode whose classes are all enabled (`tx.noWriter`) takes its domains' locks, then the gate ROW EXCLUSIVE, and no writer
   // lock. A write under the writer lock takes the gate SHARE (shared) or EXCLUSIVE (exclusive) before it. It is
   // all one round trip, whose statements the server runs in this order. A fenced process (src/db/fence.ts) checks its epoch
-  // under its fence lock, and a leased job its job's lease under the job's fence lock; a serializable write in a leased job
-  // takes that lock before its BEGIN, after its first domains (sessionFirst), so the claim of the job, which takes it
-  // exclusive after the role fence, can meet it in a cycle only while the processes disagree on `pg_write_mode`, where
-  // Postgres ends one of them as a deadlock.
+  // under its fence lock, and a leased job its job's lease under the job's fence lock (a write batch of several jobs,
+  // src/agents/batch.ts, each of its jobs' leases under their locks, taken in key order); a serializable write in a leased job
+  // takes those locks before its BEGIN, after its first domains (sessionFirst), so the claim of the job, which takes it
+  // exclusive after the role fence, can meet it in a cycle only while the processes disagree on `pg_write_mode`, or when
+  // one transaction claims several jobs of one batch in another order (claimReady), where Postgres ends one of them as a
+  // deadlock: the batch's rows write runs again (retryRows), and so does claimReady's, in any write mode.
   const beginWrite = (tx: Tx | undefined, gate: boolean) => {
     const fence = fenceSql({ serializable: !!tx?.serializable });
     const head = (level: string): string => `BEGIN ISOLATION LEVEL ${level}; SET LOCAL lock_timeout = ${lockTimeout(tx)}`;
@@ -707,7 +709,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const holding = new WeakSet<Tx>();
   /**
    * A serializable write's domains to take first (src/db/write-mode.ts, joins): those of enabled classes it declares, joined
-   * on an earlier try or its site joined before; inside a leased job, then the job's fence lock (src/db/fence.ts). Marks them
+   * on an earlier try or its site joined before; then the fence locks of the jobs whose leases it checks (src/db/fence.ts). Marks them
    * held on `tx`, and returns the text that takes them as session locks in this order, each in the implicit transaction the
    * COMMIT ends, so the write's snapshot comes after the wait.
    */
