@@ -919,10 +919,11 @@ function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean
 }
 
 /**
- * The repo-wide reads of the facts that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): the
- * repo rows, the optional checks, the repo pins, and the no-CI signal while it names no repo (a repo's first stored checks end
- * it, and the pass stores checks itself). The switches, trips and limits, the core's health, the own logins and the GitHub
- * identity are read at every event, as outside a pass.
+ * The repo-wide reads that the events of one merge pass share (src/item/pass-reads.ts, for SHARED_MAX_AGE_MS): for the facts,
+ * the repo pins and the no-CI signal while it names no repo (a repo's first stored checks end it, and the pass stores checks
+ * itself); the repo rows for prefetchReads and the optional checks for ciFacts. The facts take their repo rows, optional
+ * checks, switches, trips and limits, the core's health, the own logins and the GitHub identity from the facts context
+ * (src/item/facts-context.ts), which checks them for writes at every event, as outside a pass.
  */
 const shared = {
   repoRows: (db: Db, repos: string[]) => sharedRead(db, `repos|${reposKey(repos)}`, () => loadRepos(db, { names: repos })),
@@ -1318,6 +1319,11 @@ const maxIso = (...xs: (string | null | undefined)[]): string | null => xs.reduc
 const dayStartOf = (now: string): string => `${now.slice(0, 10)}T00:00:00.000Z`;
 /** The entries of `m` under `keys`. */
 const only = <V>(m: ReadonlyMap<string, V>, keys: readonly string[]): Map<string, V> => new Map(keys.flatMap((k) => (m.has(k) ? [[k, m.get(k)!] as const] : [])));
+/** The settings the facts of items in `repos` read: the only ones their facts context holds. */
+const factSettings = (repos: readonly string[]): string[] => [
+  SETTINGS.pipelineEnabled.name, SETTINGS.pipelineLogin.name, SETTINGS.appSlugs.name, SETTINGS.sourceMaxMib.name, SETTINGS.coreHealth.name, GITHUB_IDENTITY_KEY,
+  ...repos.flatMap((r) => [REPO_SETTINGS.mergeDryRun, REPO_SETTINGS.reviewTakeoverHours, REPO_SETTINGS.sourceMaxMib, REPO_SETTINGS.optionalChecks].map((d) => settingKey(d.name, r))),
+];
 const nextDayOf = (now: string): string => new Date(Date.parse(dayStartOf(now)) + 86_400_000).toISOString();
 /**
  * The pins read at `head` whose commit is not known to be on its tracked repo's default branch (OnDefault), one per repo and
@@ -1609,11 +1615,14 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // repo-wide reads `shared` names are read once per merge pass (src/item/pass-reads.ts).
   const mergedSince = (l: Map<string, LimitRow>): string | null => ((l.get("merge")?.perDay ?? null) === null ? null : maxIso(dayStartOf(now), l.get("merge")?.resetAt) ?? dayStartOf(now));
   const [rows, ctx, latestMain, live, noCi, links, repoDeps] = await db.together(() => Promise.all([
-    loadItemRows(db, uniq), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince }), loadLatestMainHeads(db, repoNames),
+    loadItemRows(db, uniq), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince, named: { repos: repoNames, settings: factSettings(repoNames) } }), loadLatestMainHeads(db, repoNames),
     liveTasksMany(db, uniq), shared.noCi(db, repoNames), loadLinks(db, uniq), shared.repoDeps(db, repoNames),
   ]));
   const tracked = only(ctx.tracked, repoNames), repoRows = only(ctx.repos, repoNames.filter((r) => tracked.has(r)));
   const optionalOf = optionalChecksFrom(ctx.settings), trips = ctx.trips, limits = ctx.limits, cfg = ctx.config;
+  // Inside a write the context holds the items' repos only: a link or pin that names another one reads it.
+  const reposNamed = (names: string[]): Promise<ReadonlyMap<string, { visibility: string | null }>> =>
+    ctx.inWrite && names.some((n) => !repoNames.includes(n)) ? loadRepos(db, { names, all: true }) : Promise.resolve(only(ctx.repos, names));
   const depRepos = new Set(repoDeps.map((d) => d.repo));
   const basePins = new Map<string, DepPin[]>();
   for (const d of repoDeps) basePins.set(d.repo, [...(basePins.get(d.repo) ?? []), ...d.pins]);
@@ -1663,7 +1672,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     manifestDependentKeys.length ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
     loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
-    Promise.resolve(only(ctx.repos, linkRepos)),
+    reposNamed(linkRepos),
     loadGates(db, prKeys),
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     issueKeys.length ? classifyRun(db).then((run) => loadSettled(db, issueKeys, run)) : Promise.resolve(new Map<string, Settled>()),
@@ -1671,7 +1680,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
   const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
-  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...only(ctx.repos, pinRepos)]) : linkRepoRows;
+  const namedRepoRows = pinRepos.length ? new Map([...linkRepoRows, ...(await reposNamed(pinRepos))]) : linkRepoRows;
 
   // Wave 3: comments by each item's own author, the batches and the car below, a red-main PR's targets, tries.
   const authorOf = new Map<string, string>();

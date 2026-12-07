@@ -12,8 +12,11 @@ import { countMergesQuery } from "../merge/index.ts";
 export const CONTEXT_PARTS = ["tracked", "repos", "settings", "trips", "limits", "app", "merged"] as const;
 export type ContextPart = (typeof CONTEXT_PARTS)[number];
 
-/** A part to read: always, or with `unless`, only when a counter of its topics differs from it. `since` is the merged part's day start. */
-export type PartRead = { part: ContextPart; topics: readonly string[]; unless?: Readonly<Record<string, number>>; since?: string };
+/**
+ * A part to read: always, or with `unless`, only when a counter of its topics differs from it. `since` is the merged part's day
+ * start. `names` limits the repos part to those repo names and the settings part to those keys.
+ */
+export type PartRead = { part: ContextPart; topics: readonly string[]; unless?: Readonly<Record<string, number>>; since?: string; names?: readonly string[] };
 
 export type ContextRows = {
   /** The counters of the topics asked for; a topic with no row counts 0. */
@@ -22,13 +25,15 @@ export type ContextRows = {
   rows: Partial<Record<ContextPart, Record<string, unknown>[]>>;
 };
 
-/** A part's rows. Settings are the ones whose writes move the settings topic: a bookkeeping key's (BOOKKEEPING_SETTINGS) do not. */
+/** A part's rows. Settings are the ones whose writes move the settings topic: a bookkeeping key's (src/db/live.ts shownSettings) do not. */
 function partQuery(db: Db, p: PartRead) {
   const k = queryDb(db).k;
   switch (p.part) {
     case "tracked": return trackedReposQuery(db);
-    case "repos": return k.selectFrom("main.repos").select(["name", "default_branch", "visibility"]).orderBy("name");
-    case "settings": return k.selectFrom("main.settings").select(["key", "value"]).where(shownSettingsWhere('"key"')).orderBy("key");
+    case "repos": return k.selectFrom("main.repos").select(["name", "default_branch", "visibility"])
+      .$if(!!p.names, (b) => b.where(kx.inList(db, "name", p.names!))).orderBy("name");
+    case "settings": return k.selectFrom("main.settings").select(["key", "value"]).where(shownSettingsWhere('"key"'))
+      .$if(!!p.names, (b) => b.where(kx.inList(db, "key", p.names!))).orderBy("key");
     case "trips": return tripsQuery(db, { active: true });
     case "limits": return stageLimitsQuery(db);
     case "app": return k.selectFrom("main.github_app").select("slug").where("id", "=", 1);

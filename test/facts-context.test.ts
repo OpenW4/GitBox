@@ -2,6 +2,7 @@
 // keeps must reach the next load, also inside the writing transaction, and a kept read must not outlive its window.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { markLoginRenewal } from "../src/data/runners/index.ts";
 import { KEEP_MS, keptRead, loadFactsContext } from "../src/item/facts-context.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
 
@@ -27,6 +28,8 @@ test("a write to each table the facts context keeps reaches the next load", asyn
     ["settings", "INSERT INTO settings (key, value) VALUES ('pipeline_login', 'ctx-login') ON CONFLICT (key) DO UPDATE SET value = excluded.value", (c) => c.config.pipelineLogin === "ctx-login"],
     ["trips", `INSERT INTO stage_trips (stage, active, reason, evidence, tripped_at) VALUES ('ctx-stage', 1, 'test', '[]', '${T0}')`, (c) => c.trips.has("ctx-stage")],
     ["limits", "INSERT INTO stage_limits (step, per_day, limit_set) VALUES ('merge', 3, 1) ON CONFLICT (step) DO UPDATE SET per_day = excluded.per_day, limit_set = 1", (c) => c.limits.get("merge")?.perDay === 3],
+    // A repo name may end like a bookkeeping key.
+    ["settings of a repo", "INSERT INTO settings (key, value) VALUES ('merge_dry_run:x_points_last_run', 'on')", (c) => c.config.repo("x_points_last_run").mergeDryRun],
     ["app", `INSERT INTO github_app (id, slug, updated_at) VALUES (1, 'ctx-app', '${T0}') ON CONFLICT (id) DO UPDATE SET slug = excluded.slug`, (c) => c.appSlug === "ctx-app"],
     ["merged", `INSERT INTO merges (repo, number, head_oid, run_id, at, path, outcome) VALUES ('app', 1, 'h', 'r', '${T1}', 'rule', 'merged')`, (c) => c.merged === 1],
   ];
@@ -64,4 +67,17 @@ test("a kept read is read again once its window passes, its clock moves or its t
   t.mock.method(Date, "now", () => at + KEEP_MS);
   await read({ ...ctx, seqs: { ...ctx.seqs, envs: ctx.seqs.envs! + 1 } }, 1_000_000 + KEEP_MS);
   assert.equal(reads, 4, "past the window in time it reads again");
+});
+
+test("the kept routing view is read again after a runner's status changes and inside a transaction", async () => {
+  const w = await setup();
+  const ctx = await load(w);
+  let reads = 0;
+  const read = () => keptRead(w.db, ctx, "route", 1_000_000, async () => ++reads);
+  await read();
+  await w.db.read(read);
+  assert.equal(reads, 2, "a read transaction reads for itself");
+  await markLoginRenewal(w.db, 1, null);
+  await read();
+  assert.equal(reads, 3, "a runner write that leaves the queue alone drops it");
 });

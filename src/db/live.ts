@@ -37,7 +37,8 @@ export const BOOKKEEPING_SETTINGS = [
   "full_sync_cursor", "org_high_water", "main_ci_polled_at", "releases_polled_at", "releases_offset", "search_catchup_at", "repos_refreshed_at", "sync_rate_remaining", "sync_rate_reset_at",
   "flow_summary_marks", "warm_gc_at", "warm_report", "liveness_at", "liveness_open", "classify_run", "discord_role_panel", "worker_update_pending", "worker_update_failures",
 ];
-const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "%\\_points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
+// Each family is anchored at the start of the key: a per-repo key is `<key>:<repo>`, so a suffix would match repo names.
+const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
 
 /** SQL condition on `key` that is true for the settings that matter to a page. */
 export function shownSettings(key: string): string {
