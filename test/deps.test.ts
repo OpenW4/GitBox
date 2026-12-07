@@ -364,6 +364,64 @@ test("a pin checked against a newer head than the mirror's counts no move when t
   assert.deepEqual((await loadPrDeps(db, [app5])).get("app#5")?.pins[0]?.onDefault, { upstream: "lib", main: G2, seen: G2, on: false, moves: 1, checkedAt: at(30) });
 });
 
+test("a pinned commit GitHub never compares counts the moves of the default branch while the query goes through, and tells the PR when they reach the limit; a failed query counts none", async () => {
+  const { connectDb } = await import("./helpers/raw-db.ts");
+  const { recheckOffDefault } = await import("../src/deps/links.ts");
+  const { loadPrDeps, savePrDeps } = await import("../src/data/deps/index.ts");
+  const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+  const { DEPS_GIVE_UP_FAILS } = await import("../src/deps/policy.ts");
+  const { OFF_DEFAULT_MOVES } = await import("../src/item/contract.ts");
+  const { Transient } = await import("../src/mirror.ts");
+  const db = await connectDb(":memory:");
+  const H = "a".repeat(40), PIN = "b".repeat(40), M1 = "1".repeat(40);
+  const t0 = Date.parse("2026-12-01T10:00:00.000Z");
+  // Each pass comes after the backoff of a try that ran out of the retry series.
+  const at = (pass: number) => new Date(t0 + pass * 20 * 60_000).toISOString();
+  await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
+    INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', '');
+    INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${M1}', 'main', 'success', '[]', '[]', 't1', 't1', 't1');`);
+  const app5 = { repo: "app", number: 5 };
+  await ensureItemRow(db, app5, "pr", "t");
+  const r = (await loadItemRow(db, app5))!;
+  await writeItemRow(db, { ...r, state: "working", goal: "merge", started: { login: "mira", at: "t", via: "github" } }, r.version);
+  const pins = readDeps(new Map([["Cargo.toml", `[dependencies]\nlib-core = { git = "https://github.com/acme/lib", rev = "${PIN}" }\n`]])).pins
+    .map((p) => ({ ...p, onDefault: { upstream: "lib", main: "", seen: M1, on: null, fails: DEPS_GIVE_UP_FAILS, at: at(0) } }));
+  await savePrDeps(db, app5, { head: H, ecosystems: ["cargo"], pins, readAt: "t" });
+  let down = false, head = M1;
+  // GitHub answers the query but cannot compare the commit (one a force push dropped), or the whole query fails.
+  const client = { spent: 0, remaining: null, query: async () => {
+    if (down) throw new Transient("GitHub is down");
+    return { a0: { defaultBranchRef: { target: { oid: head }, compare: null } } };
+  } };
+  const stored = async () => (await loadPrDeps(db, [app5])).get("app#5")!.pins[0]!.onDefault!;
+  const moveMain = async (n: number) => {
+    head = String(n + 1).repeat(40);
+    await db.script(`INSERT INTO main_ci (repo, head_sha, branch, state, failing, checks, first_seen_at, state_changed_at, updated_at) VALUES ('lib', '${head}', 'main', 'success', '[]', '[]', 't${n + 1}', 't${n + 1}', 't${n + 1}');`);
+  };
+
+  assert.equal(await recheckOffDefault(db, client, at(1)), 0);
+  assert.equal((await stored()).moves ?? 0, 0, "a branch that did not move counts nothing");
+  let pass = 1;
+  for (let n = 1; n <= OFF_DEFAULT_MOVES; n++) {
+    await moveMain(n);
+    pass++;
+    const told = await recheckOffDefault(db, client, at(pass));
+    const d = await stored();
+    assert.equal(d.moves, n, `move ${n} counts`);
+    assert.equal(d.seen, head, "the try records the head it was made at");
+    assert.equal(told, n === OFF_DEFAULT_MOVES ? 1 : 0, n === OFF_DEFAULT_MOVES ? "the PR is told once the moves reach the limit" : "the PR is not told before");
+  }
+  const before = await stored();
+  down = true;
+  await moveMain(OFF_DEFAULT_MOVES + 1);
+  pass++;
+  assert.equal(await recheckOffDefault(db, client, at(pass)), 0);
+  const after = await stored();
+  assert.ok(after.moves === before.moves && after.seen === before.seen, "a query that failed counts no move");
+  assert.equal(after.fails, before.fails! + 1, "but counts as a failed try");
+});
+
 test("a pin off the default branch lands on a branch at least 3 PRs merged into, at its first hourly check; a pin on no such branch still waits, and one a squash merge left behind names that merge", async () => {
   const { connectDb } = await import("./helpers/raw-db.ts");
   const { validating } = await import("./gql.ts");

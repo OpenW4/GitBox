@@ -16,7 +16,7 @@ export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; 
  * `main` is the head GitHub compared the commit with ("" while it gave no answer). `on` null: GitHub gave no answer yet.
  * `seen`: the mirror's head of that branch at the try, which may be behind `main`; the check is made again when the mirror's head
  * is neither. `fails`: tries in a row without an answer, the last at `at`. `moves`: how often the check after a move of the
- * default branch still found it off.
+ * default branch still found it off, or GitHub could not compare it while the mirror's head had moved since the last try.
  * `branch`: the integration branch other than the default branch that holds it (src/deps/on-default.ts integrationBranches);
  * `branches`: while it is off, the upstream's integration branches other than its default branch, as last read; `checkedAt`: the
  * last answer while it is off (OFF_DEFAULT_RECHECK_MS); `merged`: while it is off, the pull request holding it that merged into
