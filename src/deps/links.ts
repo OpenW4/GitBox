@@ -307,10 +307,19 @@ function readingOf(upstream: string, r: Reading, seen: string | undefined, at: s
 }
 
 /**
+ * A pin's first reading: GitHub's answer `r`, or without one a failed try (`on` null) that remembers `main`, GitHub's default
+ * branch head when it named one.
+ */
+function firstReading(upstream: string, r: Reading | undefined, seen: string | undefined, main: string | undefined, at: string): OnDefault {
+  return r ? readingOf(upstream, r, seen, at) : { upstream, main: main ?? "", ...(seen ? { seen } : {}), on: null, fails: 1, at };
+}
+
+/**
  * `pins` with each checked commit's reading (OnDefault). `main` is the default branch head GitHub compared the commit with, and
  * `seen` the mirror's head when it has one, since the check is made again when the mirror's head moves past both. A commit GitHub gave no answer for is stored as one failed try (`on` null), which
  * recheckOffDefault makes again on the infra retry series, counting the moves of the default branch from the `seen` and the
- * `main` (GitHub's head in `heard`) stored here; the other pins keep their readings.
+ * `main` (GitHub's head in `heard`) stored here; the other pins keep their readings. A pin of a head read before readings
+ * existed gets its first one from recheckOffDefault.
  */
 function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got: ReadonlyMap<string, Reading>, heard: ReadonlyMap<string, string>, at: string): DepPin[] {
   return pins.map((p) => {
@@ -318,9 +327,7 @@ function withOnDefault(pins: readonly DepPin[], self: string, u: Upstreams, got:
     const commit = pinCommit(p);
     if (!name || name === self || !commit) return p;
     const key = defaultKey(p.repo, commit);
-    const r = got.get(key);
-    const seen = u.mains.get(name);
-    return { ...p, onDefault: r ? readingOf(name, r, seen, at) : { upstream: name, main: heard.get(key) ?? "", ...(seen ? { seen } : {}), on: null, fails: 1, at } };
+    return { ...p, onDefault: firstReading(name, got.get(key), u.mains.get(name), heard.get(key), at) };
   });
 }
 
@@ -401,27 +408,41 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
  * default branch since the last try in `moves` (OnDefault), so a commit GitHub never compares still reaches the
  * maintainers' question. A change the merge sees (the commit got there, an answer came,
  * the retry series ran out, or the branch moved OFF_DEFAULT_MOVES times without it) sends `links-changed` to its PR, which
- * decides again, as does a squash-merged pull request found holding it (OnDefault.merged). DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
+ * decides again, as does a squash-merged pull request found holding it (OnDefault.merged). A pin the manifests were read with
+ * before readings existed (no OnDefault) that a read would check now (asksOf) is checked here once and gets its first reading,
+ * as a read gives it (withOnDefault), even when its head only inherits it or its base has it too; that tells its PR too. DEPS_PER_PASS heads at most. Rate limits end the pass. Returns how many PRs it told.
  */
 export async function recheckOffDefault(db: Db, client: Querier, at: string): Promise<number> {
   const nowMs = Date.parse(at);
   const open = await openPrsWithGoal(db);
   const stored = await loadPrDeps(db, open.map((x) => x.item));
-  const heads = open.flatMap((x) => {
+  // Only a pin with a reading that is not on, or one with no reading and a commit (which may be unread), can be due.
+  const current = open.flatMap((x) => {
     const d = stored.get(keyOf(x.item));
-    return d?.head === x.head && d.pins.some((p) => p.onDefault && p.onDefault.on !== true) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
+    return d?.head === x.head && d.pins.some((p) => (p.onDefault ? p.onDefault.on !== true : !!pinCommit(p))) ? [{ ...x, pins: d.pins, ecosystems: d.ecosystems, readAt: d.readAt ?? at }] : [];
   });
+  if (!current.length) return 0;
+  const u = await upstreamsOf(db);
+  // A pin with no reading yet that a read would check (asksOf): its head was read before readings existed. It gets its first
+  // reading whatever its base, as a read gives every such pin one, so it does not stay a candidate on every pass.
+  const unread = (self: string, p: DepPin): boolean => {
+    if (p.onDefault) return false;
+    const name = u.names.get(p.repo);
+    return !!name && name !== self && !!pinCommit(p);
+  };
+  const heads = current.filter((x) => x.pins.some((p) => (p.onDefault && p.onDefault.on !== true) || unread(x.item.repo, p)));
   if (!heads.length) return 0;
-  // A head whose complete file list touches no manifest only inherits its pins (pinsInherited): none of them is checked.
+  // A head whose complete file list touches no manifest only inherits its pins (pinsInherited): none with a reading is checked again.
   const files = await loadFiles(db, heads.map((x) => x.item));
   const inherited = new Set(heads.filter((x) => pinsInherited((files.get(keyOf(x.item)) ?? []).map((f) => f.path), x.changedFiles)).map((x) => keyOf(x.item)));
-  const u = await upstreamsOf(db);
   const base = new Map<string, DepPin[]>();
   for (const r of await loadRepoDeps(db, { repos: [...new Set(heads.map((x) => x.item.repo))] })) base.set(r.repo, [...(base.get(r.repo) ?? []), ...r.pins]);
   const dueIn = (x: { item: ItemKey }) => (p: DepPin): boolean => {
     const d = p.onDefault;
     const repo = x.item.repo;
-    if (inherited.has(keyOf(x.item)) || !d || d.on === true || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p) || !tryDue(d, nowMs)) return false;
+    if (!d) return unread(repo, p);
+    if (inherited.has(keyOf(x.item)) || !pinCommit(p) || !changedFrom(base.get(repo) ?? [], p)) return false;
+    if (d.on === true || !tryDue(d, nowMs)) return false;
     if (d.on === null) return true;
     if (!d.checkedAt || nowMs - Date.parse(d.checkedAt) >= OFF_DEFAULT_RECHECK_MS) return true;
     const main = u.mains.get(d.upstream);
@@ -450,9 +471,14 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
     let changed = false;
     const pins = x.pins.map((p): DepPin => {
       if (!isDue(p)) return p;
-      const d = p.onDefault!;
       const key = defaultKey(p.repo, pinCommit(p)!);
       const r = got.get(key);
+      const d = p.onDefault;
+      if (!d) {
+        const name = u.names.get(p.repo)!;
+        changed = true;
+        return { ...p, onDefault: firstReading(name, r, u.mains.get(name), heard.get(key), at) };
+      }
       // A pin still off after a move of its branch counts the move, when the head GitHub compared now is not the one it compared
       // before (the mirror may only have caught up with it); an answer to a try that had none counts nothing yet.
       const moves = r && !r.on ? (d.moves ?? 0) + (d.on === false && r.main !== d.main ? 1 : 0) : 0;
