@@ -281,17 +281,20 @@ export const noOwnRunnerReason = (login: string): string => `${NO_TAKER_PREFIX} 
 
 /**
  * Why no taker takes a call `takes` says no to: its user's runners for a bound call; else its tier when a runner would take it on
- * another tier; else its repos (Manual only when such a runner would take them), else its task, else the item choices of the runners
- * that take the rest.
+ * another tier and no ready runner offers its tier; else, for the runners that offer its tier, its repos (Manual only when such a
+ * runner would take them), else its task, else the item choices of the runners that take the rest.
  */
 function whyNoTaker(v: RemoteView, takes: (c: TakerCall) => boolean, c: { prompt_id: string; repos: readonly string[]; step: string; forLogin?: string | null; refs?: readonly ItemRef[]; tier?: Tier; fallbackLogin?: string | null }): string {
   if (c.forLogin) return noOwnRunnerReason(c.forLogin);
   const { tier, ...anyTier } = c;
-  if (tier !== undefined && takes(anyTier)) return noTierReason(c.repos, tier);
+  // The tier is the reason only when no ready runner offers it; when some does, the other reasons are worked out for the runners on that tier.
+  const offered = tier !== undefined && takersIn(v).some((r) => r.tiers.has(tier));
+  if (tier !== undefined && !offered && takes(anyTier)) return noTierReason(c.repos, tier);
+  const on = offered ? { tier } : {}, onTier = (r: Runner): boolean => tier === undefined || !offered || r.tiers.has(tier);
   const canWrite = canWriteOf(v.snapshot);
-  if (!takes({ prompt_id: c.prompt_id, repos: c.repos })) return takersIn(v).some((r) => r.manual && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos }, canWrite)) ? manualOnlyReason(c.repos) : noTakerReason(c.repos);
-  if (!takes({ prompt_id: c.prompt_id, repos: c.repos, step: c.step })) return noTakerReason(c.repos, c.step);
-  const choices = new Set(takersIn(v).filter((r: Runner) => !r.manual && r.items && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos, step: c.step }, canWrite)).map((r) => settingsOf(v.snapshot, r.login).taskItems));
+  if (!takes({ prompt_id: c.prompt_id, repos: c.repos, ...on })) return takersIn(v).some((r) => onTier(r) && r.manual && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos }, canWrite)) ? manualOnlyReason(c.repos) : noTakerReason(c.repos);
+  if (!takes({ prompt_id: c.prompt_id, repos: c.repos, step: c.step, ...on })) return noTakerReason(c.repos, c.step);
+  const choices = new Set(takersIn(v).filter((r: Runner) => onTier(r) && !r.manual && r.items && runnerTakes({ ...r, items: null }, { prompt_id: c.prompt_id, repos: c.repos, step: c.step }, canWrite)).map((r) => settingsOf(v.snapshot, r.login).taskItems));
   return noTakerReason(c.repos, c.step, TASK_ITEMS.filter((x): x is Exclude<TaskItems, "all"> => x !== "all" && choices.has(x)));
 }
 
