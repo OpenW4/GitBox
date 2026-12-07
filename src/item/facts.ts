@@ -1511,8 +1511,11 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
   return (await gather(db, items, now, deps))?.facts ?? new Map();
 }
 
-/** One way of loading facts, for the shadow check: what gather read and the facts its rounds assembled. */
-export type FactsLoad = { gathered: Gathered | null; facts: Map<string, Facts> };
+/**
+ * One way of loading facts, for the shadow check: what gather read, the facts its rounds assembled and the keys of the reads it
+ * handed to `readLater`, sorted.
+ */
+export type FactsLoad = { gathered: Gathered | null; facts: Map<string, Facts>; later: string[] };
 type ShadowCheck = (statements: FactsLoad, oneQuery: FactsLoad) => void;
 
 /** A part of Gathered without its functions (the context's `optionalOf`, `cfg.repo`), which each load makes afresh. */
@@ -1524,8 +1527,9 @@ export const assertSameLoads: ShadowCheck = (a, b) => {
   // `round` holds the one-statement way's rows themselves.
   const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => k !== "round" && !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
   const facts = [...new Set([...a.facts.keys(), ...b.facts.keys()])].filter((k) => !isDeepStrictEqual(a.facts.get(k), b.facts.get(k)));
-  if ((a.gathered === null) !== (b.gathered === null) || parts.length || facts.length) {
-    throw new Error(`facts differ between the loads: gathered ${parts.join(", ") || (a.gathered === null ? "null" : "-")}; facts of ${facts.join(", ") || "-"}`);
+  const later = isDeepStrictEqual(a.later, b.later) ? "-" : `${a.later.join(", ") || "none"} vs ${b.later.join(", ") || "none"}`;
+  if ((a.gathered === null) !== (b.gathered === null) || parts.length || facts.length || later !== "-") {
+    throw new Error(`facts differ between the loads: gathered ${parts.join(", ") || (a.gathered === null ? "null" : "-")}; facts of ${facts.join(", ") || "-"}; later reads ${later}`);
   }
 };
 
@@ -1542,14 +1546,20 @@ async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps
   return db.read(async () => {
     // The second load routes over the first one's runner snapshot: a step running beside this one may keep a newer snapshot
     // between the two loads (core-route.ts cachedAhead), which is the same code both ways.
-    const load = async (oneQuery: boolean, ahead?: AheadView): Promise<FactsLoad> => {
-      const d = { ...deps, oneQuery };
+    // Each load records the reads it hands to `readLater`, and only the first load's are handed on: the caller gets each read once,
+    // as from one load. The check compares the two loads' keys; it cannot compare the reads themselves, which are closures.
+    const sink = deps.readLater;
+    const load = async (oneQuery: boolean, ahead?: AheadView) => {
+      const reads = new Map<string, () => Promise<unknown>>();
+      const d = { ...deps, oneQuery, ...(sink ? { readLater: (k: string, read: () => Promise<unknown>) => { if (!reads.has(k)) reads.set(k, read); } } : {}) };
       const got = await gather(db, items, now, d, ahead);
-      return { gathered: got?.g ?? null, facts: got?.facts ?? new Map() };
+      const loaded: FactsLoad = { gathered: got?.g ?? null, facts: got?.facts ?? new Map(), later: [...reads.keys()].sort() };
+      return { loaded, reads };
     };
-    const off = await load(false), on = await load(true, off.gathered?.ahead);
-    check(off, on);
-    return off.facts;
+    const off = await load(false), on = await load(true, off.loaded.gathered?.ahead);
+    check(off.loaded, on.loaded);
+    if (sink) for (const [k, read] of off.reads) sink(k, read);
+    return off.loaded.facts;
   });
 }
 

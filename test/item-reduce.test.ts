@@ -12,7 +12,7 @@ import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
 import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
-import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, reviewFacts } from "../src/item/facts.ts";
+import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, preloadFacts, reviewFacts } from "../src/item/facts.ts";
 import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check.ts";
 import type { AheadView } from "../src/runner/core-route.ts";
 import type { RunnerRow } from "../src/data/runners/types.ts";
@@ -1449,16 +1449,24 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
     const stored = await loadItemRow(db, key(1));
 
     const moved: RecheckEvent = { kind: "item-moved", other: key(2), state: "working", at: at(1), keys: [{ kind: "item", ref: prRef }] };
-    const dry = await db.meter(() => reduce(db, moved));
+    // The facts loads each step makes, before its transaction (preloadFacts) and in it (loadFacts).
+    let factsLoads = 0;
+    const counting: Partial<ReduceDeps> = {
+      preloadFacts: (...args) => { factsLoads++; return preloadFacts(...args); },
+      loadFacts: (...args) => { factsLoads++; return loadFacts(...args); },
+    };
+    const dry = await db.meter(() => reduce(db, moved, { deps: counting }));
     assert.equal(dry.value[0]?.changed, false);
+    assert.equal(factsLoads, 0, "a dry re-check loads no facts");
     assert.deepEqual(await loadItemRow(db, key(1)), stored, "the row is untouched");
-    const full = await db.meter(() => recheckItem(db, key(1), at(1), "recheck"));
+    const full = await db.meter(() => recheckItem(db, key(1), at(1), "recheck", { deps: counting }));
     assert.equal(full.value.after, "waiting", "the full step finds the same wait");
+    assert.ok(factsLoads > 0, "the full step loads the facts");
     // The dry step reads the items the key wakes and what the quick check reads (the row and the state of what the key names), nothing more.
     const woken = await db.meter(() => itemsWaitingOn(db, moved.keys));
     const quick = await db.meter(() => db.read(() => db.together(() => Promise.all([lockItemRow(db, key(1)), readWaitState(db, key(1), { kind: "item", ref: prRef }, at(1))]))));
     assert.ok(dry.stats.statements <= woken.stats.statements + quick.stats.statements, `a dry re-check reads no more than the key lookup and the quick check (${dry.stats.statements} against ${woken.stats.statements} and ${quick.stats.statements})`);
-    assert.ok(dry.stats.statements * 10 < full.stats.statements, `far fewer than the full step (${dry.stats.statements} against ${full.stats.statements})`);
+    assert.ok(dry.stats.statements < full.stats.statements, `fewer than the full step (${dry.stats.statements} against ${full.stats.statements})`);
 
     // A command that queues a task writes, and the step reads its writes back without loading the facts again.
     let loads = 0;

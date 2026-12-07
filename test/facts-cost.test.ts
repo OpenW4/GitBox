@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
-import { installFactsDeps, loadFactsMany } from "../src/item/facts.ts";
+import { installFactsDeps, loadFactsMany, shadowFacts } from "../src/item/facts.ts";
 import { reduceItem } from "../src/item/reduce.ts";
 import type { DbStats } from "../src/db/index.ts";
 import { insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
@@ -30,6 +30,10 @@ const BUDGET = {
   one: { cold: { 1: 21, 16: 21, 100: 21 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 40, job: { first: 80, resumed: 38 } },
 } as const;
 const warmTrips = 3;
+
+// The budgets count one way's statements: the shadow check (AUTOCRAFT_FACTS_SHADOW) loads the facts both ways and is left off
+// here; test/facts-single-query.test.ts compares the two ways.
+shadowFacts(null);
 
 let current: World[] = [];
 afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
