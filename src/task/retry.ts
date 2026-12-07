@@ -40,8 +40,8 @@ export function retryRule(tries: Tries, end: FailedEnd | InfraEnd | StoppedEnd |
     if (!end.error.startsWith(NO_ROOM)) {
       const s = tries.sameInfra;
       const same = s !== undefined && s.key === infraErrorKey(end.error) && (taskId === undefined || s.taskId === taskId || s.carries === true) ? s.n + 1 : 1;
-      // The overall count starts fresh after a task that ended at the bound (triesAt), so the try after an infra-repeats
-      // question asks at once only through the carried same-error streak; any other end backs off or waits.
+      // The backoff series and the overall count start fresh after a task that ended at the bound (triesAt). The next task's
+      // first end reaches the bound only through the carried same-error streak, when that already held INFRA_SAME_MAX - 1.
       const all = (tries.infraBound ?? 0) + 1;
       if (same >= INFRA_SAME_MAX || all >= INFRA_GIVE_UP_MAX) {
         return { type: "cannot", block: { rule: "infra-repeats", detail: infraRepeatsText(end, same >= INFRA_SAME_MAX ? same : all, same >= INFRA_SAME_MAX), layer: end.layer } };

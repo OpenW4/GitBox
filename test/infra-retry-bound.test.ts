@@ -10,7 +10,7 @@ import { runTask, type SessionDeps } from "../src/task/session.ts";
 import { gateStage } from "../src/task/journal.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { testDatabase } from "./test-db.ts";
-import { INFRA_FAILURES_MAX, INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, NO_ROOM, type InfraLayer, type SessionReport } from "../src/task/contract.ts";
+import { INFRA_GIVE_UP_MAX, INFRA_SAME_MAX, NO_ROOM, type InfraLayer, type SessionReport } from "../src/task/contract.ts";
 import type { ItemEvent, ItemRow, PrFacts, Question, Tries } from "../src/item/contract.ts";
 import type { RunEnd, Task } from "../src/task/contract.ts";
 
@@ -335,8 +335,7 @@ test("after an infra-repeats question, the next task at the head backs off on a 
   const other = lost(second, run.id, B, tries, "github");
   const moved = other.moves.find((m) => m.id === second.id)?.patch;
   assert.ok(!other.asks.length, "a different infra error does not ask again");
-  // Past the backoff series the task waits on its layer (next.ts queuedHold reads its infra failures).
-  assert.ok(moved?.state === "queued" && ((moved.notBefore ?? "") > NOW || (moved.infraFailures ?? 0) >= INFRA_FAILURES_MAX), "it backs off or waits on the layer instead");
+  assert.ok(moved?.state === "queued" && (moved.notBefore ?? "") > NOW, "it backs off instead");
   const same = lost(second, run.id, A, tries, "github");
   const again = same.asks[0];
   assert.ok(again?.kind === "cannot" && again.cause.kind === "cannot" && again.cause.rule === "infra-repeats", "the streak's own error asks again at once");

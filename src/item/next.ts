@@ -916,9 +916,10 @@ export function mergeHold(facts: PrFacts): Wait {
 
 /**
  * Whether an infra-repeats question ends without an answer: new code was released after it was asked, or the layer the task
- * failed on flipped back to a passing check after it. The task then gets one more try, and the same end asks again (the
- * same-error streak carries on, Tries.sameInfra). A check that merely passes again does not count: checks pass every few minutes
- * while anything waits on the layer, which would re-run the task as often. Layers without a check never recover this way.
+ * failed on flipped back to a passing check after it. The step then runs again as a new task with its own backoff series and
+ * overall bound (triesAt), which goes on with the same-error streak (Tries.sameInfra): it asks again once that streak reaches
+ * INFRA_SAME_MAX. A check that merely passes again does not count: checks pass every few minutes while anything waits on the
+ * layer, which would re-run the task as often. Layers without a check never recover this way.
  */
 function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: string, f: Facts): boolean {
   if (f.released !== undefined && f.released > askedAt) return true;
