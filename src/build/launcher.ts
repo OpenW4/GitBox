@@ -10,7 +10,8 @@
 // its pods once per pass when a task waits, and claims, in the queue's order, the tasks that fit node room left by the namespace's
 // other pods, our own reservations (build runs, and workspace pods on their nodes) and the quota; the slots are the ceiling. The
 // workspace pass that follows sizes its pool from the same view (sharedCapacity), so builds and workspaces book the same
-// room; Kubernetes priority classes still decide who yields. A task that does not fit (the first is the
+// room. This build pass claims first and the workspace pool gets only the room it leaves; workspace pods never preempt
+// build pods, so workspaces can wait behind a steady build queue. A task that does not fit (the first is the
 // head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
 // room is held each pass, so only tasks that fit beside it are claimed until it starts. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
