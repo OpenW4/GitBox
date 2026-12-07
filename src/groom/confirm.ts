@@ -41,7 +41,7 @@ export async function confirmInput(repo: string, issue: GroomIssue, refs: readon
       unavailable.push(r.pr !== undefined ? `#${r.pr}` : r.sha!.slice(0, 12));
       diff = `[diff unavailable: ${String((e as Error).message ?? e).slice(0, 300)}]`;
     }
-    references.push({ ref: r.pr !== undefined ? `#${r.pr}` : r.sha!, kind: r.pr !== undefined ? "pull request" : "commit", title: r.title, landed: r.at, diff });
+    references.push({ ref: r.pr !== undefined ? `#${r.pr}` : r.sha!, kind: r.pr !== undefined ? "pull request" : r.location !== undefined ? "change of the Location file" : "commit", title: r.title, landed: r.at, diff });
   }
   const body = withoutBotBlocks(issue.body);
   return {

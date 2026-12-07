@@ -11,7 +11,10 @@ import { createWorkspace, getWorkspace } from "../src/build/workspaces.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { loadOwners, resetOwners } from "../src/owners.ts";
 import { workspaceFor, type Seed } from "../src/task/workspace.ts";
+import { parseWorkerConfig } from "../src/worker/config.ts";
+import { executeTask } from "../src/worker/executor.ts";
 import { podPhase } from "../src/worker/pod.ts";
+import type { ClaimedTask } from "../src/worker/types.ts";
 import { testDatabase } from "./test-db.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -108,6 +111,24 @@ test("a build pod unpacks a source within the task's limit and refuses one over 
   assert.match(over.report.summary ?? "", /^source refused: archive too large when unpacked/);
   const within = await run("within", 4 * 1024 ** 2);
   assert.equal(within.rc, 0, within.report.summary ?? "");
+});
+
+test("a standalone worker's refusal under its own maxSourceMb names the setting; one under the task's limit does not", async () => {
+  const tree = join(dir, "worker-tree", "app-1");
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(join(tree, "blob.bin"), Buffer.alloc(1.5 * 1024 ** 2, 7));
+  const tgz = execFileSync("tar", ["-czf", "-", "-C", join(dir, "worker-tree"), "app-1"]);
+  const fetchImpl = (async () => new Response(tgz)) as unknown as typeof fetch;
+  const sink = { log: async () => {}, artifact: async () => {} };
+  const run = async (name: string, maxSourceMb: number | undefined, sourceMaxBytes: number) => {
+    const cfg = parseWorkerConfig({ coordinatorUrl: "https://c.example", keyFile: "/k", workDir: join(dir, "worker", name, "w"), ...(maxSourceMb !== undefined && { maxSourceMb }) });
+    const task: ClaimedTask = { id: 1, repo: REPO, headSha: "a".repeat(40), baseSha: null, requires: {}, plan: [], sourceUrl: "https://codeload.github.com/acme/big-app/tar.gz/x", sourceMaxBytes };
+    return (await executeTask(cfg, task, sink, new AbortController().signal, { fetchImpl })).summary;
+  };
+  const own = await run("own", 1, 4 * 1024 ** 2);
+  assert.ok(own.startsWith("source refused:") && own.includes("maxSourceMb"), own);
+  const repo = await run("repo", undefined, 1024 ** 2);
+  assert.ok(repo.startsWith("source refused:") && !repo.includes("maxSourceMb"), repo);
 });
 
 test("a run whose seed is over the limit ends on the source's size at the task's head, not as an infra failure or a fault", async () => {

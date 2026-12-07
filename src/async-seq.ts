@@ -122,9 +122,10 @@ async function mergeSort<T>(xs: T[], cmp: (a: T, b: T) => number | Promise<numbe
 /**
  * `fn` behind a guard so its runs never overlap: timer ticks and other callers in the same process would otherwise
  * interleave at every await. `skip()` does nothing while a run is in progress (for interval ticks); `run()` waits for the
- * run in progress, then runs again (for callers that need a pass that starts after their own write).
+ * run in progress, then runs again (for callers that need a pass that starts after their own write). `idle()` waits for the
+ * run in progress, if any, and starts none (for callers that only need its writes done).
  */
-export function exclusive(fn: () => Promise<void>): { skip(): Promise<void>; run(): Promise<void> } {
+export function exclusive(fn: () => Promise<void>): { skip(): Promise<void>; run(): Promise<void>; idle(): Promise<void> } {
   let cur: Promise<void> | null = null;
   const start = (): Promise<void> => {
     const p: Promise<void> = fn().finally(() => { if (cur === p) cur = null; });
@@ -136,6 +137,9 @@ export function exclusive(fn: () => Promise<void>): { skip(): Promise<void>; run
     run: async () => {
       while (cur) await cur.catch(() => {});
       return start();
+    },
+    idle: async () => {
+      while (cur) await cur.catch(() => {});
     },
   };
 }
