@@ -11,7 +11,8 @@ import { installFactsDeps } from "../src/item/facts.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
-import { effectsStep, effectsWork, MERGE_PASSES_AT_ONCE, mergeStep, mergeWork, statusStep } from "../src/runner/core-steps.ts";
+import { effectsStep, effectsWork, MERGE_PASSES_AT_ONCE, mergeStep, mergeWork, statusDue, statusStep } from "../src/runner/core-steps.ts";
+import { loadLastJobPerStep } from "../src/data/jobs/index.ts";
 import { scheduleCore } from "../src/runner/core-schedule.ts";
 import { expectFlat } from "./helpers/query-count.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -193,4 +194,33 @@ test("the schedule queues a merge job for a merge wake, and a status job once a 
   await w.db.prepare("UPDATE jobs SET state = 'done', started_at = ?, ended_at = ? WHERE step = 'status'").run(AT, AT);
   await scheduleCore(w.db, at + 2000, "v1");
   assert.ok(!(await live()).includes("status"), "no second status job for the same merge job");
+});
+
+test("a status job is due for an acting merge job behind a newer one, a cancelled one, a failed status job after a minute, and a row change", async () => {
+  const w = await setup(1);
+  const base = Date.parse(T1);
+  const iso = (ms: number): string => new Date(base + ms).toISOString();
+  const status = async () => (await loadLastJobPerStep(w.db, ["status"])).get("status");
+  const add = async (step: string, state: string, at: number) => w.db.prepare("INSERT INTO jobs (step, params, requested_by, requested_at, state, started_at, ended_at, acted) VALUES (?, '{}', 'core', ?, ?, ?, ?, 0)").run(step, iso(at), state, iso(at), iso(at + 100));
+  // A status job at 1 s; its newest merge job acted nothing, but an older one that ended after the request acted.
+  await add("status", "done", 1000);
+  await w.db.prepare("UPDATE item_state SET updated_at = ?").run(iso(0));
+  assert.equal(await statusDue(w.db, base + 2000, await status()), false, "nothing changed since the status job");
+  await add("merge", "done", 900);
+  await w.db.prepare("UPDATE jobs SET acted = 2, ended_at = ? WHERE step = 'merge'").run(iso(1500));
+  await add("merge", "done", 1600);
+  assert.equal(await statusDue(w.db, base + 3000, await status()), true, "an acting merge job hidden behind a newer one still counts");
+  await w.db.prepare("DELETE FROM jobs WHERE step = 'merge'").run();
+  await add("merge", "cancelled", 1600);
+  assert.equal(await statusDue(w.db, base + 3000, await status()), true, "a cancelled merge job may have changed rows");
+  await w.db.prepare("DELETE FROM jobs WHERE step = 'merge'").run();
+  // A row changed after the status job's request: due once a minute has passed since it.
+  await w.db.prepare("UPDATE item_state SET updated_at = ?").run(iso(2000));
+  assert.equal(await statusDue(w.db, base + 3000, await status()), false, "a row change alone waits for the minute");
+  assert.equal(await statusDue(w.db, base + 62_000, await status()), true, "a row change queues a status job after the minute");
+  // A failed status job is tried again after a minute.
+  await w.db.prepare("UPDATE item_state SET updated_at = ?").run(iso(0));
+  await w.db.prepare("UPDATE jobs SET state = 'failed' WHERE step = 'status'").run();
+  assert.equal(await statusDue(w.db, base + 3000, await status()), false);
+  assert.equal(await statusDue(w.db, base + 62_000, await status()), true);
 });

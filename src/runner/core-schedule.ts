@@ -3,7 +3,8 @@
 // wait comes due by time, new code is to release faults or a layer's health check is due; one `merge` job when a merge wake
 // (request-merge, leave-merge) is due, or a merge queue or batch is waiting or a PR's CI read is due (at most once a minute
 // for those alone: CI and mergeable state move outside AutoCraft); one `effects` job when other writes are due; one `status`
-// job once a merge or effects job that acted has ended since the last one; a `sweep` job every SWEEP_EVERY_MS, and at once
+// job once a merge or effects job that acted, failed, was cancelled or was resumed has ended since the last one, or a row changed
+// since (at most once a minute for those alone), or the last one failed (after a minute); a `sweep` job every SWEEP_EVERY_MS, and at once
 // when new code runs; an `estimates` job every ESTIMATES_EVERY_MS (src/sched/estimates.ts); and one `task` job per task a
 // Task Runner may take now or whose run is open.
 import type { Db } from "../db/index.ts";
@@ -42,7 +43,7 @@ export async function scheduleCore(db: Db, nowMs: number = Date.now(), version?:
     if (await mergeWork(db, now, { queues: since >= QUEUE_POLL_MS, ci: since >= CI_READ_MS })) job("merge");
   }
   if (!has("effects") && (await effectsWork(db, now))) job("effects");
-  if (!has("status") && statusDue(last)) job("status");
+  if (!has("status") && await statusDue(db, nowMs, last.get("status"))) job("status");
   // New code re-runs every swept item at once: a reducer change can change the wait of an item no event will touch. Once per
   // version, whatever that sweep's outcome, so a failing sweep is not queued again on every tick.
   let newVersion: string | null = null;

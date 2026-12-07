@@ -102,6 +102,23 @@ export async function loadLastJobPerStep(db: Db, steps: string[], hidden?: Hidde
   return out;
 }
 
+/** How many job ids before the newest status job `endedSince` looks back: a job that ends after it was requested started within them. */
+const ENDED_LOOKBACK_IDS = 2000;
+
+/**
+ * Whether a job of one of `steps` ended after `since` (null: ever) that may have changed rows: it acted, failed, was cancelled or
+ * was resumed (a resumed job records only its last run's count), after it started. Not only the newest job of a step, so an acting
+ * job behind a newer one still counts. 1 statement; `after` is the id of the job `since` is the request time of (0 when none).
+ */
+export async function endedSince(db: Db, steps: readonly string[], since: string | null, after: number): Promise<boolean> {
+  if (!steps.length) return false;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("jobs").select("id").where(kx.inList(db, "step", [...steps])).where("id", ">", Math.max(0, after - ENDED_LOOKBACK_IDS))
+    .where("started_at", "is not", null).where("ended_at", "is not", null).$if(since !== null, (b) => b.where("ended_at", ">", since!))
+    .where((eb) => eb.or([eb("acted", ">", 0), eb("state", "in", ["failed", "cancelled"]), eb("resumes", ">", 0)])).limit(1));
+  return rows.length > 0;
+}
+
 /** Per stage: any running, any queued or parked, else the state of the newest finished job of its steps; two statements in one wave. */
 export async function loadStageStates(db: Db, stages: { n: number; steps: string[] }[]): Promise<Map<number, StageState>> {
   const out = new Map<number, StageState>();

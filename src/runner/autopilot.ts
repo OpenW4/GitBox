@@ -538,7 +538,8 @@ export async function resetLimitCount(db: Db, step: unknown, by: string): Promis
 
 /** What a step is doing now: running, queued, or why it is not (the planner's last reading); null when unknown. */
 async function stepStatus(db: Db, step: string, why: string | undefined): Promise<string | null> {
-  const jobs = (await readsOf(db)).inputs.live.filter((j) => j.step === step);
+  // A core limit counts no job of the step that shares its name (CORE_LIMITS): the merge job's state is not the Merge limit's.
+  const jobs = CORE_LIMITS.some((c) => c.step === step) ? [] : (await readsOf(db)).inputs.live.filter((j) => j.step === step);
   const j = jobs.find((x) => x.state === "running") ?? jobs[0];
   return j ? j.state : why ?? null;
 }

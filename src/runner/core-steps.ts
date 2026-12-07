@@ -31,13 +31,13 @@ import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
-import { infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
+import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
 import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
-import { loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
+import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, routeRunnable } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -713,18 +713,23 @@ export function statusMark(now: string, live: readonly Pick<LiveJob, "step" | "s
   return new Date(ms).toISOString();
 }
 
+/** Least time between two status jobs that follow a row change alone, and before a failed status job is queued again. */
+export const STATUS_POLL_MS = 60_000;
+
 /**
- * Whether a status job is due, from the newest job of each step (`last`): a merge or effects job that acted (or failed, as it
- * may have changed rows before it did) ended after the newest status job was requested.
+ * Whether a status job is due, given the newest status job (`status`, any state):
+ * - a merge or effects job ended after it was requested and may have changed rows: it acted, failed, was cancelled or was resumed
+ *   (any such job, not only the newest of its step);
+ * - it failed, and STATUS_POLL_MS passed since it ended (its marks did not move);
+ * - a row changed after it was requested (an item or task step, a webhook or a command), once STATUS_POLL_MS passed since.
+ * At most 2 statements.
  */
-export function statusDue(last: ReadonlyMap<string, Pick<JobRow, "state" | "requested_at" | "ended_at" | "acted">>): boolean {
-  const status = last.get("status")?.requested_at;
-  const since = status ? Date.parse(status) : -Infinity;
-  return STATUS_SOURCES.some((step) => {
-    const j = last.get(step);
-    if (!j?.ended_at || !(Number(j.acted ?? 0) > 0 || j.state === "failed")) return false;
-    return Date.parse(j.ended_at) > since;
-  });
+export async function statusDue(db: Db, nowMs: number, status: Pick<JobRow, "id" | "state" | "requested_at" | "ended_at"> | undefined): Promise<boolean> {
+  const requested = status?.requested_at ?? null;
+  if (status?.state === "failed" && status.ended_at && nowMs - Date.parse(status.ended_at) >= STATUS_POLL_MS) return true;
+  if (await endedSince(db, STATUS_SOURCES, requested, Number(status?.id ?? 0))) return true;
+  if (requested && nowMs - Date.parse(requested) < STATUS_POLL_MS) return false;
+  return await anyItemChangedSince(db, requested);
 }
 
 // ---- sweep --------------------------------------------------------------------------------------------------------------

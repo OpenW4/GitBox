@@ -12,6 +12,8 @@ import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, s
 import { anyOpenMergeCheck, clearMergeCheckUnseen, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
 import { enqueue, type OutboxBatch } from "../effects/outbox.ts";
 import { pendingEffectItems } from "../data/effects/index.ts";
+import { loadHeldLeaseKeys } from "../data/jobs/index.ts";
+import { queueLease } from "../runner/leases.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { AUTO_RULE, itemId, MERGE_CHECK_NAME, type ItemKey, type View } from "../item/contract.ts";
 import { views } from "../item/view.ts";
@@ -92,8 +94,8 @@ export async function postMergeSuccess(db: Db, w: Writer, g: Guarded<"merge"> | 
 
 /**
  * Puts the check back in progress on `head` right after a merge call that did not merge, so the success posted for it does not
- * leave the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is logged and the next effects pass
- * writes the check again.
+ * leave the ruleset's gate open on that commit for anyone's merge. Never throws: a failure is logged and the next status pass (or
+ * the sweep) writes the check again.
  */
 export async function reopenMergeCheck(db: Db, w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, o: { repo: string; number: number; head: string; details?: Record<string, unknown> }, log: (line: string) => void = console.log): Promise<void> {
   try {
@@ -251,6 +253,12 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
   const at = (o.now?.() ?? new Date()).toISOString();
   const [now] = await wantedOf(db, at, { items: [e.item] }, o.batch ? await checkBatch(db, o.batch, at) : undefined);
   if (!now?.want || same(now.row, now.want)) return { posted: false, skipped: "nothing to change" };
+  // The success a landing posted on the item's head stays while a merge pass holds the repo's queue: the landing puts the check back
+  // in progress itself (reopenMergeCheck) when its push does not go through, and an in_progress run written here could make a
+  // ruleset that requires the check refuse that push.
+  if (now.row && !now.row.final && now.row.status === "success" && now.row.head === now.want.head && now.want.status === "in_progress" && (await loadHeldLeaseKeys(db)).has(queueLease(e.item.repo))) {
+    return { posted: false, skipped: "a merge pass is landing in this repository" };
+  }
   const shown = now.view;
   // An item a person started or approved needs no switch for its check: their approval is the merge's. The automatic rule is not a person.
   // A status write, like the status comment: a refusal is thrown, so the outbox retries it instead of dropping the write.
