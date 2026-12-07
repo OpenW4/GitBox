@@ -159,8 +159,8 @@ export class WorkspaceState {
   prepareTries = new Map<number, { tries: number; next: number; env: string }>();
   /** Seeds of each seeding workspace that failed in a way that passes (seedPasses): how many, when the next may start, and its environment. */
   seedTries = new Map<number, { tries: number; next: number; env: string }>();
-  /** The parked workspaces with resumes left whose bound call was gone when the launcher saw them, and their environment: it sent the capacity re-check for each once. */
-  parkedFree = new Map<number, { env: string }>();
+  /** The parked workspaces with resumes left whose bound call was gone when the launcher saw them, and their environment: it sent the capacity re-check for each once per bound call (remote_call_id). */
+  parkedFree = new Map<number, { env: string; call: WorkspaceRow["remote_call_id"] }>();
   /** The idle ready workspaces being parked for a requested one that waits for their slot. */
   yielding = new Set<number>();
   /** Per workspace, the pod resize the kubelet reported it cannot apply now that the log already has, and its environment. */
@@ -272,14 +272,17 @@ async function envPass(c: Ctx): Promise<void> {
   c.waitPark = await waitParkOf(c);
   for (const w of c.pass.rows) if (!c.state.busy.has(w.id)) await advance(c, w, pods, pvcs);
   // A parked workspace with resumes left and no live call: the claim counted it while a call was bound (src/item/facts.ts
-  // resumingParked), and the call was withdrawn or expired since, which no event tells. The items the claim refused check again, once per row.
+  // resumingParked), and the call was withdrawn or expired since, which no event tells. The items the claim refused check again, once per row
+  // and bound call: noted with the row's remote_call_id, so a call bound after the note sends its own re-check.
   const lapsed: WorkspaceRow[] = [];
   for (const w of c.pass.rows) {
     if (w.state === "parked" && w.resume_tries < RESUME_TRIES && !resumesOf(c, w)) {
-      if (!c.state.parkedFree.has(w.id)) lapsed.push(w);
+      // A call bound since the row was noted (remote_call_id moved on) lapsed too, whether or not a pass saw it live.
+      const noted = c.state.parkedFree.get(w.id);
+      if (!noted || noted.call !== w.remote_call_id) lapsed.push(w);
     } else c.state.parkedFree.delete(w.id);
   }
-  for (const w of lapsed) c.state.parkedFree.set(w.id, { env: c.env.id });
+  for (const w of lapsed) c.state.parkedFree.set(w.id, { env: c.env.id, call: w.remote_call_id });
   if (lapsed.length) await workspaceFreed(c.d.db);
   for (const w of c.pass.rows) if (w.state === "ready" && !c.state.busy.has(w.id)) await cpuPass(c, w, pods);
 

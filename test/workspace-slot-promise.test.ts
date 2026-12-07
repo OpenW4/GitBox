@@ -149,3 +149,24 @@ test("within a group, requested workspaces start in the order they were requeste
   assert.equal((await getWorkspace(s.db, first))!.state, "requested", "the later request waits");
   await s.db.close();
 });
+
+test("a parked workspace whose bound call lapsed sends the capacity re-check once per bound call", async () => {
+  const s = await setup(2);
+  const id = await s.parked();
+  let rechecks = 0;
+  s.db.observe((e) => {
+    if (e.kind === "query" && /item_state/.test(e.sql) && /wait_kind/.test(e.sql)) rechecks++;
+  });
+  await s.pass();
+  const first = rechecks;
+  assert.ok(first > 0, "a parked workspace with no live call sends one");
+  await s.pass();
+  assert.equal(rechecks, first, "not again for the same row and call");
+
+  // A call is bound after the claim counted the row and withdrawn before the launcher's next pass: the launcher never sees it live.
+  await s.bind(id, "queued");
+  await s.db.run(s.db.k.updateTable("remote_calls").set({ state: "cancelled" }).where("state", "=", "queued"));
+  await s.pass();
+  assert.ok(rechecks > first, "the new call's lapse sends its own");
+  await s.db.close();
+});
