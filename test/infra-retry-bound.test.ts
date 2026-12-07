@@ -256,11 +256,18 @@ test("a live task's infra bound is not reset by a moved `since` or by a stop its
 
 test("an outcome end or a stop the next run went on from still resets a live task's infra bound", async () => {
   const errors = ["GitHub answered 502 Bad Gateway", "GitHub API timed out"];
-  for (const which of ["a stop that went on", "a failed outcome"]) {
+  for (const which of ["a stop that went on", "a failed outcome", "a second stop after one that went on"]) {
     const t = await testDatabase();
     const db = await t.open({ app: true });
     const fix = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, NOW);
     let at = 0;
+    if (which === "a second stop after one that went on") {
+      // The task went on from its first stop once, so its second stop is past the limit: a failed work try, left unmarked as
+      // the session leaves it.
+      const first = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
+      await endRun(db, first.id, { end: "stopped", limit: "idle", error: "no progress", note: "" }, { at: minute(++at) });
+      await markStop(db, first.id, true);
+    }
     for (let i = 0; i < INFRA_GIVE_UP_MAX - 1; i++) {
       const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
       await endRun(db, run.id, { end: "infra", layer: "github", error: errors[i % 2]! }, { at: minute(++at) });
@@ -269,7 +276,7 @@ test("an outcome end or a stop the next run went on from still resets a live tas
     const progress = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
     const end: RunEnd = which === "a failed outcome" ? { end: "outcome", outcome: "failed", why: "the tests still fail" } : { end: "stopped", limit: "idle", error: "no progress", note: "" };
     await endRun(db, progress.id, end, { at: minute(++at) });
-    if (end.end === "stopped") await markStop(db, progress.id, true);
+    if (which === "a stop that went on") await markStop(db, progress.id, true);
     const run = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });
     await endRun(db, run.id, { end: "infra", layer: "github", error: errors[0]! }, { at: minute(++at) });
     const next = await insertRun(db, { taskId: fix.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: minute(at) });

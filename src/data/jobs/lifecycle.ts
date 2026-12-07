@@ -193,7 +193,7 @@ export async function markDeadlineStops(db: Db, rows: { id: number; error: strin
 /** Running jobs with their leases, for `recover`; `error` lets the caller keep or fill the stored one. */
 export async function loadRunning(db: Db): Promise<HeldRow[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until", "hold_epoch"]).where("state", "=", "running").orderBy("id"));
+  const rows = await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until", "hold_epoch", "crash_resumes"]).where("state", "=", "running").orderBy("id"));
   return rows.map((r) => ({ ...r, hold_epoch: Number(r.hold_epoch) }));
 }
 

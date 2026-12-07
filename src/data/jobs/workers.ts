@@ -80,6 +80,13 @@ export async function loadJobWorkers(db: Db): Promise<JobWorkerRow[]> {
 export const freshWorker = (r: Pick<JobWorkerRow, "beat_at">, nowMs: number): boolean => r.beat_at !== null && nowMs - Date.parse(r.beat_at) <= JOB_WORKER_FRESH_MS;
 
 /**
+ * The newest saved-state version a fresh worker of `workers` reads (claimJob in its build); null when no such worker reports one.
+ * A worker that drains or is over its limit (`over_since`) claims nothing, so it does not count.
+ */
+export const readableVersion = (workers: readonly Pick<JobWorkerRow, "beat_at" | "saved_version" | "draining" | "over_since">[], nowMs: number): number | null =>
+  workers.filter((w) => freshWorker(w, nowMs) && !w.draining && w.over_since === null && w.saved_version !== null).reduce<number | null>((m, w) => (m === null || w.saved_version! > m ? w.saved_version! : m), null);
+
+/**
  * The jobs the job workers may run at once: the room of the fresh workers (a beat within JOB_WORKER_FRESH_MS of `nowMs`) that do not
  * drain. A worker over its event-loop delay or memory limit (`over_since`) claims nothing, so it counts only the jobs it runs
  * (`active`), which the caller takes off again, and none of its free room. One statement; joins the caller's wave.
@@ -113,7 +120,7 @@ export async function loadJobWorkerFacts(db: Db, nowMs: number): Promise<JobWork
     loadJobWorkers(db),
     q.get(q.k.selectFrom("jobs").select((eb) => [eb.fn.countAll<number>().as("queued"), eb.fn.count<number>("dispatched_at").as("dispatched")]).where("state", "=", "queued"), { label: "jobs.jobWorkerCounts" }),
   ]));
-  const readable = workers.filter((w) => freshWorker(w, nowMs) && w.saved_version !== null).reduce<number | null>((m, w) => (m === null || w.saved_version! > m ? w.saved_version! : m), null);
+  const readable = readableVersion(workers, nowMs);
   // With no fresh worker every dispatched job waits, which the check tells apart.
   const old = readable !== null && Number(counts?.dispatched ?? 0) > 0 ? await q.get(dispatchedQueued(db).select(["id", "saved_version", "dispatched_at"])
     .where("saved_version", ">", readable).orderBy("dispatched_at").orderBy("id").limit(1), { label: "jobs.unreadableJob" }) : undefined;
