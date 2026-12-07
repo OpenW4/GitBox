@@ -118,9 +118,12 @@ async function routingPass(db: Db, nowMs: number): Promise<AheadView> {
   return ahead;
 }
 
-/** The build slots of the enabled environments that take builds (not the warm producer's), and the tasks they run. */
-function buildRoom(envs: readonly EnvRecord[]): BuildRoom | null {
-  const take = envs.filter((e) => e.enabled && !(e.kind === "kubernetes" && envSettings(e).warmWriter));
+/**
+ * The build slots of the enabled environments that may run a PR build, and the tasks they run: not the warm producer's, and,
+ * as src/build/choose.ts rules, not a confidential environment's (no PR code) or one holding the warm-snapshot signing key.
+ */
+export function buildRoom(envs: readonly EnvRecord[]): BuildRoom | null {
+  const take = envs.filter((e) => e.enabled && !(e.kind === "kubernetes" && envSettings(e).warmWriter) && !e.confidential && !e.capabilities?.warmSigner);
   return take.length ? { slots: take.reduce((n, e) => n + e.slots, 0), running: take.reduce((n, e) => n + e.running, 0) } : null;
 }
 
