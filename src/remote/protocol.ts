@@ -42,7 +42,7 @@ export const ROUTES = {
   tarball: "/api/remote/tarball",
   /** Lease secret. One tool call of a server the bundle lists, without MCP: `POST ${tool}/<server>/<tool>`, body the tool's arguments, reply `ToolReply`. A long call (`check`, the workspace tools) sends whitespace before the JSON while it runs. */
   tool: "/api/remote/tool",
-  /** Lease secret. Streamable HTTP MCP servers with only this call's tools, one per server name: `/mcp/task/<name>` (items, build, reference, workspace). */
+  /** Lease secret. Streamable HTTP MCP servers with only this call's tools, one per server name: `/mcp/task/<name>` (items, build, reference, consumers, workspace). */
   mcp: "/mcp/task",
   /** No credential. Body `LoginStart`, reply `LoginStartReply`: a Task Runner asks to have the credential it made approved by a signed-in user. */
   loginStart: "/api/remote/login/start",

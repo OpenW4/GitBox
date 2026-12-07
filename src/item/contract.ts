@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -244,8 +244,11 @@ export type PodWait = WaitBase<"pod", { pool: "workspace" | "build"; workspaceId
  * item; `unchecked`: GitHub could not say through the infra retry series, so it is held as off.
  * `what: "dep-check"`: GitHub has not said yet whether pin `pin` is on its repo's default branch; the sync asks again on the infra
  * retry series and tells the item when it answers or the series runs out.
+ * `what: "mirror"` with `until`: the checks at `head` are not read yet (CiFacts `unread`), and `until` is when the report bound
+ * counted from the head being seen, or from the newest answer or command of a person on the item (the row's `triesSince`), ends; the time-due re-check (waitsDue) re-plans the item then, and past it next() asks
+ * `cannot` (ci-unread). `until` is in the detail, as an infra wait's is.
  */
-export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
+export type GithubWait = WaitBase<"github", { what: "mergeable" | "refused" | "rate-limit" | "budget" | "log" | "changes-requested" | "mirror" | "upstream" | "deps" | "dep-default" | "dep-check" | "carry"; subject?: "merge" | "fork-runs" | "close"; reason?: string; reviewer?: string; takeoverAt?: string; until?: string; item?: ItemKey; branch?: string; head?: string; pin?: PinRef; hidden?: true; unchecked?: true; branches?: string[] }>;
 /** A commit of tracked repo `repo` (its name) that a PR head pins. */
 export type PinRef = { repo: string; commit: string };
 export type AuthorWait = WaitBase<"author", { what: "push" | "reply" | "ready"; asked?: string; askedBy?: string }>;
@@ -314,11 +317,12 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
  * (github) has none either: another repository's merges and branches set its pace, and the task itself ends it after 7 days.
  * Nor has a wait for the default branch (ci `main`) while the repo's red-main PR is open or opening: that PR and its health
  * check carry the delay. Without one (the repo has no Fix red main approval) nothing of AutoCraft's ends the wait, so it keeps
- * the kind's bound.
+ * the kind's bound. A mirror wait (github) with `until` in its detail is Delayed at that time instead of the kind's bound.
  */
 export function delayedAfter(wait: Wait): WaitBound {
   if (wait.kind === "ci" && wait.detail.main?.redMainPr) return null;
   if (wait.kind === "github" && (wait.detail.what === "changes-requested" || wait.detail.what === "upstream" || wait.detail.what === "dep-default")) return null;
+  if (wait.kind === "github" && wait.detail.what === "mirror" && wait.detail.until) return "until";
   if (wait.kind === "paused" && wait.detail.by !== "limit") return null;
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
@@ -418,6 +422,10 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /** `ci-silent`: no check reported at the head after the one restart of its workflow runs, or with no run to restart (design 5.1). */
 /**
+ * `ci-unread`: the checks at the head could not be read (CiFacts `unread`) within the report bound after the head was seen, or
+ * after a yes; a reading at the head or a new head ends it.
+ */
+/**
  * `ci-stuck`: a check the repo requires, or a job in a workflow run where another job failed, stayed pending past the settle bound
  * after the one restart of the head's workflow runs (CiFacts.stuck), or the restart failed.
  */
@@ -443,7 +451,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * a CI fix found nothing to change (Tries `undiagnosed`): AutoCraft cannot tell whose failure it is. `detail` is the sorted
  * failing checks, the question's key: it holds across default-branch moves and AutoCraft's own updates while they still fail.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "diff-unread" | "infra-repeats" | "package-sources";
+/**
+ * `lint-timeout`: a step of the gate's lint task hit its time cap at the pod's base, and an earlier lint task of the item at the
+ * same base did too (src/task/build-check.ts): another try stops the same way. `detail` names the step, the cap and the tasks. A
+ * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "lint-timeout";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -915,6 +928,8 @@ export type CiFacts = {
   seenAt?: string;
   /** The repo's median CI time (src/data/item/ci-duration.ts); null without history. */
   medianMs?: number | null;
+  /** The repo's last failed CI read (its stored `ci` pass fault, src/runner/core-pass-faults.ts), only while the head is unread. */
+  readError?: string;
   /**
    * The `restart-ci` effects sent at this head (design 5.1): how many (the next one's key), and the newest one the outbox did
    * not skip (an item asking or parked skips it): pending, done with the runs it found and those it reran, or failed for good.
@@ -1164,15 +1179,16 @@ export type OffDefaultPin = {
   refs: string[];
   /** `off`: GitHub says it is not on the branch; `checking`: no answer yet; `failed`: none through the infra retry series (held as off). */
   check: "off" | "checking" | "failed";
-  /** Moves of the upstream's default branch after which it was still off (OFF_DEFAULT_MOVES). */
+  /** Moves of the upstream's default branch after which it was still off, or GitHub still gave no answer (OFF_DEFAULT_MOVES). */
   moves: number;
   branches?: string[];
   merged?: { number: number; commit: string };
   repinRan?: boolean;
 };
 /**
- * Moves of an upstream's default branch without a pinned commit after which the PR's maintainers are asked how to go on: by
- * then the commit is unlikely to get there (a tag on a release branch, a squash-merged PR the mirror did not link).
+ * Moves of an upstream's default branch without a pinned commit, or without GitHub's answer for it, after which the PR's
+ * maintainers are asked how to go on: by then the commit is unlikely to get there (a tag on a release branch, a squash-merged
+ * PR the mirror did not link), or GitHub to compare it (a commit a force push dropped).
  */
 export const OFF_DEFAULT_MOVES = 3;
 /**
@@ -1525,6 +1541,11 @@ export type View = {
   planned: boolean;
   /** An issue's newest investigation of its bug (review scope `investigate`); null or absent for a PR and an issue never investigated. */
   investigation?: ViewInvestigation | null;
+  /**
+   * A pull request's downstream consumers that its newest full review at the current head found the change breaks, with their uses (TaskResult.breaks);
+   * null or absent when it found none, the head has no full review or the item is an issue.
+   */
+  breaks?: Break[] | null;
   history: { at: string; kind: EventKind; actor: string | null; line: string }[];
 };
 

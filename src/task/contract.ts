@@ -315,6 +315,9 @@ export type Investigation = {
   reason?: string;
 };
 
+/** A consumer that a change breaks and how many uses of the broken items it has (TaskResult.breaks). */
+export type Break = { consumer: string; uses: number };
+
 /** What a task's session reported, as kept (tasks.result). The harness reads the diff from the pod; claims about it count for nothing. */
 export type TaskResult = {
   summary: string;
@@ -396,6 +399,11 @@ export type TaskResult = {
    * the workspace to check the failure or the fix, and their outcome; null when it ran none.
    */
   carTriage?: CarTriage;
+  /**
+   * Full review of a repo with consumers (SessionInput.consumers): the consumers that use a public item the change breaks, with
+   * their number of uses, as the review counted them with the consumer_uses tool.
+   */
+  breaks?: Break[];
   /** Review: the owner statements the change goes against, each with the review's one-line reason. Staff only; never posted. */
   conflicts?: StatementConflict[];
   /** Review run as a variant other than the production review (src/task/review/variant.ts): its calls with time and cost. */
@@ -788,6 +796,11 @@ export type SessionInput = {
   context: KindContext | null;
   /** Whether the session's calls get the repo's reference documentation tools. */
   reference?: boolean;
+  /**
+   * A review's, plan's, implementation's or fix's: the tracked repos whose default branch depends on the item's repo (its
+   * consumers) that the task may see (src/deps/consumers.ts); its calls get the consumer_uses tool. Absent when there are none.
+   */
+  consumers?: string[];
   /** The workspace's clones of the tracked repos the item's repo depends on; absent when it depends on none or the try resumed. */
   upstreams?: UpstreamClones;
 };

@@ -484,9 +484,9 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
   // 15. A repo with no CI: AutoCraft's build and test is the head's check (design Q5), when the head has the build it runs.
   if (ci.build?.state === "unread") return githubWait(f, { what: "mirror", head, reason: `Whether ${short(head)} has a build AutoCraft runs is not read yet` }, "The repo has no CI and the head's build is not read yet");
   if (ci.build?.state === "none") return requestBuild(f, ci.build);
-  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted and nobody is asked (the reading's
-  // checks-changed event and the wait's re-check plan it again).
-  if (ci.state === "unread") return githubWait(f, { what: "mirror", head, reason: `CI at ${short(head)} is not read yet` }, `The checks at ${short(head)} are not read yet`);
+  // No reading of the head's checks yet: nothing is known of its CI, so nothing is restarted; the item waits for the read, and
+  // asks a person only once the report bound passed with none (unreadCi).
+  if (ci.state === "unread") return unreadCi(f);
   if (ci.state === "pending" || ci.state === "unreported") {
     if (noCheckReported(ci)) return unreported(f);
     return wait(ciWait(f, ci.rerunsAtHead || undefined), [], ci.build ? `AutoCraft builds and tests ${short(head)}` : `CI at ${short(head)} is ${ci.state}`);
@@ -926,6 +926,17 @@ function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: str
   return check?.healthy === true && check.since !== undefined && check.since > askedAt;
 }
 
+/**
+ * Whether a lint-timeout question ends without holding any more: an answer reset the tries after it was asked, or new code was
+ * released after it, which may carry a new cap (the cap is AutoCraft's). A default-branch move alone does not end it, though
+ * for a merge (its pod base is the default-branch parent) and for an issue (its base is the default head) it changes the lint's
+ * base and tree: the question holds, and a time-out there after the question ended gets its own backoff before it asks again.
+ * Where the lint's base stays, the lint gets one more try, and a time-out on it at the same base and head asks again at once.
+ */
+function lintTimeoutCleared(askedAt: string, f: Facts): boolean {
+  return (f.row.triesSince !== null && f.row.triesSince > askedAt) || (f.released !== undefined && f.released > askedAt);
+}
+
 /** Whether an open question's cause still holds at these facts (check 3); a question whose cause is gone is withdrawn. */
 export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
@@ -987,7 +998,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
-        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f));
+        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
+        || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -1012,12 +1024,16 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         // While a reading at the head shows no check: until a check reports there (or AutoCraft's own build takes its place), the
         // head moves, or the reading is missing (an unread head is not one where CI never started).
         case "ci-silent": return f.github.head === c.head && noCheckReported(f.ci);
+        // While the checks at the head stay unread: any reading at the head, or a new head, ends it.
+        case "ci-unread": return f.github.head === c.head && f.ci.state === "unread";
         // Until the stuck checks end or start again (CiFacts.stuck), or the head moves.
         case "ci-stuck": return f.github.head === c.head && stuckHeld(f.ci).length > 0;
         // Until the head moves, or an answer reset the tries after it was asked (the read is tried again).
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
+        // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).
+        case "lint-timeout": return f.github.head === c.head && !lintTimeoutCleared(question.askedAt, f);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
       }
@@ -1124,7 +1140,8 @@ function holdNext(f: Facts): Next | null {
  * default branch, or a branch its pull requests merge into; LinkFacts.offDefault) before the PR goes to the merge queue: a pin
  * whose commit a pull request holding it left behind by merging with a squash or rebase is repinned to that merge commit by
  * the same autorepin, once; a pin still off after an autorepin, or after the default branch moved OFF_DEFAULT_MOVES times, asks
- * the maintainers (only a person can say which commit to pin); any other waits for the commit to reach an integration branch,
+ * the maintainers (only a person can say which commit to pin), as does one GitHub gave no answer for through the retry series
+ * while the default branch moved OFF_DEFAULT_MOVES times; any other waits for the commit to reach an integration branch,
  * which the sync checks again when the default branch moves and each OFF_DEFAULT_RECHECK_MS, or for GitHub's answer, which the
  * sync asks again on the infra retry series (no answer through it is held as off). Only pins the PR's own diff can have set go
  * through these rules: a head whose complete file list touches no manifest only inherits its pins from its base (pinsInherited),
@@ -1195,9 +1212,12 @@ function linkNext(f: PrFacts): Next | null {
     const where = pinPlaces(f, stuck);
     return pinAsk(f, stuck, `This PR pins ${name} at ${short(stuck.commit)}, which is not on ${where}, and the repin after ${otherName(f, repinned(stuck)!)} merged left it as it was. Repin it to a commit on the default branch, or say how to go on.`, `${short(stuck.commit)} of ${name} is still not on ${where} after the repin`);
   }
-  const stale = held.find((p) => p.check === "off" && p.moves >= OFF_DEFAULT_MOVES);
+  const stale = held.find((p) => (p.check === "off" || p.check === "failed") && p.moves >= OFF_DEFAULT_MOVES);
   if (stale) {
     const name = pinRepoName(f, stale.upstream);
+    if (stale.check === "failed") {
+      return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which GitHub could not compare with ${name}'s default branch while that branch moved ${stale.moves} times. Repin it to a commit on the default branch, or say how to go on.`, `GitHub could not compare ${short(stale.commit)} of ${name} with its default branch through ${stale.moves} moves`);
+    }
     const where = pinPlaces(f, stale);
     return pinAsk(f, stale, `This PR pins ${name} at ${short(stale.commit)}, which is not on ${where}, and the default branch has moved ${stale.moves} times without it. Repin it to a commit on the default branch, or say how to go on.`, `${short(stale.commit)} of ${name} is still not on ${where} after ${stale.moves} moves of the default branch`);
   }
@@ -1644,6 +1664,37 @@ function unreported(f: PrFacts): Next {
   if (sent) return silent(f, `no check reported within ${minutes} minutes after its workflow runs were restarted`);
   const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
   return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(f.now) + bound) }), [restart], `No check reported at ${short(head)} within ${minutes} minutes: cancel and rerun its workflow runs once`);
+}
+
+/**
+ * Check 15 while the checks at the head are not read (CiFacts `unread`): nothing is known of its CI, so nothing is restarted. The
+ * item waits `github` on the mirror for the report bound (as `unreported`) counted from when the head was seen, or from a person's
+ * answer or command after it (`triesSince`), so a yes waits one more bound; the wait's `until` re-plans it then. Past the bound a
+ * person is asked `cannot` (ci-unread), naming the repo's last failed CI read when there is one. A reading at the head or a new
+ * head ends it. Without `seenAt` no bound applies and the item only waits.
+ */
+function unreadCi(f: PrFacts): Next {
+  const ci = f.ci, head = f.github.head, at = short(head);
+  const reason = `CI at ${at} is not read yet`;
+  if (!ci.seenAt) return githubWait(f, { what: "mirror", head, reason }, `The checks at ${at} are not read yet`);
+  const bound = ciReportBoundMs(ci.medianMs);
+  const minutes = Math.round(bound / 60_000);
+  const answered = f.row.triesSince;
+  const from = Math.max(Date.parse(ci.seenAt), answered !== null ? Date.parse(answered) : -Infinity);
+  const due = from + bound;
+  if (Date.parse(f.now) < due) {
+    return githubWait(f, { what: "mirror", head, reason, until: iso(due) }, `The checks at ${at} are not read yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
+  }
+  const error = ci.readError ? `: the last read of the repo's checks failed with ${oneLineText(ci.readError)}` : "";
+  const what = `The checks at ${at} could not be read from GitHub within ${minutes} minutes`;
+  const text = `${what}${error}. AutoCraft knows nothing of CI at this head, so it neither restarts nor merges it. Look at the pull request and the repository on GitHub (does it still exist, can the app read it), then reply yes to wait ${minutes} minutes more; a reading at the head or a new head ends this.`;
+  return { type: "ask", ask: cannotAsk(f, "ci-unread", text, [], ci.readError ?? reason), why: `${what}${error}` };
+}
+
+/** `s` on one line, at most 300 characters. */
+function oneLineText(s: string): string {
+  const line = s.replace(/\s+/g, " ").trim();
+  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
 }
 
 /**

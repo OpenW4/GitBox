@@ -4,7 +4,7 @@
 // rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { isIssueReview, REVIEW_SCOPES, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
+import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
@@ -128,6 +128,29 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
     out.push({ statement: statements[n - 1]!, reason });
   }
   return out;
+}
+
+/** The most consumers a review's `breaks` keeps. */
+export const BREAKS_MAX = 20;
+
+/**
+ * The consumers a report says the change breaks: entries naming a consumer the task listed (without case, an `owner/` prefix
+ * dropped), with a positive whole number of uses, one per consumer, at most BREAKS_MAX. Anything else is left out.
+ */
+export function breaksOf(v: unknown, consumers: readonly string[]): Break[] {
+  if (!Array.isArray(v) || !consumers.length) return [];
+  const out = new Map<string, Break>();
+  for (const x of v) {
+    if (out.size >= BREAKS_MAX) break;
+    const o = x as Record<string, unknown> | null;
+    if (!o || typeof o !== "object" || typeof o.consumer !== "string") continue;
+    const want = o.consumer.trim().toLowerCase().replace(/^.*\//, "");
+    const consumer = consumers.find((c) => c.toLowerCase() === want);
+    const uses = o.uses;
+    if (!consumer || out.has(consumer) || typeof uses !== "number" || !Number.isSafeInteger(uses) || uses < 1) continue;
+    out.set(consumer, { consumer, uses });
+  }
+  return [...out.values()];
 }
 
 /** The commands text of a report: a string, or a list of strings joined as one; null for anything else. */
@@ -301,8 +324,10 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
+  const breaks = scope === "full" ? breaksOf(raw.breaks, input?.consumers ?? []) : [];
   const result: TaskResult = {
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
+    ...(breaks.length && { breaks }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
