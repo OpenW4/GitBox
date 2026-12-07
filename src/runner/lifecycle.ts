@@ -13,9 +13,9 @@ import { NEWER_STATE_EXIT } from "./saved-state.ts";
 import { hasConnectionLost } from "../db/errors.ts";
 import { mayTakeOver } from "../build/holder.ts";
 
-/** Error text of jobs a runner stop or restart ended without resuming them (resumeJob); the autopilot does not count them as failures. */
+/** Error text of jobs a runner stop or restart ended without resuming them (resumeJob), but for RUNNER_CRASH_LIMIT's; the autopilot does not count them as failures. */
 export { RUNNER_STOPPED } from "../data/jobs/index.ts";
-/** Error text of jobs a runner restart ended once they reached MAX_RESUMES crash resumes; unlike RUNNER_STOPPED it counts as a failure. */
+/** Error text of jobs that ended uncleanly again (a crash, a lost lease) after MAX_RESUMES crash resumes, which a lost database connection counts toward too; unlike RUNNER_STOPPED it counts as a failure. */
 export { RUNNER_CRASH_LIMIT } from "../data/jobs/index.ts";
 /** Error of a job the runner stopped for running past its step's deadline; set when the stop is asked, so the job can finish its current item. */
 export const DEADLINE_ERROR = /^stopped: (ran past|no progress for) /;
@@ -190,6 +190,7 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   } else {
     await jobsWrite(db, async () => {
       // Replies an earlier run of the job left unread are not kept, but for a stop's: an open task run's call stays for the task's next job.
+      // A stop of a job told to stop at its deadline keeps that error, not RUNNER_STOPPED, so its calls are withdrawn (as in takeBack).
       await dropJobCalls(db, "The job ended during this call.", [id], state === "failed" && error === RUNNER_STOPPED);
       await releaseLeases(db, { jobIds: [id] });
       await markEnded(db, [ended]);

@@ -9,7 +9,8 @@ import { loadJobs } from "../data/jobs/index.ts";
  * A job may resume this many times after an unclean stop (a crash, a kill without the stop signal, a lease that ran out), which a job
  * that takes the runner down repeatedly causes. A crash past that, found by recovery, fails it with RUNNER_CRASH_LIMIT, which counts
  * as the step's failure and warns until an operator acknowledges it; the eval queues no new run meanwhile (a lost database connection
- * keeps its own error). RUNNER_STOPPED is left for a stop past MAX_TOTAL_RESUMES.
+ * keeps its own error). Any other end of a stop or restart that may not resume a job (a stop past MAX_TOTAL_RESUMES, a command-line
+ * run) is RUNNER_STOPPED, unless the job keeps its deadline error.
  */
 export const MAX_RESUMES = 2;
 /** A job may resume this many times in all, graceful restarts (deploys) included: a backstop against an endless loop. A graceful resume of a job that only waits for a Task Runner to take a queued call (no call leased) is not limited: waiting costs nothing and the resumed run adopts the call again. */

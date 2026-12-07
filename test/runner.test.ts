@@ -233,12 +233,16 @@ describe("runner", () => {
     assert.equal((await db.get(db.k.selectFrom("jobs").select("resumes").where("id", "=", waiting)))!.resumes, 13);
     assert.equal((await endJob(db, running, 143, null, null, true))?.state, "failed");
     assert.equal((await getJob(db, running)).error, RUNNER_STOPPED);
-    // A job told to stop at its deadline does not resume, and its end keeps the deadline's error.
+    // A job told to stop at its deadline does not resume: its end keeps the deadline's error and withdraws its calls, also one an open task run waits on.
     const late = await mk("leased");
+    const callId = (await db.get(db.k.selectFrom("remote_calls").select("id").where("job_id", "=", late)))!.id;
+    await db.run(db.k.insertInto("task_runs").values({ task_id: 1, try: 1, claimed_at: new Date().toISOString(), call_id: String(callId) }));
     const deadline = deadlineError(30);
     await db.run(db.k.updateTable("jobs").set({ resumes: 0, error: deadline }).where("id", "=", late));
     assert.equal((await endJob(db, late, 143, null, null, true))?.state, "failed");
     assert.equal((await getJob(db, late)).error, deadline);
+    assert.notEqual((await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", callId)))!.state, "leased");
+    await db.run(db.k.deleteFrom("task_runs").where("call_id", "=", String(callId)));
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {

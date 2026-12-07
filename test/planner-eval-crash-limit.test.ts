@@ -35,6 +35,13 @@ test("an eval job recovered past its crash limit holds the next eval until an op
   assert.match(held.status?.eval ?? "", /acknowledges/);
   assert.deepEqual((await deadlineStops(db)).map((d) => [d.step, d.jobId]), [["eval", id]], "the end warns until acknowledged");
 
+  // A later eval that was cancelled, and more newer jobs than the deadline stops look back over: the hold and its warning stay.
+  const later = { params: "{}", requested_by: "op", requested_at: asked, ended_at: asked };
+  await db.run(db.k.insertInto("jobs").values({ ...later, step: "eval", state: "cancelled" }));
+  await db.run(db.k.insertInto("jobs").values({ ...later, id: id + 10_000, step: "rank", state: "done" }));
+  assert.deepEqual((await detectAutopilot(db, { lanes })).proposals, []);
+  assert.deepEqual((await deadlineStops(db)).map((d) => [d.step, d.jobId]), [["eval", id]]);
+
   await ackDeadline(db, "eval", "op");
   assert.deepEqual(await deadlineStops(db), []);
   assert.deepEqual((await detectAutopilot(db, { lanes })).proposals.map((p) => [p.step, p.params.repo]), [["eval", "app"]]);

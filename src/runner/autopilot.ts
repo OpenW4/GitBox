@@ -24,7 +24,7 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, RUNNER_CRASH_LIMIT, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadCrashHold, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
@@ -192,8 +192,8 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   },
   {
     // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
-    // An eval the runner kept going down under (RUNNER_CRASH_LIMIT) would fail the same way each hour: none is queued until an operator
-    // acknowledges its warning (ackDeadline).
+    // An eval that ended at the crash limit (RUNNER_CRASH_LIMIT) would fail the same way each hour: none is queued until an operator
+    // acknowledges its warning (ackDeadline) or a later eval succeeds (loadCrashHold).
     name: "eval",
     topics: [],
     scope: "cleanup",
@@ -202,11 +202,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => {
       const repo = await evalRepo(db);
       if (!repo) return [];
-      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
-      if (last?.state === "failed" && last.error === RUNNER_CRASH_LIMIT && (await loadDeadlineStops(db)).some((d) => d.step === "eval" && d.jobId === last.id)) {
-        ctx.notes.eval = `eval job ${last.id} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
+      const held = await loadCrashHold(db, "eval");
+      if (held !== null) {
+        ctx.notes.eval = `eval job ${held} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
         return [];
       }
+      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
       return [{ step: "eval", params: { repo } }];

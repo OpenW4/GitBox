@@ -76,9 +76,9 @@ export type Check = {
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
   group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows";
-  /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear it. */
+  /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
-  /** Set on a warning an operator clears by acknowledging it (other than deadline stops). */
+  /** Set on a warning an operator clears by acknowledging it (other than deadline stops and crash-limit ends). */
   ack?: "app-foreign-install";
   /** Items a check counts (the liveness check); reported with `of`. */
   count?: number;
@@ -342,7 +342,7 @@ async function deadlineChecks({ f }: CheckCtx): Promise<Check[]> {
     return {
       id: `deadline:${d.step}`, state: "warn", group: "deadlines", ackStep: d.step, to: `/pipeline/${d.jobId}`, since: d.endedAt,
       text: crash
-        ? `${stepTitle(d.step)} failed: the runner went down under job ${d.jobId} more often than a job may resume${times}; it waits for an acknowledgement${d.step === "eval" ? ", and no new eval is queued until then" : ""}`
+        ? `${stepTitle(d.step)} failed: job ${d.jobId} ended uncleanly (a crash, a lost lease or database connection) more often than a job may resume from${times}; the warning stays until acknowledged or a later success${d.step === "eval" ? ", and no new eval is queued until then" : ""}`
         : `${stepTitle(d.step)} was stopped (job ${d.jobId}: ${d.error})${times}`,
       brief: crash ? `${stepTitle(d.step)} hit the runner's crash limit` : `${stepTitle(d.step)} was stopped for running too long`,
     };
