@@ -50,18 +50,21 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
 
 /**
  * Every environment of the kind (disabled ones too) with its claimed and running tasks, the pod runs of their tasks and those tasks,
- * and the node reservations of all runs, in one wave of 3 statements. `kubernetes` environments are the pod launcher's; `workspace`
- * reads the same environments with no runs, tasks or reservations (the workspace pass loads its own rows).
+ * and the node reservations of all runs, in one wave of 3 statements. The listed tasks' running steps come from the plan and results
+ * alone (no log read: the launcher and the workspace pass read the pod runs and the settings). `kubernetes`
+ * environments are the pod launcher's; `workspace` reads the same environments with no runs, tasks or reservations (the workspace pass
+ * loads its own rows).
  */
 export async function loadEnvPass(db: Db, kind: "kubernetes" | "workspace"): Promise<EnvPassState> {
   const q = queryDb(db);
   const nowMs = Date.now();
   const kube = kind === "kubernetes";
+  const openOnKube = (eb: kx.Eb) => eb.and([eb("t.state", "in", ["claimed", "running"]), eb("t.env_id", "in", eb.selectFrom("build_envs").select("id").where("kind", "=", "kubernetes") as never)]);
   const [envs, runs, tasks] = await db.together(async () => await Promise.all([
     q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS).where("e.kind", "=", "kubernetes").orderBy("e.id"), { label: "build.loadEnvPass" }),
     kube ? q.all(q.k.selectFrom("build_pod_runs").selectAll().orderBy("task_id"), { label: "build.loadEnvPass" }) : Promise.resolve([] as PodRun[]),
     kube ? q.all(q.k.selectFrom("build_tasks as t").select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)])
-      .where((eb) => eb.or([eb("t.id", "in", eb.selectFrom("build_pod_runs").select("task_id")), eb.and([eb("t.state", "in", ["claimed", "running"]), eb("t.env_id", "in", eb.selectFrom("build_envs").select("id").where("kind", "=", "kubernetes") as never)])]))
+      .where((eb) => eb.or([eb("t.id", "in", eb.selectFrom("build_pod_runs").select("task_id")), openOnKube(eb)]))
       .orderBy("t.id"), { label: "build.loadEnvPass" }) : Promise.resolve([] as TaskDbRow[]),
   ]));
   const records = (tasks as TaskDbRow[]).map(toTask);
@@ -74,7 +77,7 @@ export async function loadEnvPass(db: Db, kind: "kubernetes" | "workspace"): Pro
   for (const t of records) {
     if (t.envId && (t.state === "claimed" || t.state === "running")) {
       const row: RunningRow = { id: t.id, env_id: t.envId, step: t.step, repo: t.repo, number: t.number, plan: JSON.stringify(t.plan), results: JSON.stringify(t.results), started_at: t.startedAt, claimed_at: t.claimedAt };
-      (open.get(t.envId) ?? open.set(t.envId, []).get(t.envId)!).push(toEnvTask(row));
+      (open.get(t.envId) ?? open.set(t.envId, []).get(t.envId)!).push(toEnvTask(row, null, true));
     }
   }
   const reservations = (runs as PodRun[]).filter((r) => r.node !== null).map((r) => ({ node: r.node!, cpuM: Number(r.reserved_cpu_m ?? 0), memBytes: Number(r.reserved_mem_bytes ?? 0) }));

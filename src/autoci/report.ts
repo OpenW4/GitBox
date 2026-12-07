@@ -2,7 +2,7 @@
 // naming the failed step, the failed step's log tail and annotations for the file:line errors that are cheap to recognise.
 import type { CheckAnnotation } from "../github/write.ts";
 import type { TaskRecord } from "../data/build/index.ts";
-import { parallelRuns } from "../build/pods.ts";
+import { parallelRuns, runningSteps } from "../build/plan-runs.ts";
 import { nodeName } from "../core/failure-locations.ts";
 import type { TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { OWN_CI_RERUNS } from "../item/contract.ts";
@@ -95,7 +95,7 @@ const failedRank = (r: TaskResult): number => (r.timedOut || r.oomKilled ? 1 : s
 export const failedSteps = (results: readonly TaskResult[]): TaskResult[] =>
   results.filter((r) => r.exitCode !== 0 || r.timedOut || r.oomKilled).sort((a, b) => failedRank(a) - failedRank(b));
 
-/** The plan indexes of the parallel run (src/build/pods.ts parallelRuns) that the step named `name` is in; null when none. */
+/** The plan indexes of the parallel run (src/build/plan-runs.ts parallelRuns) that the step named `name` is in; null when none. */
 function runOf(plan: readonly Pick<TaskStep, "name" | "parallel">[], name: string): number[] | null {
   const i = plan.findIndex((s) => s.name === name);
   return parallelRuns(plan).find((r) => r.includes(i)) ?? null;
@@ -127,21 +127,17 @@ export function stepLines(plan: readonly Pick<TaskStep, "name" | "parallel">[], 
 }
 
 /**
- * The check's output while the run goes on: which step runs, with the log's tail. `logStep` is the step of the log's newest
- * chunk: a build pod runs a stage's steps one after another and records their results only when the stage ends, so the log
- * shows the running step before the results do. The steps of a parallel run run at the same time: while the log is on one of
- * them, every one of them without a result runs.
+ * The check's output while the run goes on: which steps run (src/build/plan-runs.ts runningSteps, from `logStep`, the step of
+ * the log's newest chunk), with the log's tail.
  */
 export function liveOutput(t: Pick<TaskRecord, "state" | "results" | "plan"> | null, tail: string, logStep: string | null = null): { title: string; summary: string; text?: string } {
   if (!t || t.state === "queued" || t.state === "claimed") return { title: "Waiting for a build pod", summary: "The run is queued for a build pod." };
   const done = t.results.map((r) => r.step);
-  const open = t.plan.findIndex((s) => !done.includes(s.name));
-  const at = open < 0 ? -1 : Math.max(open, t.plan.findIndex((s) => s.name === logStep));
-  const run = at < 0 ? null : runOf(t.plan, t.plan[at]!.name);
-  const running = at < 0 ? [] : run ? run.filter((i) => !done.includes(t.plan[i]!.name)) : [at];
-  const from = run ? run[0]! : at;
+  const running = runningSteps(t.plan, t.results, logStep);
+  // The steps before the first running one have ended, whether or not their results are in yet.
+  const from = running[0] ?? -1;
   const title = running.length ? `Running ${running.map((i) => t.plan[i]!.name).join(", ")}` : "Running";
-  const steps = t.plan.map((s, i) => `${done.includes(s.name) || (at >= 0 && i < from) ? "done" : running.includes(i) ? "running" : "waiting"}: ${s.name}`).join("\n");
+  const steps = t.plan.map((s, i) => `${done.includes(s.name) || i < from ? "done" : running.includes(i) ? "running" : "waiting"}: ${s.name}`).join("\n");
   return { title, summary: `Steps:\n\n${steps.split("\n").map((l) => `- ${l}`).join("\n")}`, ...(tail.trim() ? { text: fenced(tail) } : {}) };
 }
 
