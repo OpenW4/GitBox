@@ -12,7 +12,7 @@ import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { invariants, STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
 import { sweepStep } from "../src/runner/core-steps.ts";
 import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
@@ -219,6 +219,9 @@ test("the sweep queues the next try of a task left running after its report was 
     assert.ok(r.corrected.some((c) => c.item.number === 1), "a correction");
     assert.deepEqual(r.violations.filter((v) => v.item.number === 1), [], "and no violation");
     assert.equal((await loadTask(db, ending.id))?.state, "running", "a run that ended within the grace is left to its own end");
+    const pending = await loadItemRow(db, key(2));
+    assert.equal(pending?.state, "working", "its item still works for it");
+    assert.deepEqual(r.violations.filter((v) => v.item.number === 2), [], "and is no violation while its end may still apply");
 
     await sweep(db, at(1 + STRANDED_GRACE_MS / 60_000 + 31));
     const { queryDb } = await import("../src/db/query-db.ts");
@@ -226,6 +229,23 @@ test("the sweep queues the next try of a task left running after its report was 
     const corrections = await q.all(q.k.selectFrom("main.item_events").select("line").where("number", "=", 1).where("kind", "=", "task-stranded"));
     assert.equal(corrections.length, 1, "a second sweep corrects nothing again");
     assert.equal((await loadTask(db, lost.id))?.tries, lost.tries);
+
+    // Past the grace, the run's end never applied: the sweep corrects it like the other.
+    const late = await sweep(db, at(60 + STRANDED_GRACE_MS / 60_000 + 1));
+    assert.notEqual((await loadTask(db, ending.id))?.state, "running", "a run ending past the grace is corrected");
+    const ended = await q.all(q.k.selectFrom("main.item_events").select("line").where("number", "=", 2).where("kind", "=", "task-stranded"));
+    assert.equal(ended.length, 1, "by one task-stranded event");
+    assert.notEqual((await loadItemRow(db, key(2)))?.state, "working");
+    assert.deepEqual(late.violations.filter((v) => v.item.number === 2), [], "and no violation");
+
+    // The skip needs a live running task, all of whose runs ended within the grace.
+    assert.ok(pending);
+    const running = { ...(await loadTask(db, ending.id))!, state: "running" as const };
+    const i2 = (live: Parameters<typeof invariants>[1]) => invariants(pending, live).filter((v) => v.invariant === "I2");
+    const none = { claimedRuns: 0, mergeInFlight: false, questions: [] };
+    assert.equal(i2({ ...none, tasks: [running], pendingEnd: new Set([ending.id]) }).length, 0);
+    assert.equal(i2({ ...none, tasks: [], pendingEnd: new Set([ending.id]) }).length, 1, "a working row with no live task and no run");
+    assert.equal(i2({ ...none, tasks: [running], pendingEnd: new Set() }).length, 1, "a running task outside the grace");
   } finally {
     await t.close();
   }
@@ -342,7 +362,7 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   const rerun: number[] = [];
   let stopAt = 40;
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
+    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
     openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
     loadItemRow: async (_db, item) => row(item),
@@ -374,7 +394,7 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
   const rerun: number[] = [], ended: number[] = [];
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
+    liftPostMergeTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
     openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
     rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
     reduceItem: async (_db, event) => {
