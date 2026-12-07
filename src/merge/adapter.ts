@@ -33,25 +33,33 @@ export type BatchChange = CarChange;
 /** One pass: what happened to each item, and each car that moved. */
 export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[] };
 
-/** Applies one merge event through the reducer (`merge-event`) and resolves once it is written. */
+/**
+ * Applies one merge event through the reducer (`merge-event`) and resolves once it is written. A `car-place` may instead be held
+ * back: it resolves before the write, which comes before the repo's next other event is applied and at the latest with the pass's
+ * `FlushMergeEvents` (without the reducer where only the PR's place moves, src/item/place.ts).
+ */
 export type ApplyMergeEvent = (e: MergeEvent) => Promise<void>;
+
+/** Writes what `ApplyMergeEvent` held back of the repo's events. It does not reject. */
+export type FlushMergeEvents = () => Promise<void>;
 
 export interface MergeAdapter {
   /**
    * Hands the repo's queue to the train, in the runner job `job`; returns what it did in this pass. The queue is read under the repo's
    * lease, so every entry (head, approver, rank, red main) is the one next() last wrote. With `apply` each event is applied through it
    * as it happens, and awaited before the train goes on (a landing's `merge-started` before its push), and `events` comes back empty;
-   * without it the events come back in `events`.
+   * without it the events come back in `events`. `flush` is called before each round releases the lease, so what `apply` held back
+   * is written under it and never over what a later pass wrote.
    */
-  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent): Promise<MergePass>;
+  run(db: Db, repo: string, job: MergeJob, apply?: ApplyMergeEvent, flush?: FlushMergeEvents): Promise<MergePass>;
 }
 
-/** The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, and `apply`. */
-export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent };
+/** The seams of one pass: the train's outside world (GitHub, git, the clock), its failure seams, the log, `apply` and `flush`. */
+export type PassDeps = { train?: TrainDeps; failure?: PassOptions["failure"]; log?: (line: string) => void; apply?: ApplyMergeEvent; flush?: FlushMergeEvents };
 
 /** The adapter over the train. */
 export const mergeAdapter: MergeAdapter = {
-  run: (db, repo, job, apply) => runQueue(db, repo, job, apply ? { apply } : {}),
+  run: (db, repo, job, apply, flush) => runQueue(db, repo, job, { ...(apply ? { apply } : {}), ...(flush ? { flush } : {}) }),
 };
 
 const refOf = (repo: string, n: number) => `${repo}#${n}`;
@@ -97,7 +105,11 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         const pass = await trainPass(db, repo, queue.entries, o, deps.train);
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
       } finally {
-        await release(db, queueLease(repo), job.id);
+        try {
+          await deps.flush?.();
+        } finally {
+          await release(db, queueLease(repo), job.id);
+        }
       }
       if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
       if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }

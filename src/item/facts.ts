@@ -855,9 +855,10 @@ function closeRefused(effects: readonly EffectRow[], item: ItemKey, pr: number |
 }
 
 /**
- * Where the merge train last placed the PR at `head`, as its `ci` wait keeps it (next.ts mergeHold writes the place the reducer
- * read from a `car-place` event): the close rule's wait while it waits in the queue, or its car's place while it is still in that
- * car (`car`: MergeFacts.batch). Null when the wait holds none.
+ * Where the merge train last placed the PR at `head`, as its `ci` wait keeps it (a `car-place` event's place, written there by
+ * the reducer through next.ts mergeHold, or directly by place.ts applyPlaces where only the wait's detail moves): the close rule's
+ * wait while it waits in the queue, or its car's place while it is still in that car (`car`: MergeFacts.batch). Null when the wait
+ * holds none.
  */
 export function placeOf(row: ItemRow, head: string, car: number | null): CarPlace | null {
   const w = row.wait;
@@ -866,6 +867,17 @@ export function placeOf(row: ItemRow, head: string, car: number | null): CarPlac
   const c = w.detail.car;
   if (car !== null && w.ref === refs.batch(car) && c) return { in: "car", car, index: c.index, of: c.of, minutesLeft: c.minutesLeft };
   return null;
+}
+
+/** What MergeFacts.batch reads from a car's row and `checks`, which holds the stored checks of the car's PR: its PR, rerun and CI. */
+export function carReading(
+  row: { repo: string; pr_number: number | null; pr_url: string | null; ci_reruns?: number | null; commit_sha: string } | undefined,
+  checks: ReadonlyMap<string, Parameters<typeof batchCi>[0]>, optional: readonly string[],
+): Pick<NonNullable<MergeFacts["batch"]>, "pr" | "rerun" | "ci"> {
+  return {
+    ...(row?.pr_number != null && row.pr_url ? { pr: { number: Number(row.pr_number), url: row.pr_url } } : {}), ...(Number(row?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
+    ...batchCi(row?.pr_number != null ? checks.get(keyOf({ repo: row.repo, number: row.pr_number })) : undefined, row?.commit_sha, optional),
+  };
 }
 
 /** The fork-run facts at a head from ci_run_approvals: runs waiting, and the identity's approval refused (RUNS_DENIED). */
@@ -1812,8 +1824,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
     const batchRow = membership ? batchRows.get(membership.batchId) : undefined;
     const merge: MergeFacts = {
       batch: membership ? {
-        id: membership.batchId, ref: membership.branch, ...(batchRow?.pr_number != null && batchRow.pr_url ? { pr: { number: Number(batchRow.pr_number), url: batchRow.pr_url } } : {}), ...(Number(batchRow?.ci_reruns ?? 0) > 0 ? { rerun: true } : {}),
-        ...batchCi(batchRow?.pr_number != null ? batchChecks.get(keyOf({ repo: batchRow.repo, number: batchRow.pr_number })) : undefined, batchRow?.commit_sha, optionalOf(k.repo)),
+        id: membership.batchId, ref: membership.branch, ...carReading(batchRow, batchChecks, optionalOf(k.repo)),
       } : null,
       place: placeOf(row, head, membership?.batchId ?? null),
       mergeable: mergeable === "MERGEABLE" ? "mergeable" : mergeable === "CONFLICTING" ? "conflicting" : "unknown",

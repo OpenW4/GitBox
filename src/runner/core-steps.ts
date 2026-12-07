@@ -562,8 +562,10 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const merge = deps?.merge ?? mergeAdapter;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
   let applied = 0;
-  // A repo's `car-place` events wait here and are applied together (applyPlaces), before the repo's next other event and once its
-  // pass ended, so each item still sees its events in order. Those that move more than the place go through the reducer.
+  // A repo's `car-place` events wait here and are applied together (applyPlaces), before the repo's next other event and before
+  // its pass releases the repo's lease, so each item still sees its events in order. Those that move more than the place go through
+  // the reducer. flushPlaces never rejects: it runs as a pass ends, where its failure would replace the pass's own result, and the
+  // train counts every buffered place as told, so one that cannot be emitted must not drop those behind it.
   const places = new Map<string, PlaceEvent[]>();
   const flushPlaces = async (repo: string): Promise<void> => {
     const due = places.get(repo);
@@ -573,7 +575,10 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
       log(`merge places: ${repo}: ${e instanceof Error ? e.message : String(e)}; applied through the reducer`);
       return due;
     });
-    for (const e of left) await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
+    for (const e of left) {
+      await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e })
+        .catch((err) => log(`merge places: ${e.item.repo}#${e.item.number}: ${err instanceof Error ? err.message : String(err)}`));
+    }
   };
   // Each other merge event is applied as it happens: a merge-started is written before the merge call it names (I2).
   const apply = async (e: MergeEvent) => {
@@ -593,8 +598,10 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   let stopped: StoppedError | null = null;
   const passOf = async (repo: string): Promise<void> => {
     try {
-      // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed.
-      const pass = await merge.run(db, repo, job, apply).finally(() => flushPlaces(repo));
+      // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
+      // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
+      const flush = () => flushPlaces(repo);
+      const pass = await merge.run(db, repo, job, apply, flush).finally(flush);
       did += pass.events.length + pass.batches.length;
       for (const e of pass.events) touch(e.item);
       await emitPass(db, pass, clock());
