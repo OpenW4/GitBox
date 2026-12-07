@@ -434,6 +434,12 @@ export async function recordNoMirror(db: Db, workspaceId: number, dir: string, o
     workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir, mirror: "none" }), state: "failed", result: JSON.stringify({ output: NO_MIRROR_OUTPUT }),
     created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
   }]);
+  forgetEndedFetch(workspaceId);
+}
+
+/** Drops this process's record of a fetch of the workspace that ended, so a failure of an earlier tree is not told to a call that runs on a tree whose row says otherwise. */
+function forgetEndedFetch(workspaceId: number): void {
+  if (seedFetches.get(workspaceId)?.settled) seedFetches.delete(workspaceId);
 }
 
 const NO_FETCH_OUTPUT = "not fetched: the Cargo.lock files match the crates the workspace already holds";
@@ -449,6 +455,7 @@ export async function recordNoFetch(db: Db, workspaceId: number, dir: string, o:
     workspace_id: workspaceId, n: null, tool: "seed", args: JSON.stringify({ fetch: dir }), state: "done", result: JSON.stringify({ output: NO_FETCH_OUTPUT }),
     created_at: iso, started_at: iso, deadline_at: null, finished_at: iso, run_id: null, held_by: null,
   }]);
+  forgetEndedFetch(workspaceId);
 }
 
 const DROPPED = "failed: not started: ";

@@ -487,4 +487,18 @@ test("a reseed records its tree's crate state, so the missing-crates note follow
   assert.deepEqual(await fetchIfNeeded(env, cold, base), { state: "no-mirror" });
   const told = await firstCall(bare);
   assert.ok(told.includes(NO_MIRROR_NOTE), told);
+
+  // A fetch of the earlier tree failed in this process and no call reported it: the reseed's tree needs none.
+  const failing = await workspace("mirrored");
+  const broken = Object.create(api) as KubeApi;
+  broken.createPod = async () => { throw new Error("no room on any node"); };
+  const first = (await getWorkspace(db, failing))!;
+  const row = await startSeedFetch(db, broken, first, "/work/src");
+  const stateOf = async () => (await db.get(db.k.selectFrom("workspace_calls").select("state").where("id", "=", row)))!.state;
+  for (let i = 0; i < 200 && await stateOf() === "running"; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await stateOf(), "failed");
+  await new Promise((r) => setTimeout(r, 20)); // the fetch's record is marked ended just after its row
+  assert.deepEqual(await fetchIfNeeded(env, { ...first, warm_commit: base }, base), { state: "unchanged" });
+  const stale = await firstCall(failing);
+  assert.doesNotMatch(stale, /dependencies failed/);
 });
