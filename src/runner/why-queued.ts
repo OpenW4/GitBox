@@ -1,6 +1,8 @@
 // Why a queued job or model call about an item does not start, for the item page, the agent's get_item and `workflow status`.
 // Each reason is read from the rule that holds the work back, so it cannot disagree with what happens. A job: the runner's start
-// pass (runner.ts startJobs): the pipeline switch, task admission's in-flight limit (admission.ts), the same work or mutex
+// pass (runner.ts startJobs): the pipeline switch, the claim's saved-state guard (src/data/jobs/queue.ts claimJob: a job whose
+// saved_version is newer than what the job host reads, this build's SAVED_STATE_VERSION under job_host runner and the newest
+// fresh job worker's under workers), task admission's in-flight limit (admission.ts), the same work or mutex
 // (concurrency.ts jobBlockOf), the taker rule (concurrency.ts untakenTest) and the Task Runners' room (src/remote/room.ts jobRoom). A call: the model queue's whyWaiting
 // (src/remote/queue-view.ts), the line the Work queue shows. Work none of them holds gets no reason. What only the runner process
 // knows is not read: its job ceiling counts its own processes against a capacity it reads itself, and a Claude job still preparing
@@ -8,7 +10,7 @@
 // model queue serves every question. A queued item task: for each Task Runner login its route considers, whether routing takes it
 // now and why not (src/runner/core-route.ts runnerReasons), over the same view the item's facts read.
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
-import { loadJobs, loadLiveJobs } from "../data/jobs/index.ts";
+import { loadJobs, loadJobWorkers, loadLiveJobs, readableVersion } from "../data/jobs/index.ts";
 import type { LiveJob } from "../data/jobs/types.ts";
 import { loadQueue } from "../data/runners/index.ts";
 import { orderedOf } from "../remote/cands.ts";
@@ -25,6 +27,7 @@ import { jobBlockOf, STEP_PARALLEL_KEY, untakenTest, wantOf, type Active, type J
 import { jobCalls } from "./runner.ts";
 import { admission, admit, roomGated, stalledTaskJobs, startRooms, taskCounts } from "./admission.ts";
 import { knownStep, loadSteps, modelsOf, usesClaude, type Params, type StepDef } from "./steps.ts";
+import { SAVED_STATE_VERSION } from "./saved-state.ts";
 import { aheadFor, runnerReasons, viewFor, type RunnerReason } from "./core-route.ts";
 import { liveTasks, queuedRouteCands } from "../data/task/index.ts";
 import { loadItemRow, loadItemRows } from "../data/item/index.ts";
@@ -48,7 +51,7 @@ export async function queuedOfItems(db: Db, refs: readonly Ref[], o: { shown: bo
   const nowMs = o.nowMs ?? Date.now();
   const out = new Map<string, QueuedWork[]>(refs.map((r) => [keyOf(r), []]));
   if (!refs.length) return out;
-  const [live, v, snapshot, cfg] = await db.together(() => Promise.all([loadLiveJobs(db), loadView(db, nowMs), loadQueue(db, nowMs), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name])]));
+  const [live, v, snapshot, cfg] = await db.together(() => Promise.all([loadLiveJobs(db), loadView(db, nowMs), loadQueue(db, nowMs), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name, SETTINGS.jobHost.name])]));
   const queue = queueViewIn(v, snapshot, o.shown, { about: new Set(out.keys()) });
   for (const c of queue.calls) {
     for (const r of c.refs) out.get(keyOf(r))?.push({ kind: "call", id: c.id, step: c.step, title: workTitle(c.step), since: new Date(nowMs - c.waitedMs).toISOString(), why: c.why.text, tier: c.tier });
@@ -70,17 +73,26 @@ export async function queuedOfItems(db: Db, refs: readonly Ref[], o: { shown: bo
 export async function queuedJobWaits(db: Db, ids: readonly number[], o: { shown: boolean; nowMs?: number }): Promise<Map<number, string>> {
   if (!ids.length) return new Map();
   const nowMs = o.nowMs ?? Date.now();
-  const [live, v, snapshot, cfg] = await db.together(() => Promise.all([loadLiveJobs(db), loadView(db, nowMs), loadQueue(db, nowMs), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name])]));
+  const [live, v, snapshot, cfg] = await db.together(() => Promise.all([loadLiveJobs(db), loadView(db, nowMs), loadQueue(db, nowMs), freshConfig(db, [KEY_ENABLED, STEP_PARALLEL_KEY, SETTINGS.taskAdmission.name, SETTINGS.taskAdmissionLimit.name, SETTINGS.jobHost.name])]));
   const want = new Set(ids), jobs = live.filter((j) => j.state === "queued" && want.has(j.id));
   return jobs.length ? await jobWaits(db, { live, v, snapshot, cfg, shown: o.shown }, jobs) : new Map();
 }
 
 type Reads = { live: readonly LiveJob[]; v: Awaited<ReturnType<typeof loadView>>; snapshot: Awaited<ReturnType<typeof loadQueue>>; cfg: Awaited<ReturnType<typeof freshConfig>>; shown: boolean };
 
-/** Per queued job of `jobs`, why the runner's start pass passes it over now (startJobs, in its order); absent when nothing does. */
+/**
+ * Per queued job of `jobs`, why the runner's start pass passes it over now (startJobs, in its order); absent when nothing does. After
+ * the pipeline switch, the claim's saved-state guard (claimJob): a job whose saved_version is newer than what the job host reads, this
+ * build's SAVED_STATE_VERSION under job_host runner, the newest fresh job worker's under workers (none fresh: no reason here; the
+ * health check's job-workers warning covers that). The workers are read only when a job of `jobs` has a saved_version.
+ */
 async function jobWaits(db: Db, x: Reads, jobs: readonly LiveJob[]): Promise<Map<number, string>> {
   const { cfg, v, shown } = x;
-  const steps = await loadSteps();
+  const [steps, hostReads] = await Promise.all([
+    loadSteps(),
+    cfg.jobHost !== "workers" ? SAVED_STATE_VERSION
+      : jobs.some((j) => j.saved_version != null) ? loadJobWorkers(db).then((w) => readableVersion(w, v.now)) : null,
+  ]);
   const running: Active[] = x.live.filter((j) => j.state === "running").map((j) => ({ id: j.id, step: j.step, state: j.state, repo: j.repo, number: j.number, params: j.params }));
   const untaken = await untakenTest(db, steps, v.now, v);
   let rooms: ReturnType<typeof startRooms> | undefined;
@@ -91,6 +103,8 @@ async function jobWaits(db: Db, x: Reads, jobs: readonly LiveJob[]): Promise<Map
     const why = await (async (): Promise<string | null> => {
       if (cfg.pipelineDraining) return t("The pipeline is draining: no new job starts");
       if (q.requested_by === AUTOPILOT_USER && !cfg.pipelineEnabled) return t("The pipeline is off");
+      // claimJob refuses such a job whatever the rules below say.
+      if (q.saved_version != null && hostReads !== null && q.saved_version > hostReads) return t("Its saved state is version {saved}, newer than the job host reads ({reads}): it waits for a newer release", { saved: q.saved_version, reads: hostReads });
       if (admit(adm, 0, { task: q.step === "task", resumed: q.resumes > 0, serving: false }) === "wait") return t("{n} task runs are in flight, the most at once", { n: adm.limit ?? 0 });
       const step = steps.get(q.step);
       if (!step) return null;
