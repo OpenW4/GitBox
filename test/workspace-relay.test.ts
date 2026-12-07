@@ -280,11 +280,11 @@ describe("workspace relay", async () => {
     await waiting;
   });
 
-  test("a streak of tool calls whose exec never started is the cluster's failure, one with any other infrastructure failure the workspace's", () => {
+  test("a streak of infrastructure failures is the workspace's failure, also when every call's exec never started", () => {
     const row = (result: object) => ({ result: JSON.stringify(result) });
     const start = row({ text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
     const pod = row({ text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
-    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "cluster");
+    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "workspace");
     assert.equal(workspaceStopped([...Array.from({ length: STOPPED_STREAK - 1 }, () => start), pod])?.layer, "workspace");
   });
 
@@ -296,7 +296,7 @@ describe("workspace relay", async () => {
     const fetched = row("fetch_dependencies", { text: "cargo fetch finished in 3 s through the crate mirror." });
     const streak = <T>(r: T, n = STOPPED_STREAK) => Array.from({ length: n }, () => r);
     assert.deepEqual(workspaceStopped([pod, mirror, ...streak(pod, STOPPED_STREAK - 1)]), { text: "failed: workspace 3: its pod is not running", layer: "workspace" }, "a mirror failure inside the streak");
-    assert.equal(workspaceStopped([start, mirror, ...streak(start, STOPPED_STREAK - 1)])?.layer, "cluster");
+    assert.equal(workspaceStopped([start, mirror, ...streak(start, STOPPED_STREAK - 1)])?.layer, "workspace");
     assert.equal(workspaceStopped(streak(mirror)), null, "mirror failures alone are the fetch's");
     assert.equal(workspaceStopped([pod, ...streak(mirror, STOPPED_STREAK - 1)]), null, "too few other failures");
     assert.equal(workspaceStopped([...streak(pod, STOPPED_STREAK - 1), fetched, pod]), null, "a fetch that worked breaks the streak");

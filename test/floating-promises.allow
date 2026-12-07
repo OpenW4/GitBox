@@ -1,13 +1,8 @@
 # Deliberate fire-and-forget promises: file :: function :: statement (first 100 characters). One line per site; the test fails on new and stale entries.
-src/classify/run.ts :: pool :: launch(any);
-src/classify/run.ts :: pool :: launch(i);
-src/classify/run.ts :: pool :: launch(pending[0]!);
+src/build/workspace-move.ts :: endNote :: note.catch(() => notes.delete(k));
 src/discord/gateway.ts :: Gateway.#connectOnce.<anonymous>.onMessage :: this.#identify(send, signal).catch((err: Error) => { this.#d.log(`discord: identify failed: ${err.me
 src/github/identity.ts :: botUserId :: p.catch(() => botIds.delete(k));
 src/github/pipeline-account.ts :: pipelineAccount :: p.catch(() => { if (cached === p) cached = undefined; });
 src/remote/calls.ts :: claimCall :: reply.catch(() => { if (claimReplies.get(key)?.reply === reply) claimReplies.delete(key); });
-src/worker/logsink.ts :: LogSink.write :: this.flush();
 src/worker/serve.ts :: runTask.<anonymous> :: api.heartbeat(task.id).then( (r) => { for (const id of r.cancel ?? []) running.get(id)?.abort(); },
 src/worker/tarball.ts :: downloadAndExtract :: piping.catch(() => {});
-worker/autocraft-task.mjs :: <top-level> :: main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
-worker/autocraft.mjs :: <top-level> :: main(process.argv.slice(2)).then((code) => { process.exitCode = code; });

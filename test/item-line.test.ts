@@ -101,11 +101,13 @@ test("the public form of a runner, pod or infra wait, a held call or running wor
   }
   assert.ok(waiting.slice(0, runnerWaits.length).some((s) => s.line.includes("mira")));
   assert.match(working[0]!.line, /mira/);
-  // A task no Task Runner has claimed has not started: it reads as waiting, not as the work; an update has no runner and reads as its work.
+  // A task no Task Runner has claimed, or whose call is held, has not started: it reads as queued (the item is Working, so not as
+  // waiting), not as the work; an update has no runner and reads as its work.
   const unclaimed = (kind: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: { kind, scope: null } as unknown as Task, runner: null }));
-  assert.equal(unclaimed("review"), "Waiting to start.");
-  assert.notEqual(unclaimed("update"), "Waiting to start.");
-  assert.notEqual(publicLine(working[0]!), "Waiting to start.");
+  assert.equal(unclaimed("review"), "Queued to start.");
+  assert.equal(publicLine(working[1]!), unclaimed("review"));
+  assert.notEqual(unclaimed("update"), "Queued to start.");
+  assert.notEqual(publicLine(working[0]!), "Queued to start.");
 });
 
 test("an infra wait names its layer and ends when that layer answers again; AutoCraft's own fault ends at a deploy", () => {

@@ -65,7 +65,9 @@ export type SimWorld = { db: Db; clock: SimClock; github: FakeGithub; runners: F
 export type CoreSteps = {
   item(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport>;
   task(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport>;
+  merge(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport>;
   effects(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport>;
+  status(db: Db, now: string, deps?: Partial<CoreDeps>): Promise<StepReport>;
   sweep(db: Db, now: string): Promise<StepReport>;
 };
 

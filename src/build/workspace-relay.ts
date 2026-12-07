@@ -88,16 +88,17 @@ export const STOPPED_STREAK = 3;
 /**
  * Whether the workspace stopped answering a model call whose tool calls, in order, are `rows`: its last STOPPED_STREAK calls
  * all failed in the workspace's infrastructure (the pod, the exec connection to it, or no job serving it; marked `infra` on the
- * row). Returns the last failure's text and the layer that failed: `cluster` when every one of them is marked so (their exec into
- * the pod never started: the cluster's exec), else `workspace`; null when the workspace did not stop. fetch_dependencies calls
- * that failed in AutoCraft's infrastructure are left out (they are dependencyFetchDown's), so they neither make nor break a
- * streak; a fetch that worked still breaks one.
+ * row). Returns the last failure's text and the layer that failed, null when the workspace did not stop. The layer is always
+ * `workspace`, also when every one of the calls' execs into the pod never started (rows marked `layer: "cluster"`): that layer's
+ * check runs a command in the pod, so it sees an exec outage that the cluster's check (listing pods, an access review) passes.
+ * fetch_dependencies calls that failed in AutoCraft's infrastructure are left out (they are dependencyFetchDown's), so they
+ * neither make nor break a streak; a fetch that worked still breaks one.
  */
-export function workspaceStopped(rows: readonly { tool?: string; result: string | null }[]): { text: string; layer: "workspace" | "cluster" } | null {
+export function workspaceStopped(rows: readonly { tool?: string; result: string | null }[]): { text: string; layer: "workspace" } | null {
   const parsed = rows.map((r) => {
     try {
-      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown; layer?: unknown };
-      return { tool: r.tool, infra: o.infra === true && typeof o.text === "string" ? { text: o.text, cluster: o.layer === "cluster" } : null };
+      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
+      return { tool: r.tool, infra: o.infra === true && typeof o.text === "string" ? o.text : null };
     } catch {
       return { tool: r.tool, infra: null };
     }
@@ -105,11 +106,11 @@ export function workspaceStopped(rows: readonly { tool?: string; result: string 
   if (parsed.length < STOPPED_STREAK) return null;
   const tail = parsed.slice(-STOPPED_STREAK).map((r) => r.infra);
   if (!tail.every((t) => t !== null)) return null;
-  return { text: tail.at(-1)!.text, layer: tail.every((t) => t.cluster) ? "cluster" : "workspace" };
+  return { text: tail.at(-1)!, layer: "workspace" };
 }
 
 /** workspaceStopped over the tool calls that model call `callId`'s own leases made in workspace `workspaceId`. */
-export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" | "cluster" } | null> {
+export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" } | null> {
   return workspaceStopped((await loadWorkspaceCallSince(db, workspaceId, callId, OWN_CALLS, { own: true })).stats);
 }
 

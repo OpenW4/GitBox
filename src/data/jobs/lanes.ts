@@ -117,13 +117,18 @@ export async function loadLaneState(db: Db, kinds?: LaneStateKind[]): Promise<Ma
   return new Map(rows.map((r) => [`${r.kind}|${r.step}|${r.repo}`, r]));
 }
 
-/** The lane_state mark of the item core's last sweep (src/runner/core-steps.ts sweepStep): what it corrected and the invariants it found broken. */
+/**
+ * The lane_state mark of the item core's sweep (src/runner/core-steps.ts sweepStep): what the last sweep corrected and the
+ * invariants found broken.
+ */
 export const CORE_SWEEP_MARK = "core_sweep";
 
 /**
- * The last sweep: when it ran, the items it re-ran, each correction (a missed event) with the wait kind the item had, and each
- * broken invariant. `resumeAfter` is the item after which the next sweep's re-runs start, when this one stopped at its time
- * slice; null or absent (a mark written before the slices) when they start at the first item.
+ * The last sweep: when it ran, the items it re-ran, and each correction (a missed event) it made with the wait kind the item
+ * had. `violations` holds the last sweep's broken invariants and those earlier parts found on working, waiting or asking items
+ * this sweep did not reach, each kept until the part covering its item checks it again or the item leaves those states.
+ * `resumeAfter` is the item after which the next sweep's re-runs start, when this one stopped at its time slice; null or absent
+ * (a mark written before the slices) when they start at the first item.
  */
 export type SweepMark = {
   at: string; checked: number; corrected: { ref: string; waitKind: string | null }[]; violations: { ref: string; invariant: string; detail: string }[];
