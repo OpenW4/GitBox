@@ -1,7 +1,8 @@
-// A run that ends as stopped or infra keeps its passes record (task_runs.pass_record) for the task's next try while the task is
-// live; the task's end drops the records of its ended runs, and a run ending after its task ended keeps none. A run not yet
-// ended keeps its record through the task's end, as its own end reads it to withdraw its calls. The upgrade drops the records
-// that ended runs of ended tasks kept before.
+// A stopped run keeps its passes record (task_runs.pass_record) while its task is live, as the task's next try goes on from it;
+// an infra end keeps its record too. The task's end drops the records of its ended runs, except a done task's last run, whose
+// record is the only cost record of a review that ended after a stop or an infra end (scripts/review-cost.mjs); a run ending
+// after its task was cancelled keeps none. A run not yet ended keeps its record through the task's end, as its own end reads it
+// to withdraw its calls. The upgrade drops the records that ended runs of ended tasks kept before, but for done tasks' last runs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { connectDb, dbFor } from "./helpers/raw-db.ts";
@@ -46,7 +47,8 @@ for (const end of ["done", "cancelled"] as const) {
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(7) }));
     assert.ok(await moveTask(db, task.id, ["running"], { state: end, at: at(8), ...(end === "done" && { outcome: "pushed" as const }) }));
     assert.equal(await loadPassRecord(db, first.id), null);
-    assert.equal(await loadPassRecord(db, second.id), null);
+    if (end === "done") assert.deepEqual(await loadPassRecord(db, second.id), record(2), "a done task's last run keeps the review's cost record");
+    else assert.equal(await loadPassRecord(db, second.id), null);
     await db.close();
   });
 }
@@ -63,26 +65,28 @@ test("an unfinished run keeps its passes record through its task's cancel, and d
   assert.equal(await loadPassRecord(db, run.id), null);
 
   assert.ok(await endRun(db, live.id, { end: "infra", layer: "runner", error: "the runner went away" }, { at: at(3) }));
-  assert.deepEqual(await loadPassRecord(db, live.id), record(1), "a live task's infra end keeps the record for its next try");
+  assert.deepEqual(await loadPassRecord(db, live.id), record(1), "a live task's infra end keeps its record until the task ends");
   await db.close();
 });
 
-test("at the upgrade, the passes records of ended runs of ended tasks are dropped; live tasks and unfinished runs keep theirs", async () => {
+test("at the upgrade, the passes records of ended runs of ended tasks are dropped; live tasks, done tasks' last runs and unfinished runs keep theirs", async () => {
   const sync = connect(":memory:");
   sync.prepare("DELETE FROM main.settings WHERE key = ?").run(PASS_RECORDS_ENDED_DONE); // opening the database ran it on no rows
   const db = await dbFor(sync);
   const done = await runningTask(db, 5), queued = await runningTask(db, 6), cancelled = await runningTask(db, 7);
   const endedOfDone = await runWithRecord(db, done.id, 1);
+  const lastOfDone = await runWithRecord(db, done.id, 2);
   const endedOfQueued = await runWithRecord(db, queued.id, 1);
   const openOfCancelled = await runWithRecord(db, cancelled.id, 1);
   // Rows as an older release left them: ended runs with their record, and tasks ended around them.
-  sync.prepare("UPDATE main.task_runs SET ended_at = ?, end_kind = 'infra' WHERE id IN (?, ?)").run(at(2), endedOfDone.id, endedOfQueued.id);
+  sync.prepare("UPDATE main.task_runs SET ended_at = ?, end_kind = 'infra' WHERE id IN (?, ?, ?)").run(at(2), endedOfDone.id, lastOfDone.id, endedOfQueued.id);
   sync.prepare("UPDATE main.tasks SET state = 'done', ended_at = ? WHERE id = ?").run(at(3), done.id);
   sync.prepare("UPDATE main.tasks SET state = 'queued' WHERE id = ?").run(queued.id);
   sync.prepare("UPDATE main.tasks SET state = 'cancelled', ended_at = ? WHERE id = ?").run(at(3), cancelled.id);
   passRecordsEndedSqlite(sync);
   passRecordsEndedSqlite(sync); // a second run changes nothing
   assert.equal(await loadPassRecord(db, endedOfDone.id), null);
+  assert.deepEqual(await loadPassRecord(db, lastOfDone.id), record(2), "a done task's last run keeps the review's cost record");
   assert.deepEqual(await loadPassRecord(db, endedOfQueued.id), record(1));
   assert.deepEqual(await loadPassRecord(db, openOfCancelled.id), record(1));
 });
