@@ -1510,7 +1510,7 @@ AutoCraft's readers of CI (the merge rule, the merge queue, items' CI state, mai
 autocraft-server envs set <id> --postgres-image postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 ```
 
-A Node run's offline steps after `fetch deps` (the gate's steps and the extra scripts, with or without `@postgres`), when there are two or more, are one parallel run: they run at the same time in one pod, each copying the source for itself, and only the `@postgres` steps get the database. The check's summary and the run's log page list them under one "at the same time" item, each with its own outcome and time; while they run, the live check names all of them.
+A Node run's offline steps after `fetch deps` (the gate's steps and the extra scripts, with or without `@postgres`), when there are two or more, are one parallel run on a build pod (Kubernetes): they run at the same time in one pod, each copying the source for itself, and only the `@postgres` steps get the database. The check's summary and the run's log page list them under one "at the same time" item, each with its own outcome and time; while they run, the live check names all of them. A worker does not run steps in parallel: the plan it is sent and the plan stored for the check have no `parallel` keys, so it runs these steps one after another in plan order, and the check's summary, the log page and the live check list them one by one, with only the running step named as running.
 
 AutoCraft's own suite on Postgres runs this way: `pnpm test:pg:ci` points `AUTOCRAFT_TEST_PG_URL` at `DATABASE_URL`, so `ci R scripts test:pg:ci@postgres` for AutoCraft's own repo adds it to its runs.
 
