@@ -42,6 +42,26 @@ export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersio
   return { promptVersion: r.prompt_version, system: typeof system === "string" ? system : null };
 }
 
+/**
+ * The session call `id` continues (`parentId`, null for a fresh call) and the prompt it was queued with (`stdin`: as queued, before
+ * a lease rewrote it), or null when the call is gone. 1 statement.
+ */
+export async function loadCallOrigin(db: Db, id: number): Promise<{ parentId: number | null; stdin: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["parent_id", "base_stdin", "bundle"]).where("id", "=", id), { alone: true, label: "runners.loadCallOrigin" });
+  if (!r) return null;
+  let stdin = r.base_stdin;
+  if (stdin === null) {
+    try {
+      const s = (JSON.parse(r.bundle) as { stdin?: unknown }).stdin;
+      stdin = typeof s === "string" ? s : null;
+    } catch {
+      stdin = null;
+    }
+  }
+  return { parentId: r.parent_id === null ? null : Number(r.parent_id), stdin };
+}
+
 /** The reply and its call; `alone` because the reply is up to 4 MB. */
 export async function loadCallReply(db: Db, id: number): Promise<{ promptId: string; items: { repo: string; number: number }[]; reply: string | null; state: string; runId: number | null } | null> {
   const q = queryDb(db);

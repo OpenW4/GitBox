@@ -8,7 +8,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { insertRun, insertSession, insertTask, loadRun, loadTask, noteRun, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import type { EarlierCall, SessionDeps, TurnRequest } from "../src/task/session.ts";
-import { LOST_REPLY_MESSAGE, runTask, sessionDeps } from "../src/task/session.ts";
+import { itemSessionPrompt, LOST_REPLY_MESSAGE, runTask, sessionDeps, turnCallRequest } from "../src/task/session.ts";
+import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
+import { loadCallOrigin } from "../src/data/runners/index.ts";
 import { REPORT_LOST, type KindModule, type SessionReport, type Task } from "../src/task/contract.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
@@ -561,6 +563,8 @@ test("a review in its passes whose job ended unresumed keeps its leased pass cal
   // The task's next fresh job takes the run over: its pass takes back the call instead of the run being lost.
   await next();
   assert.deepEqual(asked.map((o) => o.adopt), [String(callId)]);
+  // The call taken back may be one that only asked its session for the report, which a fresh session could not answer.
+  assert.ok(asked[0]!.fresh?.startsWith("pass"), "a fallback of it would get the pass's own prompt");
   const c = await call();
   assert.equal(c.state, "done", c.error ?? "");
   assert.notEqual(c.consumed_at, null, "the pass's reply was read");
@@ -667,11 +671,11 @@ test("a resume its runner could never take starts a fresh session at once, and o
   assert.deepEqual(await freshAfter(alice), [], "a session the runner could never resume is not asked in a fresh call");
   const gone = await parent("bob", 10 * 60_000);
   /** Bob's Task Runner claims until it has withdrawn the follow-up of the session it lost; it is offered nothing else. */
-  const withdraws = async (): Promise<void> => {
+  const withdraws = async (of: string = gone): Promise<void> => {
     for (const deadline = Date.now() + 30_000; Date.now() < deadline;) {
       const r = await claimCall(db, bob, { requestId: `ask-${Math.random().toString(36).slice(2, 12)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.6.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus", mid: "sonnet", small: "haiku" }, sessions: [] }, async () => true);
       assert.ok(!r.lease, "no call is offered");
-      const asked = await db.get(db.k.selectFrom("remote_calls").select("state").where("parent_id", "=", Number(gone)));
+      const asked = await db.get(db.k.selectFrom("remote_calls").select("state").where("parent_id", "=", Number(of)));
       if (asked?.state === "failed") return;
       await new Promise((r) => setTimeout(r, 10));
     }
@@ -680,6 +684,40 @@ test("a resume its runner could never take starts a fresh session at once, and o
   const [withdrawn] = await Promise.all([askAgain(gone), withdraws()]);
   assert.ok(reportLost(withdrawn), String(withdrawn));
   assert.deepEqual(await freshAfter(gone), [], "a session the runner no longer holds is not asked in a fresh call");
+
+  // A follow-up queued before a restart and taken back (`adopt`, with no resume, as a read-only task's or a pass's turn is) falls
+  // back like a new one when its session's runner withdraws it, also when it was withdrawn before it was taken back. With no
+  // `fresh`, the fresh call gets the message the follow-up was queued with, not the turn's prompt (the try's first one).
+  const ws0 = { id: String(ws), repo: item.repo, head: HEAD };
+  /** A follow-up of a session bob's runner no longer holds, queued by a run before a restart, and that run. */
+  const cutOff = async (prompt: string) => {
+    const of = await parent("bob", 10 * 60_000);
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
+    const o: TurnRequest = { db, session, task, run, workspace: ws0, prompt, resume: null, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) };
+    const id = String(await queueWorkspaceCall(db, await turnCallRequest(db, await itemSessionPrompt(db, task), o, of)));
+    await noteRun(db, run.id, { callId: id });
+    return { of, run, id, o };
+  };
+  for (const before of [false, true]) {
+    const { of, run, id, o } = await cutOff("go on");
+    if (before) await withdraws(of);
+    const [r, ran] = await Promise.all([sessionDeps.turn({ ...o, prompt: "the task", adopt: id, ...(before ? { freshNote: "and the new commits" } : { fresh: "start" }) }), runner()]);
+    const sent = (await loadCallOrigin(db, ran))!.stdin!;
+    if (before) assert.ok(sent.startsWith("go on") && sent.includes("and the new commits"), sent);
+    else assert.equal(sent, "start");
+    assert.equal(r.callId, String(ran), "the turn ends with the reply of the call that ran");
+    assert.notEqual(String(ran), id, "the follow-up taken back did not run");
+    assert.deepEqual((await calls([String(ran)])).map((c) => c.parent_id), [null], "the call that ran is a fresh one");
+    const [taken] = await calls([id]);
+    assert.equal(taken!.parent_id, Number(of));
+    assert.ok(taken!.error?.startsWith(SESSION_FALLBACK_PREFIX), taken!.error ?? "");
+    assert.equal((await db.get(db.k.selectFrom("task_runs").select("first_call_id").where("id", "=", run.id)))!.first_call_id, String(ran), "the run's first call is the one that ran");
+  }
+  // A report asked again before the restart and taken back is lost with its session: no fresh call is queued.
+  const lostAsk = await cutOff(LOST_REPLY_MESSAGE);
+  const [adoptedAsk] = await Promise.all([sessionDeps.turn({ ...lostAsk.o, adopt: lostAsk.id, askAgain: true }).then(() => null, (e: unknown) => e), withdraws(lostAsk.of)]);
+  assert.ok(reportLost(adoptedAsk), String(adoptedAsk));
+  assert.deepEqual(await freshAfter(lostAsk.id), [], "a report asked again and taken back is not asked in a fresh call");
   await t.close();
 });
 
