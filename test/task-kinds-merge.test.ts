@@ -400,6 +400,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.match(failed.why, /does not apply cleanly.*a\.txt/);
     assert.equal(failed.cannot?.rule, "fork-workflows");
     assert.match(failed.cannot?.detail ?? "", /a\.txt/);
+    assert.equal(failed.cannot?.onHead, true, "the cannot says no change of AutoCraft's waits to be pushed");
     assert.equal(gated.length, 1);
 
     // A change to lines the merge brought in that the head already holds makes no difference there: the same cannot.
@@ -409,6 +410,7 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.match(same.why, /makes no difference/);
     assert.equal(same.cannot?.rule, "fork-workflows");
     assert.match(same.cannot?.detail ?? "", /makes no difference/);
+    assert.equal(same.cannot?.onHead, true);
     assert.equal(gated.length, 1);
 
     // A failed end that has nothing to do with the head stays a plain failed end, which a retry follows. The first turn is cut and

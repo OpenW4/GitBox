@@ -480,8 +480,12 @@ export type OutcomeEnd = { end: "outcome"; outcome: Exclude<Outcome, "failed">; 
  */
 export type FailedEnd = { end: "outcome"; outcome: "failed"; why: string; result?: TaskResult; cannot?: CannotBlock; own?: true };
 /** A person-only blocker found during a task. */
-/** `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds). */
-export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer };
+/**
+ * `layer`: for `infra-repeats`, the layer the newest end failed on, whose recovery ends the question (next.ts causeHolds).
+ * `onHead`: on a `fork-workflows` cannot, set only by a ci-fix whose change could not go onto the fork's own head (it does not
+ * apply there, or makes no difference there; src/task/kinds/ci-fix.ts changeOnHead), so no AutoCraft change waits to be pushed.
+ */
+export type CannotBlock = { rule: CannotRule; detail: string; layer?: InfraLayer; onHead?: true };
 /**
  * `movedTo`: on the github end of a run whose diff read found the PR's live head moved from the task's start head
  * (HeadMovedError, headMovedEnd), that live head. The reducer cancels the task on such an end instead of retrying it at the

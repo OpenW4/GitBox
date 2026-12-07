@@ -12,7 +12,8 @@
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
 // the PR's head (a merge batch is where the default branch meets the PR), and the prompt says so; a change that does not apply
-// there ends the task with a `fork-workflows` cannot, since a second try from the same seed meets the same head.
+// there ends the task with a `fork-workflows` cannot marked `onHead`, since a second try from the same seed meets the same head;
+// the marker tells the reducer that no change of AutoCraft's waits to be pushed.
 // A red merge train car whose log traces to no PR gets its triage on its last PR (`trigger.carFix`, runCarFix): the session works on
 // the car's tip, judges the failure (carTriageEnd), and only a clear fix goes to AutoCraft's own branch and car_fixes, never to the
 // PR's branch.
@@ -133,7 +134,8 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
 /**
  * The session's change (`commit`, made on the merge `seed`) applied on the PR's `head` alone: a three-way merge with the seed as
  * base, committed with the head as its only parent. A change that does not apply there, or makes no difference there, fails
- * the try, and runCiFix ends it with a `fork-workflows` cannot: no edit of the session's tree changes what the head holds.
+ * the try, and runCiFix ends it with a `fork-workflows` cannot marked `onHead` (CannotBlock): no edit of the session's tree
+ * changes what the head holds, and no change of AutoCraft's is left to push.
  */
 export async function changeOnHead(git: Git, seed: string, commit: string, head: string, message: string, who: { name: string; email: string }): Promise<ReadChange> {
   const r = await git.git(["merge-tree", "--write-tree", "--name-only", "-z", `--merge-base=${seed}`, head, commit]);
@@ -251,7 +253,8 @@ async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Pr
   const onHead: { fails: string | null } = { fails: null };
   const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps, onHead));
   // The same seed and head would meet the same failure at a second try: the reducer carries the PR on AutoCraft's side or asks.
-  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails } };
+  // Its `onHead` marker says that no change of AutoCraft's waits to be pushed: a person brings the branch up to date and fixes it.
+  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails, onHead: true } };
   // A fix of the PR's own CI on such a branch records it as the head's landing refusal: that CI tested a default branch the branch
   // cannot take, so the PR goes on through a merge batch. A batch's failure is the PR's own on the current default branch.
   if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch || !task.headAtStart) return end;

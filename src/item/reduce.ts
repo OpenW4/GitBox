@@ -716,7 +716,7 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
  * sources are the default branch's, so its next head ends the question too.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }) };
 }
 
 /**
@@ -737,7 +737,7 @@ function onRunEnd(it: Intent, task: Task, end: RunEnd, tries: Tries, at: string,
       const rule = end.cannot.rule;
       const refused = rule === "fork-workflows" || rule === "cannot-push" ? rule : null;
       if (refused && carries(row, task, refused, carry)) {
-        carryOut(it, task, end.cannot.detail, at, { kind: "cannot", rule: refused, detail: end.cannot.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX });
+        carryOut(it, task, end.cannot.detail, at, { kind: "cannot", rule: refused, detail: end.cannot.detail, triesLeft: tries.work + 1 < WORK_TRIES_MAX, ...(end.cannot.onHead && { onHead: true as const }) });
         return;
       }
       if (!fixStops(row, task, { kind: "cannot", triesLeft: tries.work + 1 < WORK_TRIES_MAX })) return;
@@ -911,6 +911,8 @@ function takeoverEnds(it: Intent, task: Task, result: TaskResult, head: string |
  * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
  */
 function cannotText(c: CannotBlock): string {
+  // A ci-fix whose change could not go onto the fork's own head left no change to push: a person brings the branch up to date.
+  if (c.rule === "fork-workflows" && c.onHead) return t("AutoCraft cannot push to this pull request's branch: {detail}. {wayOut}", { detail: c.detail, wayOut: onHeadWayOut() });
   // A workflow change on a fork names its own way out: edits by maintainers do not let an app push it.
   if (c.rule === "fork-workflows") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. A person must push this change: the author, or a maintainer on GitHub; AutoCraft goes on at the new head.`;
   if (c.rule === "cannot-push") return `AutoCraft cannot push to this pull request's branch: ${c.detail}. The author can allow edits by maintainers, or a person pushes the change; AutoCraft goes on at the new head.`;
@@ -922,8 +924,16 @@ function cannotText(c: CannotBlock): string {
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
 }
 
+/**
+ * The way out of a ci-fix's `fork-workflows` cannot marked `onHead`: the session's change did not go onto the fork's head, so
+ * nothing of AutoCraft's waits to be pushed, and a person brings the branch up to date and fixes the failure.
+ */
+const onHeadWayOut = (): string =>
+  t("No AutoCraft change is waiting to be pushed. The author or a maintainer merges or rebases the branch on the default branch, fixes the failure and pushes; AutoCraft goes on at the new head.");
+
 /** The question of a refused push that a yes carries (carriesOnYes): the yes carries the PR, or a person pushes the change. */
 function carryOfferText(c: CannotBlock): string {
+  if (c.rule === "fork-workflows" && c.onHead) return t("AutoCraft cannot push to this pull request's branch: {detail}. Answer yes to carry it to a pull request of AutoCraft's own, which keeps the author's commits and credits them. {wayOut}", { detail: c.detail, wayOut: onHeadWayOut() });
   return t("AutoCraft cannot push to this pull request's branch: {detail}. Answer yes to carry it to a pull request of AutoCraft's own, which keeps the author's commits and credits them; or a person pushes this change (the author, or a maintainer on GitHub), and AutoCraft goes on at the new head.", { detail: c.detail });
 }
 
@@ -1010,7 +1020,7 @@ function carryOnYes(it: Intent, f: Facts | null, q: Question | null | undefined,
   const out: Intent = { ...it, row };
   const answered = it.line;
   const detail = q.cause.detail ?? "";
-  carryOut(out, asker, detail, at, { kind: "cannot", rule, detail, triesLeft: triesOf(f, asker).work < WORK_TRIES_MAX });
+  carryOut(out, asker, detail, at, { kind: "cannot", rule, detail, triesLeft: triesOf(f, asker).work < WORK_TRIES_MAX, ...(q.cause.onHead && { onHead: true as const }) });
   out.line = answered ? `${answered}; ${out.line}` : out.line;
   return out;
 }
@@ -1050,8 +1060,8 @@ function carryRefused(it: Intent, c: Carry, why: string): void {
     return;
   }
   if (!fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
-  const block: CannotBlock = { rule: r.rule, detail: r.detail };
-  it.asks.push({ kind: "cannot", text: `${cannotText(block)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id } });
+  const block: CannotBlock = { rule: r.rule, detail: r.detail, ...(r.onHead && { onHead: true as const }) };
+  it.asks.push({ kind: "cannot", text: `${cannotText(block)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id, ...(r.onHead && { onHead: true as const }) } });
 }
 
 const landingWhy = (landing: NonNullable<TaskResult["landing"]>): string =>
