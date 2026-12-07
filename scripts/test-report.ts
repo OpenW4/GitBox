@@ -1,8 +1,9 @@
 // The node:test reporter of scripts/test.ts: the totals, each test file with failures (its failure count and first distinct
 // error, sorted by file), each failing test as `<file>: <suite> > ... > <name>` (a suite whose hook failed included, as node:test's
-// spec output lists it), then the slowest files and tests. The suite path tells apart tests of one name in one file, which the spec
-// output names by their leaf name and position alone. With TEST_REPORT_JSON set it also writes { totals, files } there as
-// JSON.
+// spec output lists it), then the slowest files and tests. The suite path tells apart tests of one name in different suites of one
+// file, which the spec output names by their leaf name and position alone; two tests of one name in the same suite print the same
+// line, and a list with an entry twice makes the log not comparable (src/core/failure-locations.ts). With TEST_REPORT_JSON set it
+// also writes { totals, files } there as JSON.
 import { writeFileSync } from "node:fs";
 import { relative } from "node:path";
 

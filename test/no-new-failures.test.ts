@@ -299,7 +299,7 @@ test("node:test tests of one name in one file are keyed by their suite paths: a 
 });
 
 test("a node:test log from the spec output alone that fails one name at two places in a file, or whose list is short or bad, cannot be compared", async () => {
-  const { missedTests } = await import("../src/core/failure-locations.ts");
+  const { missedTests, summaryTests } = await import("../src/core/failure-locations.ts");
   const spec = (...at: string[]) => `✖ failing tests:\n\n${at.map((a) => `test at ${a}\n✖ works (1ms)\n  Error: boom\n`).join("\n")}`;
   assert.ok(missedTests(spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), "two tests named `works` in one file share a key");
   assert.equal(missedTests(spec("test/d.test.ts:2:23") + "\n" + spec("test/d.test.ts:2:23")), null, "one test in two sections");
@@ -311,6 +311,14 @@ test("a node:test log from the spec output alone that fails one name at two plac
   assert.ok(missedTests(list(1, "test/a@b.test.ts: A > works")), "a path that is no plain repo path");
   // With the list there, the spec section's leaf names are not read.
   assert.equal(missedTests(list(2, "test/d.test.ts: A > works", "test/d.test.ts: B > works") + spec("test/d.test.ts:2:23", "test/d.test.ts:3:23")), null);
+  assert.ok(missedTests(list(2, "test/d.test.ts: works", "test/d.test.ts: works")), "two tests of one suite path in a file share a key");
+  assert.equal(missedTests(list(1, "test/d.test.ts: works") + list(1, "test/d.test.ts: works")), null, "one test in two lists");
+  const leaf = "x".repeat(199);
+  assert.equal(missedTests(list(1, `test/d.test.ts: runner > ${leaf}`)), null, "a path longer than a name, with each name short enough");
+  assert.ok(missedTests(list(1, `test/d.test.ts: runner > ${leaf}xx`)), "a name in the path too long");
+  // The same header inside an indented error message of the spec output is no list.
+  const inError = `✖ failing tests:\n\ntest at test/d.test.ts:2:23\n✖ works (1ms)\n  Error: boom\n\n  failing tests (1):\n    test/x.test.ts: A > y\n  \n  end\n`;
+  assert.deepEqual(summaryTests(inError), ["test/d.test.ts: works"]);
 });
 
 test("node:test failures are neither learned as flakes nor taken for known ones", async () => {
