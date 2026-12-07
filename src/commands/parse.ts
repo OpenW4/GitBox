@@ -7,7 +7,8 @@
 //                                     `it` after a command word is the item (plan it, then implement it)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
-//   merge urgent / implement weight 3 a weight after a command word, in the same list item (statedWeight finds these for the router)
+//   merge urgent / implement weight 3 a weight after a command word or numbered parts (fix 1 urgent, drop 2 low), in the same
+//                                     list item (statedWeight finds these for the router)
 //   yes / lgtm / go                   runs the open recommendation (alone, or with a weight)
 //   yes but drop 3                    a yes, then the commands that change it
 //   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate (dupe, dup) of an item
@@ -369,7 +370,8 @@ function listSegments(text: string): string[] {
 
 /**
  * The weight a message states in the exact match's own forms, for the router (read.ts), which reads the rest: a list item that is
- * a weight (`low`, `weight 3`) or a command word with one after it (`implement low`), the items split as a command list splits.
+ * a weight (`low`, `weight 3`), or a command word or numbered plan parts with one after it (`implement low`, `fix 1 urgent`,
+ * `drop 2 low`, the `3 urgent` of `fix 1 and 3 urgent`), the items split as a command list splits.
  * Weight words inside prose ("fix the low contrast"), after a colon on their line ("levels: high, low") or on quoted lines never
  * count. null when there is none, or two different ones.
  */
@@ -379,11 +381,19 @@ export function statedWeight(text: string, opts: Pick<ParseOptions, "slug" | "re
   if (names.length) s = s.replace(mentionRe(names), "");
   const lines = commentLines(s).map((line) => line.replace(/:(?!\/\/)[\s\S]*$/, ""));
   const weights = new Set<number>();
+  // The word of the numbered fix or drop the list item before ends with, which bare numbers continue ("fix 1 and 3 urgent").
+  let continues: "fix" | "drop" | null = null;
   for (const seg of listSegments(pullItems(lines.join("\n"), opts.repo).text)) {
     const low = norm(seg.replace(POLITE_LEAD, "").replace(TRAILER_RE, ""));
     const joined = JOINED_WEIGHT.exec(low);
-    const n = weightOf(low) ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!)) ? weightOf(joined[2]!) : null);
+    const numbered: ReturnType<typeof numberedParts> = numberedParts(low, continues) ?? (joined ? numberedParts(joined[1]!, continues) : null);
+    const alone = weightOf(low);
+    const n = alone ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!) || numbered) ? weightOf(joined[2]!) : null);
     if (n !== null) weights.add(n);
+    // A weight or a yes, alone or with its weight ("yes urgent"), names no part, so the numbers after it still continue the fix or
+    // drop before it.
+    const yes = YES_WORDS.includes(low) || (joined !== null && YES_WORDS.includes(joined[1]!));
+    if (alone === null && !yes) continues = numbered?.word ?? null;
   }
   return weights.size === 1 ? [...weights][0]! : null;
 }
@@ -397,25 +407,32 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   if (/^weight \d+$/.test(low)) return false;
   const reason = readClose(seg);
   if (reason) { push({ word: "close", reason }); return true; }
-  const named = /^(fix|drop|skip|leave out)\s+(?:(?:parts?|findings?)\s+)?(.+)$/i.exec(seg);
-  const numbers = partNumbers(named ? named[2]! : seg);
-  if (named && numbers) {
-    const word = /^fix$/i.test(named[1]!) ? "fix" : "drop";
-    for (const n of numbers) push({ word, part: n });
+  // "fix 1 and 2": a bare number continues the numbered fix or drop before it.
+  const last = parts[parts.length - 1];
+  const continues = last && (last.word === "fix" || last.word === "drop") && typeof last.part === "number" ? last.word : null;
+  const numbered = numberedParts(low, continues);
+  if (numbered) {
+    for (const n of numbered.numbers) push({ word: numbered.word, part: n });
     return true;
   }
+  // "fix 1 urgent", "drop 2 low", "3 urgent" after "fix 1": numbered parts with their weight after them.
+  const joined = JOINED_WEIGHT.exec(low);
+  const weighted = joined ? numberedParts(joined[1]!, continues) : null;
+  if (weighted) {
+    const n = weightOf(joined![2]!);
+    if (n === null) return false;
+    for (const p of weighted.numbers) push({ word: weighted.word, part: p });
+    weights.add(n);
+    return true;
+  }
+  const named = NAMED_PART.exec(seg);
   if (named && titles && !/^(?:up|all|everything)$/i.test(named[2]!.trim())) {
     const words = named[2]!.trim();
     push(/^fix$/i.test(named[1]!) ? { word: "fix", part: words, text: words } : { word: "drop", part: words });
     return true;
   }
-  if (!named && numbers) {
-    // "fix 1 and 2": a bare number continues the fix or drop before it.
-    const last = parts[parts.length - 1];
-    if (!last || (last.word !== "fix" && last.word !== "drop") || typeof last.part !== "number") return false;
-    for (const n of numbers) push({ word: last.word, part: n });
-    return true;
-  }
+  // Bare numbers with no numbered fix or drop before them.
+  if (!named && partNumbers(seg)) return false;
   const repin = /^auto[-\s]?repin(?:\s+(.+))?$/i.exec(seg);
   if (repin) {
     const args = repin[1]?.trim().replace(/\s+/g, " ") ?? "";
@@ -430,7 +447,6 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
     return true;
   }
   // "merge urgent", "implement weight 3": a command word with its weight after it.
-  const joined = JOINED_WEIGHT.exec(low);
   if (joined) {
     const n = weightOf(joined[2]!);
     if (n === null) return false;
@@ -449,6 +465,21 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   if (!c) return false;
   push(c);
   return true;
+}
+
+/** A fix or drop of plan parts and what it names: `fix 1`, `drop parts 2 3`, `skip finding 4`, `fix the header`. */
+const NAMED_PART = /^(fix|drop|skip|leave out)\s+(?:(?:parts?|findings?)\s+)?(.+)$/i;
+
+/**
+ * The parts a numbered fix or drop names (`fix 1`, `drop parts 2 3`, `fix 1-3`), or bare part numbers when `continues` is the word
+ * of the numbered fix or drop just before them ("fix 1 and 3"); null for anything else.
+ */
+function numberedParts(text: string, continues: "fix" | "drop" | null): { word: "fix" | "drop"; numbers: number[] } | null {
+  const named = NAMED_PART.exec(text);
+  const numbers = partNumbers(named ? named[2]! : text);
+  if (!numbers) return null;
+  if (named) return { word: /^fix$/i.test(named[1]!) ? "fix" : "drop", numbers };
+  return continues ? { word: continues, numbers } : null;
 }
 
 /** A list item's words before a trailing weight, and the weight as written: `merge urgent`, `implement it weight 3`. */

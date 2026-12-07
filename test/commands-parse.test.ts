@@ -242,6 +242,23 @@ test("a weight word after a command word sets the weight with the command; the r
   assert.equal(statedWeight("fix the low contrast"), null);
   assert.equal(statedWeight("please implement this, low, then urgent"), null, "two different weights state none");
   assert.equal(statedWeight("support three levels: high, medium, low"), null, "a list after a colon is the message's own words");
+
+  // Numbered plan parts with a weight after them, in the same list item, and bare numbers that continue them.
+  const numbered = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.flatMap((x) => ("part" in x ? [`${x.word} ${x.part}`] : [])) : []);
+  for (const [text, parts, weight] of [
+    ["fix 1 urgent", ["fix 1"], WEIGHT_WORDS.urgent], ["drop 2 low", ["drop 2"], WEIGHT_WORDS.low],
+    ["fix 1 and 3 urgent", ["fix 1", "fix 3"], WEIGHT_WORDS.urgent], ["fix parts 1 2 weight 3", ["fix 1", "fix 2"], 3],
+  ] as const) {
+    const p = parse(text);
+    assert.deepEqual(numbered(p), parts, text);
+    assert.equal(weightOf(p), weight, text);
+    assert.equal(statedWeight(text), weight, text);
+  }
+  // Words other than part numbers before the weight, two different weights, or numbers that continue no numbered fix stay unread.
+  for (const unread of ["fix the contrast low", "fix 1 in the header low", "fix 1 urgent, low", "fix 1 weight 11", "merge, 2 high", "fix 1, yes urgent, 3 low"]) {
+    assert.equal(parse(unread).kind, "ambiguous", unread);
+    assert.equal(statedWeight(unread), null, unread);
+  }
 });
 
 test("an after clause at the end of goal work names the items it waits for, and no other after is read", () => {
