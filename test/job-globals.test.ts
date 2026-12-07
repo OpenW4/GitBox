@@ -151,6 +151,7 @@ const ALLOWED: Record<string, string> = {
   "item/facts.ts:knownBuildCache": CACHE,
   "item/facts.ts:testedCache": CACHE,
   "item/facts.ts:reviewIdReads": PROCESS,
+  "item/facts.ts:refreshers": KEYED,
   "item/step-stats.ts:origins": KEYED,
   "item/step-stats.ts:counts": PROCESS,
   "loop-sections.ts:enterHook": PROCESS,
