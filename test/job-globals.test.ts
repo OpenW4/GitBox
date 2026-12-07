@@ -96,6 +96,7 @@ const ALLOWED: Record<string, string> = {
   "db/effects.ts:inTxCount": PROCESS,
   "db/effects.ts:inTxSites": PROCESS,
   "db/fence.ts:fence": SETUP,
+  "db/fence.ts:named": ALS,
   "db/handle.ts:joinedAt": CACHE,
   "db/handle.ts:slowHolds": PROCESS,
   "db/handle.ts:busy": KEYED,
