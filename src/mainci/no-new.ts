@@ -32,8 +32,10 @@ export const COMPARE_CAP = 2_000_000;
 
 /**
  * How a comparison reads the logs at a head: AutoCraft CI's whole log comes from its build (build_task_logs), not from the check's
- * output, which holds only the failed step's tail. Its build runs nothing after a failed step (or after the parallel run it is
- * in), so the read names the first failed step in plan order; a check whose run AutoCraft does not know cannot be compared.
+ * output, which holds only the failed steps' tails. Its build runs nothing after a failed step, except the rest of the parallel
+ * run the step is in, which runs to its end: the read takes every failed step, each with its own log, and names where the build
+ * stopped (src/data/build/ci-runs.ts loadCiStop: a parallel run is one stop whichever of its steps failed). A check whose run
+ * AutoCraft does not know cannot be compared.
  */
 function compareRead(db: Db, repo: string, head: string): CompareRead {
   return {
@@ -42,7 +44,7 @@ function compareRead(db: Db, repo: string, head: string): CompareRead {
       if (c.name !== CI_CHECK_NAME) return null;
       const run = await loadCiStop(db, { repo, head, checkId: c.checkId === null ? null : String(c.checkId), maxBytes: COMPARE_CAP });
       if (!run) return { steps: [], stoppedAt: null, cut: false, bad: `no ${CI_CHECK_NAME} build is known at this head` };
-      return { steps: run.failed ? [{ job: c.name, step: run.failed.step, tail: run.failed.text }] : [], stoppedAt: run.stoppedAt, cut: !!run.failed?.cut };
+      return { steps: run.failed.map((f) => ({ job: c.name, step: f.step, tail: f.text })), stoppedAt: run.stoppedAt, cut: run.cut };
     },
   };
 }
@@ -367,8 +369,9 @@ function basesOfRun(heads: readonly { head_sha: string; first_seen_at: string; c
  * logs have stayed unread past UNREAD_BOUND_MS since the first unread read; one GitHub no longer serves, one that names nothing or
  * one over the comparison's limit makes it new (with `byName`, it is compared by its name instead). A check that several runs
  * carry is read from one of them (src/task/ci-logs.ts oneRunPerName); when that run passed, the check fails nothing here. A check
- * whose build stops after a failure (AutoCraft CI: no step after the failed one, or after its parallel run) never ran the later
- * steps, so its failures count only at a default-branch head where the same check stopped at the same step. `targets` are a red-main PR's target failures (design 4.4):
+ * whose build stops after a failure (AutoCraft CI: no step after the failed one, or after the parallel run it is in, whose steps
+ * all run to their end and are all read) never ran the later steps, so its failures count only at a default-branch head where the
+ * same check stopped at the same step, a parallel run being one stop whichever of its steps failed. `targets` are a red-main PR's target failures (design 4.4):
  * they count as red, never as not new.
  *
  * The CI's base: for a batch PR `at.base`, or the default branch's current head. For a PR (`at.base` null) each check's own run
@@ -382,8 +385,9 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   const isCheck = (f: FailingTest): boolean => f.id.startsWith("check:") && f.check !== undefined;
   /**
    * `run`: undefined when no run is known for the entry; null when its run tested no merge with the default branch. `name`: a
-   * check compared by its name (`byName`). `stop`: the check stopped at that step (AutoCraft CI), so the entry counts only at a
-   * default-branch head where the same check stopped at the same step: the steps after it ran on neither.
+   * check compared by its name (`byName`). `stop`: the check stopped at that step, or at that parallel run whichever of its steps
+   * failed (AutoCraft CI), so the entry counts only at a default-branch head where the same check stopped there too: the steps
+   * after it ran on neither.
    */
   type Stop = { check: string; step: string };
   let failing: { f: FailingTest; run?: CheckRun | null; name?: string; stop?: Stop }[] = failingIn.map((f) => ({ f }));

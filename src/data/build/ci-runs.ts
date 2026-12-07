@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { parallelRuns } from "../../build/pods.ts"; // value import of a pure function, only called inside loadCiStop
 import { loadLogTails } from "./artifacts.ts";
 import { byteLen } from "./rows.ts";
 import { loadTasks } from "./tasks-load.ts";
@@ -145,11 +146,19 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
 
 /**
  * What a comparison reads of the AutoCraft CI run behind a check (src/mainci/no-new.ts): the run whose check run is `checkId`, else
- * the newest ended run at the head. `stoppedAt`: the step its build stopped at, the first failed one in plan order or else the first
- * that has no result (no step after it, or after its parallel run, ran); `failed`: that failed step and the end of its log, at most `maxBytes`. Null when no ended run with
- * a build is known there. 3 statements.
+ * the newest ended run at the head.
+ *
+ * `stoppedAt`: where its build stopped. For a failure, the first failed step in plan order; when that step is in a parallel run
+ * (src/build/pods.ts parallelRuns), the run's last step instead, so the run has one stop whichever of its steps failed (every step
+ * of a parallel run runs to its end; nothing after the run does). With no failure, the first step that has no result. A read
+ * stored before stops were named by their parallel run keeps the failed step's name, so it may not match a newer read: its
+ * failures then count as new.
+ *
+ * `failed`: every failed step (a non-zero or missing exit, a timeout or out of memory) in plan order, each with the end of its own
+ * log. The steps share `maxBytes`: once it is used up `cut` is set and no further step is read. Null when no ended run with a build
+ * is known there. 2 statements, and 1 per failed step.
  */
-export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; failed: { step: string; text: string; cut: boolean } | null } | null> {
+export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; failed: { step: string; text: string }[]; cut: boolean } | null> {
   const q = queryDb(db);
   const base = () => q.k.selectFrom("ci_runs").select(["task_id"]).where("repo", "=", o.repo).where("state", "=", "ended").where("task_id", "is not", null);
   const run = (o.checkId ? await q.get(base().where("check_id", "=", o.checkId)) : undefined)
@@ -158,12 +167,22 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
   const id = Number(run.task_id);
   const task = (await loadTasks(db, [id])).get(id);
   if (!task) return null;
-  const bad = task.results.find((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled);
+  const at = (step: string): number => { const i = task.plan.findIndex((p) => p.name === step); return i < 0 ? task.plan.length : i; };
+  const bad = task.results.filter((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled).sort((a, b) => at(a.step) - at(b.step));
   const done = new Set(task.results.map((x) => x.step));
-  const stoppedAt = bad?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
-  if (!bad) return { stoppedAt, failed: null };
-  const text = (await loadLogTails(db, [{ id, step: bad.step }], { maxBytes: o.maxBytes })).get(id)?.text ?? "";
-  return { stoppedAt, failed: { step: bad.step, text, cut: Buffer.byteLength(text) >= o.maxBytes } };
+  const first = bad[0];
+  const inRun = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step))) : undefined;
+  const stoppedAt = inRun ? task.plan[inRun[inRun.length - 1]!]!.name : first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
+  const failed: { step: string; text: string }[] = [];
+  let left = o.maxBytes, cut = false;
+  for (const b of bad) {
+    const text = (await loadLogTails(db, [{ id, step: b.step }], { maxBytes: left })).get(id)?.text ?? "";
+    failed.push({ step: b.step, text });
+    const size = Buffer.byteLength(text);
+    if (size >= left) { cut = true; break; }
+    left -= size;
+  }
+  return { stoppedAt, failed, cut };
 }
 
 /** Superseded runs (their head is not run any more) are kept this long after they ended. */

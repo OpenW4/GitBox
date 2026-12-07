@@ -75,6 +75,28 @@ test("an AutoCraft CI run that stopped at an earlier failed step than the defaul
   assert.equal(await noNewFailures(db, "app", { head: "p2", base: main }, byCheck, null, now, noRead), true);
 });
 
+test("a PR that fails only a later step of a parallel run is compared with main's failures in every step of that run", async () => {
+  const db = await connectDb(":memory:");
+  await putRepos(db, { name: "app" });
+  await db.run(db.k.insertInto("main_ci").values({ repo: "app", head_sha: main, branch: "main", state: "red", failing: "[]", checks: "[]", committed_at: at, headline: null, first_seen_at: at, state_changed_at: at, updated_at: at }));
+  const step = (name: string, test: string) => ({ step: name, keys: [`test ${test}`], targets: [], crash: false });
+  const failed = (stoppedAt: string, ...steps: ReturnType<typeof step>[]): CheckFailures => ({ steps, tests: steps.flatMap((s) => s.keys.map((k) => k.slice(5))), summary: null, bad: null, runId: null, stoppedAt });
+  // Main failed both steps of the run test-a, test-b; its stop names the run (its last step).
+  await saveMainFailures(db, { repo: "app", headSha: main, state: "read", keys: { "AutoCraft CI": failed("test-b", step("test-a", "a::t1"), step("test-b", "a::t2")) }, reason: null, readAt: at });
+  const noRead = async (): Promise<never> => { throw new Error("read the logs again"); };
+  const byCheck = [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }];
+  const now = Date.parse(at) + 1000;
+  // A test main does not fail in that run is new.
+  await savePrHeadFailures(db, { repo: "app", headSha: "r1", state: "read", keys: { "AutoCraft CI": failed("test-b", step("test-b", "a::t3")) }, reason: null, readAt: at });
+  assert.equal(await noNewFailures(db, "app", { head: "r1", base: main }, byCheck, null, now, noRead), false);
+  // One main fails too is excused, though main's first failure is in another step of the run.
+  await savePrHeadFailures(db, { repo: "app", headSha: "r2", state: "read", keys: { "AutoCraft CI": failed("test-b", step("test-b", "a::t2")) }, reason: null, readAt: at });
+  assert.equal(await noNewFailures(db, "app", { head: "r2", base: main }, byCheck, null, now, noRead), true);
+  // A read stored before stops named the run keeps the failed step's own name, and fails to match: new.
+  await savePrHeadFailures(db, { repo: "app", headSha: "r3", state: "read", keys: { "AutoCraft CI": failed("test-a", step("test-b", "a::t2")) }, reason: null, readAt: at });
+  assert.equal(await noNewFailures(db, "app", { head: "r3", base: main }, byCheck, null, now, noRead), false);
+});
+
 test("a red PR whose failing check is named by the mirror passes when its log's failures are main's, whatever the check names", async () => {
   const { ciFacts } = await import("../src/item/facts.ts");
   const { saveChecks } = await import("../src/github/pr-checks.ts");

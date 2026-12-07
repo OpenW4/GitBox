@@ -18,7 +18,8 @@ export type FailedCheck = {
   run?: { attempt: number; createdAt: string } | null;
   /**
    * A comparison's reading of a check whose build stops after a failure (AutoCraft CI, CompareRead.ownLog): the step it stopped
-   * at, its first failed one in plan order. No step after it, or after its parallel run, ran, so the check proves nothing about them.
+   * at, its first failed one in plan order, or the last step of the parallel run that step is in, whichever of the run's steps
+   * failed. No step after it, or after its parallel run, ran, so the check proves nothing about them.
    */
   stoppedAt?: string;
   /** A comparison's reading only: why the check cannot be compared, when its log says so before any parse. */
@@ -260,7 +261,10 @@ export type CompareRead = {
    */
   ownLog?: (c: { name: string; checkId: number | null }) => Promise<OwnLog | null>;
 };
-/** A check's log read by CompareRead.ownLog: its failed step (none when no step failed), the step its build stopped at, and why it cannot be compared. */
+/**
+ * A check's log read by CompareRead.ownLog: its failed steps, each with its own log (none when no step failed), where its build
+ * stopped, whether the logs were cut at the comparison's limit, and why it cannot be compared.
+ */
 export type OwnLog = { steps: FailedStep[]; stoppedAt: string | null; cut: boolean; bad?: string };
 
 /**
