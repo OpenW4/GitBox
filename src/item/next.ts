@@ -1837,7 +1837,7 @@ function cloneHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): P
   const c = tries?.lastClone;
   if (!c || !seedsAt(task, c, f)) return null;
   const ref = refs.clone(f.item.repo);
-  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "clone-incomplete", head: c.head, missing: c.missing } };
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "clone-incomplete", head: c.head, missing: c.missing, lacks: c.lacks } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

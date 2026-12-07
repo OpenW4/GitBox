@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, 
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { KubeApi } from "../src/build/kube-api.ts";
-import { CloneIncompleteError, cloneIncompleteText, missingObjects, repairClone, SourceArchiveError, type RepairFetch } from "../src/build/clone-repair.ts";
+import { CloneIncompleteError, cloneIncompleteText, isCloneIncompleteText, missingObjects, repairClone, SourceArchiveError, type RepairFetch } from "../src/build/clone-repair.ts";
 import { withArchive } from "../src/build/workspace-launch.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { exec, Git } from "../src/github/git.ts";
@@ -120,11 +120,29 @@ test("an archive that fails on a lost object is repaired and sent again; one the
   assert.equal(second!.failed, null);
   assert.ok(second!.tar.includes(Buffer.from("top file\n")), "the whole tree went the second time");
 
+  // Another caller's repair made the clone whole before this one's: the archive is sent again, not failed.
+  freshClone();
+  let sends = 0;
+  const other = await withArchive(REPO, SHA, 1024 ** 3, async (src: Tar) => {
+    if (!sends++) {
+      lose(BLOB);
+      await repairClone(clonedGit(), REPO, SHA, { fetch: fixtureFetch });
+    }
+    const chunks: Buffer[] = [];
+    for await (const c of src.open()) chunks.push(c);
+    return Buffer.concat(chunks);
+  }, { fetch: emptyFetch }).catch((e: unknown) => e);
+  assert.ok(Buffer.isBuffer(other) && other.includes(Buffer.from("top file\n")), String(other));
+
   freshClone();
   const no = sender();
   const refused = await withArchive(REPO, SHA, 1024 ** 3, no.send, { fetch: emptyFetch }).then(() => null, (e: unknown) => e);
   assert.ok(refused instanceof CloneIncompleteError && refused.missing.includes(BLOB), String(refused));
   assert.equal(no.sent.length, 1, "nothing is sent again");
+
+  // A stored failure is cut to a few hundred characters: a long repo name's text still reads as the clone's.
+  const long = cloneIncompleteText("r".repeat(60), SHA, ["a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40)]);
+  assert.ok(isCloneIncompleteText(`Seeding failed: ${long}`.slice(0, 300)));
 });
 
 /** A database with the repo tracked and one enabled session environment; the cluster API answers no call. */
@@ -183,7 +201,7 @@ test("a run whose seed the clone cannot complete ends on the clone at the task's
     const end = await runTask(db, task, run, fixKind, {
       turn: async () => { throw new Error("the session is not asked"); },
       workspace: {
-        async workspaceFor(_d, _s, seed) { throw new CloneIncompleteError(REPO, seed.ref!, [BLOB]); },
+        async workspaceFor(_d, _s, seed) { throw new CloneIncompleteError(REPO, seed.ref!, [BLOB, ...Array.from({ length: 40 }, (_, i) => String(i).padStart(40, "e"))]); },
         async placeInputs() {}, async readChange() { return null; }, async releaseWorkspace() {},
       },
       taskState: async () => "running",
@@ -195,7 +213,8 @@ test("a run whose seed the clone cannot complete ends on the clone at the task's
     assert.ok(end.end === "clone-incomplete", JSON.stringify(end));
     assert.equal(end.head, head);
     assert.equal(end.on, "pr");
-    assert.deepEqual(end.missing, [BLOB]);
+    assert.equal(end.lacks, 41, "the count is of all of them");
+    assert.ok(end.missing.length < end.lacks && end.missing[0] === BLOB, "only the first few ids are kept");
     assert.ok(end.error.includes(BLOB), end.error);
   } finally {
     await t.close();

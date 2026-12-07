@@ -568,9 +568,9 @@ export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "defa
  * (src/build/clone-repair.ts, a fresh fetch of the commit) did not bring them (CloneIncompleteError). `head` and `on` as for
  * SourceSizeEnd. No work try and no layer's failure, and no backoff: the task stays queued and the item waits on `paused`
  * `clone:<repo>` while that head is still the one the task seeds at (src/item/next.ts queuedHold), so no new workspace fails on
- * the same commit. `error` says all of it.
+ * the same commit. `lacks` is how many objects are missing; `missing` holds only the first few ids. `error` says all of it.
  */
-export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; error: string };
+export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; lacks: number; error: string };
 export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd;
 
 /**

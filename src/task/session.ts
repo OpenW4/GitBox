@@ -30,7 +30,7 @@ import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../
 import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
 import { BuildError } from "../build/envs.ts";
 import { SourceTooLargeError } from "../build/source-limit.ts";
-import { CloneIncompleteError } from "../build/clone-repair.ts";
+import { CloneIncompleteError, NAMED_MISSING } from "../build/clone-repair.ts";
 import { isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
@@ -609,7 +609,7 @@ function sourceSizeEnd(task: Task, kind: KindModule, e: SourceTooLargeError): So
 
 /** The end of a run whose seed is a commit AutoCraft's clone lacks objects of after a repair, keyed on the head as sourceSizeEnd's. */
 function cloneIncompleteEnd(task: Task, kind: KindModule, e: CloneIncompleteError): CloneIncompleteEnd {
-  return { end: "clone-incomplete", ...seedHead(task, kind, e.sha), missing: e.missing, error: e.message };
+  return { end: "clone-incomplete", ...seedHead(task, kind, e.sha), missing: e.missing.slice(0, NAMED_MISSING), lacks: e.missing.length, error: e.message };
 }
 
 /** The item's head a refused seed at `sha` came from: the default branch's for a seed at its head, else the task's head. */

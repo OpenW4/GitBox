@@ -9,7 +9,7 @@ import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync
 import { finished, PassThrough, Readable } from "node:stream";
 import { dirname, join } from "node:path";
 import { exec, fixupDir, Git, GIT_ENV, gitDirEnv, HARDENING } from "../github/git.ts";
-import { repairClone, SourceArchiveError } from "../build/clone-repair.ts";
+import { repairClone, SourceArchiveError, type RepairFetch } from "../build/clone-repair.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
 import { TOOLS as ITEM_TOOLS, type ToolResult } from "../itemtools/server/tools.ts";
 import type { ItemsCall } from "./items-worker.ts";
@@ -261,7 +261,7 @@ const gitOk = (args: string[], env: NodeJS.ProcessEnv): Promise<boolean> =>
  * Instruction files stay in; the helper removes them. Without the clones on this disk (`runnerUrl`, unless `local`) the
  * runner streams it, authenticated by the lease's `secret`.
  */
-export async function archiveOf(lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal } = {}): Promise<Readable | null> {
+export async function archiveOf(lease: TaskLease, repo: string, sha: string, opts: { secret?: string; local?: boolean; signal?: AbortSignal; repairFetch?: RepairFetch } = {}): Promise<Readable | null> {
   if (!lease.mounts.some((m) => m.kind === "tarball" && m.repo === repo && m.sha === sha)) return null;
   const runner = opts.local ? null : runnerUrl();
   if (runner) {
@@ -295,7 +295,9 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
   const out = new PassThrough();
   let git: ChildProcess | undefined, held = false;
   const release = (): void => { if (held) { held = false; archiveSlotDone(); } };
-  out.on("close", () => { if (git && git.exitCode === null) git.kill(); });
+  // `stopped`: the stream closed before git ended, so this process ends git (its failure is not the clone's).
+  let stopped = false;
+  out.on("close", () => { if (git && git.exitCode === null && git.signalCode === null) { stopped = true; git.kill(); } });
   void (async () => {
     await archiveSlot();
     held = true;
@@ -314,15 +316,17 @@ export async function archiveOf(lease: TaskLease, repo: string, sha: string, opt
     git.stdout!.pipe(out, { end: false });
     git.stdout!.pipe(sink);
     git.on("error", (e) => { out.destroy(failed(e.message)); sink.destroy(); rmSync(tmp, { force: true }); release(); });
-    git.on("close", (code) => {
+    git.on("close", (code, signal) => {
       release();
       if (code !== 0) {
-        out.destroy(failed(`exit ${code} with no output`));
+        out.destroy(failed(signal ? `git was killed by ${signal}` : `exit ${code} with no output`));
         sink.destroy();
         rmSync(tmp, { force: true });
+        // The client went away and the close handler above killed git: the clone is not known to be broken.
+        if (stopped) return;
         // A stream already begun cannot start again: this request fails with git's reason, and a clone that lacks objects of the
         // commit is repaired meanwhile (src/build/clone-repair.ts), so the next request archives the whole tree.
-        void repairClone(new Git(exec, fixupDir(), repo), repo, sha).catch(() => {});
+        void repairClone(new Git(exec, fixupDir(), repo), repo, sha, opts.repairFetch ? { fetch: opts.repairFetch } : {}).catch((e: unknown) => console.error(`clone repair of ${repo}@${sha.slice(0, 8)} after a failed archive: ${(e as Error).message}`));
         return;
       }
       out.end();

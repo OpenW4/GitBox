@@ -275,7 +275,7 @@ test("a task whose seed AutoCraft's clone cannot complete waits on one named wai
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
     const at = "2026-12-01T08:05:00.000Z";
     const missing = ["b".repeat(40), "c".repeat(40)];
-    const end = { end: "clone-incomplete" as const, head: HEAD, on: "pr" as const, missing, error: `AutoCraft's clone of app lacks 2 objects of aaaaaaaa (${missing.join(", ")}), and fetching the commit again did not bring them` };
+    const end = { end: "clone-incomplete" as const, head: HEAD, on: "pr" as const, missing, lacks: 2, error: `AutoCraft's clone of app lacks 2 objects of aaaaaaaa (${missing.join(", ")}), and fetching the commit again did not bring them` };
     assert.ok(await endRun(db, run.id, end, { at }));
     assert.deepEqual((await loadRun(db, run.id))?.end, end, "the end reads back as it was written");
     await emit(db, { item, at, kind: "run-ended", taskId: task.id, runId: run.id });

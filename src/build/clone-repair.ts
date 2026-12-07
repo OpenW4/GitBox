@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { EXEC_TIMEOUT_MS } from "../github/exec.ts";
 import { exec, GIT_ENV, gitDirEnv, Git, HARDENING, NETWORK_GIT_TIMEOUT_MS } from "../github/git.ts";
 import { sweepLooseLeftovers } from "../github/fetch-lock.ts";
 import { ownerOf } from "../owners.ts";
@@ -21,8 +22,8 @@ import { LocalInputError } from "./kube-api.ts";
 
 /** Rounds of listing and copying one repair makes at most: a missing tree hides what is under it until it is copied. */
 export const REPAIR_ROUNDS = 3;
-/** Missing object ids an error text names at most. */
-const NAMED = 3;
+/** Missing object ids an error text names at most; a stored end and a wait keep no more than these. */
+export const NAMED_MISSING = 3;
 
 /**
  * `git archive` of `sha` in AutoCraft's clone of `repo` failed, for `reason` (git's last stderr line). A LocalInputError: an exec
@@ -58,10 +59,13 @@ export class CloneIncompleteError extends Error {
 
 /** What an incomplete clone says: the commit, how many objects it lacks and the first of them. */
 export const cloneIncompleteText = (repo: string, sha: string, missing: string[]): string =>
-  `AutoCraft's clone of ${repo} lacks ${missing.length} object${missing.length === 1 ? "" : "s"} of ${sha.slice(0, 8)} (${missing.slice(0, NAMED).join(", ")}${missing.length > NAMED ? ", …" : ""}), and fetching the commit again did not bring them`;
+  `AutoCraft's clone of ${repo} lacks ${missing.length} object${missing.length === 1 ? "" : "s"} of ${sha.slice(0, 8)} (${missing.slice(0, NAMED_MISSING).join(", ")}${missing.length > NAMED_MISSING ? ", …" : ""}), and fetching the commit again did not bring them`;
 
-/** Whether an error text (a failed workspace's) is an incomplete clone's (cloneIncompleteText). */
-export const isCloneIncompleteText = (text: string): boolean => /AutoCraft's clone of \S+ lacks \d+ objects? of [0-9a-f]+ \(.*\), and fetching the commit again did not bring them/.test(text);
+/**
+ * Whether an error text (a failed workspace's) is an incomplete clone's (cloneIncompleteText). Only its start is read: a stored
+ * failure is cut to a few hundred characters, which can drop the end of a long repo name's text.
+ */
+export const isCloneIncompleteText = (text: string): boolean => /AutoCraft's clone of \S+ lacks \d+ objects? of [0-9a-f]+ \(/.test(text);
 
 /** Fetches commit `sha` of `repo` into the bare repository at `dir` (empty, made for the repair); throws when the fetch fails. */
 export type RepairFetch = (dir: string, repo: string, sha: string) => Promise<void>;
@@ -136,7 +140,8 @@ async function repair(g: Git, repo: string, sha: string, fetch: RepairFetch): Pr
       missing = await missingObjects(g, sha);
     }
   } finally {
-    await rm(root, { recursive: true, force: true }).catch(() => {});
+    // A snapshot of the commit stays in the temp directory when this fails: the operator is told where.
+    await rm(root, { recursive: true, force: true }).catch((e: unknown) => console.error(`clone repair: ${root} was not removed: ${(e as Error).message}`));
   }
   return { restored, missing };
 }
@@ -147,7 +152,7 @@ const lastLine = (s: string): string => s.trim().split("\n").filter((l) => l.tri
 /** A local git command in the bare repository `dir`, with `input` on stdin. */
 function gitIn(dir: string, args: string[], input: string): Promise<{ code: number; out: string; err: string }> {
   return new Promise((ok, fail) => {
-    const p = spawn("git", [...HARDENING, ...args], { env: envOf(dir), stdio: ["pipe", "pipe", "pipe"] });
+    const p = spawn("git", [...HARDENING, ...args], { env: envOf(dir), stdio: ["pipe", "pipe", "pipe"], timeout: EXEC_TIMEOUT_MS });
     let out = "", err = "";
     p.stdout.on("data", (d) => (out += d));
     p.stderr.on("data", (d) => (err += d));
@@ -160,21 +165,26 @@ function gitIn(dir: string, args: string[], input: string): Promise<{ code: numb
 
 /** Copies objects `ids` from the repository `from` into `to`: `pack-objects --stdout` in one, `unpack-objects` in the other. */
 async function copyObjects(from: string, to: string, ids: string[]): Promise<void> {
-  const pack = spawn("git", [...HARDENING, "pack-objects", "--stdout", "-q"], { env: envOf(from), stdio: ["pipe", "pipe", "pipe"] });
-  const unpack = spawn("git", [...HARDENING, "unpack-objects", "-q"], { env: envOf(to), stdio: ["pipe", "ignore", "pipe"] });
+  const pack = spawn("git", [...HARDENING, "pack-objects", "--stdout", "-q"], { env: envOf(from), stdio: ["pipe", "pipe", "pipe"], timeout: EXEC_TIMEOUT_MS });
+  const unpack = spawn("git", [...HARDENING, "unpack-objects", "-q"], { env: envOf(to), stdio: ["pipe", "ignore", "pipe"], timeout: EXEC_TIMEOUT_MS });
   let packErr = "", unpackErr = "";
   pack.stderr.on("data", (d) => (packErr += d));
   unpack.stderr.on("data", (d) => (unpackErr += d));
-  const closed = (p: typeof pack | typeof unpack) => new Promise<number | null>((ok) => {
-    p.on("close", (code) => ok(code));
+  const closed = (p: typeof pack | typeof unpack) => new Promise<number | string | null>((ok) => {
+    p.on("close", (code, signal) => ok(code ?? signal));
     p.on("error", () => ok(null));
   });
   const [packed, unpacked] = [closed(pack), closed(unpack)];
+  // An unpack that ends before it read the whole pack unpipes it: pack-objects would block on a full pipe and never end.
+  let stopped = false;
+  const stopPack = (): void => { if (pack.exitCode === null && pack.signalCode === null) { stopped = true; pack.kill(); } };
+  unpack.on("close", (code) => { if (code !== 0) stopPack(); });
+  unpack.on("error", stopPack);
   pack.stdin.on("error", () => {});
   unpack.stdin.on("error", () => {});
   pack.stdout.pipe(unpack.stdin);
   pack.stdin.end(ids.join("\n") + "\n");
   const [a, b] = await Promise.all([packed, unpacked]);
-  if (a !== 0) throw new Error(`git pack-objects failed: ${lastLine(packErr) || `exit ${a}`}`);
+  if (a !== 0 && !stopped) throw new Error(`git pack-objects failed: ${lastLine(packErr) || `exit ${a}`}`);
   if (b !== 0) throw new Error(`git unpack-objects failed: ${lastLine(unpackErr) || `exit ${b}`}`);
 }

@@ -416,7 +416,10 @@ export async function triesAt(db: Db, item: ItemKey, head: string | null, since:
       else if (unread) e.lastUnread = (r.error as string | null) ?? "";
       else if (sourceSize && r.layer === CLONE_INCOMPLETE_LAYER) {
         const d = parse<Partial<CloneIncompleteData>>(r.end_data as string | null, {});
-        if (d.head && (d.on === "pr" || d.on === "default")) e.lastClone = { head: d.head, on: d.on, missing: Array.isArray(d.missing) ? d.missing.filter((m): m is string => typeof m === "string") : [] };
+        if (d.head && (d.on === "pr" || d.on === "default")) {
+          const missing = Array.isArray(d.missing) ? d.missing.filter((m): m is string => typeof m === "string") : [];
+          e.lastClone = { head: d.head, on: d.on, missing, lacks: typeof d.lacks === "number" ? d.lacks : missing.length };
+        }
       }
       else if (sourceSize) {
         const d = parse<Partial<SourceSizeData>>(r.end_data as string | null, {});
@@ -542,7 +545,7 @@ function endOf(r: RunDbRow): RunEnd | null {
     return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
-  if (r.end_kind === "infra" && r.layer === CLONE_INCOMPLETE_LAYER) return { end: "clone-incomplete", ...parse<CloneIncompleteData>(r.end_data, { head: "", on: "pr", missing: [] }), error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === CLONE_INCOMPLETE_LAYER) return { end: "clone-incomplete", ...parse<CloneIncompleteData>(r.end_data, { head: "", on: "pr", missing: [], lacks: 0 }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
   const own = ownFault(r);
   if (r.end_kind === "infra") {
@@ -596,7 +599,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ head: end.head, on: end.on, bytes: end.bytes, limitBytes: end.limitBytes, setting: end.setting } satisfies SourceSizeData);
   } else if (end.end === "clone-incomplete") {
     error = end.error;
-    endData = json({ head: end.head, on: end.on, missing: end.missing } satisfies CloneIncompleteData);
+    endData = json({ head: end.head, on: end.on, missing: end.missing, lacks: end.lacks } satisfies CloneIncompleteData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);

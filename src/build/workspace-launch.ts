@@ -1113,15 +1113,16 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
       // Only git's last lines are kept: its reason.
       let err = "";
       p.stderr.on("data", (d: Buffer) => (err = (err + d.toString("utf8")).slice(-4096)));
-      const closed = new Promise<number | null>((ok) => {
-        p.on("close", (code) => ok(code));
-        p.on("error", () => ok(null));
+      // `started` is false when git could not start; a git ended by a signal closes with a null code and that signal.
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null; started: boolean }>((ok) => {
+        p.on("close", (code, signal) => ok({ code, signal, started: true }));
+        p.on("error", () => ok({ code: null, signal: null, started: false }));
       });
       try {
         for await (const chunk of p.stdout) yield chunk as Buffer;
-        const code = await closed;
+        const { code, signal, started } = await closed;
         if (code !== 0) {
-          failure = new SourceArchiveError(repo, sha, err.trim().split("\n").filter((l) => l.trim()).pop() ?? (code === null ? "git could not start" : `exit ${code} with no output`));
+          failure = new SourceArchiveError(repo, sha, err.trim().split("\n").filter((l) => l.trim()).pop() ?? (!started ? "git could not start" : signal ? `git was killed by ${signal}` : `exit ${code} with no output`));
           throw failure;
         }
       } finally {
@@ -1134,8 +1135,8 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
 /**
  * Runs `send` with the tar of `sha` (sourceArchive, with its refusals). When the stream's git archive failed (`send` threw or
  * returned), AutoCraft's clone is repaired once (repairClone) and `send` runs again with a new tar: the objects it lacked are
- * fetched again. Objects still missing after the repair throw CloneIncompleteError; a failure the repair finds nothing missing
- * for throws the stream's SourceArchiveError (git's reason), as does a second stream that fails.
+ * fetched again, or another caller's repair made the clone whole meanwhile. Objects still missing after the repair throw
+ * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason).
  */
 export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}): Promise<T> {
   const first = await sourceArchive(repo, sha, limit, o);
@@ -1149,7 +1150,6 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   if (!failure) return out!;
   const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
   if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
-  if (!repaired.restored) throw failure;
   const again = await sourceArchive(repo, sha, limit, o);
   let second: T;
   try {
@@ -1237,8 +1237,10 @@ async function seed(c: Ctx, id: number): Promise<void> {
     // A volume made for this start: an earlier seed cut off by a restart (or by a failed archive) may be wiped. A source over the
     // repo's limit, or a commit AutoCraft's clone lacks objects of that a repair did not bring, fails the workspace at once (never
     // tried again, seedPasses): the task that asked for it ends on the named wait (src/task/workspace.ts).
-    const untar = async (src: SourceTar) => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline - c.now()) }, c.now);
-    const r = await withArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
+    // The clone repair between the sends (withArchive) is not the untar's time: its limit moves by the time the repair took.
+    let sentAt: number | null = null, repairedMs = 0;
+    const untar = async (src: SourceTar) => await execWs(db, c.api, id, ["untar"], { tool: "seed", args: { repo: w.repo, sha: w.base_sha, bytes: src.bytes }, stdin: src.open(), timeoutMs: Math.max(10_000, deadline + repairedMs - c.now()) }, c.now);
+    const sendSeed = async (src: SourceTar) => {
       const first = await untar(src);
       if (src.failed() || !(first.header?.kind === "error" && first.header.code === "conflict")) return first;
       // An earlier seed was cut off (a restart): start again from an empty tree. In layout 2 /work/src links to the checkout,
@@ -1247,6 +1249,14 @@ async function seed(c: Ctx, id: number): Promise<void> {
       const wipe = await execWs(db, c.api, id, ["run", "300", "--", ...find], { tool: "seed", args: { wipe: true }, timeoutMs: 310_000 }, c.now);
       if (wipe.header?.kind !== "status" || wipe.header.exit !== 0) throw new Error(`could not empty /work/src: ${describeHeader(wipe.header)}`);
       return await untar(src);
+    };
+    const r = await withArchive(w.repo, w.base_sha, await sourceLimit(db, w.repo), async (src) => {
+      if (sentAt !== null) repairedMs += c.now() - sentAt;
+      try {
+        return await sendSeed(src);
+      } finally {
+        sentAt = c.now();
+      }
     }, { ...(c.d.repairFetch && { fetch: c.d.repairFetch }) });
     const commit = untarCommit(r);
     if (!commit) throw wsFailure(r, `ws untar: ${r.error ?? describeHeader(r.header)}${r.stderr ? `: ${r.stderr.trim().split("\n").pop()}` : ""}`);

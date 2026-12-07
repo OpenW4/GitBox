@@ -271,10 +271,10 @@ export type PausedWait =
    */
   | (WaitBase<"paused", { by: "source-size"; head: string; bytes: number; limitBytes: number; setting: string }> & { ref: `source-size:${string}`; until?: never })
   /**
-   * A queued task whose last run found that AutoCraft's clone of the repo lacks objects `missing` of the commit at `head` (the commit
+   * A queued task whose last run found that AutoCraft's clone of the repo lacks `lacks` objects of the commit at `head` (`missing`: the first few ids) (the commit
    * the task seeds at), and a repair of the clone did not bring them (CloneIncompleteEnd). Ends when that head moves; no time ends it.
    */
-  | (WaitBase<"paused", { by: "clone-incomplete"; head: string; missing: string[] }> & { ref: `clone:${string}`; until?: never });
+  | (WaitBase<"paused", { by: "clone-incomplete"; head: string; missing: string[]; lacks: number }> & { ref: `clone:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
 /**
  * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
@@ -765,7 +765,7 @@ export type Tries = {
    * The newest run ended on a commit AutoCraft's clone lacks objects of after a repair (CloneIncompleteEnd): the commit (`on` as for
    * lastSource) and the objects still missing. queuedHold holds the task on it while the task still seeds at that commit.
    */
-  lastClone?: { head: string; on: "pr" | "default"; missing: string[] };
+  lastClone?: { head: string; on: "pr" | "default"; missing: string[]; lacks: number };
   /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome or stop that
    * went on; for a queued or running task its ends before `since` count too.

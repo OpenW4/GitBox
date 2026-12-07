@@ -1779,7 +1779,7 @@ describe("a task whose source was over the repo's size limit", () => {
 
 describe("a task whose seed AutoCraft's clone could not complete", () => {
   const missing = ["b".repeat(40), "c".repeat(40)];
-  const clone = (head: string, on: "pr" | "default") => ({ head: "aaa1111", since: null, work: 0, infra: 0, lastClone: { head, on, missing } });
+  const clone = (head: string, on: "pr" | "default") => ({ head: "aaa1111", since: null, work: 0, infra: 0, lastClone: { head, on, missing, lacks: missing.length } });
 
   test("holds on the clone wait at the refused head, naming the missing objects, with no time", () => {
     const h = queuedHold(task("review"), pr({ tries: { review: clone("aaa1111", "pr") } }));
