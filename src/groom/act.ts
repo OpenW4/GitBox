@@ -24,20 +24,32 @@ export type ActResult = "closed" | "commented" | "skipped" | "failed";
 const oneLine = (e: unknown): string => String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300);
 
 /** A reference as a comment names it: #n for a pull request, the first 12 characters of a commit id (GitHub links both). */
-export const refName = (key: string): string => (key.startsWith("pr:") ? `#${key.slice(3)}` : key.slice("commit:".length, "commit:".length + 12));
+export const refName = (key: string): string => {
+  if (key.startsWith("pr:")) return `#${key.slice(3)}`;
+  const sha = key.slice(key.indexOf(":") + 1);
+  return sha.slice(0, 12);
+};
 
 const names = (keys: readonly string[]): string => {
   const n = keys.map(refName);
   return n.length <= 1 ? (n[0] ?? "") : `${n.slice(0, -1).join(", ")} and ${n[n.length - 1]}`;
 };
+/**
+ * The references a comment credits with the work. A change of the Location file (`file:`) is left out: it is only the newest
+ * commit that touched the file, which need not be the one that did the work.
+ */
+const credited = (keys: readonly string[]): string => names(keys.filter((k) => !k.startsWith("file:")));
 const evidenceLines = (r: GroomRef): string => r.evidence.map((e) => `- \`${e.path}:${e.line}\`: ${e.change}`).join("\n");
 
 export function doneText(branch: string, keys: readonly string[], r: GroomRef): string {
-  return `What this issue asks for is on the default branch (\`${branch}\`) now, through ${names(keys)}. Closing it as completed.\n\nWhere it shows:\n${evidenceLines(r)}\n\nIf something is still missing, reopen the issue and say what.`;
+  const by = credited(keys);
+  return `What this issue asks for is on the default branch (\`${branch}\`) now${by && `, through ${by}`}. Closing it as completed.\n\nWhere it shows:\n${evidenceLines(r)}\n\nIf something is still missing, reopen the issue and say what.`;
 }
 
 export function partlyText(branch: string, keys: readonly string[], r: GroomRef): string {
-  return `${names(keys)} did part of what this issue asks for on the default branch (\`${branch}\`). Still missing:\n${r.missing.map((m) => `- ${m}`).join("\n")}\n\nDone so far:\n${evidenceLines(r)}`;
+  const by = credited(keys);
+  const done = by ? `${by} did part of what this issue asks for on the default branch (\`${branch}\`).` : `Part of what this issue asks for is on the default branch (\`${branch}\`) now.`;
+  return `${done} Still missing:\n${r.missing.map((m) => `- ${m}`).join("\n")}\n\nDone so far:\n${evidenceLines(r)}`;
 }
 
 /** The issue's live node id when it is still open on GitHub, else null (logged). */

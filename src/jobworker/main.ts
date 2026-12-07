@@ -26,6 +26,7 @@ import type { Db } from "../db/index.ts";
 import { closeDb, dbTarget, openDb, setDbRole } from "../db/open.ts";
 import { envVar } from "../env.ts";
 import { dbReady, PROBE_HEADERS, startHealthServer } from "../health.ts";
+import { referenceRebuildFailures } from "../reference-lint.ts";
 import { CALLER_STALE_MS } from "../remote/room.ts";
 import { AUTOPILOT_USER } from "../runner/autopilot.ts";
 import { codeVersion } from "../runner/core-health.ts";
@@ -153,7 +154,10 @@ export class JobWorker {
     return !this.draining && !this.stuck && !this.host.stopping && this.lagMs < WORKER_LAG_MAX_MS && this.rssMb < workerMaxMb();
   }
 
-  /** Reads its event-loop delay (p99 since the last beat) and memory, and writes its row (with since when either is over its limit). */
+  /**
+   * Reads its event-loop delay (p99 since the last beat) and memory, and writes its row (with since when either is over its limit, and
+   * the reference folders whose shingle rebuild keeps failing in this process).
+   */
   async beat(): Promise<void> {
     if (this.rowGone) return;
     this.lagMs = Math.round(this.lag.percentile(99) / 1e6);
@@ -164,6 +168,7 @@ export class JobWorker {
     await beatJobWorker(this.db, {
       id: this.holder, version: codeVersion(), saved_version: SAVED_STATE_VERSION, started_at: this.startedAt, beat_at: at,
       active: this.host.running.size, room: this.room, rss_mb: this.rssMb, lag_ms: this.lagMs, draining: this.draining || this.stuck, over_since: this.overSince,
+      reference_failing: referenceRebuildFailures(),
     });
   }
 

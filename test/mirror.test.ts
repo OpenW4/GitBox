@@ -171,6 +171,42 @@ test("a poll slower than its time budget stops with its cursor saved, and the ch
   assert.equal((await db.all(db.k.selectFrom("items").select("number"))).length, all.length);
 });
 
+test("a chore that never ends leaves the chores after it their time, and one with too little left is skipped by name", async (t) => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const lines: string[] = [];
+  t.mock.method(console, "log", (...a: unknown[]) => { lines.push(a.map(String).join(" ")); });
+  const stuck: string[] = [];
+  // The run's clock is the test's: it moves only when the "next" chore says time passed.
+  let clock = 0;
+  let lateRan = false;
+  await syncPass(db, fakeClient([]), opts, {
+    reason: async () => null, stuck, deadline: 300, floorMs: 100, now: () => clock,
+    chores: [
+      { name: "slow", run: () => new Promise<void>(() => {}) },
+      { name: "next", run: async () => { lines.push("next ran"); clock = 250; } },
+      { name: "late", run: async () => { lateRan = true; }, skipped: async () => { lines.push("late waited"); } },
+    ],
+  });
+  assert.deepEqual(stuck, ["slow"]);
+  const slow = lines.findIndex((l) => l.startsWith("slow: still running"));
+  const next = lines.indexOf("next ran");
+  const late = lines.findIndex((l) => l.startsWith("late: skipped"));
+  assert.ok(slow >= 0 && slow < next, "the next chore ran after the slow one was left behind");
+  assert.ok(next < late, "the chore with too little time left was logged as skipped");
+  assert.ok(!lateRan, "a skipped chore does not run");
+  assert.ok(lines.indexOf("late waited") > late, "a skipped chore still waits for its work in progress");
+});
+
+test("the deps chore runs before the activity chore, and again after it", async () => {
+  const { syncChores } = await import("../src/mirror.ts");
+  const { db } = await scratch();
+  const names = syncChores(db, fakeClient([]), { remaining: 0 }, { run: async () => {}, idle: async () => {} }).map((c) => c.name);
+  assert.ok(names.includes("activity") && names.indexOf("deps") >= 0);
+  assert.ok(names.indexOf("deps") < names.indexOf("activity"));
+  assert.ok(names.slice(names.indexOf("activity") + 1).some((n) => n.startsWith("deps")), "the heads the activity read picks are read in the same run");
+});
+
 test("a catch-up cut at the budget after a finished poll is reported as the catch-up, not as a stopped poll", async () => {
   const { syncPass } = await import("../src/mirror.ts");
   const { db } = await scratch();
@@ -229,6 +265,53 @@ test("a per-repo poll past its budget stops between repos, reads the first one, 
   const cursor = await loadSyncState(db);
   assert.equal(cursor.full_sync_cursor, "tracked|a", "the cursor stays after the last repo finished");
   assert.equal(cursor.org_high_water, null);
+});
+
+test("a per-repo pass stopped at the budget is an error when every repo it read failed, and no error when one read worked", async () => {
+  const { syncPass } = await import("../src/mirror.ts");
+  const conn = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const perRepo = (fail: boolean) => {
+    const read: string[] = [];
+    const c = {
+      spent: 0, remaining: 4000 as number | null, read,
+      async query(q: string, v: Record<string, unknown>) {
+        if (q.includes("repositoryOwner")) {
+          const repo = (name: string) => ({ name, visibility: "PUBLIC", defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 0 }, issues: { totalCount: 0 } });
+          return { repositoryOwner: { repositories: { nodes: [repo("a"), repo("b")], pageInfo: { hasNextPage: false, endCursor: null } } } };
+        }
+        if (!read.includes(String(v.name))) read.push(String(v.name));
+        if (fail) throw new Error("boom");
+        const open = (v.states as string[]).includes("OPEN");
+        return { repository: { issues: conn(open ? [node(String(v.name), 1, "OPEN", "2026-11-02T10:00:00Z")] : []), pullRequests: conn([]) } };
+      },
+    };
+    return c;
+  };
+  const run = async (db: Db) => (await db.get(db.k.selectFrom("sync_runs").select(["ended_at", "mode", "error"])))!;
+
+  // Every read fails, and the budget stops the pass after the first repo.
+  {
+    const { db } = await scratch();
+    await saveSyncState(db, { org_high_water: null });
+    const c = perRepo(true);
+    await assert.rejects(syncPass(db, c, { ...opts, pastBudget: () => c.read.length > 0 }, { reason: async () => "test", chores: [], stuck: [] }), /boom/);
+    assert.deepEqual(c.read, ["a"], "the budget stopped the pass after the first repo");
+    const r = await run(db);
+    assert.ok(r.ended_at, "the run is finished");
+    assert.match(String(r.error), /boom/, "a pass whose every read failed is an error");
+  }
+
+  // The first read works, then the budget stops the pass: a clean stop.
+  {
+    const { db } = await scratch();
+    await saveSyncState(db, { org_high_water: null });
+    const c = perRepo(false);
+    await syncPass(db, c, { ...opts, pastBudget: () => c.read.length > 0 }, { reason: async () => "test", chores: [], stuck: [] });
+    assert.deepEqual(c.read, ["a"]);
+    const r = await run(db);
+    assert.equal(r.error, null, "a stop is no error");
+    assert.match(String(r.mode), /per-repo, stopped at the time budget/);
+  }
 });
 
 test("sync stores the text hashes the planner compares", async () => {
