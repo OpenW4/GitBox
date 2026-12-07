@@ -6,7 +6,7 @@ import { setting, SETTINGS } from "../data/control/index.ts";
 import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
-import { latestInstructions, mergeQueueRows } from "../data/item/index.ts";
+import { latestInstructions, mergePausedRows, mergeQueueRows } from "../data/item/index.ts";
 import { getBatch } from "../data/merge/index.ts";
 import { loadGates } from "../data/mirror/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
@@ -87,11 +87,13 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       if (!await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
       let seen: Set<string>;
       try {
-        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's.
-        const rows = await mergeQueueRows(db, repo);
+        // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
+        // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused). Item steps take
+        // no queue lease, so both are read in one snapshot: a PR whose pause starts or lifts meanwhile is in one of them.
+        const { rows, paused } = await db.read(async () => ({ rows: await mergeQueueRows(db, repo), paused: await mergePausedRows(db, repo) }));
         seen = new Set(rows.map(markOf));
         const queue = await rankedQueue(db, repo, rows);
-        const o: PassOptions = { emit: apply, log, dryRun: await mergeDryRun(db, repo), ...(deps.failure ? { failure: deps.failure } : {}) };
+        const o: PassOptions = { emit: apply, log, dryRun: await mergeDryRun(db, repo), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}) };
         const pass = await trainPass(db, repo, queue.entries, o, deps.train);
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
       } finally {

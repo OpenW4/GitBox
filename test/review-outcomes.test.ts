@@ -174,6 +174,14 @@ test("a change of any size is reviewed: a diff over one read runs the review and
   assert.equal(reviewPrompt("full", input(small), null).indexOf("## A large change"), -1, "a diff one read holds gets no index");
   const bigTests = fileDiff("src/small.rs", "fn tiny() {}") + fileDiff("tests/engine_test.rs", lines(3000));
   assert.ok(reviewPrompt("full", input(bigTests), null).indexOf("## A large change") > 0, "large tests beside small code count toward the read");
+  // A fix-up's check judges only the fix-up's own diff: with none it gets no note to review all of the pull request's diff.
+  const check = { ...input(big), task: task({ scope: "fix-check", trigger: { fixTask: 2, parts: [1] } }), parts: [{ n: 1, title: "Null check", detail: "Guard the empty row.", source: "review" as const, blocking: true, state: "fixed" as const }] };
+  const checkPrompt = reviewPrompt("fix-check", check, null);
+  assert.equal(checkPrompt.indexOf("## A large change"), -1);
+  assert.ok(checkPrompt.includes("Guard the empty row."), "the check reads each part's detail");
+  // A pre-merge review is told once what becomes of its non-blocking findings.
+  const approved = { ...input(small), task: task({ scope: "pre-merge" }), standing: { approved: { login: "mira", at: "2026-11-29T01:00:00Z", via: "github" as const }, started: null, goal: "merge" as const } };
+  assert.equal(reviewPrompt("pre-merge", approved, null).includes("everything else becomes a follow-up issue"), false);
 });
 
 test("a review that finds the PR incomplete asks its author at once and waits for their push", () => {
@@ -322,4 +330,55 @@ test("changed files a review did not read keep a head off the automatic rule unt
 
   const approved = row({ goal: "merge", started: MIRA, approved: MIRA });
   assert.deepEqual(next(pr({ row: approved, review: { ...pr().review, uncovered } })), next(pr({ row: approved })), "a person's approval merges as if every file was read");
+});
+
+test("a post-merge review of a head the pre-merge review covered reads only what the merge landed beyond it, and runs no model when that is nothing", async () => {
+  const db = {} as Db;
+  const pm = (trigger: Task["trigger"]) => task({ scope: "post-merge", headAtStart: LATER, trigger });
+  const resolved = small + fileDiff("src/merge.rs", "fn resolved() {}");
+  // The merge landed exactly the diff the pre-merge review read: the run ends with no model call.
+  const same = await reviewBeforeRun(db, pm({ reviewed: HEAD }), deps({ prDiffAt: async () => ({ ok: true, text: small }) }));
+  assert.ok("end" in same && same.end.end === "outcome" && same.end.outcome === "nothing-to-do", JSON.stringify(same));
+  // It landed a conflict resolution beyond it: the review runs on that difference alone.
+  const differs = deps({ merged: async () => ({ ok: true, sha: null, text: resolved }), prDiffAt: async () => ({ ok: true, text: small }) });
+  assert.ok("task" in await reviewBeforeRun(db, pm({ reviewed: HEAD }), differs));
+  const ctx = await reviewKind.context(db, pm({ reviewed: HEAD }), differs);
+  assert.ok(ctx.diff?.includes("src/merge.rs") && !ctx.diff.includes("src/lib.rs"), ctx.diff ?? "");
+  // A car fix landed with it: the review runs even when the PR's own diff landed as read.
+  assert.ok("task" in await reviewBeforeRun(db, pm({ reviewed: HEAD, carFixes: [{ car: 3, tip: HEAD, commit: LATER }] }), deps({ prDiffAt: async () => ({ ok: true, text: small }) })));
+  // The reviewed head's diff cannot be read: all of what landed is reviewed.
+  const unread = await reviewKind.context(db, pm({ reviewed: HEAD }), deps({ merged: async () => ({ ok: true, sha: null, text: resolved }), prDiffAt: async () => ({ ok: false, tooLarge: false, error: "gone" }) }));
+  assert.equal(unread.diff, resolved);
+});
+
+test("a pre-merge review marks its non-blocking findings in the PR's files and posts only with findings; a fix-up check keeps only blocking ones", () => {
+  const input = (t: Task): SessionInput => ({
+    task: t, item: { title: "Guard empty rows", body: "", comments: [] }, diff: small, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null,
+  });
+  const pre = task({ scope: "pre-merge" });
+  // The session's reports as written, read by the review kind as in production.
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "two small things", findings: [
+    { title: "Unclear name", detail: "d", class: null, file: "src/lib.rs", line: 1 },
+    { title: "Old helper", detail: "d", class: null, file: "src/other.rs", line: 1 },
+    { title: "Drops rows", detail: "d", class: "regression", file: "src/lib.rs", line: 1 },
+  ] }));
+  const end = reviewKind.end(pre, report, input(pre));
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  assert.deepEqual(end.result?.findings?.map((f) => [f.title, f.inPr === true]), [["Unclear name", true], ["Old helper", false], ["Drops rows", false]]);
+  assert.ok(end.result?.reply, "a pre-merge review with findings is posted");
+  const clean = reviewKind.end(pre, { outcome: "replied", summary: "nothing" }, input(pre));
+  assert.ok(clean.end === "outcome" && !clean.result?.reply, "one with none says nothing on the item");
+  const asked = reviewKind.end(pre, { outcome: "needs-decision", summary: "?" }, input(pre));
+  assert.ok(asked.end === "outcome" && asked.outcome === "failed", "the pre-merge review asks no decision");
+
+  const check = task({ scope: "fix-check", trigger: { fixTask: 12, parts: [2] } });
+  const checked = reviewKind.end(check, JSON.parse(JSON.stringify({ outcome: "replied", summary: "s", findings: [
+    { title: "Part 2 is still open", detail: "d", class: "regression", file: "src/lib.rs", line: 1, part: 2 },
+    { title: "Names part 5", detail: "d", class: "regression", file: "src/lib.rs", line: 2, part: 5 },
+    { title: "Style", detail: "d", class: null, file: "src/lib.rs", line: 3 },
+    { title: "Name still unclear", detail: "d", class: null, file: "src/lib.rs", line: 4, part: 2 },
+  ] })), input(check));
+  assert.ok(checked.end === "outcome" && checked.outcome === "replied" && !checked.result?.reply);
+  assert.deepEqual(checked.result?.findings?.map((f) => [f.title, f.part ?? null]), [["Part 2 is still open", 2], ["Names part 5", null], ["Name still unclear", 2]], "a finding that names a targeted part is kept whatever its class");
+  assert.ok(!(end.result?.reply ?? "").includes("merge after CI passes"), "a pre-merge review whose findings AutoCraft fixes first does not tell the maintainer to merge");
 });

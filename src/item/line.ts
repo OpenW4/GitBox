@@ -139,6 +139,8 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
           case "delta": return t("Reviewing the new commits");
           case "final": return t("Making the final check before the merge");
           case "post-merge": return t("Reviewing the merged change");
+          case "pre-merge": return t("Reviewing the PR before the merge");
+          case "fix-check": return t("Checking AutoCraft's fix-up");
           case "issue": return t("Reviewing the issue");
           case "investigate": return t("Investigating the bug");
           default: return t("Reviewing the PR");
@@ -249,6 +251,8 @@ function waitDraft(wait: Wait): Draft {
             ? said(t("Waiting for AutoCraft's build and test of {head} (the repo has no CI); ends when it finishes or the head changes.", { head }), t("Waiting for AutoCraft's build and test of {head}", { head }))
             : d.stuck?.length
               ? said(t("Waiting for CI on {head}: {checks} stayed pending past the settle bound, so AutoCraft restarts the head's workflow runs; ends when they report or the head changes.", { head, checks: d.stuck.join(", ") }), t("Waiting for CI on {head}: {checks} stayed pending", { head, checks: plain(d.stuck.join(", ")) }))
+            : d.spent
+              ? said(t("Waiting for CI on {head} to report, with no run AutoCraft can restart there; ends when a check reports or the head changes.", { head }), t("Waiting for CI on {head} to report", { head }))
             : (d.total === 0 || d.reportBy) && d.restart
               ? said(t("Waiting for CI on {head} to report after AutoCraft restarted its runs; ends when a check reports or the head changes.", { head }), t("Waiting for CI on {head} to report after AutoCraft restarted its runs", { head }))
               : d.total === 0 || d.reportBy
@@ -483,6 +487,8 @@ function cannotWhy(rule: string | null): string {
     case "diff-unread": return t("The diff at this head could not be read");
     case "infra-repeats": return t("Its runs keep ending on infrastructure failures");
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
+    case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
+    case "lint-timeout": return t("Its lint keeps hitting its time limit");
     default: return t("Only a person can do the next step");
   }
 }
