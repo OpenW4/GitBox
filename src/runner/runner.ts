@@ -779,7 +779,7 @@ export class Runner {
         // A new task job is in flight from its dispatch; taskCounts counts a queued one only once it has resumed.
         admitted(adm, { task: q.step === "task", resumed: q.resumes > 0 });
         const step = steps.get(q.step);
-        if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task")) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
+        if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task", q.resumes > 0)) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
       }
     } else {
       // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
@@ -787,7 +787,7 @@ export class Runner {
       for (const j of running) {
         const r = this.running.get(j.id), step = steps.get(j.step);
         if (!r || calling.get(j.id) !== false || nowMs - r.startedAt > PREPARING_MS || !step) continue;
-        if (isClaude(step, j.params) && roomGated(adm, j.step === "task")) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
+        if (isClaude(step, j.params) && roomGated(adm, j.step === "task", j.resumes > 0)) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
       }
     }
     const pids: Promise<unknown>[] = [];
@@ -832,8 +832,8 @@ export class Runner {
           if (why) failed.push({ id: q.id, error: why });
           continue;
         }
-        // Nothing of the step runs: it starts anyway, and takes a slot of the room.
-        const gated = claude && roomGated(adm, job.task);
+        // Nothing of the step runs: it starts anyway, and takes a slot of the room. A resumed task job takes none (roomGated).
+        const gated = claude && roomGated(adm, job.task, job.resumed);
         if (gated && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
         if (workers) {
           picked.add(q.id);

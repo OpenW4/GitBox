@@ -455,11 +455,43 @@ test("the runner tick wakes a parked job whose time came, and only that one", as
   const now = new Date().toISOString();
   const other = Number((await s.db.get(s.db.k.insertInto("jobs").values({ step: "task", params: "{}", requested_by: "core", requested_at: now, state: "waiting", wake_key: "|call:999|", wake_at: new Date(Date.now() + 3_600_000).toISOString() }).returning("id")))!.id);
   await s.db.run(s.db.k.updateTable("jobs").set({ state: "waiting", wake_key: "|call:998|", wake_at: new Date(Date.now() - 1000).toISOString() }).where("id", "=", s.jobId));
+  // A call of the job a Task Runner runs keeps its stamp: the wake moves only queued calls'.
+  await s.db.run(s.db.k.insertInto("remote_calls").values({ job_id: s.jobId, step: "task", stage: 7, prompt_id: "x", prompt_version: "v", tier: "top", effort: "high", asked_model: "opus", bundle: "{}", state: "leased", items: "[]", repo: "app", since: 1, seen_at: 1, max_attempts: 2, timeout_ms: 60_000 }));
   assert.deepEqual(await wakeDueJobs(s.db), [s.jobId]);
   assert.equal((await s.job()).state, "queued");
   assert.equal((await s.db.get(s.db.k.selectFrom("jobs").select("state").where("id", "=", other)))!.state, "waiting");
+  assert.equal(Number((await s.calls())[0]!.seen_at), 1, "the leased call's stamp is left alone");
   await s.t.close();
 });
+
+for (const take of ["claim", "adoption"] as const) {
+  test(`a job woken at its time and held back from starting keeps its queued call offered past the caller-stale window (${take})`, async () => {
+    const s = await setup(true);
+    const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
+    assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+    assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+    const [call] = await s.calls();
+    // The park's time came long ago: its stamp has gone stale.
+    const old = Date.now() - 10 * CALLER_STALE_MS;
+    await s.db.run(s.db.k.updateTable("jobs").set({ wake_at: new Date(old).toISOString() }).where("id", "=", s.jobId));
+    await s.db.run(s.db.k.updateTable("remote_calls").set({ seen_at: old, queued_since: old, queued_ms: 0 }).where("id", "=", call!.id));
+    const wokeAt = Date.now();
+    assert.deepEqual(await wakeDueJobs(s.db, wokeAt), [s.jobId]);
+    assert.equal((await s.job()).state, "queued");
+    // The job waits for a job process (the process cap) past the caller-stale window, and nothing polls its call meanwhile.
+    const at = wokeAt + 2 * CALLER_STALE_MS;
+    assert.ok(Number((await s.calls())[0]!.seen_at) >= at - CALLER_STALE_MS, "the wake stamped the queued call ahead");
+    if (take === "claim") {
+      const claim = await claimCall(s.db, s.bob, { requestId: "c-woken", protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true, at);
+      assert.equal(claim.lease?.id, call!.id, "a Task Runner takes the woken job's call before the job starts");
+    } else {
+      assert.ok(await adoptCall(s.db, call!.id, at));
+      const row = (await s.db.get(s.db.k.selectFrom("remote_calls").select(["queued_ms", "queued_since"]).where("id", "=", call!.id)))!;
+      assert.ok(Number(row.queued_ms) >= at - old, "the wait to start counts toward the call's wait");
+    }
+    await s.t.close();
+  });
+}
 
 test("a wake of a dispatched parked job, by its key or at its time, keeps it dispatched at its rank and tells the job workers", async () => {
   const s = await setup(true);
