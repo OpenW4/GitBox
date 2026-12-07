@@ -2,8 +2,9 @@
 // end or reopening the mirror shows for a row in any state, end the try of a task left running with no run, and check
 // invariants I1–I5. A sweep that changes an item's state counts in health as a missed event. T1.3. The re-runs work in slices:
 // a sweep whose job used its time slice stops after the item it is on and returns where it stopped, and the next sweep goes on
-// from there. A sweep's report holds the faults of its own part (the rows it re-ran), of the resting rows with work and I1; the
-// caller keeps the faults the other parts found (src/runner/core-steps.ts sweepStep).
+// from there. A sweep's report holds the faults of its own part (the rows it re-ran), of the resting rows with work, I1 and the
+// `reduce` faults of applying the mirror's end or reopening, which can be on any row; the caller keeps the faults the other parts
+// found (src/runner/core-steps.ts sweepStep).
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
@@ -29,8 +30,9 @@ export type Violation = { item: ItemKey; invariant: "I1" | "I2" | "I3" | "I4" | 
  * `checked` counts the items re-run in this sweep (with those an interrupted run of it re-ran before). `start` is the item after
  * which the re-runs began (null: at the first item). `resumeAfter` is the last item re-run when the sweep stopped at its time
  * slice, the start of the next sweep's re-runs; null when the re-runs reached the last item. Together they give the part this
- * sweep re-ran and checked (`reRan`). `violations` holds the faults of that part, of the idle and parked rows with work, and I1:
- * the working, waiting and asking rows outside the part were not checked.
+ * sweep re-ran and checked (`reRan`). `violations` holds the faults of that part, of the idle and parked rows with work, I1,
+ * and the `reduce` faults of applying the mirror's end or reopening, which can be on any row. The invariants of the working,
+ * waiting and asking rows outside the part were not checked.
  */
 export type SweepReport = {
   checked: number; corrected: { item: ItemKey; waitKind: WaitKind | null }[]; violations: Violation[];

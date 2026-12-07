@@ -663,14 +663,14 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
     timeUp: o.timeUp, after: prev?.resumeAfter ?? null,
     ...job ? { from, save: (c: SweepCursor) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {},
   });
-  const kept = await earlierFaults(db, prev?.violations ?? [], r);
+  const log = o.log ?? (() => {});
+  const kept = await earlierFaults(db, prev?.violations ?? [], r).catch((e): StoredFault[] => (log(`earlier sweep faults: ${e instanceof Error ? e.message : String(e)}`), []));
   await saveSweepMark(db, {
     at: now, checked: r.checked,
     corrected: r.corrected.map((c) => ({ ref: itemId(c.item), waitKind: c.waitKind })),
     violations: [...r.violations.map((v) => ({ ref: itemId(v.item), invariant: v.invariant, detail: v.detail })), ...kept],
     resumeAfter: r.resumeAfter,
   });
-  const log = o.log ?? (() => {});
   const left = r.resumeAfter ? `stopped after ${itemId(r.resumeAfter)} at its time slice; the rest go in the next sweep` : null;
   if (left) log(`sweep: ${left}`);
   // The automatic rule's new work: idle PRs that meet it now (a verdict, an opt-in, a switch or a tier changed since).
@@ -695,9 +695,9 @@ type StoredFault = SweepMark["violations"][number];
 
 /**
  * The faults of the previous mark that this sweep did not check again, kept in its mark until the part covering their item
- * checks it: those on working, waiting and asking rows outside the part `r` re-ran. Not kept: I1 and `reduce`, which every
- * sweep finds again in full, and the faults of rows no longer in those states (an item that left them, or an idle or parked row
- * with work, which every sweep checks).
+ * checks it: those on working, waiting and asking rows outside the part `r` re-ran. Not kept: I1, fixed when it is found (the
+ * check creates the missing row); `reduce`, which every sweep finds again in full; and the faults of rows no longer in those
+ * states (an item that left them, or an idle or parked row with work, which every sweep checks).
  */
 async function earlierFaults(db: Db, faults: readonly StoredFault[], r: Pick<SweepReport, "start" | "resumeAfter">): Promise<StoredFault[]> {
   if (r.start === null && r.resumeAfter === null) return [];

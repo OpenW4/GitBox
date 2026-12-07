@@ -355,10 +355,11 @@ const countsText = (keys: string[]): string => {
 };
 
 /**
- * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had) and broken
- * invariants, the waits past their kind's bound (Delayed) by kind, and the items waiting on an unhealthy layer of AutoCraft by
- * layer. A broken invariant, or no sweep for three of its periods while the core is on, fails; the others warn. Of the CI waits
- * only those on a default branch with no red-main PR are bounded here (by the repo's CI median): no event of AutoCraft's ends them.
+ * The item core (design 2.6, 10.6): the last sweep's corrections (each a missed event, by the wait kind the item had), the broken
+ * invariants known from the latest sweep of each part, the waits past their kind's bound (Delayed) by kind, and the items waiting
+ * on an unhealthy layer of AutoCraft by layer. A broken invariant, or no sweep for three of its periods while the core is on,
+ * fails; the others warn. Of the CI waits only those on a default branch with no red-main PR are bounded here (by the repo's CI
+ * median): no event of AutoCraft's ends them.
  */
 async function coreCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   const { on, sweep, waits } = f.core;

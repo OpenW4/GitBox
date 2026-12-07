@@ -202,9 +202,12 @@ test("the sweep record keeps the faults an earlier part found until the part cov
   const t2 = await testDatabase("", "sqlite");
   try {
     const working = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
-    /** Items 1–3 working; item 1's review runs with no open run, its run ended within the grace: it stays working with no claimed run (I2). */
+    /**
+     * Items 1–3 working; item 1's review runs with no open run, its run ended within the grace: it stays working with no claimed
+     * run (I2). Item 4 is closed on GitHub with an idle row, which the first sweep corrects.
+     */
     const setup = async (tdb: typeof t) => {
-      const db = await world(tdb, { 1: working, 2: working, 3: working });
+      const db = await world(tdb, { 1: working, 2: working, 3: working, 4: { github: "CLOSED", row: {} } });
       const task = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(0));
       assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(0) }));
       const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(0) });
@@ -220,12 +223,13 @@ test("the sweep record keeps the faults an earlier part found until the part cov
       const first = await loadSweepMark(db);
       assert.deepEqual(first?.resumeAfter, key(1), "the first part re-runs item 1 alone");
       assert.ok(await faultOn1(db), "and finds its fault");
+      assert.ok(first?.corrected.some((c) => c.ref === "app#4"), "and corrects item 4");
 
       await sweepStep(db, at(20));
       const second = await loadSweepMark(db);
       assert.equal(second?.resumeAfter, null, "the second part reaches the last item");
       assert.ok(await faultOn1(db), "the fault the first part found stays in the record");
-      assert.ok(!second?.corrected.some((c) => c.ref === "app#1"), "corrections are the last sweep's own");
+      assert.ok(!second?.corrected.some((c) => c.ref === "app#4"), "corrections are the last sweep's own");
 
       // A run claimed for the task: the part covering item 1 finds it fixed.
       await insertRun(db, { taskId: task.id, try: 2, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(25) });
