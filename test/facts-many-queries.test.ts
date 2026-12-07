@@ -44,8 +44,8 @@ async function setup(n: number): Promise<World> {
         VALUES ('app', ?, 'ci-fix', 1, '{}', ?, 'done', 'failed', 1, ?, ?)`, i, head, at(1), at(2));
     }
     if (i % 2 === 0) {
-      const id = Number((await run(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, tries, created_at, ended_at)
-        VALUES ('app', ?, 'ci-fix', 1, '{}', ?, 'done', 'failed', 1, ?, ?)`, i, head, at(6), at(8))).lastInsertRowid);
+      const id = Number(((await w.db.prepare(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, tries, created_at, ended_at)
+        VALUES ('app', ?, 'ci-fix', 1, '{}', ?, 'done', 'failed', 1, ?, ?) RETURNING id`).get(i, head, at(6), at(8))) as { id: number | string }).id);
       await run(`INSERT INTO task_runs (task_id, try, runner_login, claimed_at, ended_at, end_kind, outcome, turns, cost) VALUES (?, 1, 'op', ?, ?, 'outcome', 'failed', 1, 0)`, id, at(6), at(7));
       await run(`INSERT INTO task_runs (task_id, try, runner_login, claimed_at, ended_at, end_kind, layer, error, turns, cost) VALUES (?, 2, 'op', ?, ?, 'infra', 'pod', 'no pod', 0, 0)`, id, at(7), at(8));
       await run("INSERT INTO questions (repo, number, kind, text, recommendation, cause, asked_at, inbox, state) VALUES ('app', ?, 'decision', 'Merge?', '[]', '{}', ?, '[]', 'open')", i, at(9));
