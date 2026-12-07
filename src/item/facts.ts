@@ -1396,17 +1396,16 @@ export async function loadFacts(db: Db, item: ItemKey, now: string, deps?: Parti
 
 /**
  * The facts of many items (re-checks, the sweep), by `<repo>#<n>`. Items loadFacts gives null for are left out. `gather` makes
- * every read; `assemble` builds the facts from what it read.
+ * every read and builds the facts from what it read (`assembleItems`, pure and synchronous).
  */
 export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsIn?: Partial<FactsDeps>): Promise<Map<string, Facts>> {
   if (!items.length) return new Map();
   const deps: FactsDeps = { ...realDeps(), ...depsIn };
   if (shadow) return shadowLoad(db, items, now, deps, shadow);
-  const g = await gather(db, items, now, deps);
-  return g ? assemble(g, deps) : new Map();
+  return (await gather(db, items, now, deps))?.facts ?? new Map();
 }
 
-/** One way of loading facts, for the shadow check: what gather read and what assemble made of it. */
+/** One way of loading facts, for the shadow check: what gather read and the facts its rounds assembled. */
 export type FactsLoad = { gathered: Gathered | null; facts: Map<string, Facts> };
 type ShadowCheck = (statements: FactsLoad, oneQuery: FactsLoad) => void;
 
@@ -1437,8 +1436,8 @@ async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps
   return db.read(async () => {
     const load = async (oneQuery: boolean): Promise<FactsLoad> => {
       const d = { ...deps, oneQuery };
-      const gathered = await gather(db, items, now, d);
-      return { gathered, facts: gathered ? assemble(gathered, d) : new Map() };
+      const got = await gather(db, items, now, d);
+      return { gathered: got?.g ?? null, facts: got?.facts ?? new Map() };
     };
     const off = await load(false), on = await load(true);
     check(off, on);
@@ -1449,14 +1448,14 @@ async function shadowLoad(db: Db, items: ItemKey[], now: string, deps: FactsDeps
 // ---- gather: every read the facts make ---------------------------------------------------------------------------------------
 
 /**
- * What loadFactsMany reads for `assemble`: the rows every item reads (gatherFirst's waves) and, by need key, the reads only some
+ * What loadFactsMany reads for `assembleItems`: the rows every item reads (gatherFirst's waves) and, by need key, the reads only some
  * items need (`later`, gather's second stage).
  */
 export type Gathered = NonNullable<Awaited<ReturnType<typeof gatherFirst>>>;
 
 /**
  * A read that only some items need, which what was read before decides: the assembly asks for it (`Ask`), gather makes it,
- * and assemble finds it in Gathered.later by `needKey`.
+ * and the assembly finds it in Gathered.later by `needKey`.
  */
 type Need =
   | { kind: "healthy"; layer: HealthLayer }
@@ -1524,10 +1523,10 @@ const recording = (got: ReadonlyMap<string, unknown>, needs: Map<string, Need>):
 
 /**
  * Reads the facts' rows (gatherFirst), then the conditional reads in rounds: each round assembles the items still missing one
- * (recording which need each stops at) and reads those needs together, batched where a loader takes a set. Null when no item
- * is present.
+ * (recording which need each stops at) and reads those needs together, batched where a loader takes a set. Gives what it read
+ * and the facts the rounds assembled (an item's facts are final in the round it asks for nothing more); null when no item is present.
  */
-export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps): Promise<Gathered | null> {
+export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsDeps): Promise<{ g: Gathered; facts: Map<string, Facts> } | null> {
   const repoReads = loadCache(db);
   const g = await gatherFirst(db, items, now, repoReads, deps.oneQuery === true);
   if (!g) return null;
@@ -1543,15 +1542,17 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
     }
   }
   const read = needReader(db, g, deps, repoReads);
+  // An item whose assembly asks for nothing it does not hold is complete: its facts stay, and later rounds assemble the rest.
+  const done = new Map<string, Facts>();
   for (let pending = g.present; pending.length;) {
     const needs = new Map<string, Need>();
     const missed: ItemKey[] = [];
-    assembleItems(g, deps, pending, recording(g.later, needs), (k) => missed.push(k));
+    for (const [key, f] of assembleItems(g, deps, pending, recording(g.later, needs), (k) => missed.push(k))) done.set(key, f);
     if (!needs.size) break;
     await read([...needs.values()]);
     pending = missed;
   }
-  return g;
+  return { g, facts: new Map(g.present.flatMap((k) => (done.has(keyOf(k)) ? [[keyOf(k), done.get(keyOf(k))!] as const] : []))) };
 }
 
 /** The entries of `m` at `keys`, as a loader given those keys gives them. */
@@ -1730,7 +1731,10 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   };
 }
 
-/** Makes gather's conditional reads into `g.later`: the CI runs and their tasks in one statement each, the rest together. */
+/**
+ * Makes gather's conditional reads into `g.later`: the CI runs and their tasks in one statement each, the database reads together,
+ * the ones that call git or GitHub one at a time after them.
+ */
 function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads): (needs: Need[]) => Promise<void> {
   const deferred = deps.readLater !== undefined && db.inTransaction();
   const manifests = new Map<string, Promise<string>>();
@@ -1786,12 +1790,16 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
   return async (needs) => {
     const runs = needs.flatMap((n) => (n.kind === "ci-run" ? [{ n, at: { repo: n.item.repo, number: n.item.number, head: n.head } }] : []));
     const ids = needs.flatMap((n) => (n.kind === "task" ? [n.id] : []));
-    const rest = needs.filter((n) => n.kind !== "ci-run" && n.kind !== "task");
+    // Reads that call git or GitHub (unless deferred to after the commit) run one at a time after the wave, as the per-item loop
+    // did: an outside call inside a wave is a fault, and a failed read stops the ones not started.
+    const live = (n: Need): boolean => !deferred && (n.kind === "workflows" || n.kind === "from-default" || n.kind === "no-new" || n.kind === "known-build");
+    const rest = needs.filter((n) => n.kind !== "ci-run" && n.kind !== "task" && !live(n));
     await db.together(() => Promise.all([
       runs.length ? loadCiRunsAt(db, runs.map((r) => r.at)).then((m) => { for (const r of runs) g.later.set(needKey(r.n), m.get(ciRunKey(r.at)) ?? null); }) : null,
       ids.length ? loadTasks(db, ids).then((m) => { for (const id of ids) g.later.set(needKey({ kind: "task", id }), m.get(id) ?? null); }) : null,
       ...rest.map(async (n) => { g.later.set(needKey(n), await one(n)); }),
     ]));
+    for (const n of needs) if (live(n)) g.later.set(needKey(n), await one(n));
   };
 }
 
@@ -1837,15 +1845,6 @@ function takeoverBase(g: Gathered, k: ItemKey, row: ItemRow): { by: ReturnType<t
   const by = heldBy(all, instructed);
   if (!by.length) return null;
   return { by, reviews: standingReviews(all, instructed), inWorkflow: startedByPerson(row) || (automatic(row) && (g.tracked.get(k.repo)?.on ?? false)), hours: g.cfg.repo(k.repo).reviewTakeoverHours };
-}
-
-/** The facts of the gathered items, by `<repo>#<n>`, from `g` alone: it reads nothing. */
-export function assemble(g: Gathered, deps: FactsDeps): Map<string, Facts> {
-  return assembleItems(g, deps, g.present, (n) => {
-    const key = needKey(n);
-    if (!g.later.has(key)) throw new Error(`facts: ${key} was not gathered`);
-    return g.later.get(key) as never;
-  });
 }
 
 /**

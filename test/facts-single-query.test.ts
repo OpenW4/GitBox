@@ -1,5 +1,5 @@
 // The single facts statement (src/data/item/facts-query.ts) must give the same facts as the loaders it stands for: each load here
-// reads both ways in one snapshot (src/item/facts.ts shadowFacts) and compares what gather read and what assemble made of it, over
+// reads both ways in one snapshot (src/item/facts.ts shadowFacts) and compares what gather read and the facts assembled from it, over
 // random histories through the core and over a fixture with the rarely filled rows.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
