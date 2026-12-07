@@ -249,6 +249,8 @@ test("a node:test log that does not name every failure cannot be compared; a fai
   assert.ok(summaryTests(spaced)?.includes("test/a.test.ts"), "a list line whose comment has a long run of spaces before U+2028");
   assert.equal(missedTests(spaced), null, "such a line does not leave the log uncomparable");
   assert.ok(bad("test at test/a.test.ts:1:1\n✖ a\u0007b (2ms)"), "a control character");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ multi\nline one (2ms)"), "a name over two lines");
+  assert.ok(bad("test at test/a.test.ts:1:1\n✖ first (1ms)\nsecond line (2ms)"), "a first line that ends in a duration, then another");
   assert.ok(bad("test at test/a@b.test.ts:1:1\n✖ fails (2ms)"), "a path that is no plain repo path");
   assert.ok(bad("failures by file (1 files):\n    1  test/a@b.test.ts  -- boom"), "such a path in the list alone");
 });

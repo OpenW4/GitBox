@@ -178,7 +178,7 @@ export function nodeName(line: string): string {
  * node:test's failing tests in every `✖ failing tests:` section, as `<file>: <name>` (the line and column left out, since they
  * move with edits; a test named after its file, which is how a whole file fails, as the bare path), and each file a `failures by
  * file` list names that has no test there, as its bare path. `missed`: why these are not all the failures (a section cut short,
- * or a failure with no key), else null. Null when the log has neither section nor list.
+ * or a failure with no key, such as a name that runs onto another line), else null. Null when the log has neither section nor list.
  */
 function nodeTests(lines: readonly string[]): { tests: string[]; missed: string | null } | null {
   const out = new Set<string>();
@@ -194,7 +194,10 @@ function nodeTests(lines: readonly string[]): { tests: string[]; missed: string 
     if (j === undefined) continue;
     const name = nodeName(lines[j]!);
     const file = repoPath(at[1]!);
-    if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name)) { dropped = true; continue; }
+    // The reporter indents what follows a name (its error and stack) or leaves a blank line: an unindented line is the rest of a
+    // name that ran onto another line, which its first line alone does not key.
+    const more = /^\S/.test(lines[j + 1] ?? "");
+    if (!file || !name || name.length > NODE_NAME_MAX || CONTROL.test(name) || more) { dropped = true; continue; }
     files.add(file);
     out.add(repoPath(name) === file ? file : `${file}: ${name}`);
   }
