@@ -376,8 +376,8 @@ const labelledRepos = scoped(() => new Set<string>());
 const unlabelledRepos = scoped(() => new Set<string>());
 
 /**
- * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the effects step runs the merge pass
- * instead).
+ * Every writer the core sends through. `request-merge` and `leave-merge` never reach a writer (the merge step claims them and runs the
+ * merge pass instead).
  */
 export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
   let client: Querier | undefined;

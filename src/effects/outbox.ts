@@ -50,8 +50,8 @@ export const EFFECT_LEASE_MS = 10 * 60_000;
 export const EFFECTS_AT_ONCE = 4;
 
 /**
- * How long one run takes new effects: well inside the effects job's 15 minutes, which also hold the CI reads and merge passes
- * after it. A run that reaches it gives back the claims it did not send, and the next run goes on from there.
+ * How long one run takes new effects: well inside the effects job's 15 minutes (the CI reads and merge passes run in the merge
+ * job). A run that reaches it gives back the claims it did not send, and the next run goes on from there.
  */
 export const OUTBOX_BUDGET_MS = 6 * 60_000;
 
@@ -67,10 +67,10 @@ type Tally = { sent: number; failed: number; retried: number; paced: number; lef
  * try. A thrown error is retried on the series; only the writer's explicit `retry: false` is final. A failure past the last
  * retry is an `effect-failed` history line; it never changes the item's state. After `budgetMs` it takes no new effect and
  * gives back the claims it did not send. `timeUp`, asked before each row after the run's first: once true, the run likewise
- * starts no other row. The due rows it read and did not reach for either reason stay pending for the next run (`left`). Does
- * nothing while core_v2 is off.
+ * starts no other row. The due rows it read and did not reach for either reason stay pending for the next run (`left`). `kinds`
+ * narrows the run to some kinds of effect (dueEffects). Does nothing while core_v2 is off.
  */
-export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; timeUp?: () => Promise<boolean> }): Promise<Tally> {
+export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?: EffectSender; atOnce?: number; budgetMs?: number; timeUp?: () => Promise<boolean>; kinds?: { only?: readonly EffectKind[]; not?: readonly EffectKind[] } }): Promise<Tally> {
   const out: Tally = { sent: 0, failed: 0, retried: 0, paced: 0, left: 0 };
   if (!SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name))) return out;
   const send = o?.send ?? sendEffect;
@@ -95,7 +95,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   while (!over()) {
     // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
     const waiting = new Set<string>();
-    const due = (await dueEffects(db, clock(), o?.limit ?? 50)).filter((r) => {
+    const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
       if (had.has(r.id)) waiting.add(itemId(r.effect.item));
       return !waiting.has(itemId(r.effect.item));
     });

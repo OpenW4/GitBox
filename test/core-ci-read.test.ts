@@ -1,4 +1,4 @@
-// The core's CI read (src/item/ci-poll.ts) from the effects job: a PR with a goal whose checks were never stored is read
+// The core's CI read (src/item/ci-poll.ts) from the merge job: a PR with a goal whose checks were never stored is read
 // from GitHub, and its item leaves the CI wait; a merge pass that throws on one repo ends neither the job nor the CI read,
 // and health lists it. A read-only ask on an item with a goal is scheduled whatever the item waits on.
 import assert from "node:assert/strict";
@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { world } from "./world-db.ts";
 import type { Db } from "../src/db/index.ts";
 import type { Querier } from "../src/mirror.ts";
-import { effectsStep, taskWork } from "../src/runner/core-steps.ts";
+import { mergeStep, taskWork } from "../src/runner/core-steps.ts";
 import { loadPassFaults } from "../src/runner/core-pass-faults.ts";
 import { loadItemRow } from "../src/data/item/index.ts";
 import { insertTask } from "../src/data/task/index.ts";
@@ -42,7 +42,7 @@ function greenQuerier(): Querier & { asked: number } {
   return q as never;
 }
 
-test("a goal PR with no stored checks is read from GitHub by the effects job and leaves its CI wait", async () => {
+test("a goal PR with no stored checks is read from GitHub by the merge job and leaves its CI wait", async () => {
   const w = await (await world()).repo();
   const db = w.db as unknown as Db;
   const q = queryDb(db);
@@ -75,7 +75,7 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
   const gh = greenQuerier();
   const merge = { run: async () => { throw new Error("the batch did not form"); } };
   const logs: string[] = [];
-  await effectsStep(db, now, { querier: gh, send: async () => ({ ok: true, result: null }), merge: merge as never }, { log: (l) => logs.push(l) });
+  await mergeStep(db, now, { querier: gh, send: async () => ({ ok: true, result: null }), merge: merge as never }, { log: (l) => logs.push(l) });
 
   assert.equal(gh.asked, 1, "the checks were read once");
   const row = await loadItemRow(db, { repo: "app", number: 1 });
@@ -86,7 +86,7 @@ test("a goal PR with no stored checks is read from GitHub by the effects job and
   assert.deepEqual((await loadPassFaults(db)).map((f) => `${f.pass} ${f.repo}`), ["merge app"], "health lists the failed merge pass");
 
   // A later pass with nothing failing clears it.
-  await effectsStep(db, new Date(Date.now() + CI_READ_MS).toISOString(), { querier: gh, send: async () => ({ ok: true, result: null }), merge: { run: async () => ({ events: [], batches: [] }) } as never });
+  await mergeStep(db, new Date(Date.now() + CI_READ_MS).toISOString(), { querier: gh, send: async () => ({ ok: true, result: null }), merge: { run: async () => ({ events: [], batches: [] }) } as never });
   assert.deepEqual(await loadPassFaults(db), []);
 });
 

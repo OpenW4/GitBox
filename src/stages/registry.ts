@@ -107,7 +107,7 @@ export const STAGES: StageDef[] = [
   {
     id: "core", title: "Item work", order: 6, runStage: 6, docSection: "Item work", mode: "steps",
     description: "Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers.",
-    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "effects", maxMin: 15 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }, { name: "groom", maxMin: 30 }],
+    steps: [{ name: "item", maxMin: 10 }, { name: "task", maxMin: 60 }, { name: "merge", maxMin: 15 }, { name: "effects", maxMin: 15 }, { name: "status", maxMin: 10 }, { name: "sweep", maxMin: 15 }, { name: "estimates", maxMin: 15 }, { name: "read", maxMin: 10 }, { name: "workspace-try", maxMin: 160 }, { name: "groom", maxMin: 30 }],
     lanes: [{ name: "groom", steps: ["groom"], order: 7 }],
     models: [
       { model: "opus", use: "Reviews, fixes and implements in the item's workspace session", remark: "Every claim of a review needs path:line" },
@@ -135,7 +135,7 @@ export const STAGES: StageDef[] = [
   },
   {
     id: "status", title: "Status comments", order: 7, runStage: 6, docSection: "Status comments", mode: "steps",
-    description: "Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it.",
+    description: "Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's status step queues it and its effects step writes it.",
     steps: [],
     lanes: [],
     models: [],
@@ -255,8 +255,8 @@ export const REVIEW_READ_RETRY_MS = 10 * 60_000;
 
 export type CoreTimer = { name: string; why: string; everyMs: number | readonly number[]; showsAs: string };
 export const CORE_TIMERS: CoreTimer[] = [
-  { name: "Merge queue poll", why: "A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the effects job polls them", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
-  { name: "CI read", why: `The checks of a PR with a goal change on GitHub; the effects job reads them when none are stored at its head, and at most once a period while the mirror's CI state differs from the stored one, the item waits \`ci\` on its head, or GitHub has not computed its mergeable state. Each repo reads at most ${CI_READ_PER_REPO} PRs a period: heads with no reading first, then the re-reads, each with the items AutoCraft works on first (in the merge queue or a car, then approved, then started); a repo read in parts keeps the parts that read when another fails`, everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
+  { name: "Merge queue poll", why: "A merge queue or batch waits on CI or mergeable state, which move outside AutoCraft; the merge job polls them", everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
+  { name: "CI read", why: `The checks of a PR with a goal change on GitHub; the merge job reads them when none are stored at its head, and at most once a period while the mirror's CI state differs from the stored one, the item waits \`ci\` on its head, or GitHub has not computed its mergeable state. Each repo reads at most ${CI_READ_PER_REPO} PRs a period: heads with no reading first, then the re-reads, each with the items AutoCraft works on first (in the merge queue or a car, then approved, then started); a repo read in parts keeps the parts that read when another fails`, everyMs: 60_000, showsAs: "The item's `ci` or `github` wait" },
   { name: "Train quiet time", why: "Approved PRs wait in the repo's merge queue while approvals keep arriving: the next car closes once none arrived for the repo's quiet time (setting merge_quiet_minutes, 0 to 30), so a burst goes into one car. The hold limit bounds it", everyMs: TRAIN_QUIET_DEFAULT_MS, showsAs: "The item's `ci` wait on the queue (quiet, until …)" },
   { name: "Train hold limit", why: "A car closes once the oldest waiting PR has waited this long, even while approvals keep arriving: the repo's setting merge_hold_minutes (1 to 120), or by default its CI time / 6, between 5 and 15 minutes", everyMs: [...TRAIN_HOLD_AUTO_MS], showsAs: "The item's `ci` wait on the queue (hold, until …)" },
   { name: "Train pace", why: "With cars in flight, the next car starts at least the repo's CI time / K after the last one started (K: merge_runs, default 4), so stacked runs spread over the CI time. Shown at the fallback CI time of 30 minutes. A car landing or ending re-checks it", everyMs: TRAIN_CI_FALLBACK_MS / TRAIN_RUNS_DEFAULT, showsAs: "The item's `ci` wait on the queue (pace, until …)" },
