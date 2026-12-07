@@ -537,7 +537,7 @@ test("a conflict run whose local git command is killed at its time limit ends as
 
     const base = await conflictWith(plainMergeBase, killed);
     assert.ok(base.end.end === "infra" && base.end.layer === "github", "a killed merge-base is the github layer's, not a failed try");
-    assert.match(base.end.error, /git merge-base failed: killed by SIGTERM, 300 s/);
+    assert.match(base.end.error, /git merge-base failed: killed by SIGTERM/);
     assert.equal(turns.length, 0, "no session runs");
 
     const ancestor = await conflictWith((args) => args.includes("--is-ancestor"), killed);

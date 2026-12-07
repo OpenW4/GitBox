@@ -32,8 +32,8 @@ export function infraLayerOf(error: unknown): InfraLayer | null {
   // A write GitHub's write budget held back (src/github/write.ts WritePacedError, named so this module loads no writer): the
   // github layer's, never a failed try of the work.
   if (error instanceof Error && error.name === "WritePacedError") return "github";
-  // A local git command killed at its time limit (src/github/git.ts GitKilledError, named likewise): the clone's or the host's,
-  // never the work's. There is no storage layer; failed git reads of the clone are the github layer's.
+  // A git command ended by any signal (src/github/git.ts GitKilledError, named likewise): the github layer's, the layer mergeSource
+  // and authorChanges already use for git failures, never the work's. Other non-zero git exits are plain Errors, not covered here.
   if (error instanceof Error && error.name === "GitKilledError") return "github";
   // A serializable write that kept meeting other writes (src/db/write-mode.ts SerializationGaveUp): contention, which a later
   // try outlives, never AutoCraft's own fault.
