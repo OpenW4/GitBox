@@ -130,8 +130,11 @@ export type CapView = {
   runs: Map<string, number>;
   /** Each node's CPU use in millicores from the metrics API, or null when it cannot be read. */
   cpuUse: Map<string, number> | null;
-  /** The queued tasks whose room `cap` holds this pass (the head of an environment's queue, Capacity.hold): each is held once. */
-  held: Set<number>;
+  /**
+   * The queued tasks `cap` was asked to hold this pass (the head of an environment's queue, Capacity.hold), each once, and
+   * whether a node took its room: false when no schedulable node could ever take it, so nothing is held.
+   */
+  held: Map<number, boolean>;
 } | { error: string };
 /** Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. */
 class PassReads {
@@ -355,10 +358,10 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     // shares it claims a task that would take that room.
     const hold = async (t: FitTask): Promise<void> => {
       if (!view || "error" in view) return;
-      if (waiting?.id === t.id) waiting.held = true;
-      if (view.held.has(t.id)) return;
-      view.held.add(t.id);
-      view.cap.hold(await requestFor(t));
+      const res = await requestFor(t);
+      // Checked after the await, so an environment that shares the view never holds the same task twice.
+      if (!view.held.has(t.id)) view.held.set(t.id, view.cap.hold(res) !== null);
+      if (waiting?.id === t.id) waiting.held = view.held.get(t.id) === true;
     };
     if (unschedulable) ctx.pending.push(`New tasks wait for build pod capacity: no node has room for pod ${unschedulable.metadata.name} yet`);
     // One at a time: a claim that cannot start goes back to the queue before the next is taken.
@@ -614,7 +617,7 @@ async function readView(c: CapCtx): Promise<CapView> {
       if (room.length && !room.some((n) => n.cpu >= r.cpu && n.mem >= r.mem)) return { text: `${need(r)}, more than any build node offers`, by: "nodes" };
       return null;
     };
-    return { cap, tooLarge, capped, hard, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse, held: new Set() };
+    return { cap, tooLarge, capped, hard, nodeMaxMem: arch.length ? Math.max(...arch.map((n) => n.allocatable.mem)) : null, runs, cpuUse, held: new Map() };
   } catch (e) {
     return { error: (e as Error).message };
   }
