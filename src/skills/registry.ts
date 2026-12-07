@@ -378,7 +378,7 @@ export function entryNamed(text: string): RegistryEntry | null {
 
 /** Answers that run the open recommendation as it stands, lower case and without punctuation; the plain 👍 counts as one. */
 export const YES_WORDS: readonly string[] = [
-  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue", "sure", "great", "👍",
+  "yes", "y", "yep", "yeah", "yup", "ok", "okay", "approve", "approved", "lgtm", "looks good", "looks good to me", "looks great", "go", "go ahead", "go for it", "sounds good", "do it", "proceed", "continue", "sure", "great", "👍", "sure thing",
 ];
 /** Words a yes may carry after it without changing it: "yes please", "lgtm, thanks", "lgtm 👍". */
 export const YES_TRAILERS: readonly string[] = ["please", "thanks", "thank you", "thx", "👍"];

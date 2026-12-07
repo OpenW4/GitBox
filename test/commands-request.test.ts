@@ -632,7 +632,7 @@ test("free text answering a plan question changes the plan on every surface, wit
   await send("implement", yes, {}, { readers });
   assert.equal(yes.now().row.goal, "implement");
   // Short approvals and `implement this` answer the question and implement; they start no plan revision.
-  for (const approval of ["implement this", "great, implement", "sure", "👍", "lgtm 👍"]) {
+  for (const approval of ["implement this", "great, implement", "sure", "sure thing", "👍", "lgtm 👍"]) {
     const ok = planned();
     await send(approval, ok, {}, { readers });
     assert.equal(ok.now().row.goal, "implement", approval);
