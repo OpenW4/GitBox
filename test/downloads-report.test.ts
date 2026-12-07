@@ -236,3 +236,39 @@ test("a nightly-only app's image pulls stay nightly once a full release appears"
   const all = await dl(db, "all", T0 + 3 * H);
   assert.deepEqual([all.totals.downloads, all.totals.nightlyDownloads], [30, 1100]);
 });
+
+test("image pulls of a release that is no longer a full release move to the newest one, and earlier rows return after a poll that lists none", async () => {
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 0)]);
+  const r2 = release(2, "v1.1.0", "2026-11-01T10:30:00Z", [asset(21, "photocraft-1.1.0-linux-x86_64.deb", 0)]);
+  const images = (ghcr: number): RepoReleases["images"] => [{ registry: "ghcr", image: "ghcr.io/storytold/photocraft", pulls: ghcr }];
+  for (const [how, after] of [["deleted", [r1]], ["drafted", [r1, { ...r2, draft: true }]], ["pre-release", [r1, { ...r2, prerelease: true }]], ["none listed", []]] as const) {
+    const { db, poll, set } = await setup();
+    const read = async (releases: readonly GhRelease[], pulls: number, t: number) => { set({ stars: 1, releases: [...releases], images: images(pulls) }); await poll(t); };
+    const health = async (t: number) => (await dl(db, "all", t)).releases.map((x) => [x.tag, x.latest, x.downloads]);
+    await read([r1], 5000, T0);
+    await read([r1, r2], 5010, T0 + H);
+    await read(after, 5010, T0 + 2 * H);
+    if (after.length) assert.deepEqual(await health(T0 + 2 * H), [["v1.0.0", true, 5010]], how);
+    await read([r1, r2], 5020, T0 + 3 * H);
+    assert.deepEqual(await health(T0 + 3 * H), [["v1.1.0", true, 20], ["v1.0.0", false, 5000]], how);
+  }
+});
+
+test("image pulls keep being counted after the registry's count drops or the owner is renamed", async () => {
+  const { db, poll, set } = await setup();
+  const r1 = release(1, "v1.0.0", "2026-10-01T00:00:00Z", [asset(11, "photocraft-1.0.0-linux-x86_64.deb", 0)]);
+  const r2 = release(2, "v1.1.0", "2026-11-01T10:30:00Z", [asset(21, "photocraft-1.1.0-linux-x86_64.deb", 0)]);
+  const read = async (releases: GhRelease[], pulls: number, t: number, owner = "storytold") => {
+    set({ stars: 1, releases, images: [{ registry: "ghcr", image: `ghcr.io/${owner}/photocraft`, pulls }] });
+    await poll(t);
+  };
+  const totals = async (t: number) => [(await dl(db, "all", t)).totals.downloads, (await dl(db, "today", t)).totals.downloads];
+  await read([r1], 5000, T0);
+  await read([r1, r2], 5010, T0 + H);
+  await read([r1, r2], 100, T0 + 2 * H);
+  assert.deepEqual(await totals(T0 + 2 * H), [100, 10], "All follows the lower count; the recorded increases stay");
+  await read([r1, r2], 600, T0 + 3 * H);
+  assert.deepEqual(await totals(T0 + 3 * H), [600, 510]);
+  await read([r1, r2], 630, T0 + 4 * H, "craft");
+  assert.deepEqual(await totals(T0 + 4 * H), [630, 540]);
+});
