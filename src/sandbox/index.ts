@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { SHARED_NAME } from "./command.ts";
 import { pruneSessionStores } from "./session-store.ts";
-import { buildCheckout, checkoutRoot, pruneCheckouts } from "./checkout.ts";
+import { buildCheckout, checkoutRoot, pruneCheckoutsSoon } from "./checkout.ts";
 
 export { REPO_PATH, REPOS_ROOT, AGENTS_PATH, reposPath, sandboxCommand, type SandboxSpec } from "./command.ts";
 import { envVar } from "../env.ts";
@@ -58,7 +58,7 @@ async function checkoutOf(repo: string, sha: string, label: string, log: (line: 
   if (!SHARED_NAME.test(repo)) return null;
   try {
     const dest = join(checkoutRoot(), repo, sha);
-    pruneCheckouts(checkoutRoot(), MAX_AGE_MS);
+    pruneCheckoutsSoon(checkoutRoot(), MAX_AGE_MS);
     pruneSessionStores(2 * 3600_000);
     const g = new Git(exec, fixupDir(), repo);
     if (!existsSync(dest)) {
