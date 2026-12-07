@@ -36,15 +36,25 @@ const COLUMNS = [
 
 /** Workspace rows by ids, environment and states, remote call ids or an id subquery; `checkpoint` adds the checkpoint blob (and reads `alone`). 1 statement. */
 export async function loadWorkspaces(db: Db, src: WorkspaceSource, opt: { checkpoint?: boolean } = {}): Promise<Map<number, WorkspaceRow>> {
-  const out = new Map<number, WorkspaceRow>();
-  if (("ids" in src && !src.ids.length) || ("remoteCallIds" in src && !src.remoteCallIds.length)) return out;
+  if (("ids" in src && !src.ids.length) || ("remoteCallIds" in src && !src.remoteCallIds.length)) return new Map();
   const q = queryDb(db);
   let b = q.k.selectFrom("main.workspaces").select(opt.checkpoint ? [...COLUMNS, "checkpoint"] as const : COLUMNS).orderBy("id");
   if ("ids" in src) b = b.where(kx.inList(db, "id", src.ids, "bigint"));
   else if ("env" in src) b = b.where("env_id", "=", src.env).where("state", "in", src.states);
   else if ("remoteCallIds" in src) b = b.where(kx.inList(db, "remote_call_id", src.remoteCallIds, "bigint"));
   else b = b.where("id", "in", src.idsFrom);
-  for (const r of await q.all(b, opt.checkpoint ? { alone: true } : undefined)) out.set(Number(r.id), r as WorkspaceRow);
+  return workspacesOf(await q.all(b, opt.checkpoint ? { alone: true } : undefined));
+}
+
+/** The query of loadWorkspaces for the rows in `states` (no checkpoint) of environment `env`, or of every one, for a statement that reads it beside its own. */
+export function envWorkspacesQuery(db: Db, states: readonly WorkspaceStateName[], env?: string) {
+  return queryDb(db).k.selectFrom("main.workspaces").select(COLUMNS).orderBy("id").$if(env !== undefined, (b) => b.where("env_id", "=", env!)).where("state", "in", [...states]);
+}
+
+/** Workspace rows by id, as loadWorkspaces gives them. Pure. */
+export function workspacesOf(rows: readonly Record<string, unknown>[]): Map<number, WorkspaceRow> {
+  const out = new Map<number, WorkspaceRow>();
+  for (const r of rows) out.set(Number(r.id), r as WorkspaceRow);
   return out;
 }
 

@@ -59,10 +59,10 @@ export function estimateOf(table: EstimateTable, k: EstimateQuery): Estimate {
 const cache = new WeakMap<Db, { at: number; table: Promise<EstimateTable> }>();
 
 /** The whole table, read at most once per ESTIMATES_TTL_MS per Db (a failed read is not kept). 1 statement. */
-export function loadEstimates(db: Db, nowMs: number = Date.now()): Promise<EstimateTable> {
+export function loadEstimates(db: Db, nowMs: number = Date.now(), given?: readonly Record<string, unknown>[]): Promise<EstimateTable> {
   const hit = cache.get(db);
   if (hit && nowMs - hit.at < ESTIMATES_TTL_MS) return hit.table;
-  const table = readEstimates(db);
+  const table = given ? Promise.resolve(estimatesOf(given)) : readEstimates(db);
   const entry = { at: nowMs, table };
   cache.set(db, entry);
   void table.catch(() => { if (cache.get(db) === entry) cache.delete(db); });
@@ -74,9 +74,17 @@ export function forgetEstimates(db: Db): void {
   cache.delete(db);
 }
 
+/** Whether loadEstimates at `nowMs` serves the table it holds (`given` rows unused). */
+export const estimatesHeld = (db: Db, nowMs: number): boolean => { const hit = cache.get(db); return !!hit && nowMs - hit.at < ESTIMATES_TTL_MS; };
+
+/** The query of the estimates table, for a statement that reads it beside its own (loadEstimates' `given`). */
+export const estimatesQuery = (db: Db) => queryDb(db).k.selectFrom("main.resource_estimates").select(kx.cols("resource_estimates"));
+
 async function readEstimates(db: Db): Promise<EstimateTable> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.resource_estimates").select(kx.cols("resource_estimates")));
+  return estimatesOf(await queryDb(db).all(estimatesQuery(db)));
+}
+
+function estimatesOf(rows: readonly Record<string, any>[]): EstimateTable {
   const out = new Map<string, EstimateRow>();
   for (const r of rows) {
     const row: EstimateRow = {
@@ -110,17 +118,22 @@ export type MergeOddsRow = { stage: string; n: number; merged: number };
 const oddsCache = new WeakMap<Db, { at: number; rows: Promise<readonly MergeOddsRow[]> }>();
 
 /** The whole merge_odds table, read at most once per ESTIMATES_TTL_MS per Db (a failed read is not kept). 1 statement. */
-export function loadMergeOdds(db: Db, nowMs: number = Date.now()): Promise<readonly MergeOddsRow[]> {
+export function loadMergeOdds(db: Db, nowMs: number = Date.now(), given?: readonly Record<string, unknown>[]): Promise<readonly MergeOddsRow[]> {
   const hit = oddsCache.get(db);
   if (hit && nowMs - hit.at < ESTIMATES_TTL_MS) return hit.rows;
-  const q = queryDb(db);
-  const rows = q.all(q.k.selectFrom("main.merge_odds").select(["stage", "n", "merged"]))
-    .then((rs) => rs.map((r) => ({ stage: r.stage, n: Number(r.n), merged: Number(r.merged) })));
+  const oddsOf = (rs: readonly Record<string, unknown>[]): MergeOddsRow[] => rs.map((r) => ({ stage: r.stage as string, n: Number(r.n), merged: Number(r.merged) }));
+  const rows = given ? Promise.resolve(oddsOf(given)) : queryDb(db).all(mergeOddsQuery(db)).then(oddsOf);
   const entry = { at: nowMs, rows };
   oddsCache.set(db, entry);
   void rows.catch(() => { if (oddsCache.get(db) === entry) oddsCache.delete(db); });
   return rows;
 }
+
+/** Whether loadMergeOdds at `nowMs` serves the rows it holds (`given` rows unused). */
+export const mergeOddsHeld = (db: Db, nowMs: number): boolean => { const hit = oddsCache.get(db); return !!hit && nowMs - hit.at < ESTIMATES_TTL_MS; };
+
+/** The query of the merge_odds table, for a statement that reads it beside its own (loadMergeOdds' `given`). */
+export const mergeOddsQuery = (db: Db) => queryDb(db).k.selectFrom("main.merge_odds").select(["stage", "n", "merged"]);
 
 /** Drops the cached merge odds, so the next loadMergeOdds reads them again. */
 export function forgetMergeOdds(db: Db): void {

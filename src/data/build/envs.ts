@@ -13,23 +13,34 @@ const hashOf = (key: string): string => createHash("sha256").update(key).digest(
 const DUMMY_HASH = hashOf("no such environment");
 const json = (v: unknown): string | null => (v === undefined || v === null ? null : JSON.stringify(v));
 
-/** Environments in registration order with their claimed and running tasks. 2 statements in one wave. */
-export async function loadEnvs(db: Db, opt?: { ids?: string[]; kind?: string; enabled?: boolean; nowMs?: number }): Promise<EnvRecord[]> {
+type EnvsOpt = { ids?: string[]; kind?: string; enabled?: boolean; nowMs?: number };
+
+/** Environments in registration order with their claimed and running tasks. 1 statement. */
+export async function loadEnvs(db: Db, opt?: EnvsOpt): Promise<EnvRecord[]> {
   if (opt?.ids && opt.ids.length === 0) return [];
-  const q = queryDb(db);
-  const [envs, running] = await db.together(async () => await Promise.all([
-    q.all(q.k.selectFrom("build_envs as e").select(ENV_COLUMNS)
+  const r = await kx.readColumns(db, envsColumns(db, opt), "build.loadEnvs");
+  return envsOf(r.envs!, r.running!, opt?.nowMs);
+}
+
+/** The queries of loadEnvs, for a statement that reads them beside its own (`kx.readColumns`); envsOf maps their rows. */
+export function envsColumns(db: Db, opt?: EnvsOpt) {
+  const k = queryDb(db).k;
+  return {
+    envs: k.selectFrom("build_envs as e").select(ENV_COLUMNS)
       .$if(!!opt?.ids, (s) => s.where(kx.inList(db, "e.id", opt!.ids!)))
       .$if(!!opt?.kind, (s) => s.where("e.kind", "=", opt!.kind!))
       .$if(opt?.enabled !== undefined, (s) => s.where("e.enabled", "=", opt!.enabled ? 1 : 0))
-      .orderBy("e.created_at").orderBy("e.id"), { label: "build.loadEnvs" }),
-    q.all(q.k.selectFrom("build_tasks").select(["id", "env_id", "step", "repo", "number", "plan", "results", "started_at", "claimed_at"]).where("state", "in", ["claimed", "running"])
-      .$if(!!opt?.ids, (s) => s.where(kx.inList(db, "env_id", opt!.ids!))).orderBy("id"), { label: "build.loadEnvs" }),
-  ]));
+      .orderBy("e.created_at").orderBy("e.id"),
+    running: k.selectFrom("build_tasks").select(["id", "env_id", "step", "repo", "number", "plan", "results", "started_at", "claimed_at"]).where("state", "in", ["claimed", "running"])
+      .$if(!!opt?.ids, (s) => s.where(kx.inList(db, "env_id", opt!.ids!))).orderBy("id"),
+  };
+}
+
+/** The environments of envsColumns' rows at `nowMs` (now by default). Pure. */
+export function envsOf(envs: readonly Record<string, unknown>[], running: readonly Record<string, unknown>[], nowMs = Date.now()): EnvRecord[] {
   const by = new Map<string, EnvTask[]>();
-  for (const t of running as RunningRow[]) if (t.env_id) (by.get(t.env_id) ?? by.set(t.env_id, []).get(t.env_id)!).push(toEnvTask(t));
-  const nowMs = opt?.nowMs ?? Date.now();
-  return (envs as EnvDbRow[]).map((r) => toEnv(r, by.get(r.id) ?? [], nowMs));
+  for (const t of running as unknown as RunningRow[]) if (t.env_id) (by.get(t.env_id) ?? by.set(t.env_id, []).get(t.env_id)!).push(toEnvTask(t));
+  return (envs as unknown as EnvDbRow[]).map((r) => toEnv(r, by.get(r.id) ?? [], nowMs));
 }
 
 /**

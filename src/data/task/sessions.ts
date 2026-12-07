@@ -3,6 +3,7 @@
 // (a compare-and-set, an insert the unique index guards), run as a row write (src/db/rows.ts): it takes no writer lock, so the
 // session's turns, a park and a resume never wait for the writes of other items.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
@@ -74,10 +75,12 @@ export async function sessionsOf(db: Db, item: ItemKey): Promise<ItemSession[]> 
 
 /** Every live session, for the sweep that ends those of closed or merged items. 1 statement. */
 export async function liveSessions(db: Db): Promise<ItemSession[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("state", "=", "live").orderBy("id"));
-  return rows.map(sessionOf);
+  return sessionRowsOf(await queryDb(db).all(liveSessionsQuery(db)));
 }
+
+/** The query of liveSessions, for a statement that reads it beside its own; sessionRowsOf maps its rows. */
+export const liveSessionsQuery = (db: Db) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where("state", "=", "live").orderBy("id");
+export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSession[] => rows.map(sessionOf);
 
 /** Records the session a task runs in (tasks.session_id). 1 statement. */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {

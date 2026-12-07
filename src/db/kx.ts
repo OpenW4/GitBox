@@ -395,6 +395,14 @@ export function trimChars(d: D, e: Ex, chars: string): RawBuilder<string | null>
   return pgOf(d) ? sql`btrim(${x(e)}, ${chars})` : sql`trim(${x(e)}, ${chars})`;
 }
 
+/** The integer of the text `e` when it is 1 to `max` ASCII digits (as `/^\d{1,max}$/` tests it), else NULL. */
+export function digitsInt(d: D, e: Ex, max: number): RawBuilder<number | null> {
+  const n = sql.lit(max);
+  return pgOf(d)
+    ? sql`(CASE WHEN ${x(e)} ~ ${sql.lit(`^[0-9]{1,${max}}$`)} THEN (${x(e)})::bigint END)`
+    : sql`(CASE WHEN typeof(${x(e)}) = 'text' AND length(${x(e)}) BETWEEN 1 AND ${n} AND ${x(e)} NOT GLOB '*[^0-9]*' THEN CAST(${x(e)} AS INTEGER) END)`;
+}
+
 /** The size in bytes of the UTF-8 text `e`, as `Buffer.byteLength` counts it. */
 export function byteLength(d: D, e: Ex): RawBuilder<number> {
   return pgOf(d) ? sql`octet_length(${x(e)})` : sql`length(CAST(${x(e)} AS BLOB))`;
@@ -658,6 +666,35 @@ export function rowArray(d: D, q: SelectQueryBuilder<any, any, any>): RawBuilder
 export async function rowValues(db: Db, queries: readonly SelectQueryBuilder<any, any, any>[]): Promise<unknown[][]> {
   const row: Record<string, string | null> | undefined = await queryDb(db).get(queryDb(db).k.selectNoFrom(queries.map((q, k) => rowArray(db, q).as(`c${k}`))));
   return queries.map((_, k) => { const v = row?.[`c${k}`]; return v === null || v === undefined ? [] : (JSON.parse(v) as unknown[]); });
+}
+
+/** A query of `readColumns`; with `skip`, its column is NULL (not read) where `skip` holds. */
+export type ColumnRead = SelectQueryBuilder<any, any, any> | { query: SelectQueryBuilder<any, any, any>; skip: (eb: ExpressionBuilder<DB, never>) => Expression<SqlBool> };
+
+/**
+ * The rows of each query of `cols` in one statement: a `selectNoFrom` with a `jsonRows` column per query, all from one snapshot.
+ * Each query's rows are the ones a read of it alone gives its mapper (the same JSON a fused Postgres wave returns, booleans as
+ * 1/0); null for a query skipped. Same column limits as `jsonRows`.
+ */
+export async function readColumns<K extends string>(db: Db, cols: Readonly<Record<K, ColumnRead>>, label: string): Promise<Record<K, Record<string, unknown>[] | null>> {
+  const q = queryDb(db);
+  const names = Object.keys(cols) as K[];
+  const row = (await q.get(q.k.selectNoFrom((eb) => names.map((n) => columnOf(db, eb as unknown as ExpressionBuilder<DB, never>, cols[n]).as(n))), { alone: true, label })) as Record<string, unknown> | undefined;
+  return Object.fromEntries(names.map((n) => [n, columnRows(row?.[n])])) as Record<K, Record<string, unknown>[] | null>;
+}
+
+/** The select-list expression of one `readColumns` query, for a statement that adds it to its own columns. */
+export function columnOf(d: D, eb: ExpressionBuilder<DB, never>, c: ColumnRead): RawBuilder<string | null> {
+  if (!("skip" in c)) return jsonRows(d, c);
+  return sql<string | null>`(CASE WHEN ${c.skip(eb)} THEN NULL ELSE ${jsonRows(d, c.query)} END)`;
+}
+
+/** The rows of a `columnOf` value as `readColumns` gives them; null for a skipped (NULL) column. */
+export function columnRows(v: unknown): Record<string, unknown>[] | null {
+  if (v === null || v === undefined) return null;
+  const rows = (typeof v === "string" ? JSON.parse(v) : v) as Record<string, unknown>[];
+  for (const r of rows) for (const key in r) if (typeof r[key] === "boolean") r[key] = r[key] ? 1 : 0;
+  return rows;
 }
 
 /**

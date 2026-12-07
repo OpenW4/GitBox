@@ -4,11 +4,13 @@
 // step that writes, and a task job's first run (routing, claim, run, end) and resumed run. Each is measured both ways: with a
 // statement per loader and with the per-item rows in one statement (src/data/item/facts-query.ts), where a step loads the facts
 // once before its transaction (src/item/reduce.ts prepareStep). The bounds are the measured counts with a small margin: work
-// that makes the load cheaper lowers them.
+// that makes the load cheaper lowers them. The kept reads (the runner routing view, the environments, the workspace slot use)
+// and the slot check a claim makes are bounded on their own.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent, ItemKey } from "../src/item/contract.ts";
-import { installFactsDeps, loadFactsMany, shadowFacts } from "../src/item/facts.ts";
+import { installFactsDeps, loadFactsMany, sessionEnvironments, shadowFacts, workspacePool, workspaceSlotFree } from "../src/item/facts.ts";
+import { loadRouteView } from "../src/runner/core-route.ts";
 import { reduceItem } from "../src/item/reduce.ts";
 import type { DbStats } from "../src/db/index.ts";
 import { insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
@@ -26,9 +28,11 @@ const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toIS
  * too (`warmTrips`).
  */
 const BUDGET = {
-  loaders: { cold: { 1: 52, 16: 58, 100: 92 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 116, job: { first: 200, resumed: 80 } },
-  one: { cold: { 1: 21, 16: 21, 100: 21 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 40, job: { first: 80, resumed: 38 } },
+  loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 90, job: { first: 150, resumed: 70 } },
+  one: { cold: { 1: 4, 16: 5, 100: 5 }, warm: { 1: 3, 16: 4, 100: 4 }, step: 24, job: { first: 48, resumed: 32 } },
 } as const;
+/** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
+const KEPT_READ = 1;
 const warmTrips = 3;
 
 // The budgets count one way's statements: the shadow check (AUTOCRAFT_FACTS_SHADOW) loads the facts both ways and is left off
@@ -131,4 +135,22 @@ for (const way of ["loaders", "one"] as const) test(`a task job's first and resu
   console.log(`task job (${way}): first run ${shown(ran.stats)}; resumed ${shown(again.stats)}`);
   assert.ok(ran.stats.statements <= BUDGET[way].job.first, `task job's first run (${way}): ${ran.stats.statements} statements, budget ${BUDGET[way].job.first}`);
   assert.ok(again.stats.statements <= BUDGET[way].job.resumed, `task job resumed (${way}): ${again.stats.statements} statements, budget ${BUDGET[way].job.resumed}`);
+});
+
+test("the routing view, environments and workspace slot use each read in one statement", async () => {
+  const w = await setup(3, "one");
+  await reportingTaskRunner(w.db, "op", 8, "operator");
+  await reportingTaskRunner(w.db, "dev1", 2, "maintainer");
+  await w.db.prepare("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, created_at) VALUES ('pods', 'pods', 'kubernetes', 1, 8, 'k', ?)").run(T0);
+  const nowMs = Date.now();
+  for (const run of ["cold", "warm"]) {
+    const route = await w.db.meter(() => loadRouteView(w.db, nowMs));
+    const envs = await w.db.meter(() => sessionEnvironments(w.db, nowMs));
+    const pool = await w.db.meter(() => workspacePool(w.db, envs.value, nowMs));
+    const free = await w.db.meter(() => w.db.write(() => workspaceSlotFree(w.db, { repo: "app", number: 1 }, nowMs, true, envs.value)));
+    console.log(`kept reads, ${run}: route view ${shown(route.stats)}; environments ${shown(envs.stats)}; slot use ${shown(pool.stats)}; slot check ${shown(free.stats)}`);
+    for (const [name, m] of [["route view", route], ["environments", envs], ["slot use", pool], ["slot check", free]] as const) {
+      assert.ok(m.stats.statements <= KEPT_READ, `${name} (${run}): ${m.stats.statements} statements, budget ${KEPT_READ}`);
+    }
+  }
 });
