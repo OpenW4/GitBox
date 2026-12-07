@@ -25,7 +25,7 @@ export const EVAL_LIMITS = {
   callsPerMergeFactor: 3,
   ciSlowMinMs: 15 * MIN,
   ciSlowFactor: 1.5,
-  /** Builds of the same repo and step in the 7 days that the median needs. */
+  /** Builds of the same repo, step and plan in the 7 days that the median needs. */
   ciSlowMinBuilds: 3,
   podStartMs: 3 * MIN,
   taskStartGapMs: 2 * MIN,
