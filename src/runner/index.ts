@@ -104,7 +104,11 @@ async function serve(): Promise<void> {
   }
   if (lease.epoch) setFence({ role: "runner", epoch: lease.epoch });
   leading = true;
-  const stalls = watchStalls((l) => console.error(`runner: ${l}`));
+  // The watchdog sends the diagnostic report's signal once per block only when Node was started to take it (--report-on-signal,
+  // as the container's entrypoint does): without that, SIGUSR2 would end the process.
+  const reportSignal = process.report.reportOnSignal ? process.report.signal as NodeJS.Signals : null;
+  const stalls = watchStalls((l) => console.error(`runner: ${l}`), { watchdog: { prefix: "runner: ", reportSignal } });
+  console.log(`runner: event loop watchdog on; ${reportSignal ? `a block over 5 s also writes a diagnostic report (${reportSignal})` : "no diagnostic report on a block (start Node with --report-on-signal for one)"}`);
 
   // The switch may take a while: the probes answer meanwhile. What fails here stops the runner, and the next start completes it.
   standbyProbes ??= startHealthServer(workerListen, async () => false, state).catch((e: Error) => (console.error(`runner: startup probes not started: ${e.message}`), null));

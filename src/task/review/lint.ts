@@ -41,7 +41,7 @@ export function reportTexts(report: SessionReport): PublicText[] {
   return out;
 }
 
-export type ReviewLintDeps = { dir(repo: string): string | undefined; semantic(db: Db, ref: string, login: string | null): SemanticDeps };
+export type ReviewLintDeps = { dir(repo: string): Promise<string | undefined>; semantic(db: Db, ref: string, login: string | null): SemanticDeps };
 export const reviewLintDeps: ReviewLintDeps = {
   dir: referenceDir,
   semantic: (db, ref, login) => defaultSemanticDeps(db, ref, login ? { fallbackLogin: login } : {}),
@@ -53,7 +53,7 @@ export async function lintReview(db: Db, task: Task, report: SessionReport, o: {
   if (!texts.length) return [];
   // Conflict reasons are shown to staff only, never posted, so they may name what a statement said.
   const own = statementProblems(texts.filter((t) => !t.field.startsWith("conflicts.")), o.statements.map((text) => ({ text })));
-  const dir = d.dir(task.item.repo);
+  const dir = await d.dir(task.item.repo);
   const ref = await referenceProblems(texts, dir, dir ? d.semantic(db, `${task.item.repo}#${task.item.number}`, o.login) : undefined, { stage: o.stage, otherProblems: own.length });
   const seen = new Set<string>();
   return [...ref, ...own].filter((p) => !seen.has(p.field) && !!seen.add(p.field)).map((p) => ({ field: p.field, message: p.message, text: p.text ?? "" }));
