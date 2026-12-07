@@ -209,14 +209,14 @@ const samePending = (e: Effect | undefined, want: MergeCheckEffect): boolean =>
  * whether it is final, whether a person started or approved the item, and when the check it saw was written. A check that only becomes final is marked so without a
  * write, and one that stays as it is takes the row's change as seen (so a sweep does not look at it again). An item whose pending
  * effect holds something else gets the new one, which settles the older one as superseded (src/data/effects/index.ts
- * insertEffects), so a queued write is never stale for long; one that holds the same, or that is claimed or waiting to be tried again
- * (its next_at is after the pass), is left as it is. The effect has no key, so the
+ * insertEffects), so a queued write is never stale for long; one that holds the same is left as it is. A new one takes the
+ * tries and wait of the write it replaces; one claimed by a run is not settled, and the new one is sent after it. The effect has no key, so the
  * same state can be queued again (after a failed or skipped write, or on a return to an earlier state). Returns how many were queued.
  */
 export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope = {}): Promise<number> {
   const effects: Effect[] = [];
   const wanted = await wantedOf(db, at, o);
-  const pending = wanted.length ? await pendingEffects(db, "merge-check", wanted.filter((w) => w.want).map((w) => w.item)) : new Map<string, { effect: Effect; nextAt: string }>();
+  const pending = wanted.length ? await pendingEffects(db, "merge-check", wanted.filter((w) => w.want).map((w) => w.item)) : new Map<string, Effect>();
   for (const { item, changedAt, row, want, view } of wanted) {
     if (!want) continue;
     let seen = row?.updatedAt ?? null;
@@ -232,10 +232,8 @@ export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope =
         effect.seen = seen;
       }
       // A write still pending would put back what the check no longer should show: this one supersedes it, and its writer finds nothing to change.
-      if (!waiting || samePending(waiting.effect, effect)) continue;
-    } else if (samePending(waiting?.effect, effect)) continue;
-    // A write that is claimed, backing off after a failure or held by a limit keeps its place: a new one would send it early and start its tries again.
-    if (waiting && waiting.nextAt > at) continue;
+      if (!waiting || samePending(waiting, effect)) continue;
+    } else if (samePending(waiting, effect)) continue;
     effects.push(effect);
   }
   // One write for all of them: on Postgres the writer lock is taken once, not once per effect.

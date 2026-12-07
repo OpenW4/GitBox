@@ -20,7 +20,8 @@ const ONE_PENDING: readonly Effect["kind"][] = ["status-comment", "merge-check"]
  * Inserts the effects as pending, in their order (ids grow with it), and returns the ids of those added; an effect whose key
  * exists already is skipped (id 0 is never returned). One status comment and one merge check per item: an older one still
  * waiting would overwrite the new state with a stale one, so it is settled as superseded, unless a run has claimed it (it is being
- * sent; the new one is held back until it settles). 2 statements per 1,000 effects.
+ * sent; the new one is held back until it settles). A merge check takes the tries and wait of the unclaimed ones it replaces. 2 statements
+ * per 1,000 effects, 3 with a merge check.
  */
 export async function insertEffects(db: Db, effects: Effect[], at: string): Promise<number[]> {
   if (!effects.length) return [];
@@ -44,6 +45,19 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
       }
     }
     const k = q.k as any;
+    // A merge check that replaces one waiting to be tried again keeps its tries and its wait: a write that keeps failing is not sent early
+    // by every change of its text, and reaches the final failure health reports. Before the older rows are settled.
+    for (const part of kx.chunks([...newest.values()].filter((n) => n.kind === "merge-check"))) {
+      const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint" }, "v");
+      const older = (eb: any) => eb.selectFrom("main.effects as o").whereRef("o.repo", "=", "v.repo").whereRef("o.number", "=", "v.number").whereRef("o.kind", "=", "v.kind")
+        .where("o.state", "=", "pending").whereRef("o.id", "<", "v.id").where((ob: any) => ob.or([ob("o.leased_until", "is", null), ob("o.leased_until", "<=", at)]));
+      await q.run(k.updateTable("main.effects").from(v)
+        .set((eb: any) => ({
+          tries: eb.fn.coalesce(older(eb).select(eb.fn.max("o.tries").as("t")), eb.lit(0)),
+          next_at: eb.fn.coalesce(older(eb).where("o.next_at", ">", at).select(eb.fn.max("o.next_at").as("n")), eb.val(at)),
+        }))
+        .where((eb: any) => eb("effects.id", "=", eb.ref("v.id"))));
+    }
     for (const part of kx.chunks([...newest.values()].map((n) => ({ ...n, result: JSON.stringify({ superseded: n.id }) })))) {
       const v = kx.valuesTable(db, part, { repo: "text", number: "bigint", kind: "text", id: "bigint", result: "text" }, "v");
       await q.run(k.updateTable("main.effects").from(v)
@@ -100,17 +114,17 @@ export async function releaseEffects(db: Db, rows: readonly { id: number; nextAt
 }
 
 /**
- * The payload of each of `items`' (`repo#number`) newest pending effect of `kind`, with its `nextAt` (a row that is claimed, backing off
- * after a failure or held by a limit has it after now). Other items' rows are not read. 1 statement per 1,000 items.
+ * The payload of each of `items`' (`repo#number`) newest pending effect of `kind`. Other items' rows are not read. 1 statement per
+ * 1,000 items.
  */
-export async function pendingEffects(db: Db, kind: Effect["kind"], items: readonly ItemKey[]): Promise<Map<string, { effect: Effect; nextAt: string }>> {
+export async function pendingEffects(db: Db, kind: Effect["kind"], items: readonly ItemKey[]): Promise<Map<string, Effect>> {
   const q = queryDb(db);
-  const out = new Map<string, { effect: Effect; nextAt: string }>();
+  const out = new Map<string, Effect>();
   for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "repo", "number", "payload", "next_at"]).where("state", "=", "pending").where("kind", "=", kind)
+    const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "repo", "number", "payload"]).where("state", "=", "pending").where("kind", "=", kind)
       .where(kx.refIn(db, "effects", part)).orderBy("id"));
     // Ordered by id: a newer row of the item replaces an older one.
-    for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, { effect: JSON.parse(r.payload) as Effect, nextAt: r.next_at });
+    for (const r of rows) out.set(`${r.repo}#${Number(r.number)}`, JSON.parse(r.payload) as Effect);
   }
   return out;
 }

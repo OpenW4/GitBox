@@ -210,17 +210,25 @@ test("a queued in-progress write is sent in no repo whose queue runs dry or whos
   assert.equal(calls.length, 0, "GitHub gets no call");
 });
 
-test("a queue pass does not supersede a write an outbox run has claimed, and the new write waits for it", async () => {
+test("a queue pass queues the new state behind a write an outbox run has claimed, and gives one that is backing off its tries and wait", async () => {
   const w = await setup();
   assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
   const [first] = await dueEffects(w.db, T1, 50);
   assert.equal((await claimEffects(w.db, [first!.id], T1, "2026-01-02T00:10:00.000Z")).size, 1);
   await w.db.prepare("UPDATE item_state SET wait_ref = 'batch:5', wait_detail = ? WHERE repo = 'app' AND number = 1").run(inCar(HEAD));
-  assert.equal(await queueMergeCheckEffects(w.db, T1), 0, "a claimed write keeps its place");
-  await w.db.prepare("UPDATE effects SET next_at = ? WHERE id = ?").run(T1, first!.id);
-  assert.equal(await queueMergeCheckEffects(w.db, T1), 1, "a pass that finds the claimed row due again may replace it");
-  assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "pending" }], "its claim is still on it");
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1, "the new state is queued");
+  assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "pending" }], "the claimed row is not settled");
   const newer = (await w.rows("SELECT id FROM effects WHERE state = 'pending' AND id > ?", first!.id)) as { id: number }[];
   assert.equal(newer.length, 1);
   assert.ok(!(await dueEffects(w.db, T1, 50)).some((r) => r.id === newer[0]!.id), "the newer write waits for the claimed one");
+
+  // The claimed write failed and backs off: the next change replaces it, and the new row backs off as long and counts its tries.
+  const later = "2026-01-02T01:00:00.000Z";
+  await w.db.prepare("UPDATE effects SET state = 'done' WHERE id = ?").run(newer[0]!.id);
+  await w.db.prepare("UPDATE effects SET leased_until = NULL, tries = 2, next_at = ? WHERE id = ?").run(later, first!.id);
+  await w.db.prepare("UPDATE item_state SET wait_detail = ? WHERE repo = 'app' AND number = 1").run(inCar(HEAD).replace("15", "5"));
+  assert.equal(await queueMergeCheckEffects(w.db, T1), 1);
+  assert.deepEqual(await w.rows("SELECT state FROM effects WHERE id = ?", first!.id), [{ state: "done" }]);
+  const [fresh] = (await w.rows("SELECT tries, next_at FROM effects WHERE state = 'pending'")) as { tries: number; next_at: string }[];
+  assert.deepEqual(fresh, { tries: 2, next_at: later });
 });
