@@ -96,8 +96,8 @@ export const alertsOn = async (db: Db, keys: DiscordKeys, userId: string): Promi
 export function buildQuestionMessage(q: Question, title: string, baseUrl: string | null): string {
   const item = `${soft(q.item.repo, 60)}#${q.item.number}`;
   const lines = [`**${item}** ${soft(title, 120)}`, soft(q.text, 600)];
-  if (q.recommendation.length) {
-    lines.push(soft(t("A yes runs: {commands}.", { commands: commandsText(q.recommendation) }), 300));
+  if (q.recommendation.length || (q.cause.kind === "cannot" && q.cause.carry)) {
+    lines.push(soft(q.recommendation.length ? t("A yes runs: {commands}.", { commands: commandsText(q.recommendation) }) : t("A yes carries it to a pull request of AutoCraft's own."), 300));
     lines.push(t("Answer with /autocraft do, for example: yes {ref}", { ref: item }));
   } else {
     lines.push(t("Answer with /autocraft do and what to do, for example: hold {ref}", { ref: item }));

@@ -140,8 +140,10 @@ export type Car = {
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
   /**
-   * The PRs of red car `parentId` moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that
-   * car's triage, culprit call, reruns and first failed job. A moved car is never moved again.
+   * The PRs of a red car moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that car's
+   * triage, culprit call, reruns and wait note. `parentId` names that red car, or, for a moved car rebuilt while it waits for its
+   * triage (outside.ts rebuildUnder), the moved car it rebuilt, whose parents lead back to the red car (outside.ts movedFrom). A
+   * moved car is never moved again.
    */
   moved: boolean;
   /** One public-safe line: why it waits, ended or failed. */

@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { checkoutRoot, pruneCheckouts, touchCheckout } from "./checkout.ts";
+import { checkoutRoot, pruneCheckoutsSoon, touchCheckout } from "./checkout.ts";
 import { SHARED_NAME } from "./command.ts";
 import { ownerOf } from "../owners.ts";
 
@@ -75,7 +75,7 @@ export async function repoDocsFor(repo: string, branch: string, d: DocsDeps = de
       mkdirSync(dirname(dest), { recursive: true });
       try { renameSync(tmp, dest); } catch (e) { rmSync(tmp, { recursive: true, force: true }); if (!existsSync(dest)) throw e; }
     } else touchCheckout(dest);
-    pruneCheckouts(root, MAX_AGE_MS);
+    pruneCheckoutsSoon(root, MAX_AGE_MS);
     return readdirSync(dest).length ? dest : null;
   } catch (e) {
     console.log(`  repo docs ${repo}: ${String((e as Error).message).slice(0, 150)}; asking without them`);

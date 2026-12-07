@@ -109,6 +109,26 @@ export function jsonEachField<A extends string>(d: D, e: Ex, key: string, alias:
 }
 
 /**
+ * The string at `key` of each value of the JSON object at `path` in `e` (`$.calls` of `{"calls":{"a":{"call":"7"}}}` gives "7"):
+ * `from` is the table expression to join (as `jsonEach`), `value` the string, NULL for a value that is not an object or has no
+ * such key. Text that is not valid JSON, NULL, and a path that is missing or holds no object give no rows.
+ */
+export function jsonObjectValues<A extends string>(d: D, e: Ex, path: string, key: string, alias: A): { from: AliasedRawBuilder<{ value: string }, A>; value: RawBuilder<string | null> } {
+  if (pgOf(d)) {
+    const at = sql`(${x(e)})::json #> ${sql.raw(pgPath(path))}`;
+    return {
+      from: sql<{ value: string }>`LATERAL (SELECT v.value ->> ${sql.lit(key)} AS value FROM json_each(CASE WHEN (${x(e)}) IS JSON THEN CASE json_typeof(${at}) WHEN 'object' THEN ${at} ELSE '{}'::json END ELSE '{}'::json END) AS v)`.as(alias),
+      value: sql`${sql.ref(`${alias}.value`)}`,
+    };
+  }
+  const p = sql.raw(quote(path));
+  return {
+    from: sql<{ value: string }>`json_each(CASE WHEN json_valid(${x(e)}) THEN CASE json_type(${x(e)}, ${p}) WHEN 'object' THEN json_extract(${x(e)}, ${p}) ELSE '{}' END ELSE '{}' END)`.as(alias),
+    value: sql`(CASE ${sql.ref(`${alias}.type`)} WHEN 'object' THEN json_extract(${sql.ref(`${alias}.value`)}, ${sql.lit(`$.${key}`)}) END)`,
+  };
+}
+
+/**
  * The elements of a JSON array of findings with their `severity` and the JSON type of their `blocking.class` ("null" when the class is
  * null, NULL when the element names no class). Same array handling as jsonEachField.
  */

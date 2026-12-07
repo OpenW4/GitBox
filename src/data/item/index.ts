@@ -434,8 +434,9 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * Waits that come due in (`after`, `now`]: backoff and paused with a limit at their `until`, infra waits at their detail's
  * `until` (the end of a task's backoff, when it has one) and at each INFRA_RECHECK_MS mark after their `wait_since`, `github`
  * waits on an autorepin's upstream at their start and each UPSTREAM_POLL_MS mark after it, `ci` waits at their report bound
- * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), and `github` waits on a changes-requested review at its takeover (`takeoverAt`,
- * CORE_TIMERS "Review takeover"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * (`reportBy`, CORE_TIMERS "CI report bound") and their settle bound (`settleBy`, CORE_TIMERS "CI settle bound"), `github` waits on a changes-requested review at its takeover (`takeoverAt`,
+ * CORE_TIMERS "Review takeover"), and `github` mirror waits on a head's unread checks at their report bound (the detail's `until`,
+ * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
@@ -458,9 +459,15 @@ export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?
     }
     const upstream = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "github"));
     for (const r of upstream) {
-      const detail = parse<{ what?: string; takeoverAt?: unknown }>(r.wait_detail as string | null, {});
+      const detail = parse<{ what?: string; takeoverAt?: unknown; until?: unknown }>(r.wait_detail as string | null, {});
       if (detail.what === "changes-requested" && typeof detail.takeoverAt === "string") {
         const at = Date.parse(detail.takeoverAt);
+        if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
+        continue;
+      }
+      // A mirror wait on unread checks, at the end of its report bound (GithubWait `until`).
+      if (detail.what === "mirror" && typeof detail.until === "string") {
+        const at = Date.parse(detail.until);
         if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
         continue;
       }

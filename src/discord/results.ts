@@ -28,6 +28,7 @@ import type { ItemRef } from "../commands/parsed.ts";
 import * as dc from "../data/discord/index.ts";
 import type { FollowPost } from "../data/discord/index.ts";
 import { loadStatusCommentIds } from "../data/github/index.ts";
+import { loadItems } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { itemId, type View } from "../item/contract.ts";
@@ -53,9 +54,12 @@ export const FAIL_MAX_MS = 30 * 60_000;
 /** Result texts kept in memory by hash. */
 const TEXT_CACHE = 200;
 
-/** What the thread shows of one item. `result`: the parts and the question's line, null while no question waits or where only status may show. */
+/**
+ * What the thread shows of one item. `result`: the parts and the question's line, null while no question waits or where only status
+ * may show. `head`: a pull request's head in the mirror ('' for an issue), recorded with each post (FollowPost.head).
+ */
 export type ItemView = {
-  ref: ItemRef; key: string; url: string; status: string; detail: DiscordDetail;
+  ref: ItemRef; key: string; url: string; status: string; detail: DiscordDetail; head: string;
   result: { key: string; parts: ResultPart[]; rec: string | null } | null;
 };
 
@@ -117,7 +121,8 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
 export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<string, Glance>): Promise<Map<string, ItemView>> {
   const out = new Map<string, ItemView>();
   if (!refs.length) return out;
-  const [g, statuses] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs)]);
+  const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
+  const [g, statuses, mirror] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs), loadItems(db, keys, "pr")]);
   for (const ref of refs) {
     const key = shortKey(ref);
     const status = statuses.get(key), at = g.get(key);
@@ -126,6 +131,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
     const asking = v.state === "asking" && !!v.question;
     out.set(key, {
       ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: statusOf(v), detail,
+      head: v.kind === "pr" ? mirror.get(key)?.head_oid ?? "" : "",
       result: asking && detail === "full" ? {
         // Keyed by the question: a new question posts anew, a change of the open one's parts edits its message.
         key: `q:${v.question!.id}`,
@@ -316,20 +322,20 @@ export class ThreadResults {
           if (msg && await this.#edit(f, msg, { components: linkRow(v) })) { await save({ ...prev!, linkHash, at }); continue; }
         }
         const body = { content: await this.#resultText(v, resultHash), components: linkRow(v) };
-        if (same && msg && await this.#edit(f, msg, body)) { await save({ ...prev!, statusHash, resultHash, linkHash, at }); continue; }
+        if (same && msg && await this.#edit(f, msg, body)) { await save({ ...prev!, statusHash, resultHash, linkHash, head: v.head, at }); continue; }
         const sent = await sendToFollow(rest, f.target, body);
         const sealed = keys.seal({ guildId: f.target.guildId, channelId: f.target.channelId, messageId: sent.id, at }, sealAad(base));
-        await save({ ...base, statusHash, resultKey: v.result.key, resultHash, linkHash, sealed, at });
+        await save({ ...base, statusHash, resultKey: v.result.key, resultHash, linkHash, sealed, head: v.head, at });
         continue;
       }
       // The item may show only its status now: its earlier result message keeps no parts or recommendation.
       if (v.detail === "status" && prev?.resultKey) {
         if (msg) await this.#edit(f, msg, { content: `**${v.key}** ${v.status}`, components: rows([button(v.key, v.url)]) });
-        await save({ ...prev, statusHash, resultKey: "", resultHash: "", linkHash: "", sealed: "", at });
+        await save({ ...prev, statusHash, resultKey: "", resultHash: "", linkHash: "", sealed: "", head: v.head, at });
         continue;
       }
       if (prev?.statusHash === statusHash) continue;
-      changed.push({ v, post: { ...base, statusHash, resultKey: prev?.resultKey ?? "", resultHash: prev?.resultHash ?? "", linkHash: prev?.linkHash ?? "", sealed: prev?.sealed ?? "", at } });
+      changed.push({ v, post: { ...base, statusHash, resultKey: prev?.resultKey ?? "", resultHash: prev?.resultHash ?? "", linkHash: prev?.linkHash ?? "", sealed: prev?.sealed ?? "", head: v.head, at } });
     }
     if (changed.length) {
       const content = changed.map(({ v }) => `**${v.key}** ${v.status}`).join("\n").slice(0, RESULT_MAX);
