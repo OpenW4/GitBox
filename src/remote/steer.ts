@@ -1,7 +1,7 @@
 // Steering a running call: a message for a call that a Task Runner runs now, which the runner writes to the harness as a further
 // user turn (protocol TaskBundle.steer). The message is queued for the call's live lease and goes out in its heartbeat replies until a
 // heartbeat acknowledges it (calls.ts leaseHeartbeat). A call that is not leased, or whose lease cannot be steered (a runner before
-// protocol 6, Codex, a call without stream-json output), takes no message: the sender is told it was not delivered and falls back.
+// protocol 6 or older than STEER_HELPER, Codex, a call without stream-json output), takes no message: the sender is told it was not delivered and falls back.
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { HttpError } from "../dash/server/util.ts";
 import type { Role } from "../dash/types.ts";
@@ -9,6 +9,7 @@ import type { Db } from "../db/index.ts";
 import { addAudit } from "../data/control/index.ts";
 import { insertSteer, loadSteers, loadSteerTarget, type SteerRecord } from "../data/runners/index.ts";
 import { scrub } from "../runner/scrub.ts";
+import { STEER_HELPER } from "./calls.ts";
 import { STEER_PENDING_MAX, STEER_TEXT_MAX } from "./protocol.ts";
 
 /** The longest sender name kept with a message. */
@@ -32,7 +33,7 @@ export async function steerCall(db: Db, callId: number, text: string, by: string
   const r = await insertSteer(db, { callId, text: body, by: sender, now: nowMs });
   if (r === "full") return { delivered: false, reason: `${STEER_PENDING_MAX} messages already wait for the Task Runner to take them; send this one after it has` };
   if (r === "lost") return { delivered: false, reason: "the Task Runner running the call stopped answering: its lease is lost" };
-  if (r === "unsteerable") return { delivered: false, reason: "the Task Runner running the call cannot steer it (a runner before protocol 6, a Codex harness, or a call without stream-json output)" };
+  if (r === "unsteerable") return { delivered: false, reason: `the Task Runner running the call cannot steer it (a runner before protocol 6 or older than the steering minimum ${STEER_HELPER}, a Codex harness, or a call without stream-json output)` };
   if ("state" in r) return { delivered: false, reason: r.state === null ? "no such model call" : r.state === "queued" ? "the call is not running: it waits for a Task Runner" : `the call is not running: it is ${r.state}` };
   return { queued: true, seq: r.seq };
 }

@@ -436,6 +436,26 @@ test("a ci-fix on a fork's branch, seeded at a merge that brings in workflow cha
     assert.equal(refusedEnd.cannot, undefined, "a failure that is not the change's on the head is no fork-workflows cannot");
     assert.equal(refused.length, 3);
     assert.equal(edits.length, 0);
+
+    // The cut turn's note reads a change that conflicts on the head, and the next turn reports failed without a read: the end is
+    // the session's own failure, not the head's.
+    edits.push({ "a.txt": "ONE!\n" });
+    turns = 0;
+    gated.length = 0;
+    const giving: SessionDeps = {
+      ...session,
+      async turn(o: TurnRequest) {
+        prompts.push(o.prompt);
+        if (turns++ === 0) return { callId: "1", report: null, cost: 0, stopped: { limit: "turns", error: "cut", lastText: null } };
+        return { callId: "1", report: { outcome: "failed", summary: "Cannot fix the test" } satisfies SessionReport, cost: 0 };
+      },
+    };
+    const gaveUp = await runCiFix(db, fixTask, run, { ...deps, session: giving });
+    assert.ok(gaveUp.end === "outcome" && gaveUp.outcome === "failed", JSON.stringify(gaveUp));
+    assert.doesNotMatch(gaveUp.why, /does not apply cleanly/);
+    assert.equal(gaveUp.cannot, undefined, "a note's conflict does not make a later failed end a fork-workflows cannot");
+    assert.equal(edits.length, 0, "the note read the conflicting change");
+    assert.equal(gated.length, 0);
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
