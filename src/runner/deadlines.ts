@@ -4,7 +4,7 @@
 import { GROOM_MAX_CHECKS } from "../groom/schedule.ts";
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
 import { TRY_TURNS_MAX } from "../task/session.ts";
-import { TURN_QUEUE_WAIT_MS } from "../remote/view.ts";
+import { TURN_QUEUE_WAIT_MS } from "./core-route.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 

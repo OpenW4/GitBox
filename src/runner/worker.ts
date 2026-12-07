@@ -12,11 +12,11 @@ const db = await connectDb((workerData as { dbTarget: string }).dbTarget, { role
 // The planner reads the app's slug; a thread has its own module state, so it opens its own store.
 await openAppKeys(db).catch((e: Error) => console.error(`planner: GitHub App keys not read: ${e.message}`));
 
-parentPort!.on("message", async (m: WorkerTask) => {
+parentPort!.on("message", (m: WorkerTask) => void (async () => {
   try {
     const result = await detectAutopilot(db, m.nowMs === undefined ? {} : { nowMs: m.nowMs });
     parentPort!.postMessage({ id: m.id, ok: true, result } satisfies WorkerReply);
   } catch (e) {
     parentPort!.postMessage({ id: m.id, ok: false, error: (e as Error).stack ?? String(e) } satisfies WorkerReply);
   }
-});
+})());

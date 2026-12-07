@@ -393,7 +393,7 @@ async function execute(db: Db, task: Task, run: TaskRun, deps: Partial<CoreDeps>
   const at = clock();
   // The run's turns and cost were added turn by turn (noteRun).
   await finish(db, task, run.id, end, at);
-  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.outcome}`);
+  log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: ${end.end === "infra" ? `infra (${end.layer}): ${end.error}` : end.end === "stopped" ? `stopped (${end.limit}): ${end.error}` : end.end === "fault" ? end.error : end.end === "unread" ? `diff unread: ${end.error}` : end.end === "source-size" ? `source size: ${end.error}` : end.end === "clone-incomplete" ? `clone incomplete: ${end.error}` : end.outcome}`);
 }
 
 /**
@@ -643,12 +643,15 @@ async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<string[]>
   return [...tracked.keys()].filter((r) => due.has(r)).sort();
 }
 
-/** A merge pass as events: each item's merge event, then each batch's move as a re-check of its members and the cars behind. */
+/**
+ * A merge pass as events: each item's merge event, then each batch's move as a re-check of its members and the cars behind. A car
+ * that forms re-checks no PR waiting in the queue: its members moved on their `joined-car` events, and the pass tells each queued
+ * PR whose place changed with a `car-place` event.
+ */
 export async function emitPass(db: Db, pass: MergePass, at: string): Promise<void> {
   for (const e of pass.events) await emit(db, { item: e.item, at, kind: "merge-event", event: e });
   for (const b of pass.batches) {
     const keys: RecheckKey[] = [{ kind: "ci", ref: refs.batch(b.batch) }, { kind: "item", ref: refs.batch(b.batch) }];
-    if (b.change === "formed") keys.push({ kind: "ci", ref: refs.queue(b.repo) });
     const event: RecheckEvent = { kind: "batch-changed", repo: b.repo, batch: b.batch, change: b.change, at, keys };
     await emit(db, event);
   }

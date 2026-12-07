@@ -74,16 +74,6 @@ export function heldUntil(s: RunnerSnapshot, login: string, nowMs: number, o?: {
   return ends.length ? Math.min(...ends) : null;
 }
 
-/** The turn queue limit: an item session turn's give-back check's `holdMs` and, except for a sibling pass, which sets none, its caller's queue limit. */
-export const TURN_QUEUE_WAIT_MS = 30 * 60_000;
-
-/**
- * Whether a call that has waited `queuedMs` in the queue is kept for a hold that ends at `until` (heldUntil): the end is ahead and
- * comes before the call's time in the queue reaches `holdMs` (src/runner/core-route.ts giveBackCheck; the no-taker sweep). Pure.
- */
-export const holdKeeps = (until: number | null, nowMs: number, queuedMs: number, holdMs: number): boolean =>
-  until !== null && until > nowMs && queuedMs < holdMs && until - nowMs <= holdMs - queuedMs;
-
 /**
  * A runner that is claiming: a lease of it heartbeat within LIVE_LEASE_MS, or its last claim that found nothing is within
  * IDLE_FRESH_MS. A runner that reports its status but claims nothing is not.

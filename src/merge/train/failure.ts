@@ -21,12 +21,14 @@
 //    verdict, a wait that ran out, or a car rebuilt with the fix that fails one of its jobs again (the fix is retired) goes on as cases
 //    1 to 3 with the culprit call. One triage per PR head, in any car.
 //
-// A red car of two or more PRs that goes to its triage, waits for its culprit call or waits for the car below, with PRs to run under
-// it (cars above it, or PRs that wait in no car), moves to the top of the train once (moveRed): the other PRs are packed on its base
-// and start at once, and its PRs are built on top of them as a `moved` car that carries the diagnosis, whose verdict is carried out
-// on that car. Only a moved car, or a car with nothing to run under it, keeps cars above it waiting: while its triage session runs,
-// the CI of every car above it is cancelled (pauseAbove), and a fix, an ejection or a split rebuilds or ends those cars; otherwise
-// they are rebuilt on the red car as they were once the session ended or its wait ran out (resumePaused).
+// A red car of two or more PRs that goes to its triage, waits for its culprit call or waits for a lower car that still runs with its
+// failure read and new (the car right under it ended green), with PRs to run under it (cars above it, or PRs that wait in no car),
+// moves to the top of the train once (moveRed): the other PRs are packed on its base and start at once, and its PRs are built on top
+// of them as a `moved` car that carries the diagnosis, whose verdict is carried out on that car. While its failure is not read
+// because the car below still runs, it stays where it is and the cars above run on. Only a moved car, or a car with nothing to run
+// under it, keeps cars above it waiting: while its triage session runs, the CI of every car above it is cancelled (pauseAbove), and a
+// fix, an ejection or a split rebuilds or ends those cars; otherwise they are rebuilt on the red car as they were once the session
+// ended or its wait ran out (resumePaused).
 //
 // Every ejection is a merge_ejections row whose outcome is settled by the rebuilt cars: `held` when the failure left with the PR,
 // `wrong` when it stayed. decideFailure is pure; handleFailures reads the facts, decides and carries the verdict out.
@@ -349,9 +351,12 @@ export async function failureFacts(ctx: PassCtx, train: Train, car: Car, reading
   if (car.culpritCall !== null) {
     // The read ended before the car's rerun: its answer was used; the rerun failing again leaves no culprit.
     if (car.ciReruns > 0 || !calls) return facts;
-    const read = await calls.read(ctx.db, car.culpritCall, cars.flatMap((c) => c.members.map((m) => m.number)));
+    // The read goes by the PRs the call was asked about: a moved car (moveRed) carries a call asked over the failed cars that were
+    // above it, which are packed below it now, so its own cars are not all the call names.
+    const asked = (await calls.asked?.(ctx.db, car.culpritCall)) ?? cars.flatMap((c) => c.members.map((m) => m.number));
+    const read = await calls.read(ctx.db, car.culpritCall, asked);
     if (read.state === "waiting") return { ...facts, culprits: "asking" };
-    return { ...facts, culprits: culpritsOf(read, cars, ctx.log) };
+    return { ...facts, culprits: culpritsOf(read, asked, cars, ctx.log) };
   }
   if (!calls || belowRunning || ctx.dryRun) return facts;
   for (const c of aboveCars) await logOf(c);
@@ -620,9 +625,10 @@ function movable(ctx: PassCtx, train: Train, car: Car): boolean {
 }
 
 /**
- * Moves red car `car` to the top of the train while its failure is diagnosed (its triage runs, or it waits for its culprit call or
- * for the car below), so the other PRs do not wait for the diagnosis: the car and every car above it end, and the PRs of the cars
- * above with the PRs that wait in no car are packed on its base and start at once (outside.ts rebuildFrom, as after an ejection).
+ * Moves red car `car` to the top of the train while its failure is diagnosed (its triage runs, or it waits for its culprit call or,
+ * with its failure read and new against the green car right under it, for a lower car that still runs), so the other PRs do not wait
+ * for the diagnosis: the car and every car above it end, and the PRs of the cars above with the PRs that wait in no car are packed on
+ * its base and start at once (outside.ts rebuildFrom, as after an ejection).
  * Its own PRs, those still queued at their car heads and the one its running triage took out of the queue, are built as one car on
  * top of them, with this car as its parent. That car is `moved` and carries the triage, the culprit call, the reruns and the wait
  * note, so the verdict is read and carried out on it; its PRs do not leave the train, so the triage goes on. The train after
@@ -944,13 +950,23 @@ const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.get
 export type FailureOutcome = { train: Train; red: Car | null };
 
 /**
- * The waits of a red car that has new failures and no rerun coming: it does not land as it is. Not the culprit call, which no
- * timer bounds.
+ * The waits of a red car that has new failures, or a failure not read yet while a car below still runs, and no rerun coming: it does
+ * not land as it is, and no car is stacked on it. Not the culprit call, which no timer bounds, nor a failure unread with no car below
+ * running (log-unread).
  */
 const RED_WAITS: ReadonlySet<string> = new Set(["below-running"]);
 
-/** The waits of a red car that move it to the top of the train (moveRed), besides its triage. */
+/**
+ * The waits of a red car that move it to the top of the train (moveRed), besides its triage. The wait for the car below moves it only
+ * once its failure was read and found new (movesOn): until then it may be a known flake, rerun on its own, or a failure the car below
+ * has too, so the car stays where it is and the cars above keep their CI.
+ */
 const MOVE_WAITS: ReadonlySet<string> = new Set(["culprit-call", "below-running"]);
+
+/** Whether wait `verdict` moves the red car with `facts` to the top of the train (MOVE_WAITS). */
+const movesOn = (verdict: FailureVerdict, facts: FailureFacts): boolean =>
+  verdict.kind === "wait" && MOVE_WAITS.has(verdict.why)
+  && (verdict.why !== "below-running" || (facts.failing !== "unread" && facts.failing.length > 0));
 
 /** The lowest red car's turn in handleFailures. Returns the train after. */
 async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>, o: FailureOptions): Promise<FailureOutcome> {
@@ -987,8 +1003,9 @@ async function handleLowestRed(ctx: PassCtx, train: Train, readings: ReadonlyMap
     if (lineage.length) await settleEjections(ctx.db, ctx.repo, lineage.map((e) => e.id), "held");
   }
   const after = await applyVerdict(ctx, train, car, reading, facts, verdict, o);
-  // A car that waits for its culprit call or the car below moves to the top, so the other PRs do not wait with it.
-  if (verdict.kind === "wait" && MOVE_WAITS.has(verdict.why) && movable(ctx, after, car)) {
+  // A car that waits for its culprit call, or for the car below with a new failure read, moves to the top, so the other PRs do not
+  // wait with it. One whose failure is unread while the car below runs stays: the cars above keep running.
+  if (movesOn(verdict, facts) && movable(ctx, after, car)) {
     const moved = await moveRed(ctx, after, car, o);
     if (moved) return { train: moved.train, red: null };
   }

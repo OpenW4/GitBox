@@ -8,13 +8,12 @@ import { taskChoiceOf } from "../../src/remote/my-tasks.ts";
 
 const CORE_TASK_CHOICES = ["review", "fixup", "fix", "postmerge"];
 import type { EarlierCall, SessionDeps, TurnReply, TurnRequest } from "../../src/task/session.ts";
-import { TURN_QUEUE_WAIT_MS } from "../../src/remote/view.ts";
 import type { InfraLayer, SessionReport, TaskKind } from "../../src/task/contract.ts";
 import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../src/task/contract.ts";
 import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/view.ts";
-import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
+import { GIVE_BACK_AFTER_MS, TURN_QUEUE_WAIT_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
 import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";
 import { pairKey, send, type SimState } from "./world.ts";

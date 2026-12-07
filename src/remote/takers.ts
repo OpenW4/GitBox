@@ -24,10 +24,11 @@ import type { ItemRef } from "../../web/src/api/types.ts";
 import { scaled } from "./time-scale.ts";
 import type { Db } from "../db/index.ts";
 import { loadSweepState, loadTakerSignature, loadUserSettings, pickerLoginsOf, saveTakerSweep, takeableBound, withdrawGoneCalls } from "../data/runners/index.ts";
-import { canWriteOf, freeSlotsOf, heldUntil, holdKeeps, isActive, itemFilterIn, loadView, settingsOf, takersIn, TURN_QUEUE_WAIT_MS, type RemoteView, type Runner } from "./view.ts";
+import { canWriteOf, freeSlotsOf, heldUntil, isActive, itemFilterIn, loadView, settingsOf, takersIn, type RemoteView, type Runner } from "./view.ts";
 import { itemFilterOf } from "./task-items.ts";
 import { STATUS_FRESH_MS } from "./helpers.ts";
 import { slotsOf } from "./interactive-slots.ts";
+import { keepsForHold, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 
 /** How long a queued call may have no taker before it is withdrawn, and a pipeline-on repo before the health check warns. */
 export const NO_TAKER_MS = scaled(10 * 60_000);
@@ -319,7 +320,7 @@ const inQueueMs = (c: Cand, nowMs: number): number => c.queuedMs + (c.queuedSinc
  * that counts and is not an item session's turn kept for its login's known hold gets the same mark (no_taker_since), and is withdrawn once
  * the mark is NO_TAKER_MS old. Before that, queued calls whose items all merged or closed are withdrawn (withdrawGoneCalls), so one the sync
  * did not see close (queued before that rule, say) ends here; their jobs skip the item. A turn is kept for that hold while its login's runners
- * reported when they are back (heldUntil) and that end comes before the turn's time in the queue reaches TURN_QUEUE_WAIT_MS (holdKeeps, as its
+ * reported when they are back (heldUntil) and that end comes before the turn's time in the queue reaches TURN_QUEUE_WAIT_MS (keepsForHold, as its
  * give-back check keeps it); any other bound call, or a later end, is marked like the rest. One statement, one read wave and one write transaction.
  * Then `stalled` gets the calls that cannot run now (StalledHook). Returns the
  * number of calls withdrawn.
@@ -339,7 +340,7 @@ export async function sweepTakers(db: Db, nowMs: number = Date.now(), o: { stall
     // Any other bound call, or a later end, gets the usual wait.
     const own = c.parent_id !== null || c.seen_at < nowMs - CALLER_STALE_MS || pickCounts(c, nowMs, (who) => pickers.has(who))
       || (c.forLogin !== null && c.itemSession === true
-        && holdKeeps(heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true }), nowMs, inQueueMs(c, nowMs), TURN_QUEUE_WAIT_MS));
+        && keepsForHold(heldUntil(st.snapshot, c.forLogin, nowMs, { tier: c.tier, accepted, workspace: c.workspace === true }), nowMs, inQueueMs(c, nowMs), TURN_QUEUE_WAIT_MS));
     if (own || takes(c)) {
       if (since !== undefined) plan.clear.push(c.id);
     } else if (since === undefined) plan.mark.push(c.id);
