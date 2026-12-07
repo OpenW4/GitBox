@@ -326,11 +326,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
 
   const list = expandAnswer(commands, o.question);
   // `after`: the work this message sets waits for those items (ItemRow.after). Goal or pushing work sent without one ends the
-  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it.
+  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it. The reply names only the items that still
+  // hold (ApplyContext.holds): one that has landed no longer held anything, so it leaves the row silently.
   const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
   const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
   if (clearsAfter) {
-    lines.push(t("No longer waits for {items}.", { items: (r.after ?? []).map(itemId).join(", ") }));
+    const waiting = (r.after ?? []).filter((k) => (o.holds ?? []).some((h) => h.source === "after" && itemId(h.item) === itemId(k)));
+    if (waiting.length) lines.push(t("No longer waits for {items}.", { items: waiting.map(itemId).join(", ") }));
     delete r.after;
   }
   // While a dependency holds the work, pushing work waits in the requests: next() starts it once each has landed.
