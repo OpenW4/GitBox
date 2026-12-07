@@ -669,10 +669,11 @@ function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiF
   const skipped = (e: EffectRow): boolean => e.state === "done" && typeof (e.result as { skipped?: unknown } | null)?.skipped === "string";
   const last = [...sent].reverse().find((e) => !skipped(e));
   if (!last) return { sent: sent.length, last: null };
-  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown } | null;
+  const r = last.result as { runs?: unknown; rerun?: unknown; ciRun?: unknown; ours?: unknown } | null;
   // `ciRun`: the AutoCraft CI run the restart ran again, beside the workflow runs it reran.
   const ci = typeof r?.ciRun === "number" ? 1 : 0;
-  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error } };
+  const ours = r?.ours === true ? { ours: true as const } : {};
+  return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error, ...ours } };
 }
 
 /**

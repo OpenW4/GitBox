@@ -98,8 +98,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
 
 export type EffectState = "pending" | "done" | "failed";
 
-/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran; `ciRun`: the AutoCraft CI run it ran again (counted in `runs`). */
-export type RestartResult = { runs: number; cancelled: number[]; rerun: number[]; ciRun?: number };
+/**
+ * What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran; `ciRun`: the
+ * AutoCraft CI run it ran again (counted in `runs`); `ours`: the repo's CI is run by AutoCraft, so a later restart can rerun its
+ * run even where this one reran nothing.
+ */
+export type RestartResult = { runs: number; cancelled: number[]; rerun: number[]; ciRun?: number; ours?: true };
 
 /** One outbox row. */
 export type EffectRow = {

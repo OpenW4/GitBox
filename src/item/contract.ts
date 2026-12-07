@@ -926,9 +926,10 @@ export type CiFacts = {
   /**
    * The `restart-ci` effects sent at this head (design 5.1): how many (the next one's key), and the newest one the outbox did
    * not skip (an item asking or parked skips it): pending, done with the runs it found and those it reran, or failed for good.
-   * `at`: when it settled, or was added while pending. Null for none.
+   * `at`: when it settled, or was added while pending. `ours`: the repo's CI is run by AutoCraft (RestartResult.ours), so another
+   * restart can rerun its run even after one that reran nothing. Null for none.
    */
-  restart?: { sent: number; last: { state: "pending" | "done" | "failed"; at: string; runs: number | null; rerun: number | null; error: string | null } | null } | null;
+  restart?: { sent: number; last: { state: "pending" | "done" | "failed"; at: string; runs: number | null; rerun: number | null; error: string | null; ours?: true } | null } | null;
   /**
    * A repo with no CI, an item with goal merge, and no GitHub check at the head (design Q5): AutoCraft's build and test of the
    * head, which `state` and the failing check read in place of GitHub's checks. Absent otherwise.

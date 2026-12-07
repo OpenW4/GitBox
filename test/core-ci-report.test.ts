@@ -1,6 +1,7 @@
 // CI that never reports, and a repo with no CI (design 5.1, Q5). A head with no check waits `ci` until its report bound, then
 // restarts its workflow runs once, and after the next bound (or with no run to restart) asks the approver `cannot`, since only
-// a person can start CI; a yes restarts the runs once more. The report timer brings the item back at the bound. In a repo with no CI, AutoCraft's build and test of the head is its check:
+// a person can start CI; a yes restarts the runs once more where another restart could rerun something, and after a restart that
+// reran nothing only waits for a check or a new head. The report timer brings the item back at the bound. In a repo with no CI, AutoCraft's build and test of the head is its check:
 // nothing is green before it passed, a failure starts a ci-fix on its log, and the gate's build of AutoCraft's own push counts.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
@@ -113,6 +114,37 @@ test("CI that never reports: the ci wait until the bound, one restart, then a qu
   const reported = waitOf(next(pr(new Date(reportBy(again) + 60_000).toISOString(), { state: "pending", total: 1, running: 1, restart: restart("done", past, 2) })));
   assert.equal(reported.wait.kind, "ci");
   assert.equal((reported.wait.detail as { reportBy?: string }).reportBy, undefined);
+});
+
+test("after a restart that reran nothing, the ci-silent question offers no yes, and a yes sends no second restart at the head", () => {
+  const past = at(40), later = at(50);
+  const fruitless = (runs: number, ours = false) => ({ sent: 1, last: { state: "done" as const, at: past, runs, rerun: 0, error: null, ...(ours ? { ours: true as const } : {}) } });
+  for (const runs of [2, 0]) {
+    // Asked at once, naming what ends it instead of a restart that would find the same ended runs.
+    const q = askOf(next(pr(past, { restart: fruitless(runs) })));
+    assert.equal(q.cause.kind === "cannot" && q.cause.rule, "ci-silent");
+    assert.doesNotMatch(q.text, /reply yes/);
+    assert.match(q.text, /new head/);
+    // A yes after it: the item waits on CI, with no restart-ci at HEAD and no question again.
+    const yes = next(pr(later, { restart: fruitless(runs) }, { triesSince: later }));
+    const w = waitOf(yes);
+    assert.equal(w.wait.kind, "ci");
+    assert.deepEqual(w.effects, []);
+    // Still nothing later on: no bound passes it.
+    const much = waitOf(next(pr(at(600), { restart: fruitless(runs) }, { triesSince: later })));
+    assert.deepEqual(much.effects, []);
+  }
+
+  // In a repo whose CI AutoCraft runs, a later restart can rerun its run: the yes is offered and restarts once more, under a new key.
+  const ours = askOf(next(pr(past, { restart: fruitless(0, true) })));
+  assert.match(ours.text, /reply yes/);
+  const again = waitOf(next(pr(later, { restart: fruitless(0, true) }, { triesSince: later })));
+  assert.deepEqual(again.effects.map((e) => [e.kind, e.key]), [["restart-ci", `restart-ci:${REPO}#7:${HEAD}:2`]]);
+
+  // A failed restart still offers the yes, and a yes restarts once more.
+  const failed = { sent: 1, last: { state: "failed" as const, at: past, runs: null, rerun: null, error: "403" } };
+  assert.match(askOf(next(pr(past, { restart: failed }))).text, /reply yes/);
+  assert.deepEqual(waitOf(next(pr(later, { restart: failed }, { triesSince: later }))).effects.map((e) => e.kind), ["restart-ci"]);
 });
 
 test("a repo with no CI: AutoCraft's build and test is the head's check, and the gate's build of our push counts", async () => {

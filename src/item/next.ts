@@ -1625,7 +1625,10 @@ function readySince(f: Facts, layer: InfraLayer, failedAt: string): boolean {
  * workflow runs once (`restart-ci`). With no run to restart, a restart that failed, or still no check by the next bound after
  * it, only a person can start CI (a disabled or broken workflow, path filters the head does not match): the approver is asked
  * `cannot`. A restart sent before a person's answer or command no longer counts (`triesSince`), so a yes restarts the runs once
- * more. A check that reports, or a new head, ends each of these.
+ * more after a failed restart, after a restart that reran runs, or in a repo whose CI AutoCraft runs (its run can be rerun
+ * later). A restart that found no run or reran none elsewhere left nothing another restart could rerun: it keeps counting after
+ * an answer, the question offers no yes, and once answered the item only waits `ci`. A check that reports, or a new head, ends
+ * each of these.
  */
 function unreported(f: PrFacts): Next {
   const ci = f.ci, head = f.github.head;
@@ -1635,19 +1638,25 @@ function unreported(f: PrFacts): Next {
   if (stuck) return stuckRequired(f, stuck);
   const answered = f.row.triesSince;
   const last = ci.restart?.last ?? null;
-  const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
+  // A restart that reran nothing where no later one can rerun anything: GitHub reruns only runs that ended cancelled.
+  const fruitless = last?.state === "done" && (last.runs === 0 || last.rerun === 0) && !last.ours;
+  const discounted = !!last && last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered);
+  if (fruitless && discounted) {
+    return wait(ciWait(f, undefined, { restart: true }), [], `No check reported at ${short(head)}, and its last restart reran no workflow run: a check started on GitHub or a new head ends this`);
+  }
+  const sent = last && !discounted ? last : null;
   // Sent and not settled: the next bound counts from when it settles, so the timer comes back once more after that.
   if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(sent.at) + bound) }), [], `Restarting the workflow runs at ${short(head)}, where no check reported`);
-  if (sent?.state === "failed") return silent(f, `the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`);
-  if (sent?.state === "done" && sent.runs === 0) return silent(f, "the head has no workflow run");
-  if (sent?.state === "done" && sent.rerun === 0) return silent(f, "its workflow runs ended without reporting a check");
+  if (sent?.state === "failed") return silent(f, `the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`, true);
+  if (sent?.state === "done" && sent.runs === 0) return silent(f, "the head has no workflow run", !!sent.ours);
+  if (sent?.state === "done" && sent.rerun === 0) return silent(f, "its workflow runs ended without reporting a check", !!sent.ours);
   const from = sent ? sent.at : ci.seenAt;
   if (!from) return wait(ciWait(f), [], `No check reported at ${short(head)} yet`);
   const due = Date.parse(from) + bound;
   if (Date.parse(f.now) < due) {
     return wait(ciWait(f, undefined, { reportBy: iso(due), ...(sent ? { restart: true as const } : {}) }), [], `No check reported at ${short(head)} yet; the ${minutes}-minute bound ends at ${iso(due).slice(11, 16)}`);
   }
-  if (sent) return silent(f, `no check reported within ${minutes} minutes after its workflow runs were restarted`);
+  if (sent) return silent(f, `no check reported within ${minutes} minutes after its workflow runs were restarted`, true);
   const restart: Effect = { item: f.item, as: null, key: `restart-ci:${itemId(f.item)}:${head}:${(ci.restart?.sent ?? 0) + 1}`, kind: "restart-ci", head };
   return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(f.now) + bound) }), [restart], `No check reported at ${short(head)} within ${minutes} minutes: cancel and rerun its workflow runs once`);
 }
@@ -1711,9 +1720,15 @@ function stuckAsk(f: PrFacts, stuck: string, reason: string): Next {
   return { type: "ask", ask: cannotAsk(f, "ci-stuck", text, [], `${stuck}: ${reason}`), why: `${stuck} stayed pending at ${at} past the settle bound, ${reason}` };
 }
 
-function silent(f: PrFacts, reason: string): Next {
+/**
+ * The ci-silent question. `again`: another restart could rerun something (after a failed restart, after one that reran runs, or
+ * in a repo whose CI AutoCraft runs), so a yes restarts the runs once more; otherwise only a check or a new head ends it.
+ */
+function silent(f: PrFacts, reason: string, again: boolean): Next {
   const at = short(f.github.head);
-  const text = `CI never started at ${at}: ${reason}. Start it on GitHub (enable or fix the workflow, or push a commit its filters run on), then reply yes to restart its workflow runs once more; a check that reports or a new head ends this.`;
+  const text = again
+    ? `CI never started at ${at}: ${reason}. Start it on GitHub (enable or fix the workflow, or push a commit its filters run on), then reply yes to restart its workflow runs once more; a check that reports or a new head ends this.`
+    : `CI never started at ${at}: ${reason}. AutoCraft has no run left to restart there. A check from a run started on GitHub (rerun it, or enable or fix the workflow) or a new head (push a commit its filters run on) ends this.`;
   return { type: "ask", ask: cannotAsk(f, "ci-silent", text, [], reason), why: `CI never started at ${at}: ${reason}` };
 }
 

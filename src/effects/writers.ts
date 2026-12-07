@@ -178,9 +178,9 @@ async function restartCi(db: Db, d: WriterDeps, e: Of<"restart-ci">, row: Effect
   const ci = await rerunCi(db, { repo: e.item.repo, number: e.item.number, head: e.head }, ACTOR);
   if ("refused" in ci) {
     if ("off" in r) throw failed(`${itemId(e.item)}: the CI runs at ${e.head.slice(0, 8)} were not restarted`, r.off);
-    return workflows;
+    return { ...workflows, ours: true };
   }
-  return { ...workflows, runs: workflows.runs + 1, ciRun: ci.id };
+  return { ...workflows, runs: workflows.runs + 1, ciRun: ci.id, ours: true };
 }
 
 async function close(db: Db, d: WriterDeps, e: Of<"close">, row: EffectRow): Promise<unknown> {
