@@ -2,7 +2,7 @@
 // derives the next step from the facts; the reducer applies one event at a time. Types only, plus the constant tables
 // the design fixes. Every track codes against these shapes; a change goes through core-v2/contract-requests.md.
 import type { Command, ReadRecord } from "../commands/contract.ts";
-import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
 import type { CloseWait } from "../merge/train/types.ts";
@@ -120,6 +120,8 @@ export type Part = {
   /** Where the finding points (the review's file and line claim). */
   file?: string;
   line?: number;
+  /** How much a non-blocking finding matters, as the review said (none: medium); a low one is never filed as a follow-up. */
+  severity?: Severity;
   /** The task whose result listed it. */
   taskId?: number;
   state: PartState;
@@ -449,7 +451,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * a CI fix found nothing to change (Tries `undiagnosed`): AutoCraft cannot tell whose failure it is. `detail` is the sorted
  * failing checks, the question's key: it holds across default-branch moves and AutoCraft's own updates while they still fail.
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources";
+/**
+ * `lint-timeout`: a step of the gate's lint task hit its time cap at the pod's base, and an earlier lint task of the item at the
+ * same base did too (src/task/build-check.ts): another try stops the same way. `detail` names the step, the cap and the tasks. A
+ * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "lint-timeout";
 
 /**
  * A decision about the item's dependency links (design 5.2). `upstream-closed`: an item it waits on (LinkFacts.waitsOn) was
@@ -462,7 +469,8 @@ export type LinkRule = "upstream-closed" | "dependency-cycle" | "pin-off-default
 export type Cause =
   /**
    * `taskId` null: carried over at the cut-over, `pr` names the closed implementation PR (2.8 check 6), or `neededBy` names the
-   * items with goal merge that wait on this PR, which nobody started (2.7 check 6). `plan`: the plan task whose plan an issue's
+   * items with goal merge that wait on this PR, which nobody started (2.7 check 6); its `head` is null, so a start, the PR
+   * becoming a draft or another set of waiting items ends it, not a push. `plan`: the plan task whose plan an issue's
    * question shows (`review and plan`); a newer plan or a review after it ends it. `proposal`: the chat router's reading of an
    * unclear message from `from` (a ProposalEvent), sent on surface `via` (absent on proposals stored before it was kept: not GitHub);
    * a newer message from them, the head moving, a hold or the item ending ends it.
@@ -663,6 +671,13 @@ export type ItemRow = {
   requests: TaskSpec[];
   /** Set exactly while next() returns `merge`: the merge queue is these rows (`queueOf`, src/merge/adapter.ts). */
   mergeQueued: MergeQueued | null;
+  /**
+   * Set while next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
+   * merge limit) or for its pins not read yet, at the head it was queued at (`head`, with `at` when it was queued there): the merge
+   * pass keeps the PR in its car (src/merge/train/pass.ts leftQueue), whose landing the guard still refuses until it is queued again.
+   * Any other result clears it. Absent or null: none.
+   */
+  mergePaused?: MergeQueued | null;
   /** From MergeEvent `merge-started` until its result, a head move, or the facts finding the call lost (I2). */
   mergeStarted: MergeStarted | null;
   /** From MergeEvent `refused` or `needs-resolution` until the head moves, a later merge starts, or a mirror event that can clear it (design 6.2). */

@@ -25,7 +25,7 @@ export const EVAL_LIMITS = {
   callsPerMergeFactor: 3,
   ciSlowMinMs: 15 * MIN,
   ciSlowFactor: 1.5,
-  /** Builds of the same repo and step in the 7 days that the median needs. */
+  /** Builds of the same repo, step and plan in the 7 days that the median needs. */
   ciSlowMinBuilds: 3,
   podStartMs: 3 * MIN,
   taskStartGapMs: 2 * MIN,
@@ -221,14 +221,17 @@ function startWaits(p: Pod): { name: string; ms: number }[] {
   });
 }
 
-/** How one pod came up after `from` (the claim): made, scheduled, sandbox, each container's wait and run, and ready. */
-function podLine(p: Pod, from: number): string {
-  const parts = [`pod made ${dur(p.createdAt - from)} after the claim`];
+/**
+ * How one pod came up after `from` (the claim, or for a resumed workspace pod its own creation, named by `origin`): made,
+ * scheduled, sandbox, each container's wait and run, and ready.
+ */
+function podLine(p: Pod, from: number, origin = "the claim"): string {
+  const parts = from === p.createdAt ? [] : [`pod made ${dur(p.createdAt - from)} after ${origin}`];
   if (p.scheduled !== null) parts.push(`scheduled ${dur(p.scheduled - p.createdAt)} later`);
   if (p.sandbox !== null && p.scheduled !== null) parts.push(`sandbox ${dur(p.sandbox - p.scheduled)} later`);
   const waits = startWaits(p);
   p.containers.forEach((c, i) => parts.push(`${c.name}: waited ${dur(waits[i]!.ms)} (image pull and setup)${c.end !== null ? `, ran ${dur(c.end - c.start)}` : ""}`));
-  if (p.ready !== null) parts.push(`ready ${dur(p.ready - from)} after the claim`);
+  if (p.ready !== null) parts.push(`ready ${dur(p.ready - from)} after ${origin}`);
   return parts.join("; ");
 }
 
@@ -247,16 +250,20 @@ const sourceSize = (r: Run): boolean => r.endKind === "infra" && r.layer === SOU
 const stopped = (r: Run): boolean => r.endKind === "infra" && r.layer === "runner" && (r.error ?? "").startsWith("the job was stopped:");
 
 /**
- * Whether a given-back run counts as a failure of its step: the designed hand-off retries the task at once on whichever runner can
- * take it (src/task/retry.ts), so it counts only when the task's next run was not claimed within the first infra backoff
- * (INFRA_BACKOFF_MS) of its end, judged once that time has passed, or when it is one of giveBacksInRow or more give-backs of the
- * task in a row (with no other end between them). A give-back does not raise the task's try count, so the runs are in claim order,
- * not try order. `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
+ * Whether a given-back run counts as a failure of its step. The designed hand-off re-queues the task at once (src/task/retry.ts),
+ * and its next run is claimed once a runner has room and a workspace slot is free, which on a busy day can take minutes; so how
+ * soon it was claimed says nothing. A give-back counts when it is one of giveBacksInRow or more give-backs of the task in a row
+ * (with no other end between them), whatever its retries did. Unless it is part of a streak of giveBacksInRow: one with a later
+ * run of the same task does not count, however late that run was claimed; one with no later run does not count while the task is
+ * queued (its retry waits; a wait that lasts is for task-waits-free-runner and the monitor's stalled-item to report) or cancelled
+ * (it was stopped before a next run). One with no later run counts only while its task is still running, once the first infra
+ * backoff (INFRA_BACKOFF_MS) has passed since its end: the reducer did not apply the end (src/runner/core-steps.ts finish), so
+ * the task was not queued again. A give-back does not raise the task's try count, so the runs are in claim order, not try order.
+ * `runs`: the task's runs by claim (claimedAt, then id); `i`: the index of the run in them.
  */
 function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
-  const end = Date.parse(runs[i]!.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
-  const next = runs[i + 1];
-  if (next ? Date.parse(next.claimedAt) - end > slack : now - end > slack) return true;
+  const run = runs[i]!, end = Date.parse(run.endedAt!), slack = INFRA_BACKOFF_MS[0]!;
+  if (!runs[i + 1] && run.taskState === "running" && now - end > slack) return true;
   let from = i, to = i;
   while (from > 0 && givenBack(runs[from - 1]!)) from--;
   while (to < runs.length - 1 && givenBack(runs[to + 1]!)) to++;
@@ -265,8 +272,10 @@ function giveBackCounts(runs: readonly Run[], i: number, now: number): boolean {
 
 /**
  * step-failing (task runs that failed with the same error) and retries (one task run again and again) over the item core's task
- * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: a burst of give-backs whose tries went on
- * elsewhere is no failure. A run that ended because its task was cancelled, or at the source size limit, is none either.
+ * runs. A run its Task Runner gave back is a step failure only as giveBackCounts says: unless it is part of a streak of
+ * giveBacksInRow, a give-back whose try went on elsewhere is no failure (so a burst of them is none), nor is one whose retry still
+ * waits for runner room or a workspace slot, or whose task was cancelled before a next run. A run that ended because its task
+ * was cancelled, or at the source size limit, is none either.
  */
 function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: number): void {
   const L = EVAL_LIMITS;
@@ -294,13 +303,16 @@ function taskRunDetectors(out: Map<string, Group>, f: Facts, day: number, now: n
   }
 }
 
-/** Build tasks over 15 minutes and 1.5 times their repo and step's 7-day median, with where the time went. */
+/**
+ * Build tasks over 15 minutes and 1.5 times the 7-day median of the builds of their repo and step with the same plan (the same set
+ * of planned step names, so a run with an extra step is not measured against runs without it), with where the time went.
+ */
 function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
   const L = EVAL_LIMITS, day = now - 24 * HOUR;
   const ran = f.builds.filter((b) => (b.state === "done" || b.state === "failed") && b.claimedAt !== null && b.endedAt !== null);
   const total = (b: (typeof ran)[number]): number => Date.parse(b.endedAt!) - Date.parse(b.queuedAt);
   const phases = phasesBy(f, "build");
-  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}`)) {
+  for (const [, rows] of groupBy(ran, (b) => `${b.repo}\u0000${b.step}\u0000${[...new Set(b.plan)].sort().join("\u0001")}`)) {
     if (rows.length < L.ciSlowMinBuilds) continue;
     const med = median(rows.map(total));
     for (const b of rows) {
@@ -318,14 +330,20 @@ function ciSlow(out: Map<string, Group>, f: Facts, now: number): void {
       } else parts.push("no pod phases recorded");
       if (b.steps?.length) parts.push(`steps: ${[...b.steps].sort((x, y) => y.durationMs - x.durationMs).slice(0, 8).map((s) => `${s.step} ${dur(s.durationMs)}`).join(", ")}`);
       collect(out, `ci-slow:${b.step}`, "ci-slow", {
-        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds): ${parts.join("; ")}`.slice(0, 600),
+        id: `build:${b.id}`, at: b.endedAt!, note: `${b.step} ${b.state} on ${b.repo}${b.number ? `#${b.number}` : ""} in ${dur(t)} (median ${dur(med)} over ${rows.length} builds of the same plan): ${parts.join("; ")}`.slice(0, 600),
         ...(b.number && { ref: { repo: b.repo, number: b.number } }),
       });
     }
   }
 }
 
-/** Build pods (a task's first pod) and workspace pods (made after the run's claim) up more than 3 minutes after the claim. */
+/**
+ * Pods up more than 3 minutes late: a build task's first pod, timed from the claim, and the workspace pods made between a run's
+ * claim and its end. A workspace's first recorded pod is timed from the claim, so a wait for a slot before it stays visible; a later
+ * pod is the workspace resumed after a park (a gate build or a queued call, which task-start-gap measures) and is timed from its
+ * own creation. A wait for a slot before a resumed pod is not measured: pod phases do not record when the workspace was requested,
+ * so it cannot be told apart from the park and queue waits. A run is flagged once, with its slowest pod.
+ */
 function podStartSlow(out: Map<string, Group>, f: Facts): void {
   const L = EVAL_LIMITS;
   const builds = phasesBy(f, "build"), workspaces = phasesBy(f, "workspace");
@@ -343,10 +361,20 @@ function podStartSlow(out: Map<string, Group>, f: Facts): void {
   for (const r of f.taskRuns) {
     if (r.workspaceId === null) continue;
     const claimed = Date.parse(r.claimedAt), ended = r.endedAt === null ? Infinity : Date.parse(r.endedAt);
-    const pod = podsOf(phasesOf(workspaces, r.workspaceId)).find((p) => p.createdAt >= claimed && p.createdAt <= ended);
-    const up = pod ? upAt(pod) : null;
-    if (!pod || up === null || up - claimed <= L.podStartMs) continue;
-    collect(out, `pod-start:workspace:${r.kind}`, "pod-start-slow", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId}, workspace ${r.workspaceId}: pod up ${dur(up - claimed)} after the claim: ${podLine(pod, claimed)}`.slice(0, 600), ref: runRef(r) });
+    const all = podsOf(phasesOf(workspaces, r.workspaceId));
+    let slow: { pod: Pod; ms: number; resumed: boolean } | null = null;
+    for (const [i, pod] of all.entries()) {
+      const up = upAt(pod);
+      if (pod.createdAt < claimed || pod.createdAt > ended || up === null) continue;
+      const resumed = i > 0, ms = up - (resumed ? pod.createdAt : claimed);
+      if (ms > L.podStartMs && (slow === null || ms > slow.ms)) slow = { pod, ms, resumed };
+    }
+    if (slow === null) continue;
+    const { pod, ms, resumed } = slow;
+    const what = resumed
+      ? `resumed pod up ${dur(ms)} after it was made (made ${dur(pod.createdAt - claimed)} after the claim): ${podLine(pod, pod.createdAt, "it was made")}`
+      : `pod up ${dur(ms)} after the claim: ${podLine(pod, claimed)}`;
+    collect(out, `pod-start:workspace:${r.kind}`, "pod-start-slow", { id: `run:${r.id}`, at: r.claimedAt, note: `${r.kind} task ${r.taskId}, workspace ${r.workspaceId}: ${what}`.slice(0, 600), ref: runRef(r) });
   }
 }
 

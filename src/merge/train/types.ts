@@ -140,8 +140,10 @@ export type Car = {
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
   /**
-   * The PRs of red car `parentId` moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that
-   * car's triage, culprit call, reruns and first failed job. A moved car is never moved again.
+   * The PRs of a red car moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that car's
+   * triage, culprit call, reruns and wait note. `parentId` names that red car, or, for a moved car rebuilt while it waits for its
+   * triage (outside.ts rebuildUnder), the moved car it rebuilt, whose parents lead back to the red car (outside.ts movedFrom). A
+   * moved car is never moved again.
    */
   moved: boolean;
   /** One public-safe line: why it waits, ended or failed. */
@@ -438,6 +440,12 @@ export type PassCtx = {
   queue: readonly Waiting[];
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
+  /**
+   * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
+   * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
+   * unstarted; one whose CI had started keeps running. Absent: none.
+   */
+  paused?: ReadonlyMap<number, string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;

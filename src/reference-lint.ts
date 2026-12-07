@@ -85,7 +85,12 @@ type RebuildFailed = { failedStamp: string; failedAt: number; firstFailedAt: num
  * Failures that go on show in the `reference-hashes` health check, through the job worker's beat (referenceRebuildFailures).
  */
 const rebuilds = new Map<string, { running: Promise<void>; failed?: RebuildFailed } | RebuildFailed>();
-/** A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. */
+/**
+ * A rebuild reads every page of a large manual from network storage: minutes at worst; a stuck one is stopped. Every
+ * folder's rebuild runs on one shared worker, one at a time, and this time counts from when the folder's rebuild starts on
+ * it, so waiting behind other folders' rebuilds (all of them at once after a deploy) does not use it up. A stuck rebuild
+ * fails only its own folder, which then waits REBUILD_RETRY_MS; the queued rebuilds go on to a new worker.
+ */
 const REBUILD_TIMEOUT_MS = 15 * 60_000;
 /** A failed rebuild is not tried again for the same folder within this time. */
 const REBUILD_RETRY_MS = 10 * 60_000;
@@ -94,7 +99,7 @@ const REBUILD_RETRY_MS = 10 * 60_000;
  * no longer linted in this process, so another process's rebuild may well have fixed it.
  */
 const FAILURE_STALE_MS = 60 * 60_000;
-const shingleThread = new ThreadCall<ShingleBuild, ShingleBuilt>(new URL("./reference-shingles-worker.ts", import.meta.url), "reference shingles", undefined, { timeoutMs: REBUILD_TIMEOUT_MS });
+const shingleThread = new ThreadCall<ShingleBuild, ShingleBuilt>(new URL("./reference-shingles-worker.ts", import.meta.url), "reference shingles", undefined, { timeoutMs: REBUILD_TIMEOUT_MS, timeFrom: "start" });
 
 const code = (e: unknown): string | undefined => (e as NodeJS.ErrnoException).code;
 
@@ -107,10 +112,10 @@ function rebuild(dir: string, file: string, stamp: string, why: string): string 
   // As no job's: the rebuild serves every job of the process, and its log lines go to the process log.
   const running = outsideJob(() => {
     const t0 = Date.now();
-    console.log(`reference shingles of ${dir}: rebuilding ${file} on a worker thread (${why})`);
+    console.log(`reference shingles of ${dir}: queued ${file} for the shared worker thread (${why})`);
     return shingleThread.call({ dir, file }).then(
       (b) => {
-        console.log(`reference shingles of ${dir}: built ${b.shingles} shingles of ${b.pages} pages in ${Date.now() - t0} ms`);
+        console.log(`reference shingles of ${dir}: built ${b.shingles} shingles of ${b.pages} pages in ${Date.now() - t0} ms after queueing (the wait for the worker included)`);
         rebuilds.delete(dir);
         loaded.delete(dir);
       },

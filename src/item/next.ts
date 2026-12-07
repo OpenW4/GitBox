@@ -926,6 +926,17 @@ function infraRepeatsCleared(c: Extract<Cause, { kind: "cannot" }>, askedAt: str
   return check?.healthy === true && check.since !== undefined && check.since > askedAt;
 }
 
+/**
+ * Whether a lint-timeout question ends without holding any more: an answer reset the tries after it was asked, or new code was
+ * released after it, which may carry a new cap (the cap is AutoCraft's). A default-branch move alone does not end it, though
+ * for a merge (its pod base is the default-branch parent) and for an issue (its base is the default head) it changes the lint's
+ * base and tree: the question holds, and a time-out there after the question ended gets its own backoff before it asks again.
+ * Where the lint's base stays, the lint gets one more try, and a time-out on it at the same base and head asks again at once.
+ */
+function lintTimeoutCleared(askedAt: string, f: Facts): boolean {
+  return (f.row.triesSince !== null && f.row.triesSince > askedAt) || (f.released !== undefined && f.released > askedAt);
+}
+
 /** Whether an open question's cause still holds at these facts (check 3); a question whose cause is gone is withdrawn. */
 export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
@@ -987,7 +998,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
-        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f));
+        || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
+        || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
         case "approver-access": return runsAs(f.row) !== null && !f.merge.approverCanWrite;
         case "base-not-default": return f.github.base !== f.github.defaultBranch;
@@ -1020,6 +1032,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "diff-unread": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // As diff-unread, and until new code or the layer's recovery gives the task one more try (infraRepeatsCleared).
         case "infra-repeats": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f);
+        // Until the head moves (the check above), or a yes or new code after it was asked tries the lint again (lintTimeoutCleared).
+        case "lint-timeout": return f.github.head === c.head && !lintTimeoutCleared(question.askedAt, f);
         // A rule no longer asked: every change is reviewed whatever its size, so the review runs again.
         case "too-large": return false;
       }
@@ -1259,7 +1273,9 @@ function neededByAsk(f: PrFacts, needed: readonly ItemKey[]): Ask {
   const reviewMerge: Command[] = [{ word: "merge", fullReview: true }];
   return {
     kind: "recommendation", text, recommendation: reviewMerge,
-    cause: { kind: "recommendation", head: f.github.head, taskId: null, neededBy: needed.map(itemId) },
+    // No head: the text and options do not depend on it, so a push must not withdraw the question and ask it again. A start or
+    // merge approval still binds the head the person's surface showed (src/commands/apply.ts).
+    cause: { kind: "recommendation", head: null, taskId: null, neededBy: needed.map(itemId) },
     inbox: f.links?.neededByPeople ?? [],
     options: [
       { label: "Review and merge", commands: reviewMerge }, { label: "Merge", commands: [{ word: "merge", fullReview: false }] },

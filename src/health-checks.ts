@@ -185,12 +185,12 @@ async function leaderChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
  * did not start in either try (the cluster's exec), or the relay had no result by the call's deadline. Warns with the count of
  * each; ok with none. The model was told each time, so the sessions went on.
  */
-async function workspaceStartCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
-  const { exec, relay } = f.startDeadlines;
+async function workspaceStartCheck({ f }: CheckCtx): Promise<Check[]> {
+  const { exec, relay, since } = f.startDeadlines;
   if (!exec && !relay) return [ok("workspace-start", "/envs")];
   const parts = [...(exec ? [`${exec} did not start their exec into the workspace pod (cluster exec)`] : []), ...(relay ? [`${relay} had no result by their deadline (relay)`] : [])];
   return [{
-    id: "workspace-start", state: "warn", count: exec + relay, to: "/envs", since: new Date(nowMs - START_DEADLINE_WINDOW_MS).toISOString(), brief: "Workspace tool calls are failing to start",
+    id: "workspace-start", state: "warn", count: exec + relay, to: "/envs", since, brief: "Workspace tool calls are failing to start",
     text: `Workspace tool calls hit a start deadline in the last ${minutes(START_DEADLINE_WINDOW_MS)}: ${parts.join("; ")}`,
   }];
 }

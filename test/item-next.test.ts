@@ -1224,6 +1224,23 @@ describe("next() on a pull request", () => {
     assert.ok(hidden.type === "ask" && !hidden.ask.text.includes("widget"), "a private repo's PR is not named");
   });
 
+  test("the needed-by question on an unstarted upstream PR stays open when someone else pushes a new head", () => {
+    const up = { repo: "acme/lib", number: 12 };
+    const links = { waitsOn: [], neededBy: [{ repo: REPO, number: 7 }], neededByPeople: ["mira"], depsUnread: false };
+    const at = (o: Partial<PrFacts> = {}) => pr({ item: up, row: row({ item: up }), links, ...o });
+    const asked = decide(at());
+    assert.ok(asked.type === "ask" && asked.ask.cause.kind === "recommendation" && !!asked.ask.cause.neededBy, JSON.stringify(asked));
+    const q: Question = JSON.parse(JSON.stringify({ id: 9, item: up, ...asked.ask, options: asked.ask.options ?? [], taskId: null, askedAt: NOW, inbox: ["mira"], state: "open" }));
+    const moved = at({ github: { ...pr().github, head: "bbb2222" }, review: { ...pr().review, headAccepted: false } });
+    assert.ok(causeHolds(q, { ...moved, question: q }), "a new head does not end it");
+    const held = decide({ ...moved, question: q });
+    assert.ok(held.type === "done" && held.state === "asking", JSON.stringify(held));
+    const rebuilt = decide(moved);
+    assert.ok(rebuilt.type === "ask" && sameQuestion(q, rebuilt.ask), "built again at the new head it is the same question");
+    assert.ok(!causeHolds(q, { ...moved, row: approved({ item: up }), question: q }), "a start ends it");
+    assert.ok(!causeHolds(q, { ...moved, links: { ...links, neededBy: [{ repo: REPO, number: 8 }] }, question: q }), "another set of waiting PRs ends it");
+  });
+
   test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {
     const upstream = { repo: "acme/craft-libs", number: 12 };
     const text = "acme/craft-libs#12";

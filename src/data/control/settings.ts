@@ -229,6 +229,11 @@ export const SETTINGS = {
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
+  /**
+   * The most follow-up issues AutoCraft files in each repo per UTC day (src/effects/followups.ts followUpCapHold), higher severity
+   * first; the rest wait in the outbox for the next day. Classed blocking post-merge findings, which are fixed at once, are not counted.
+   */
+  followupDailyMax: reg("followup_daily_max", "int", 15, { owner: "review" }, (r) => intIn(r, 0, 1000, 15)),
   /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
   flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
   /** Days a known flake counts after it last flaked; then it is forgotten and a failure of it counts as real again. */

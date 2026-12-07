@@ -125,14 +125,22 @@ export async function releaseJobHold(db: Db, holder: string, hold: JobHold): Pro
   return r!.rows.length > 0;
 }
 
-/** A running job's row as recovery reads it: its process, its lease, and the stored error it keeps or fills. */
-export type HeldRow = { id: number; pid: number | null; cancel_requested_at: string | null; error: string | null; held_by: string | null; held_until: string | null };
+/** A running job's row as recovery reads it: its process, its lease (with the claim number it was taken under), and the stored error it keeps or fills. */
+export type HeldRow = { id: number; pid: number | null; cancel_requested_at: string | null; error: string | null; held_by: string | null; held_until: string | null; hold_epoch: number };
+
+/**
+ * The lease a take-back read a running job under (src/runner/lifecycle.ts takeBack): its write changes the row only while the row
+ * still has that holder and claim number and, with `expired`, while the lease is still run out by the server's clock. A row another
+ * process took back and claimed again since the read is left to it.
+ */
+export type LeaseGuard = { held_by: string | null; hold_epoch: number; expired: boolean };
 
 /** Running jobs whose lease ran out by the server's clock; a job without a lease (a command-line run) is not among them. */
 export async function expiredHolds(db: Db): Promise<HeldRow[]> {
   const q = queryDb(db);
-  return await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until"])
+  const rows = await q.all(q.k.selectFrom("jobs").select(["id", "pid", "cancel_requested_at", "error", "held_by", "held_until", "hold_epoch"])
     .where("state", "=", "running").where("held_until", "<", kx.serverIso(db)).orderBy("id"));
+  return rows.map((r) => ({ ...r, hold_epoch: Number(r.hold_epoch) }));
 }
 
 /** The server's current time as `held_until` holds it, for judging leases read earlier (src/runner/lifecycle.ts mayRecover). */

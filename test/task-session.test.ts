@@ -293,7 +293,7 @@ test("a review reads the discussion maintainers first, gets the default branch's
       ownerStatements: async () => ["demo#3 (2026-01-01): We will not add a second config format."],
       standing: async () => ({ goal: "merge", started: null, approved: { login: "mira", at: at(1), via: "github" } }),
       repoDocs: async () => [{ name: "AGENTS.txt", text: "Use tabs." }],
-      reference: () => true,
+      reference: async () => true,
     },
   };
   const end = await runTask(db, task(20, { kind: "review", scope: "full", pushes: false, headAtStart: HEAD1, trigger: {} }), run(20, 20), reviewKind, deps);
