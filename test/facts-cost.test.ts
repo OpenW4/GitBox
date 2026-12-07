@@ -36,6 +36,8 @@ const BUDGET = {
 /** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
 const KEPT_READ = 1;
 const warmTrips = 3;
+/** Postgres round trips of a task job with the facts statement (BEGIN and COMMIT count), measured with a small margin. */
+const JOB_TRIPS = { first: 32, unbound: 38, resumed: 25 } as const;
 
 // The budgets count one way's statements: the shadow check (AUTOCRAFT_FACTS_SHADOW) loads the facts both ways and is left off
 // here; test/facts-single-query.test.ts compares the two ways.
@@ -142,6 +144,9 @@ for (const way of ["loaders", "one"] as const) test(`a task job's first, unbound
   assert.ok(ran.stats.statements <= BUDGET[way].job.first, `task job's first run (${way}): ${ran.stats.statements} statements, budget ${BUDGET[way].job.first}`);
   assert.ok(unbound.stats.statements <= BUDGET[way].job.unbound, `task job's unbound run (${way}): ${unbound.stats.statements} statements, budget ${BUDGET[way].job.unbound}`);
   assert.ok(again.stats.statements <= BUDGET[way].job.resumed, `task job resumed (${way}): ${again.stats.statements} statements, budget ${BUDGET[way].job.resumed}`);
+  if (way === "one") for (const [name, m] of [["first", ran], ["unbound", unbound], ["resumed", again]] as const) {
+    if (m.stats.roundTrips) assert.ok(m.stats.roundTrips <= JOB_TRIPS[name], `task job's ${name} run (one): ${m.stats.roundTrips} round trips, budget ${JOB_TRIPS[name]}`);
+  }
 });
 
 test("the routing view, environments and workspace slot use each read in one statement", async () => {
