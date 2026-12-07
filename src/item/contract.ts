@@ -442,8 +442,8 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  */
 /**
  * `base-unbuildable`: the merge train asked again for a resolution onto a car base an earlier conflict task of the PR found takes
- * none (MergeFacts.unbuildable): no conflict task starts onto it. Asked once per base; it holds while the head, that base and the
- * default branch's head stay, and after it the PR only waits in the merge queue until the queue's base or the head moves.
+ * none (MergeFacts.unbuildable): no conflict task starts onto it at that head. Asked once per base, head and default branch head; it
+ * holds while they stay, and after it the PR only waits in the merge queue until the queue's base or the head moves.
  */
 export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable";
 
@@ -481,7 +481,8 @@ export type Cause =
    */
   | { kind: "failed-twice"; head: string | null; task: TaskKind; taskId: number; trigger?: string; onMain?: true; batch?: number }
   /**
-   * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found. `too-large`: a rule no
+   * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found, except `base-unbuildable`,
+   * which names the conflict task that found the base. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
    * `defaultHead`: on a PR's `package-sources` and `base-unbuildable`, the default branch's head when it was asked.
    * `base`: on `base-unbuildable`, the merge train car base that takes no resolution.
@@ -1036,16 +1037,17 @@ export type MergeFacts = {
    */
   reviewsUnread?: { failures: number; at: string } | null;
   /**
-   * The car base the train found the head not merging onto (`refused.conflict.main`), when an earlier conflict task of the item
-   * ended finding that base takes no resolution (TaskResult.carBase, from the tasks table): its why, detail and task. No conflict
-   * task starts onto it again (next.ts check 13). `asked`: a `cannot` question with rule `base-unbuildable` was already asked
-   * for that base. Absent or null: none.
+   * The car base the train found the head not merging onto (`refused.conflict.main`), when an earlier conflict task of the item,
+   * started at this head, ended finding that base cannot be built (TaskResult.carBase `unbuildable`, from the tasks table): its
+   * detail and task. A `gone` end and a source size refusal do not count: both are read again. No conflict task
+   * starts onto it again at that head (next.ts check 13). `asked`: a `cannot` question with rule `base-unbuildable` was already
+   * asked for that base at this head and default branch head. Absent or null: none.
    */
   unbuildable?: UnbuildableBase | null;
 };
 
 /** A car base an earlier conflict task found takes no resolution (MergeFacts.unbuildable). */
-export type UnbuildableBase = { base: string; why: "gone" | "unbuildable"; detail: string; taskId: number; asked: boolean };
+export type UnbuildableBase = { base: string; why: "unbuildable"; detail: string; taskId: number; asked: boolean };
 
 /**
  * The login a merge, and the other writes made as the approver, run as: null (the app identity) when the automatic merge

@@ -21,6 +21,7 @@ import { ownerOf, slugOf } from "../../owners.ts";
 import { loadTrain } from "../../data/merge/index.ts";
 import { tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
+import { isSourceSizeRefusal } from "../../build/source-limit.ts";
 
 const SCOPE = SCOPE_SENTENCES.conflict!;
 /** The most of the PR's changed hunks the push check is shown beside the scope sentence. */
@@ -126,13 +127,14 @@ function carBaseEnd(base: string, why: "gone" | "unbuildable", detail: string): 
 /**
  * The detail of an earlier conflict task of the item whose gate's build found car base `base` cannot be built (TaskResult.carBase
  * `unbuildable`): a source refused for good stays refused, so no session runs onto it again. Null when none did. A `gone` end does
- * not count: whether GitHub has the base is read again live, as a car's CI start can push it later.
+ * not count: whether GitHub has the base is read again live, as a car's CI start can push it later. Nor does a size refusal: it
+ * clears once the repo's source size limit covers the source.
  */
 async function unbuildableBefore(db: Db, task: Task, base: string): Promise<string | null> {
   let found: Task | null = null;
   for (const t of await tasksOf(db, task.item)) {
     const c = t.result?.carBase;
-    if (t.id !== task.id && t.kind === "conflict" && t.state === "done" && c?.base === base && c.why === "unbuildable" && (!found || t.id > found.id)) found = t;
+    if (t.id !== task.id && t.kind === "conflict" && t.state === "done" && c?.base === base && c.why === "unbuildable" && !isSourceSizeRefusal(c.detail) && (!found || t.id > found.id)) found = t;
   }
   return found?.result?.carBase?.detail ?? null;
 }

@@ -1473,8 +1473,7 @@ function sensitiveAsk(f: PrFacts, reasons: string[]): Ask {
  * base: no conflict task starts onto it, and nothing a person answers makes one; the PR goes on once the base or its head moves.
  */
 function baseUnbuildableAsk(f: PrFacts, u: UnbuildableBase): Next {
-  const what = u.why === "gone" ? u.detail : `cannot be built in AutoCraft (${u.detail})`;
-  const text = `The merge queue asks for a conflict resolution onto its base ${short(u.base)}, which ${what}, as conflict task ${u.taskId} found. AutoCraft makes no resolution onto that base, so this PR does not merge onto it. AutoCraft goes on once the merge queue's base or the PR's head moves.`;
+  const text = `The merge queue asks for a conflict resolution onto its base ${short(u.base)}, which cannot be built in AutoCraft (${u.detail}), as conflict task ${u.taskId} found. AutoCraft makes no resolution onto that base, so this PR does not merge onto it. AutoCraft goes on once the merge queue's base or the PR's head moves.`;
   const cause: Cause = {
     kind: "cannot", head: f.github.head, rule: "base-unbuildable", detail: u.detail, taskId: u.taskId, base: u.base,
     ...(f.github.defaultHead ? { defaultHead: f.github.defaultHead } : {}),

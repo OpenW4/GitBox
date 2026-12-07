@@ -83,6 +83,26 @@ function gateSeams(checked: GateInput[], pushed: GateInput[], tree: TreeReader):
   };
 }
 
+test("a finding that a car base cannot be built holds only at the head it was found at, and a gone end or a size refusal holds nothing", () => {
+  const found = (id: number, head: string, carBase: NonNullable<Task["result"]>["carBase"]): Task =>
+    ({ ...task("conflict", head), id, state: "done", outcome: "nothing-to-do", result: { summary: "base", carBase } });
+  const base = "c".repeat(40);
+  const bad = { base, why: "unbuildable" as const, detail: "symlink to an absolute path: /srv/app/node_modules" };
+  const tasks = [found(1, "h1", bad)];
+  assert.equal(unbuildableBase(tasks, [], base, "h1", "m1")?.taskId, 1);
+  assert.equal(unbuildableBase(tasks, [], base, "h2", "m1"), null, "the head moved");
+  assert.equal(unbuildableBase(tasks, [], "d".repeat(40), "h1", "m1"), null, "another base");
+  assert.equal(unbuildableBase([found(2, "h1", { ...bad, why: "gone" })], [], base, "h1", "m1"), null, "a gone end is read again live");
+  assert.equal(unbuildableBase([found(3, "h1", { ...bad, detail: "archive too large when unpacked" })], [], base, "h1", "m1"), null, "a size refusal clears with the limit");
+  const asked = (head: string, defaultHead?: string) => ({
+    id: 1, item, state: "withdrawn", askedAt: "2026-01-01T00:00:00Z", kind: "cannot", text: "", recommendation: [],
+    cause: { kind: "cannot", head, rule: "base-unbuildable", base, ...(defaultHead ? { defaultHead } : {}) },
+  }) as unknown as Parameters<typeof unbuildableBase>[1][number];
+  assert.equal(unbuildableBase(tasks, [asked("h1", "m1")], base, "h1", "m1")?.asked, true);
+  assert.equal(unbuildableBase(tasks, [asked("h0", "m1")], base, "h1", "m1")?.asked, false, "asked at another head");
+  assert.equal(unbuildableBase(tasks, [asked("h1", "m0")], base, "h1", "m1")?.asked, false, "asked at another default head");
+});
+
 test("a clean update needs no model and pushes a merge commit; a conflict fails the update try; a refused push or lint is no fault of AutoCraft's own", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -846,7 +866,7 @@ test("a queued PR the train finds not merging onto a car's base gets one conflic
         review: reviewFacts(row, head, tasks, ownEdges([], tasks)),
         merge: {
           batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: r, approverCanWrite: true, humanRule: null, ejected: null,
-          ...(r?.conflict ? { unbuildable: unbuildableBase(tasks, await questionsOf(db, item), r.conflict.main) } : {}),
+          ...(r?.conflict ? { unbuildable: unbuildableBase(tasks, await questionsOf(db, item), r.conflict.main, head, null) } : {}),
         },
       } satisfies Facts;
     },
