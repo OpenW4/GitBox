@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -1590,7 +1590,7 @@ function reviewHold(f: PrFacts): Next | null {
   return githubWait(f, { what: "changes-requested", ...(reviewer ? { reviewer } : {}) }, `${reviewer ?? "A maintainer"} requested changes`);
 }
 
-function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "build"> = {}): Wait {
+function ciWait(f: PrFacts, reruns?: number, extra: Pick<CiWait["detail"], "reportBy" | "restart" | "spent" | "build"> = {}): Wait {
   const ref = refs.head(f.github.head);
   const h = f.ci.held;
   const settle = h ? { settleBy: iso(Date.parse(h.since) + h.boundMs) } : {};
@@ -1624,11 +1624,12 @@ function readySince(f: Facts, layer: InfraLayer, failedAt: string): boolean {
  * CI time, at least 30 minutes) counted from when the head was seen; at the bound AutoCraft cancels and reruns the head's
  * workflow runs once (`restart-ci`). With no run to restart, a restart that failed, or still no check by the next bound after
  * it, only a person can start CI (a disabled or broken workflow, path filters the head does not match): the approver is asked
- * `cannot`. A restart sent before a person's answer or command no longer counts (`triesSince`), so a yes restarts the runs once
- * more after a failed restart, after a restart that reran runs, or in a repo whose CI AutoCraft runs (its run can be rerun
- * later). A restart that found no run or reran none elsewhere left nothing another restart could rerun: it keeps counting after
- * an answer, the question offers no yes, and once answered the item only waits `ci`. A check that reports, or a new head, ends
- * each of these.
+ * `cannot`. A restart sent before a person's answer or command no longer counts (`triesSince`), so a yes sends one more after a
+ * failed restart, after a restart that reran runs, or in a repo whose CI AutoCraft runs (its run can be rerun later). After one
+ * that reran runs, that restart usually reruns nothing (ghRestartRuns leaves a run past its first attempt alone), and the
+ * question then comes back without the yes. After a restart that found no run or reran none elsewhere, the question offers no
+ * yes, and once it is answered (`answered`) the item only waits `ci`; a reset of `triesSince` with no such answer restarts and
+ * asks once more. A check that reports, or a new head, ends each of these.
  */
 function unreported(f: PrFacts): Next {
   const ci = f.ci, head = f.github.head;
@@ -1638,17 +1639,16 @@ function unreported(f: PrFacts): Next {
   if (stuck) return stuckRequired(f, stuck);
   const answered = f.row.triesSince;
   const last = ci.restart?.last ?? null;
-  // A restart that reran nothing where no later one can rerun anything: GitHub reruns only runs that ended cancelled.
-  const fruitless = last?.state === "done" && (last.runs === 0 || last.rerun === 0) && !last.ours;
-  const discounted = !!last && last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered);
-  if (fruitless && discounted) {
-    return wait(ciWait(f, undefined, { restart: true }), [], `No check reported at ${short(head)}, and its last restart reran no workflow run: a check started on GitHub or a new head ends this`);
+  // Its question was answered and another restart is not expected to rerun anything: AutoCraft's restart (ghRestartRuns) reruns
+  // only first-attempt runs that ended cancelled.
+  if (last?.answered && fruitlessRestart(last)) {
+    return wait(ciWait(f, undefined, { spent: true }), [], `No check reported at ${short(head)}, and its last restart reran no workflow run: a check started on GitHub or a new head ends this`);
   }
-  const sent = last && !discounted ? last : null;
+  const sent = last && !(last.state !== "pending" && answered !== null && Date.parse(last.at) < Date.parse(answered)) ? last : null;
   // Sent and not settled: the next bound counts from when it settles, so the timer comes back once more after that.
   if (sent?.state === "pending") return wait(ciWait(f, undefined, { restart: true, reportBy: iso(Date.parse(sent.at) + bound) }), [], `Restarting the workflow runs at ${short(head)}, where no check reported`);
   if (sent?.state === "failed") return silent(f, `the restart of its workflow runs failed: ${sent.error ?? "no reason given"}`, true);
-  if (sent?.state === "done" && sent.runs === 0) return silent(f, "the head has no workflow run", !!sent.ours);
+  if (sent?.state === "done" && sent.runs === 0) return silent(f, "the head has no workflow run", !!sent.ours, true);
   if (sent?.state === "done" && sent.rerun === 0) return silent(f, "its workflow runs ended without reporting a check", !!sent.ours);
   const from = sent ? sent.at : ci.seenAt;
   if (!from) return wait(ciWait(f), [], `No check reported at ${short(head)} yet`);
@@ -1721,14 +1721,16 @@ function stuckAsk(f: PrFacts, stuck: string, reason: string): Next {
 }
 
 /**
- * The ci-silent question. `again`: another restart could rerun something (after a failed restart, after one that reran runs, or
- * in a repo whose CI AutoCraft runs), so a yes restarts the runs once more; otherwise only a check or a new head ends it.
+ * The ci-silent question. `again`: it offers a yes that sends one more restart (after a failed restart, after one that reran
+ * runs, or in a repo whose CI AutoCraft runs); after one that reran runs that restart usually reruns nothing, as only
+ * first-attempt runs are cancelled or rerun. Otherwise only a check or a new head ends it. `noRun`: the head has no workflow
+ * run, so there is none to rerun on GitHub.
  */
-function silent(f: PrFacts, reason: string, again: boolean): Next {
+function silent(f: PrFacts, reason: string, again: boolean, noRun = false): Next {
   const at = short(f.github.head);
   const text = again
     ? `CI never started at ${at}: ${reason}. Start it on GitHub (enable or fix the workflow, or push a commit its filters run on), then reply yes to restart its workflow runs once more; a check that reports or a new head ends this.`
-    : `CI never started at ${at}: ${reason}. AutoCraft has no run left to restart there. A check from a run started on GitHub (rerun it, or enable or fix the workflow) or a new head (push a commit its filters run on) ends this.`;
+    : `CI never started at ${at}: ${reason}. AutoCraft has no run left to restart there. A check from a run started on GitHub (${noRun ? "" : "rerun it, or "}enable or fix the workflow) or a new head (push a commit its filters run on) ends this.`;
   return { type: "ask", ask: cannotAsk(f, "ci-silent", text, [], reason), why: `CI never started at ${at}: ${reason}` };
 }
 

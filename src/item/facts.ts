@@ -6,7 +6,7 @@ import { currentPlan } from "../task/plan.ts";
 import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, automatic, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -14,7 +14,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, questionsOf } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, triesAt, unplacedRunTasks } from "../data/task/index.ts";
 import { loadChecks, loadCommentStats, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { MainHeadSummary } from "../data/mirror/types.ts";
@@ -674,6 +674,15 @@ function restartAt(effects: readonly EffectRow[], head: string): NonNullable<CiF
   const ci = typeof r?.ciRun === "number" ? 1 : 0;
   const ours = r?.ours === true ? { ours: true as const } : {};
   return { sent: sent.length, last: { state: last.state, at: last.doneAt ?? last.createdAt, runs: typeof r?.runs === "number" ? r.runs : null, rerun: Array.isArray(r?.rerun) ? r.rerun.length + ci : null, error: last.error, ...ours } };
+}
+
+/** Marks a restart that reran nothing once a person answered the head's ci-silent question after it (CiFacts.restart `answered`). */
+async function answeredAt(db: Db, item: ItemKey, head: string, restart: CiFacts["restart"]): Promise<CiFacts["restart"]> {
+  const last = restart?.last;
+  if (!restart || !last || !fruitlessRestart(last)) return restart;
+  const answered = (await questionsOf(db, item)).some((q) => q.cause.kind === "cannot" && q.cause.rule === "ci-silent" && q.cause.head === head
+    && q.answer !== undefined && Date.parse(q.answer.by.at) > Date.parse(last.at));
+  return answered ? { ...restart, last: { ...last, answered: true } } : restart;
 }
 
 /**
@@ -1692,7 +1701,7 @@ export async function loadFactsMany(db: Db, items: ItemKey[], now: string, depsI
       seenAt,
       medianMs: noCheckReported(ciSum) || ciSum.state === "unread" ? await medianOf(k.repo) : null,
       ...(ciSum.state === "unread" ? await readErrorOf(k.repo).then((readError) => (readError !== undefined ? { readError } : {})) : {}),
-      restart: restartAt(effects, head),
+      restart: await answeredAt(db, k, head, restartAt(effects, head)),
       ...(build ? { build } : {}),
     };
     // A red head with new failures may have taken them in with the default branch, or the default branch may fail them now:

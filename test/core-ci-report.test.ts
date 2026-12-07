@@ -1,13 +1,14 @@
 // CI that never reports, and a repo with no CI (design 5.1, Q5). A head with no check waits `ci` until its report bound, then
 // restarts its workflow runs once, and after the next bound (or with no run to restart) asks the approver `cannot`, since only
-// a person can start CI; a yes restarts the runs once more where another restart could rerun something, and after a restart that
-// reran nothing only waits for a check or a new head. The report timer brings the item back at the bound. In a repo with no CI, AutoCraft's build and test of the head is its check:
+// a person can start CI; a yes sends one more restart, but after a restart that reran nothing an answer only waits for a check
+// or a new head. The report timer brings the item back at the bound. In a repo with no CI, AutoCraft's build and test of the head is its check:
 // nothing is green before it passed, a failure starts a ci-fix on its log, and the gate's build of AutoCraft's own push counts.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { causeHolds, next } from "../src/item/next.ts";
+import { waitLine } from "../src/item/line.ts";
 import { buildCheckOf, buildSummary } from "../src/item/facts.ts";
 import { BUILD_CHECK_NAME, type CiFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { BUILD_CHECK_STEP, loadStepTasks } from "../src/data/build/index.ts";
@@ -116,7 +117,7 @@ test("CI that never reports: the ci wait until the bound, one restart, then a qu
   assert.equal((reported.wait.detail as { reportBy?: string }).reportBy, undefined);
 });
 
-test("after a restart that reran nothing, the ci-silent question offers no yes, and a yes sends no second restart at the head", () => {
+test("after a restart that reran nothing, the ci-silent question offers no yes, and an answer to it sends no second restart at the head", () => {
   const past = at(40), later = at(50);
   const fruitless = (runs: number, ours = false) => ({ sent: 1, last: { state: "done" as const, at: past, runs, rerun: 0, error: null, ...(ours ? { ours: true as const } : {}) } });
   for (const runs of [2, 0]) {
@@ -125,14 +126,24 @@ test("after a restart that reran nothing, the ci-silent question offers no yes, 
     assert.equal(q.cause.kind === "cannot" && q.cause.rule, "ci-silent");
     assert.doesNotMatch(q.text, /reply yes/);
     assert.match(q.text, /new head/);
-    // A yes after it: the item waits on CI, with no restart-ci at HEAD and no question again.
-    const yes = next(pr(later, { restart: fruitless(runs) }, { triesSince: later }));
-    const w = waitOf(yes);
+    // With no run at the head there is none to rerun on GitHub.
+    assert.equal(/rerun it/.test(q.text), runs > 0);
+    // An answer to it: the item waits on CI, with no restart-ci at HEAD and no question again.
+    const spent = { sent: 1, last: { ...fruitless(runs).last, answered: true as const } };
+    const w = waitOf(next(pr(later, { restart: spent }, { triesSince: later })));
     assert.equal(w.wait.kind, "ci");
     assert.deepEqual(w.effects, []);
     // Still nothing later on: no bound passes it.
-    const much = waitOf(next(pr(at(600), { restart: fruitless(runs) }, { triesSince: later })));
+    const much = waitOf(next(pr(at(600), { restart: spent }, { triesSince: later })));
     assert.deepEqual(much.effects, []);
+    // The state line claims no restart of the runs and no running check, with every check skipped too.
+    for (const total of [0, 3]) {
+      const line = waitLine(waitOf(next(pr(later, { total, restart: spent }, { triesSince: later }))).wait);
+      assert.doesNotMatch(line, /restarted its runs|checks running/);
+    }
+    // The tries reset with no answer (another head and back, a reopen): restarted once more, as any restart before the reset.
+    const reset = waitOf(next(pr(later, { restart: fruitless(runs) }, { triesSince: later })));
+    assert.deepEqual(reset.effects.map((e) => e.kind), ["restart-ci"]);
   }
 
   // In a repo whose CI AutoCraft runs, a later restart can rerun its run: the yes is offered and restarts once more, under a new key.
@@ -145,6 +156,25 @@ test("after a restart that reran nothing, the ci-silent question offers no yes, 
   const failed = { sent: 1, last: { state: "failed" as const, at: past, runs: null, rerun: null, error: "403" } };
   assert.match(askOf(next(pr(past, { restart: failed }))).text, /reply yes/);
   assert.deepEqual(waitOf(next(pr(later, { restart: failed }, { triesSince: later }))).effects.map((e) => e.kind), ["restart-ci"]);
+});
+
+test("the facts mark a restart that reran nothing as answered only by an answer to the head's ci-silent question after it", async () => {
+  const { answerQuestion, insertEffects, insertQuestion, withdrawQuestion } = await import("../src/data/item/index.ts");
+  const { settleEffect } = await import("../src/data/effects/index.ts");
+  const w = await ciWorld([7]);
+  const item = { repo: REPO, number: 7 };
+  await w.read(7, at(0), []);
+  const [id] = await insertEffects(w.db, [{ item, as: null, key: "restart-ci:1", kind: "restart-ci", head: HEAD }], at(30));
+  await settleEffect(w.db, id!, { state: "done", tries: 1, doneAt: at(31), result: { runs: 0, cancelled: [], rerun: [] } });
+  const ask = (when: string) => insertQuestion(w.db, { item, kind: "cannot", text: "CI never started", recommendation: [], options: [], cause: { kind: "cannot", head: HEAD, rule: "ci-silent" }, taskId: null, askedAt: when, inbox: ["mira"] });
+
+  // Withdrawn, as by a head move, or still open: nobody answered.
+  await withdrawQuestion(w.db, (await ask(at(32))).id, "the head moved", at(33));
+  const open = await ask(at(34));
+  assert.equal((await w.ci(7, at(35))).restart?.last?.answered, undefined);
+
+  await answerQuestion(w.db, open.id, { ...MIRA, at: at(36) }, "yes", [{ word: "yes" }]);
+  assert.equal((await w.ci(7, at(40))).restart?.last?.answered, true);
 });
 
 test("a repo with no CI: AutoCraft's build and test is the head's check, and the gate's build of our push counts", async () => {
