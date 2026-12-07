@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { appPermission, clearPermissionCache, writeAccess, type PermissionFn } from "../src/remote/permission.ts";
+import { appPermission, clearPermissionCache, unreadWhy, writeAccess, type PermissionFn } from "../src/remote/permission.ts";
 import { PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../src/data/access/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -50,7 +50,7 @@ test("a write check the app cannot read and no recent check decides is refused w
   for (const login of ["nobody", "old"]) {
     const w = writeAccess(db, login, unavailable);
     assert.equal(await w.canWrite("photocraft"), false, login);
-    assert.ok(await w.writeError("photocraft"), login);
+    assert.equal(await w.writeError("photocraft"), unreadWhy(login, "photocraft"), login);
   }
   const reader = writeAccess(db, "reader", unavailable);
   assert.equal(await reader.canWrite("photocraft"), false);

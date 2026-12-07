@@ -7,6 +7,7 @@ import type { Db } from "../db/index.ts";
 import { loadPermissions, permKey, PERM_READ_TTL, PERM_WRITE_TTL, savePermissions } from "../data/access/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 import { outsideJob } from "../runner/job-scope.ts";
+import { t } from "../i18n/index.ts";
 
 export const APP_PERMISSION_TTL = 60_000;
 
@@ -75,7 +76,7 @@ export type PermissionFn = (db: Db, login: string, repo: string) => Promise<AppP
 
 /** The reason of an unread write check: the GitHub App cannot read the permission and no cached check is young enough. */
 export function unreadWhy(login: string, repo: string): string {
-  return `the GitHub App cannot read ${login}'s permission on ${repo} and no check of it is under ${PERM_READ_TTL / 60_000} minutes old; sign in to the dashboard to read it`;
+  return t("the GitHub App cannot read {login}'s permission on {repo} and no check of it is under {minutes} minutes old; sign in to the dashboard to read it", { login, repo, minutes: PERM_READ_TTL / 60_000 });
 }
 
 /**
