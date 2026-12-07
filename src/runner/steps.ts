@@ -21,12 +21,14 @@ export type ParamDef =
   | (Base & { kind: "repo" })                                        // a tracked repo
   | (Base & { kind: "int"; min: number; max: number; default?: number })
   | (Base & { kind: "run-id"; default?: string })                    // RUN_ID below
-  | (Base & { kind: "sha" });                                         // a commit id, HEAD_SHA below
+  | (Base & { kind: "sha" })                                          // a commit id, HEAD_SHA below
+  | (Base & { kind: "login" });                                       // a GitHub login, LOGIN below
 
 export type Params = Record<string, string | number>;
 
 export const RUN_ID = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const HEAD_SHA = /^[0-9a-f]{7,64}$/;
+const LOGIN = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
 /** Whether `v` is a commit id a `sha` param takes. */
 export const isHeadSha = (v: unknown): v is string => typeof v === "string" && HEAD_SHA.test(v);
 
@@ -550,10 +552,12 @@ export const STEPS: StepDef[] = [
       { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the item the task works" },
       { name: "task", label: "Task", kind: "int", min: 1, max: 1_000_000_000_000, required: true, help: "the task's id" },
       { name: LANE_PARAM_NAME, label: "Lane", kind: "enum", options: [APPROVED_LANE], default: APPROVED_LANE, help: "approved: one job per item, beside the repo's other items" },
+      { name: "login", label: "Task Runner", kind: "login", help: "the login the schedule bound the task to" },
     ],
     run: async (ctx) => {
       const { taskStep } = await import("./core-steps.ts");
-      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const login = typeof ctx.params.login === "string" ? ctx.params.login : undefined;
+      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
       ctx.acted(r.did);
       return r.note ?? (r.did ? `task ${ctx.params.task} ran` : `task ${ctx.params.task} had nothing to run`);
     },
@@ -691,6 +695,10 @@ export function validateParams(step: StepDef, raw: unknown, trackedRepos: string
       case "sha":
         // Only a note for counting the job's failures: one that is no commit id is left out, and the job runs without it.
         if (isHeadSha(v)) out[p.name] = v;
+        break;
+      case "login":
+        // Set by the planner: one that is no login is left out, and the step does without it.
+        if (typeof v === "string" && LOGIN.test(v)) out[p.name] = v;
         break;
     }
   }
