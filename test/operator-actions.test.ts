@@ -59,6 +59,8 @@ test("a PR ejected again at the same head after a set-aside is held again", asyn
   await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 7, at: t, source: "split", reason: "it failed alone" }]);
   await batchAgain(db, "op", "app", 1);
   assert.equal(await held(db), false);
+  // A second set-aside would be stamped after the start of a train pass that is still running, and so cover what it ejects.
+  await assert.rejects(batchAgain(db, "op", "app", 1), /not held by a merge-car ejection/);
   // batchAgain stamps the wall clock: the second ejection comes after it.
   const later = new Date(Date.now() + 60_000).toISOString();
   await recordEjections(db, [{ repo: "app", number: 1, head: "h1", car: 9, at: later, source: "split", reason: "it failed alone again" }]);
