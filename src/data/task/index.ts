@@ -328,8 +328,10 @@ const pushRow = <T>(m: Map<string, T[]>, key: string, row: T): void => { const l
 
 /**
  * triesAt for many items, by `<repo>#<n>`, one spec per item: each item's tries at its own head in the window of its own
- * `since`, as triesAt gives them. 4 statements per chunk of 10,000 items (2 when no item has a head): the tasks and the runs
- * of every item, then carryOwnChain's AutoCraft's own updates and the tasks at the heads of their chains.
+ * `since`, as triesAt gives them. 2 statements per chunk of 10,000 items for the tasks and the runs of every item; when an item
+ * has a head, carryOwnChain adds 1 per chunk of 10,000 items for AutoCraft's own updates, and 1 per chunk of 10,000 head
+ * tuples for the tasks at the heads of their chains (one tuple for each head and chain head, up to 1 + OWN_CHAIN_MAX per
+ * item, so up to 9 statements for 10,000 items with full chains).
  */
 export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedAt: string | null = null): Promise<Map<string, Partial<Record<TriesKey, Tries>>>> {
   const out = new Map<string, Partial<Record<TriesKey, Tries>>>();
@@ -535,7 +537,8 @@ async function carryOwnChains(db: Db, items: readonly { item: ItemKey; head: str
       .where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"]).orderBy("t.id"), { label: "task.carryOwnChains.tasks" });
     for (const r of rows) pushRow(rowsBy, `${r.repo}#${Number(r.number)}`, r as unknown as CarryRow);
   }
-  items.forEach((i, n) => carryOwnChain(rowsBy.get(keyOf(i.item)) ?? [], i.head, i.since, chains[n], i.out));
+  // One item's tuples may fall into two chunks, whose rows then arrive in two runs: carryOwnChain wants them oldest first.
+  items.forEach((i, n) => carryOwnChain((rowsBy.get(keyOf(i.item)) ?? []).sort((a, b) => Number(a.id) - Number(b.id)), i.head, i.since, chains[n], i.out));
 }
 
 /** The heads AutoCraft's own updates of an item (`own`: its done update and conflict tasks nobody requested that pushed) came from, back from `head`, newest first. */

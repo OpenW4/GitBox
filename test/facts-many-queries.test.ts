@@ -1,5 +1,6 @@
-// loadFactsMany reads each kind of fact for all its items in one set query: its statements do not grow with the items, and
-// each item's facts are the ones loadFacts gives it alone.
+// loadFactsMany reads each item's own records (tasks, runs, questions, effects, comment stats) with set queries over all its
+// items: those statements do not grow with the items, and each item's facts are the ones loadFacts gives it alone. Reads
+// that go per repo (the CI times) or per red PR (noNew) are not covered: the fixture has one repo and green CI.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { installFactsDeps, loadFacts, loadFactsMany } from "../src/item/facts.ts";
@@ -15,8 +16,8 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 /**
  * Tracked repo "app" with open PRs 1..n, each by its own author, with goal merge and a comment by its author (and one by
  * someone else). Every other PR has a CI fix at its head with a failed run, an open question and an effect; every third came
- * from an older head through AutoCraft's own update, with a not-the-PR's CI fix at that older head; every fourth had its
- * tries reset after its first tasks.
+ * from an older head through AutoCraft's own update, with a not-the-PR's CI fix at that older head; every fourth has its
+ * tries reset (at(5)) after a failed CI fix at its head, which the reset leaves out of the count.
  */
 async function setup(n: number): Promise<World> {
   const w = await (await world()).repo();
@@ -36,6 +37,11 @@ async function setup(n: number): Promise<World> {
         VALUES ('app', ?, 'ci-fix', 1, '{"failingTests":["t1"]}', ?, 'done', 'nothing-to-do', '{"notThePrs":true}', ?, ?)`, i, older, at(1), at(2));
       await run(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, pushed_head, created_at, ended_at)
         VALUES ('app', ?, 'update', 1, '{"notOurs":{"main":"m1"}}', ?, 'done', 'pushed', ?, ?, ?)`, i, older, head, at(3), at(4));
+    }
+    if (i % 4 === 0) {
+      // Before the reset: outside the item's `since` window, so it does not count.
+      await run(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, tries, created_at, ended_at)
+        VALUES ('app', ?, 'ci-fix', 1, '{}', ?, 'done', 'failed', 1, ?, ?)`, i, head, at(1), at(2));
     }
     if (i % 2 === 0) {
       const id = Number((await run(`INSERT INTO tasks (repo, number, kind, pushes, trigger, head_at_start, state, outcome, tries, created_at, ended_at)
@@ -72,6 +78,10 @@ test("each item's facts from loadFactsMany are the ones loadFacts gives it alone
   assert.ok(facts(2).question, "an item's open question");
   assert.equal(facts(1).question ?? null, null, "no question of another item");
   assert.ok((facts(2).tries?.["ci-fix"]?.work ?? 0) > 0, "the failed CI fix at the head counts");
+  // #4 and #8 were reset after a failed CI fix at their head: only the one after the reset counts, as for #2 without a reset.
+  const work = (i: number) => facts(i).tries?.["ci-fix"]?.work;
+  assert.equal(work(4), work(2), "#4's CI fix before its reset is left out");
+  assert.equal(work(8), work(2), "#8's CI fix before its reset is left out");
   assert.deepEqual(facts(3).tries?.update?.ownFrom, [`3`.padEnd(40, "b")], "the own update's chain");
   assert.ok(facts(6).tries?.["ci-fix"]?.notOurs?.length, "the not-the-PR's end carried from the older head");
 });
