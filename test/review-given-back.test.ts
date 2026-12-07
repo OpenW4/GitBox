@@ -34,7 +34,7 @@ async function setup(passes: number, parallel: boolean): Promise<{ db: Db; task:
   return { db, task, close: async () => await t.close() };
 }
 
-function context(task: Task, of: readonly Behaviour[]): PassContext {
+function context(task: Task, of: readonly Behaviour[], parallel: boolean): PassContext {
   const input: SessionInput = { task, item: { title: "Change", body: "", comments: [] }, diff, ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null };
   const hung = new Map<string, (e: Error) => void>();
   return {
@@ -49,7 +49,8 @@ function context(task: Task, of: readonly Behaviour[]): PassContext {
     turn: async (_prompt: string, as: TurnAs, _resume?: string | null, o?: { sibling?: boolean; key?: string }) => {
       const n = Number(o!.key!.split(" ")[1]);
       const b = of[n]!;
-      if (b === "back") throw new InfraError("runner", `${GIVEN_BACK} no Task Runner can take the pass now, and alice's Task Runner cannot take calls`);
+      // A sibling (parallel) pass is given back by routed() (session.ts); a serial pass by turnCall's give-back check.
+      if (b === "back") throw new InfraError("runner", parallel ? `${GIVEN_BACK} no Task Runner can take the pass now, and alice's Task Runner cannot take calls` : `${GIVEN_BACK} alice's Task Runner can no longer take it (offline)`);
       if (b === "fail") throw new InfraError("call", "call 7 failed: the helper crashed");
       if (b === "stuck") return await new Promise<never>((_, reject) => { hung.set(o!.key!, (e) => { hung.delete(o!.key!); reject(e); }); });
       const report = { outcome: "replied", summary: "pass", candidates: [{ title: `Defect seen by pass ${n}`, detail: "d", file: "src/a.rs", line: 1 + 20 * n }] };
@@ -62,7 +63,7 @@ function context(task: Task, of: readonly Behaviour[]): PassContext {
 async function endOf(of: readonly Behaviour[], parallel: boolean): Promise<InfraError> {
   const { db, task, close } = await setup(of.length, parallel);
   try {
-    const e = await reviewPasses(db, context(task, of), base, BOUNDS).then(() => null, (x: unknown) => x);
+    const e = await reviewPasses(db, context(task, of, parallel), base, BOUNDS).then(() => null, (x: unknown) => x);
     assert.ok(e instanceof InfraError, `the review fails on an infra layer, not ${String(e)}`);
     return e;
   } finally {
