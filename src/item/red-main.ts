@@ -8,7 +8,7 @@ import type { Command } from "../commands/contract.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { itemId, redMainCloseKey, WEIGHT_MAX, type FailingTest, type ItemEvent, type ItemKey } from "./contract.ts";
 import { effectsOf, eventApplied } from "../data/item/index.ts";
-import { loadItems, loadMainCi, loadRepos, openPrsOnBranch } from "../data/mirror/index.ts";
+import { loadItems, loadMainCi, loadRepos, openPrsOnBranch, type MainHeadSummary } from "../data/mirror/index.ts";
 import { loadMainFixApprovals } from "../data/control/index.ts";
 import { derive, type MainCiState } from "../mainci/classify.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -88,7 +88,11 @@ export async function openRedMainPr(db: Db, repo: string): Promise<ItemKey | nul
 export type MainNow = { sha: string; red: boolean; at?: string; failing?: string[] };
 
 export async function mainNow(db: Db, repo: string, nowMs: number = Date.now()): Promise<MainNow | null> {
-  const heads = (await loadMainCi(db, { repos: [repo] })).get(repo) ?? [];
+  return mainNowOf((await loadMainCi(db, { repos: [repo] })).get(repo) ?? [], nowMs);
+}
+
+/** mainNow of the repo's stored default-branch heads (loadMainCi). */
+export function mainNowOf(heads: readonly MainHeadSummary[], nowMs: number): MainNow | null {
   const d = derive(heads.map((h) => ({
     sha: h.head_sha, state: h.state as MainCiState, settledState: h.settled_state as MainCiState | null, committedAt: h.committed_at,
     headline: h.headline, firstSeenAt: h.first_seen_at, stateChangedAt: h.state_changed_at,

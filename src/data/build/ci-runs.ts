@@ -38,12 +38,20 @@ export async function loadCiRunsAt(db: Db, heads: readonly { repo: string; numbe
   const out = new Map<string, CiRunRow>();
   if (!heads.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(heads)) {
-    const want = kx.valuesTable(db, part.map((h) => ({ repo: h.repo, number: h.number, head: h.head })), { repo: "text", number: "bigint", head: "text" }, "w");
-    const rows = await q.all(q.k.selectFrom("ci_runs as c").innerJoin(want, (j) => j.onRef("w.repo", "=", "c.repo").onRef("w.number", "=", "c.number").onRef("w.head", "=", "c.head"))
-      .select(COLS.map((c) => `c.${c}` as const)), { label: "build.loadCiRunsAt" });
-    for (const r of rows) { const row = rowOf(r as Raw); out.set(ciRunKey(row), row); }
-  }
+  for (const part of kx.chunks(heads)) ciRunsAtFrom(await q.all(ciRunsAtQuery(db, part), { label: "build.loadCiRunsAt" }), out);
+  return out;
+}
+
+/** The runs at `heads` (loadCiRunsAt's statement). */
+export function ciRunsAtQuery(db: Db, heads: readonly { repo: string; number: number; head: string }[]) {
+  const want = kx.valuesTable(db, heads.map((h) => ({ repo: h.repo, number: h.number, head: h.head })), { repo: "text", number: "bigint", head: "text" }, "w");
+  return queryDb(db).k.selectFrom("ci_runs as c").innerJoin(want, (j) => j.onRef("w.repo", "=", "c.repo").onRef("w.number", "=", "c.number").onRef("w.head", "=", "c.head"))
+    .select(COLS.map((c) => `c.${c}` as const));
+}
+
+/** Adds ciRunsAtQuery's rows to `out`, keyed `repo#number@head`. */
+export function ciRunsAtFrom(rows: readonly unknown[], out = new Map<string, CiRunRow>()): Map<string, CiRunRow> {
+  for (const r of rows) { const row = rowOf(r as Raw); out.set(ciRunKey(row), row); }
   return out;
 }
 

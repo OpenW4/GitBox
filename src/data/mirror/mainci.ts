@@ -54,11 +54,18 @@ export async function loadMainCi(db: Db, o: { repos?: string[]; hiddenOk?: Hidde
   const out = new Map<string, MainHeadSummary[]>();
   if (o.repos && !o.repos.length) return out;
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.main_ci as m").select(SUMMARY).where((eb) => trackedRepo(eb, "m.repo"))
-    .$if(!!o.repos, (b) => b.where(kx.inList(db, "m.repo", o.repos!)))
-    .$if(!!o.hiddenOk, (b) => b.where(hiddenRepos(db, "m.repo", o.hiddenOk!)))
-    .orderBy("m.repo").orderBy("m.first_seen_at").orderBy("m.head_sha"));
-  for (const r of rows) (out.get(r.repo) ?? out.set(r.repo, []).get(r.repo)!).push(r);
+  return mainCiFrom(await q.all(mainCiQuery(db, o)), out);
+}
+
+/** loadMainCi's statement. */
+export const mainCiQuery = (db: Db, o: { repos?: string[]; hiddenOk?: HiddenRepos } = {}) => queryDb(db).k.selectFrom("main.main_ci as m").select(SUMMARY).where((eb) => trackedRepo(eb, "m.repo"))
+  .$if(!!o.repos, (b) => b.where(kx.inList(db, "m.repo", o.repos!)))
+  .$if(!!o.hiddenOk, (b) => b.where(hiddenRepos(db, "m.repo", o.hiddenOk!)))
+  .orderBy("m.repo").orderBy("m.first_seen_at").orderBy("m.head_sha");
+
+/** mainCiQuery's rows per repo, as loadMainCi gives them. */
+export function mainCiFrom(rows: readonly unknown[], out = new Map<string, MainHeadSummary[]>()): Map<string, MainHeadSummary[]> {
+  for (const r of rows as MainHeadSummary[]) (out.get(r.repo) ?? out.set(r.repo, []).get(r.repo)!).push(r);
   return out;
 }
 

@@ -13,14 +13,14 @@ import type { Task } from "../../task/contract.ts";
 import { registerKeySource, namedKeys, type KeySource } from "../keys.ts";
 import { effectsFrom, effectsQuery, itemRowsFrom, itemRowsQuery, openQuestionsFrom, openQuestionsQuery } from "./index.ts";
 import { carryCandidatesQuery, liveTasksQuery, ownChainQuery, tasksFrom, tasksWindowQuery, triesQueries, type TriesRows } from "../task/index.ts";
-import { linksFrom, linksQuery, liveRepinsQuery, prDepsFrom, prDepsQuery, type ItemLink, type PrDeps } from "../deps/index.ts";
+import { linksFrom, linksQuery, liveRepinsQuery, prDepsFrom, prDepsQuery, repoDepsFrom, repoDepsQuery, type ItemLink, type PrDeps, type RepoDep } from "../deps/index.ts";
 import { itemsFrom, itemsQuery, prMirrorFrom, prMirrorQuery } from "../mirror/items.ts";
-import { checksFrom, checksQuery, gatesFrom, gatesQuery } from "../mirror/checks.ts";
+import { checksFrom, checksQuery, gatesFrom, gatesQuery, repoCiSignalsFrom, repoCiSignalsQuery } from "../mirror/checks.ts";
 import { commitsQuery, filesQuery, rowsByRef } from "../mirror/activity.ts";
 import { itemReadsFrom, itemReadsQuery } from "../mirror/sync.ts";
 import { authorCommentStatsFrom, authorCommentStatsQuery } from "../mirror/comments.ts";
 import { latestMainHeadsFrom, latestMainHeadsQuery } from "../mirror/mainci.ts";
-import type { CommentStats, CommitRow, FileRow, Gate, ItemOf, LatestMainHead, PrChecksView, PrMirror } from "../mirror/types.ts";
+import type { CommentStats, CommitRow, FileRow, Gate, ItemOf, LatestMainHead, PrChecksView, PrMirror, RepoCiSignals } from "../mirror/types.ts";
 import { madePushesFrom, madePushesQuery } from "../control/pushes.ts";
 import type { MadePush } from "../control/types.ts";
 import { runApprovalsFrom, runApprovalsQuery } from "../merge/run-approvals.ts";
@@ -83,10 +83,13 @@ export type FactsRows = {
   landing: { refusals: unknown[]; resolutions: unknown[] };
   /** The ejections at any head, by `<repo>#<n>@<head>`. */
   ejections: Map<string, Ejection & { car: number }>;
+  /** The keys' repos' CI signals (loadRepoCiSignals) and pins on other repos (loadRepoDeps). */
+  ciSignals: Map<string, RepoCiSignals>;
+  repoDeps: RepoDep[];
 };
 
 /** A JSON row set's rows as a plain read gives them: Postgres JSON booleans as 1/0, and a value SQLite embedded as JSON (a nested row set) as its text. */
-function rowsOf(v: unknown): Record<string, any>[] {
+export function rowsOf(v: unknown): Record<string, any>[] {
   const rows = kx.parseJsonRows<Record<string, unknown>>(typeof v === "string" ? v : v == null ? null : JSON.stringify(v));
   for (const r of rows) for (const key in r) {
     const x = r[key];
@@ -123,6 +126,7 @@ function factsQuery(db: Db, keys: readonly ItemKey[], o: { taskWindow: number })
     batches: batchViews(db).where("b.id", "in", batchMembershipQuery(db, refs).clearSelect().clearOrderBy().select("b.id")),
     triesTasks: t.tasks, triesRuns: t.runs, own: ownChainQuery(db, pairs), carry: carryCandidatesQuery(db, want.as("k") as never, pairs),
     refusals: landing.refusals, resolutions: landing.resolutions, ejections: ejectionsQuery(db).where(kx.refIn(db, "merge_ejections", pairs)),
+    repoDeps: repoDepsQuery(db, { repos }), ...Object.fromEntries(repos.map((repo, i) => [`ciSignals${i}`, repoCiSignalsQuery(db, repo)])),
   };
   return q.k.selectNoFrom(Object.entries(parts).map(([name, part]) => kx.jsonRows(db, part as never).as(name)));
 }
@@ -133,8 +137,9 @@ export async function loadFactsRows(db: Db, keys: readonly ItemKey[], o: { taskW
     rows: new Map(), live: new Map(), links: { from: new Map(), to: new Map() }, latestMain: new Map(), prs: new Map(), cards: new Map(), impls: new Map(), checks: new Map(),
     commits: new Map(), files: new Map(), made: new Map(), approvals: new Map(), membership: new Map(), reads: new Map(), gates: new Map(), quiet: new Set(), prDeps: new Map(),
     released: new Map(), perms: new Map(), questions: new Map(), tasks: new Map(), effects: new Map(), settled: new Map(), comments: new Map(), batches: new Map(),
-    tries: { tasks: [], runs: [], own: [], carry: [] }, landing: { refusals: [], resolutions: [] }, ejections: new Map(),
+    tries: { tasks: [], runs: [], own: [], carry: [] }, landing: { refusals: [], resolutions: [] }, ejections: new Map(), ciSignals: new Map(), repoDeps: [],
   };
+  const deps = new Map<string, RepoDep>();
   const q = queryDb(db);
   for (const part of kx.chunks(keys, FACTS_CHUNK)) {
     const raw = ((await q.get(factsQuery(db, part, o), { alone: true, label: "item.loadFactsRows" })) ?? {}) as Record<string, unknown>;
@@ -174,6 +179,11 @@ export async function loadFactsRows(db: Db, keys: readonly ItemKey[], o: { taskW
     out.landing.refusals.push(...r("refusals"));
     out.landing.resolutions.push(...r("resolutions"));
     add(out.ejections, ejectionsFrom(r("ejections")));
+    const repos = [...new Set(part.map((k) => k.repo))];
+    repoCiSignalsFrom(repos.flatMap((_, i) => r(`ciSignals${i}`)), repos, out.ciSignals);
+    for (const d of repoDepsFrom(r("repoDeps"))) deps.set(`${d.repo}\u0000${d.upstream}`, d);
   }
+  // In the statement's order (by repo, then upstream); a repo's rows are whole in each chunk that names it.
+  out.repoDeps = [...deps.values()];
   return out;
 }

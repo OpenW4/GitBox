@@ -24,12 +24,18 @@ export type RepoDep = { repo: string; upstream: string; sha: string; pins: DepPi
 export async function loadRepoDeps(db: Db, f: { repos?: readonly string[]; upstreams?: readonly string[] } = {}): Promise<RepoDep[]> {
   if (f.repos?.length === 0 || f.upstreams?.length === 0) return [];
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("repo_deps").selectAll()
-    .$if(!!f.repos, (b) => b.where(kx.inList(db, "repo", f.repos!)))
-    .$if(!!f.upstreams, (b) => b.where(kx.inList(db, "upstream", f.upstreams!)))
-    .orderBy("repo").orderBy("upstream"), { label: "deps.loadRepoDeps" });
-  return rows.map((r) => ({ repo: r.repo, upstream: r.upstream, sha: r.sha, pins: parse<DepPin[]>(r.pins, []), readAt: r.read_at }));
+  return repoDepsFrom(await q.all(repoDepsQuery(db, f), { label: "deps.loadRepoDeps" }));
 }
+
+/** loadRepoDeps' statement. */
+export const repoDepsQuery = (db: Db, f: { repos?: readonly string[]; upstreams?: readonly string[] } = {}) => queryDb(db).k.selectFrom("repo_deps").select(kx.cols("repo_deps"))
+  .$if(!!f.repos, (b) => b.where(kx.inList(db, "repo", f.repos!)))
+  .$if(!!f.upstreams, (b) => b.where(kx.inList(db, "upstream", f.upstreams!)))
+  .orderBy("repo").orderBy("upstream");
+
+/** repoDepsQuery's rows, as loadRepoDeps gives them. */
+export const repoDepsFrom = (rows: readonly unknown[]): RepoDep[] => (rows as { repo: string; upstream: string; sha: string; pins: string | null; read_at: string }[])
+  .map((r) => ({ repo: r.repo, upstream: r.upstream, sha: r.sha, pins: parse<DepPin[]>(r.pins, []), readAt: r.read_at }));
 
 /**
  * A tracked repo whose default branch depends on another tracked repo (its consumer): its visibility and default branch as the

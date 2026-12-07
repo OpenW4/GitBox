@@ -156,6 +156,10 @@ export async function tasksOfMany(db: Db, items: readonly ItemKey[], o: { limit:
   return out;
 }
 
+/** Every task of `pairs`, oldest first (tasksOf's statement over a set, without a limit). */
+export const tasksAllQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).orderBy("id");
+
 /** The latest `limit` tasks of each of `pairs`, oldest first (tasksOfMany's statement). */
 export const tasksWindowQuery = (db: Db, pairs: readonly (readonly [string, number])[], limit: number) =>
   queryDb(db).k.selectFrom((eb) => eb.selectFrom("tasks as t").select([...kx.cols("tasks", "t"), (e) => e.fn.agg<number>("row_number").over((w) => w.partitionBy(["t.repo", "t.number"]).orderBy("t.id", "desc")).as("rn")])
@@ -806,9 +810,14 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
 /** Whether a run ended on AutoCraft's own fault (FaultEnd) after `after`, or ever when `after` is null. */
 export async function ownFaultAfter(db: Db, after: string | null): Promise<boolean> {
   const q = queryDb(db);
-  let sel = q.k.selectFrom("task_runs").select("id").where((eb) => eb.or([eb("fault", "=", "own"), eb("layer", "=", "harness")])).where("end_kind", "=", "infra");
+  return (await q.get(ownFaultQuery(db, after))) !== undefined;
+}
+
+/** ownFaultAfter's statement: one row while such a run exists. */
+export function ownFaultQuery(db: Db, after: string | null) {
+  let sel = queryDb(db).k.selectFrom("task_runs").select("id").where((eb) => eb.or([eb("fault", "=", "own"), eb("layer", "=", "harness")])).where("end_kind", "=", "infra");
   if (after !== null) sel = sel.where("ended_at", ">", after);
-  return (await q.get(sel.limit(1))) !== undefined;
+  return sel.limit(1);
 }
 
 /** The runs that ended on AutoCraft's own fault (FaultEnd) at or after `since`, newest task first, one per task. */

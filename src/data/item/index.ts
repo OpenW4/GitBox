@@ -16,6 +16,7 @@ export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
 export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type PartRead } from "./facts-context.ts";
 export { FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
+export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
 export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
@@ -657,6 +658,19 @@ export async function questionsOf(db: Db, item: ItemKey): Promise<Question[]> {
   return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
+/** Every question of `pairs`, oldest first (questionsOf's statement over a set). */
+export const questionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("questions").select(QUESTION_COLS).where(kx.refIn(db, "questions", pairs)).orderBy("id");
+
+/** The rows of questionsQuery by `repo#number`, as questionsOf gives each item's. */
+export function questionsFrom(rows: readonly unknown[], out = new Map<string, Question[]>()): Map<string, Question[]> {
+  for (const r of rows) {
+    const x = questionOf(r as QuestionDbRow), k = keyOf(x.item);
+    (out.get(k) ?? out.set(k, []).get(k)!).push(x);
+  }
+  return out;
+}
+
 // ---- item_events
 
 type EventDbRow = { id: number | string; repo: string; number: number | string; at: string; kind: string; actor: string | null; via: string | null; data: string | null; state_before: string | null; state_after: string; line: string };
@@ -678,6 +692,15 @@ export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Pro
   const q = queryDb(db);
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
 }
+
+/** The event keys of `keys` applied to their items (eventApplied's statement over a set): rows of repo, number and event_key. */
+export const eventsAppliedQuery = (db: Db, keys: readonly { item: ItemKey; key: string }[]) =>
+  queryDb(db).k.selectFrom("item_events").select(["repo", "number", "event_key"])
+    .where(kx.tupleIn(db, ["repo", "number", "event_key"], keys.map((k) => [k.item.repo, k.item.number, k.key]), ["text", "bigint", "text"]));
+
+/** The applied events of eventsAppliedQuery's rows, as `<repo>#<n>:<event key>`. */
+export const eventsAppliedFrom = (rows: readonly unknown[]): Set<string> =>
+  new Set((rows as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
 
 /**
  * The post-merge finding an issue follows up (src/effects/followups.ts postMergeEffects): the merged item and the finding's class,
@@ -729,19 +752,26 @@ export async function latestInstructions(db: Db, items: readonly ItemKey[], coun
   const out = new Map<string, Map<string, string>>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("item_events").select(["repo", "number", "actor", "at", "kind", "data"])
-      .where(kx.refIn(db, "item_events", part)).where("kind", "in", ["command", "answer"]).where("actor", "is not", null));
-    for (const r of rows) {
-      const data = parse<Record<string, unknown> | null>(r.data, null);
-      if (!counts(r.kind, data)) continue;
-      const sent = (data?.by as { at?: unknown } | undefined)?.at;
-      const at = typeof sent === "string" ? sent : r.at;
-      const id = keyOf({ repo: r.repo, number: Number(r.number) }), login = String(r.actor).toLowerCase();
-      const by = out.get(id) ?? out.set(id, new Map()).get(id)!;
-      const was = by.get(login);
-      if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) instructionsFrom(await q.all(instructionsQuery(db, part)), counts, out);
+  return out;
+}
+
+/** The command and answer lines of `pairs` that name an actor (latestInstructions' statement). */
+export const instructionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("item_events").select(["repo", "number", "actor", "at", "kind", "data"])
+    .where(kx.refIn(db, "item_events", pairs)).where("kind", "in", ["command", "answer"]).where("actor", "is not", null);
+
+/** Adds instructionsQuery's rows that `counts` accepts to `out`, as latestInstructions gives them. */
+export function instructionsFrom(rows: readonly unknown[], counts: (kind: string, data: Record<string, unknown> | null) => boolean, out = new Map<string, Map<string, string>>()): Map<string, Map<string, string>> {
+  for (const r of rows as { repo: string; number: number | string; actor: string | null; at: string; kind: string; data: string | null }[]) {
+    const data = parse<Record<string, unknown> | null>(r.data, null);
+    if (!counts(r.kind, data)) continue;
+    const sent = (data?.by as { at?: unknown } | undefined)?.at;
+    const at = typeof sent === "string" ? sent : r.at;
+    const id = keyOf({ repo: r.repo, number: Number(r.number) }), login = String(r.actor).toLowerCase();
+    const by = out.get(id) ?? out.set(id, new Map()).get(id)!;
+    const was = by.get(login);
+    if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
   }
   return out;
 }
@@ -749,11 +779,20 @@ export async function latestInstructions(db: Db, items: readonly ItemKey[], coun
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */
 export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; before?: number }): Promise<EventLine[]> {
   const q = queryDb(db);
-  let sel = q.k.selectFrom("item_events").select(EVENT_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  return eventLinesFrom(await q.all(eventLinesQuery(db, item, o)), o?.limit !== undefined);
+}
+
+/** eventLines' statement: newest first with a limit, else oldest first. */
+export function eventLinesQuery(db: Db, item: ItemKey, o?: { limit?: number; before?: number }) {
+  let sel = queryDb(db).k.selectFrom("item_events").select(EVENT_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
   if (o?.before !== undefined) sel = sel.where("id", "<", o.before);
-  const rows = (await q.all(o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit))) as EventDbRow[];
-  if (o?.limit !== undefined) rows.reverse();
-  return rows.map(eventLineOf);
+  return o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit);
+}
+
+/** eventLines' lines from its statement's rows (`limited`: read newest first). */
+export function eventLinesFrom(rows: readonly unknown[], limited: boolean): EventLine[] {
+  const lines = (rows as EventDbRow[]).map(eventLineOf);
+  return limited ? lines.reverse() : lines;
 }
 
 /**

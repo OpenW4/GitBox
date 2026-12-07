@@ -275,12 +275,19 @@ const REQUIRED_CARS = 10;
  */
 export async function loadRequiredCheckNames(db: Db, repo: string): Promise<Set<string>> {
   const q = queryDb(db);
+  return requiredCheckNamesFrom(await q.all(requiredCheckNamesQuery(db, repo), { label: "merge.requiredCheckNames" }));
+}
+
+/** loadRequiredCheckNames' statement. */
+export function requiredCheckNamesQuery(db: Db, repo: string) {
+  const q = queryDb(db);
   const cars = q.k.selectFrom("merge_car_checks").select("batch_id").distinct().where("repo", "=", repo).where("role", "=", "required")
     .orderBy("batch_id", "desc").limit(REQUIRED_CARS);
-  const rows = await q.all(q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required")
-    .where("batch_id", "in", cars), { label: "merge.requiredCheckNames" });
-  return new Set(rows.map((r) => r.name));
+  return q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required").where("batch_id", "in", cars);
 }
+
+/** The names of requiredCheckNamesQuery's rows. */
+export const requiredCheckNamesFrom = (rows: readonly unknown[]): Set<string> => new Set((rows as { name: string }[]).map((r) => r.name));
 
 /** The stored checks of cars `ids`, by car, in name order. 1 statement. */
 export async function loadCarChecks(db: Db, ids: readonly number[]): Promise<Map<number, CarCheck[]>> {

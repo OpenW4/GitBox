@@ -16,14 +16,14 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { ciTimesMsOf, effectsOf, effectsOfMany, loadFactsRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
+import { ciTimesMsOf, effectsOf, effectsOfMany, emptyRound, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf } from "../data/item/index.ts";
 import { liveRuns, liveSessions, liveTasksMany, tasksOf, tasksOfMany, triesAtMany, triesOfMany, unplacedRunTasks } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
 import { classifyRun, loadSettled } from "../data/triage/index.ts";
 import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
-import { loadMadePushes, OUTSIDE_SURGE_KEY, REPO_SETTINGS, settingKey, SETTINGS, type LimitRow } from "../data/control/index.ts";
+import { loadMadePushes, OUTSIDE_SURGE_KEY, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
 import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
@@ -53,10 +53,10 @@ import { mergeCallLive } from "../merge/adapter.ts";
 import { heldBy, instructionsOf, instructs, readReviewIds, REVIEW_READ_FAILURES, standingReviews, takeoverClock, type WriterReview } from "../merge/changes-requested.ts";
 import { takeoverAtOf, takeoverRan } from "../task/takeover-text.ts";
 import { roundOwnDiffs, type OwnDiffReader } from "../task/review/own-diffs.ts";
-import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead } from "../mainci/no-new.ts";
+import { headReadKey, knownHeadRead, noNewFailures, readHead, type HeadRead, type StoredReads } from "../mainci/no-new.ts";
 import { infraOnly, unrelatedTests } from "../task/ci-triage.ts";
 import type { Reading } from "../task/ci-logs.ts";
-import { mainNow, redMainHead, redMainIntentKey, redMainState, type MainNow, type RedMainState } from "./red-main.ts";
+import { mainNowOf, redMainHead, redMainIntentKey, redMainState, type MainNow, type RedMainState } from "./red-main.ts";
 import { AUTOREPIN_TRIGGER, implementedCloseKey } from "./next.ts";
 import type { RepinTarget } from "../task/kinds/repin-manifest.ts";
 import { repinPin, type RepinPin } from "../task/kinds/autorepin.ts";
@@ -924,23 +924,27 @@ const settledOf = (h: MainHeadSummary): string | null => (["red", "green", "opti
  * cannot fix the default branch's failure) and not as holding the current one, except for `newer`, which needs it read.
  */
 /** What fromDefault reads once per repo in one load: the stored default-branch heads and the red-main state. */
-type RepoReads = { heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState> };
+/** `round`: the rows a round read (gather with `oneQuery`), which answer `heads` for the repos it asked. */
+type RepoReads = { heads: (repo: string) => Promise<MainHeadSummary[]>; red: (repo: string) => Promise<RedMainState>; round: RoundRows | null };
 
 function loadCache(db: Db): RepoReads {
   const heads = new Map<string, Promise<MainHeadSummary[]>>(), red = new Map<string, Promise<RedMainState>>();
-  return {
-    heads: (repo) => heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!,
+  const reads: RepoReads = {
+    heads: (repo) => (reads.round?.asked.has(`mainCi:${repo}`) ? Promise.resolve(reads.round.mainCi.get(repo) ?? [])
+      : heads.get(repo) ?? heads.set(repo, loadMainCi(db, { repos: [repo] }).then((m) => m.get(repo) ?? [])).get(repo)!),
     red: (repo) => red.get(repo) ?? red.set(repo, redMainState(db, repo)).get(repo)!,
+    round: null,
   };
+  return reads;
 }
 
-async function fromDefault(db: Db, reads: RepoReads, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void): Promise<Pick<CiFacts, "fromDefault" | "onDefault">> {
+async function fromDefault(db: Db, reads: RepoReads, item: ItemKey, head: string, failing: FailingTest[], current: string | null, nowMs: number, deps: Pick<FactsDeps, "readHead" | "tested">, later?: (read: () => Promise<unknown>) => void, stored?: StoredReads): Promise<Pick<CiFacts, "fromDefault" | "onDefault">> {
   const repo = item.repo;
   if (!current || !failing.length) return {};
   const rows = await reads.heads(repo);
   const now = rows.find((h) => h.head_sha === current);
   if (!now) return {};
-  const compare = (base: string): Promise<boolean | "unknown"> => noNewFailures(db, repo, { head, base }, failing, null, nowMs, deps.readHead, { byName: true });
+  const compare = (base: string): Promise<boolean | "unknown"> => noNewFailures(db, repo, { head, base }, failing, null, nowMs, deps.readHead, { byName: true, ...(stored ? { stored } : {}) });
   const newestFirst = (a: MainHeadSummary, b: MainHeadSummary): number => (b.committed_at ?? b.first_seen_at).localeCompare(a.committed_at ?? a.first_seen_at);
   // The newest head whose CI ended: the current one, or the newest settled one while the current one's CI runs.
   const latest = settledOf(now) ? now : rows.filter((h) => h.head_sha !== current && settledOf(h) !== null).sort(newestFirst)[0];
@@ -1065,7 +1069,7 @@ export function gitStartsUnder(root = fixupDir(), gitOf: (repo: string) => Git =
 }
 
 /** The no-new-failures reading of a red head (design 4.3). A red-main PR's targets count as red: a failing target check, or targets not yet read, is no pass. */
-async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead, inTx: Parameters<typeof noNewFailures>[7] = {}): Promise<boolean | "unknown"> {
+async function noNew(db: Db, repo: string, head: string, failing: FailingTest[], failingChecks: string[], redMain: FailingTest[] | null, read: HeadRead, inTx: NonNullable<Parameters<typeof noNewFailures>[7]> = {}): Promise<boolean | "unknown"> {
   if (redMain) {
     if (!redMain.length) return false;
     const targetChecks = new Set(redMain.flatMap((t) => (t.check ? [t.check] : [])));
@@ -1079,13 +1083,14 @@ async function noNew(db: Db, repo: string, head: string, failing: FailingTest[],
  * made: a network or runner error with no error in the code makes it transient, and failed tests nothing ties to the PR's changed
  * files (`prFiles`) are flaky. Nothing while no read of the head exists yet: the reading after it comes back here.
  */
-async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[]): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes">>> {
+async function triageAt(db: Db, repo: string, sum: Pick<CiFacts, "head" | "state" | "running" | "failingChecks" | "transient">, prFiles: string[], held: { stored?: StoredReads; config?: Pick<Config, "flakeReruns" | "flakeForgetDays"> } = {}): Promise<Partial<Pick<CiFacts, "transient" | "flakyTests" | "knownFlakes">>> {
   if (sum.state !== "red" || sum.running > 0 || sum.transient) return {};
-  const read = await knownHeadRead(db, repo, sum.head);
+  const read = await knownHeadRead(db, repo, sum.head, held.stored);
   if (!read) return {};
   if (infraOnly(read, sum.failingChecks)) return { transient: true };
   const flaky = unrelatedTests(read, sum.failingChecks, prFiles);
-  const cfg = await flakeConfig(db, Date.now());
+  // flakeConfig of the settings the caller read.
+  const cfg = held.config ? { reruns: held.config.flakeReruns, since: new Date(Date.now() - held.config.flakeForgetDays * 86_400_000).toISOString() } : await flakeConfig(db, Date.now());
   const known = cfg.reruns > 0 ? await knownFlakesIn(db, repo, testsOf(read, sum.failingChecks), cfg) : null;
   return { ...(flaky.length ? { flakyTests: flaky } : {}), ...(known ? { knownFlakes: { entries: known.map((t) => t.id), reruns: cfg.reruns } } : {}) };
 }
@@ -1417,7 +1422,8 @@ const dataOf = (v: unknown): unknown => (typeof v === "function" ? "function"
 /** Throws on the parts of Gathered, and the items' facts, that the two ways load differently. */
 export const assertSameLoads: ShadowCheck = (a, b) => {
   // `ahead` is the runner snapshot's kept read, the same code both ways: the second load may find the snapshot the first one left.
-  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => k !== "ahead" && !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
+  // `round` holds the one-statement way's rows themselves.
+  const parts = a.gathered && b.gathered ? Object.keys(a.gathered).filter((k) => k !== "ahead" && k !== "round" && !isDeepStrictEqual(dataOf(a.gathered![k as keyof Gathered]), dataOf(b.gathered![k as keyof Gathered]))) : [];
   const facts = [...new Set([...a.facts.keys(), ...b.facts.keys()])].filter((k) => !isDeepStrictEqual(a.facts.get(k), b.facts.get(k)));
   if ((a.gathered === null) !== (b.gathered === null) || parts.length || facts.length) {
     throw new Error(`facts differ between the loads: gathered ${parts.join(", ") || (a.gathered === null ? "null" : "-")}; facts of ${facts.join(", ") || "-"}`);
@@ -1567,6 +1573,58 @@ function pickHeads<V>(m: ReadonlyMap<string, V>, keys: readonly ItemKey[]): Map<
   return new Map([...m].filter(([k]) => want.has(k.slice(0, k.lastIndexOf("@")))));
 }
 
+/**
+ * The conditional rows the round reads for gatherFirst with `oneQuery`, from the per-item rows: the rows of the upstreams and
+ * dependants, a red-main branch's default-branch heads and intents, an ejected car and its lines, changes-requested
+ * instructions, a car's checks, a no-CI repo's builds; and, for the needs (gather's later stage), where the per-item rows tell
+ * an item will ask: an own CI run at a head with checks, a red head's stored failures (and the default branch's heads under the
+ * merge rule), the questions behind a restart or a conflict, a full task window's history, the CI times and required checks of
+ * a repo with a pending check, the own faults after a try failed on one. A need it does not foresee is read in a round of its own.
+ */
+function roundAsksOf(o: {
+  one: FactsRows; present: ItemKey[]; prKeys: ItemKey[]; upKeys: ItemKey[]; dependentKeys: ItemKey[]; manifestDependentKeys: ItemKey[]; noCi: ReadonlySet<string>;
+  releasedAt: string | null; rowOf: (k: ItemKey) => ItemRow; tries: ReadonlyMap<string, Partial<Record<string, { lastFault?: unknown } | undefined>>>;
+}): RoundAsks {
+  const { one, prKeys, rowOf } = o;
+  const headOfPr = (k: ItemKey): string | null => one.prs.get(keyOf(k))?.item.head_oid ?? null;
+  const onRed = prKeys.filter((k) => redMainHead(one.prs.get(keyOf(k))?.item.head_ref ?? ""));
+  const mainCi = new Set(onRed.map((k) => k.repo));
+  const alone: ItemKey[] = [], cars = new Set<number>(), batchPrs: ItemKey[] = [];
+  const prHeadFailures: [string, string][] = [], ciRuns: { repo: string; number: number; head: string }[] = [], questions: ItemKey[] = [], history: ItemKey[] = [];
+  const ciTimes = new Set<string>(), required = new Set<string>();
+  for (const k of prKeys) {
+    const key = keyOf(k), row = rowOf(k), head = headOfPr(k);
+    const m = one.membership.get(key), b = m ? one.batches.get(m.batchId) : undefined;
+    if (b?.pr_number != null) batchPrs.push({ repo: b.repo, number: Number(b.pr_number) });
+    if (!head) continue;
+    const ref = headOf(k.repo, k.number, head), e = one.ejections.get(ref);
+    if (e && !ejectionReleased(one.released, ref, e)) { alone.push(k); cars.add(e.car); }
+    const stored = one.checks.get(key), atHead = stored?.head_oid === head ? stored : undefined;
+    const checks = atHead ? parseStoredChecks(atHead.checks) : [];
+    if (atHead) ciRuns.push({ repo: k.repo, number: k.number, head });
+    if (checks.some((c) => c.state === "failure")) {
+      prHeadFailures.push([k.repo, head]);
+      if (row.goal === "merge") mainCi.add(k.repo);
+    }
+    if (!checks.length || checks.some((c) => c.state === "pending")) ciTimes.add(k.repo);
+    if (checks.some((c) => c.state === "pending" && (c.status === "running" || c.status === "waiting" || (c.status === "queued" && c.run === undefined)))) required.add(k.repo);
+    const conflict = row.mergeRefused?.head === head && row.mergeRefused.conflict?.main !== undefined;
+    if (conflict || restartAt(one.effects.get(key) ?? [], head)) questions.push(k);
+    if (conflict && (one.tasks.get(key)?.length ?? 0) >= TASK_WINDOW) history.push(k);
+  }
+  const faulted = [...o.tries.values()].some((t) => Object.values(t).some((x) => x?.lastFault));
+  return {
+    cards: o.upKeys, itemRows: o.dependentKeys, files: o.manifestDependentKeys, prs: o.manifestDependentKeys,
+    mainCi: [...mainCi], applied: onRed.filter((k) => !redIntentOf(rowOf(k))).map((k) => ({ item: k, key: redMainIntentKey(k) })),
+    batches: [...cars], eventLines: { items: alone, limit: EJECTED_LINES },
+    instructions: { items: prKeys.filter((k) => reviewsOfGate(one.gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED")), counts: instructs },
+    checks: batchPrs,
+    stepTasks: { step: BUILD_CHECK_STEP, items: prKeys.filter((k) => o.noCi.has(k.repo) && rowOf(k).goal === "merge"), perItem: 20 },
+    prHeadFailures, ciRuns, questions, history, ciTimes: [...ciTimes], required: [...required],
+    ...(faulted ? { ownFault: { after: o.releasedAt } } : {}),
+  };
+}
+
 /** The waves of reads every item makes, by kind of fact for all items at once; null when none of `items` is present. */
 async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: RepoReads, oneQuery = false) {
   const nowMs = Date.parse(now);
@@ -1578,12 +1636,15 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const mergedSince = (l: Map<string, LimitRow>): string | null => ((l.get("merge")?.perDay ?? null) === null ? null : maxIso(dayStartOf(now), l.get("merge")?.resetAt) ?? dayStartOf(now));
   // With `oneQuery` the per-item rows come from one statement (loadFactsRows), each map narrowed to the keys its loader takes.
   const unless = <T>(read: () => Promise<T>): Promise<T | null> => (oneQuery ? Promise.resolve(null) : read());
-  const [one, rows0, ctx, latestMain0, live0, noCi, links0, repoDeps] = await db.together(() => Promise.all([
+  const [one, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
     oneQuery ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),
     unless(() => loadItemRows(db, uniq)), loadFactsContext(db, { limitDefaults: MERGE_LIMIT_DEFAULTS, mergedSince }), unless(() => loadLatestMainHeads(db, repoNames)),
-    unless(() => liveTasksMany(db, uniq)), shared.noCi(db, repoNames), unless(() => loadLinks(db, uniq)), shared.repoDeps(db, repoNames),
+    unless(() => liveTasksMany(db, uniq)), unless(() => shared.noCi(db, repoNames)), unless(() => loadLinks(db, uniq)), unless(() => shared.repoDeps(db, repoNames)),
   ]));
   const rows = one?.rows ?? rows0!, latestMain = one?.latestMain ?? latestMain0!, live = one?.live ?? live0!, links = one?.links ?? links0!;
+  // reposWithNoCi of the statement's signals: a repo whose CI is AutoCraft's own has CI.
+  const noCi = noCi0 ?? new Set([...one!.ciSignals].filter(([r, s]) => s.noCi && ctx.config.repo(r).ci !== "autocraft").map(([r]) => r));
+  const repoDeps = repoDeps0 ?? one!.repoDeps;
   const tracked = only(ctx.tracked, repoNames), repoRows = only(ctx.repos, repoNames.filter((r) => tracked.has(r)));
   const optionalOf = optionalChecksFrom(ctx.settings), trips = ctx.trips, limits = ctx.limits, cfg = ctx.config;
   const depRepos = new Set(repoDeps.map((d) => d.repo));
@@ -1617,12 +1678,20 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // holds; the wait graph is read once for all of them.
   const cycleCandidates = present.some((k) => (rowOf(k).kind === "pr" && rowOf(k).goal === "merge" && foundOf(k).length > 0) || (rowOf(k).goal !== null && holdsWork(k)));
   const mergeLimit = limits.get("merge")?.perDay ?? null;
+  // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
+  // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
+  const coreHealth = coreHealthOf(cfg.coreHealth);
+  const releasedAt = coreHealth.releasedAt ?? null;
+  const layerChecks = coreHealth.layers;
+  // With `oneQuery` the conditional rows the items need, as far as the per-item rows tell, come in one more statement (the round).
+  const tries1 = one ? triesOfMany(one.tries, present.map((k) => ({ item: k, head: rowOf(k).kind === "pr" ? one.prs.get(keyOf(k))?.item.head_oid ?? null : null, since: rowOf(k).triesSince })), releasedAt) : null;
+  const asks = one ? roundAsksOf({ one, present, prKeys, upKeys, dependentKeys, manifestDependentKeys, noCi, releasedAt, rowOf, tries: tries1! }) : null;
 
   // Wave 2: the mirror, the item's own records, merge state and resources. The runner routing reads no started work: it
   // routes by the row's approver and starter.
-  const [prs, issues, impls, upstreams, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, linkRepoRows, gates, settled] = await db.together(() => Promise.all([
+  const [prs, issues, impls, upstreams0, checks, commits, files, made, approvals, batches, perms, ahead, envs, merged, openQuestions, ownTasks, ownEffects, reads, quiet, dependents0, dependentFiles0, dependentPrs0, prDeps, waitGraph, linkRepoRows, gates, settled, round] = await db.together(() => Promise.all([
     one ? pick(one.prs, prKeys) : loadPrMirror(db, prKeys), one ? pick(one.cards, issueKeys) : loadItems(db, issueKeys, "card"), one ? pick(one.impls, implKeys) : loadItems(db, implKeys, "ref"),
-    loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
+    asks ? Promise.resolve(null) : loadItems(db, upKeys, "card"), one ? pick(one.checks, prKeys) : loadChecks(db, prKeys), one ? pick(one.commits, prKeys) : loadCommits(db, prKeys), one ? pick(one.files, prKeys) : loadFiles(db, prKeys),
     one ? pick(one.made, prKeys) : loadMadePushes(db, prKeys), one ? pickHeads(one.approvals, prKeys) : loadRunApprovals(db, prKeys), one ? pick(one.membership, prKeys) : loadBatchMembership(db, prKeys),
     one ? pickBy(one.perms, permPairs.map((p) => permKey(p.login, p.repo))) : loadPermissions(db, permPairs),
     cachedAhead(db, nowMs) ?? keptRead(db, ctx, "route", nowMs, () => loadRouteView(db, nowMs)).then((view): AheadView => ({ view, order: [] })),
@@ -1631,16 +1700,21 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     one ? pick(one.questions, present) : openQuestionsOf(db, present), one ? pick(one.tasks, present) : tasksOfMany(db, present, { limit: TASK_WINDOW }), one ? pick(one.effects, present) : effectsOfMany(db, present),
     one ? pick(one.reads, prKeys) : loadItemReads(db, prKeys),
     one ? new Set(prKeys.map(keyOf).filter((r) => one.quiet.has(r))) : prKeys.length ? loadQuiet(db, prKeys.map(keyOf)) : Promise.resolve(new Set<string>()),
-    dependentKeys.length ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
-    manifestDependentKeys.length ? loadFiles(db, manifestDependentKeys) : Promise.resolve(new Map<string, FileRow[]>()),
-    manifestDependentKeys.length ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
+    dependentKeys.length && !asks ? loadItemRows(db, dependentKeys) : Promise.resolve(new Map<string, ItemRow>()),
+    manifestDependentKeys.length && !asks ? loadFiles(db, manifestDependentKeys) : Promise.resolve(new Map<string, FileRow[]>()),
+    manifestDependentKeys.length && !asks ? loadItems(db, manifestDependentKeys, "pr") : Promise.resolve(new Map<string, ItemOf<"pr">>()),
     one ? pick(one.prDeps, prKeys) : loadPrDeps(db, prKeys),
     cycleCandidates ? loadWaitGraph(db) : Promise.resolve([] as WaitEdge[]),
     Promise.resolve(only(ctx.repos, linkRepos)),
     one ? pick(one.gates, prKeys) : loadGates(db, prKeys),
     // An issue classified as a bug is investigated (IssueFacts.investigates): the current run's settled labels, as the auto rule reads them.
     !issueKeys.length ? Promise.resolve(new Map<string, Settled>()) : one ? pick(one.settled, issueKeys) : classifyRun(db).then((run) => loadSettled(db, issueKeys, run)),
+    asks && roundAsks(asks) ? loadFactsRound(db, asks) : Promise.resolve(null),
   ]));
+  const upstreams = upstreams0 ?? pick(round?.cards ?? new Map(), upKeys);
+  const dependents = round ? pick(round.itemRows, dependentKeys) : dependents0, dependentFiles = round ? pick(round.files, manifestDependentKeys) : dependentFiles0;
+  const dependentPrs = round ? pick(round.prs, manifestDependentKeys) : dependentPrs0;
+  repoReads.round = round;
   // The repos of the head pins not known to be on their default branch are named too (LinkFacts.offDefault); their rows can
   // only be read once the pins are.
   const pinRepos = [...new Set([...prDeps.values()].flatMap((d) => d.pins.flatMap((p) => (p.onDefault && p.onDefault.on !== true && !linkRepoRows.has(p.onDefault.upstream) ? [p.onDefault.upstream] : []))))];
@@ -1655,38 +1729,38 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   const onRedBranch = prKeys.filter((k) => redMainHead(prs.get(keyOf(k))?.item.head_ref ?? ""));
   const redRepos = [...new Set(onRedBranch.map((k) => k.repo))];
   const redStates = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, (await repoReads.red(r)).pr] as const))));
-  const intents = new Set(await db.together(() => Promise.all(onRedBranch.map(async (k) => (redIntentOf(rowOf(k)) || (await eventApplied(db, k, redMainIntentKey(k))) ? [keyOf(k)] : []))).then((xs) => xs.flat())));
+  const applied = (k: ItemKey): Promise<boolean> => (round?.asked.has(`applied:${keyOf(k)}:${redMainIntentKey(k)}`) ? Promise.resolve(round.applied.has(`${keyOf(k)}:${redMainIntentKey(k)}`)) : eventApplied(db, k, redMainIntentKey(k)));
+  const intents = new Set(await db.together(() => Promise.all(onRedBranch.map(async (k) => (redIntentOf(rowOf(k)) || (await applied(k)) ? [keyOf(k)] : []))).then((xs) => xs.flat())));
   const redHeads = redMainPrs(prKeys.flatMap((k) => { const it = prs.get(keyOf(k))?.item; return it ? [{ item: k, headRef: it.head_ref, headRepo: it.head_repo, intent: intents.has(keyOf(k)) }] : []; }),
     redStates, cfg.pipelineLogin);
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
   // The surge breaker pauses automatic work on outside authors' items only: who is outside is read only while it is tripped.
   const surgeOn = trips.has(OUTSIDE_SURGE_KEY);
-  // Failed tries of AutoCraft's own fault count only under the code they failed on: new code's release of own faults ends them.
-  // The layers' stored health checks: a pass after a task's last infra failure ends its infra wait (next.ts queuedHold).
-  const coreHealth = coreHealthOf(cfg.coreHealth);
-  const releasedAt = coreHealth.releasedAt ?? null;
-  const layerChecks = coreHealth.layers;
   // A red-main PR's targets follow the default branch: while it is red, the failures stored for its settled red head; else
   // (or while that head's are unread) those of the head the branch was cut from.
-  const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, await mainNow(db, r, nowMs)] as const))));
+  const mainNows = new Map(await db.together(() => Promise.all(redRepos.map(async (r) => [r, mainNowOf(await repoReads.heads(r), nowMs)] as const))));
   const targetHeads = new Map<string, string[]>([...redHeads].map(([key, cut]) => {
     const now = mainNows.get(key.slice(0, key.lastIndexOf("#")));
     return [key, now?.red && now.at && now.at !== cut ? [now.at, cut] : [cut]];
   }));
   const prHeads = prKeys.flatMap((k) => { const head = headOfItem(k); return head ? [{ ...k, head }] : []; });
+  // The targets' stored failures follow from the red-main state: with `oneQuery`, one more statement while a PR has targets.
+  const targetShas = [...targetHeads].flatMap(([key, shas]) => shas.map((sha) => [key.slice(0, key.lastIndexOf("#")), sha] as const));
+  if (round && targetShas.length) await loadFactsRound(db, { mainFailures: targetShas }, round);
+  const mainFailuresOf = (repo: string, sha: string): Promise<MainFailures | null> =>
+    (round?.asked.has(`mainFailures:${repo}@${sha}`) ? Promise.resolve(round.mainFailures.get(`${repo}@${sha}`) ?? null) : loadMainFailures(db, repo, sha));
   const [commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, ejections, released, selfLogins] = await db.together(() => Promise.all([
     one ? pickBy(new Map(authored.flatMap((a) => { const st = one.comments.get(keyOf(a))?.get(a.author); return st ? [[keyOf(a), st] as const] : []; })), authored.map(keyOf))
       : loadAuthorCommentStats(db, authored),
     one ? pickBy(one.batches, [...new Set([...batches.values()].map((b) => b.batchId))]) : loadBatches(db, [...new Set([...batches.values()].map((b) => b.batchId))]),
     Promise.all([...targetHeads].map(async ([key, shas]) => {
       for (const sha of shas) {
-        const f = await loadMainFailures(db, key.slice(0, key.lastIndexOf("#")), sha);
+        const f = await mainFailuresOf(key.slice(0, key.lastIndexOf("#")), sha);
         if (f?.state === "read") return [key, f] as const;
       }
       return [key, null] as const;
     })).then((xs) => new Map(xs)),
-    one ? triesOfMany(one.tries, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt)
-      : triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
+    tries1 ?? triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs)),
     one ? landingFrom(one.landing.refusals as never, one.landing.resolutions as never, prHeads) : loadLanding(db, prHeads),
@@ -1704,19 +1778,20 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     const ref = headOf(k.repo, k.number, head), e = ejections.get(ref);
     if (e && !ejectionReleased(released, ref, e)) aloneOf.set(keyOf(k), { item: k, car: e.car, reason: e.reason });
   }
-  const aloneBatches = aloneOf.size ? await loadBatches(db, [...new Set([...aloneOf.values()].map((a) => a.car))]) : new Map<number, never>();
+  const cars = [...new Set([...aloneOf.values()].map((a) => a.car))];
+  const aloneBatches = !aloneOf.size ? new Map<number, never>() : round && cars.every((c) => round.asked.has(`batches:${c}`)) ? pickBy(round.batches, cars) : await loadBatches(db, cars);
   // The tests the ejected event names, from the item's newest history lines.
-  const ejectedLines = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, a]) => [key, await eventLines(db, a.item, { limit: EJECTED_LINES })] as const))));
+  const ejectedLines = new Map(await db.together(() => Promise.all([...aloneOf].map(async ([key, a]) => [key, round?.asked.has(`eventLines:${key}`) ? round.eventLines.get(key) ?? [] : await eventLines(db, a.item, { limit: EJECTED_LINES })] as const))));
   // A writer's changes-requested review (src/merge/changes-requested.ts): where one requests changes, each person's instructions
   // on the item are read too.
   const crKeys = prKeys.filter((k) => reviewsOfGate(gates.get(keyOf(k))).some((r) => r.state === "CHANGES_REQUESTED"));
-  const instructions = crKeys.length ? await latestInstructions(db, crKeys, instructs) : new Map<string, never>();
+  const instructions = !crKeys.length ? new Map<string, never>() : round && crKeys.every((k) => round.asked.has(`instructions:${keyOf(k)}`)) ? pick(round.instructions, crKeys) : await latestInstructions(db, crKeys, instructs);
   const batchPrs = [...batchRows.values()].flatMap((b) => (b.pr_number == null ? [] : [{ repo: b.repo, number: b.pr_number }]));
-  const batchChecks = batchPrs.length ? await loadChecks(db, batchPrs) : new Map<string, never>();
+  const batchChecks = !batchPrs.length ? new Map<string, never>() : round && batchPrs.every((k) => round.asked.has(`checks:${keyOf(k)}`)) ? pick(round.checks, batchPrs) : await loadChecks(db, batchPrs);
 
   // A repo with no CI: AutoCraft's build and test is the check of a merge-goal PR head that has no GitHub check (design Q5).
   const noCiKeys = prKeys.filter((k) => noCi.has(k.repo) && rowOf(k).goal === "merge");
-  const builds = noCiKeys.length ? await loadStepTasks(db, BUILD_CHECK_STEP, noCiKeys) : new Map<string, TaskRecord[]>();
+  const builds = !noCiKeys.length ? new Map<string, TaskRecord[]>() : round && noCiKeys.every((k) => round.asked.has(`stepTasks:${keyOf(k)}`)) ? pick(round.stepTasks, noCiKeys) : await loadStepTasks(db, BUILD_CHECK_STEP, noCiKeys);
   const mergeLimitHit = mergeLimit !== null && merged !== null && merged >= mergeLimit ? { until: nextDayOf(now) } : null;
 
   return {
@@ -1725,6 +1800,8 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     reads, quiet, dependents, dependentFiles, dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled,
     redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, outside, pool, landings, identity, selfLogins,
     aloneOf, aloneBatches, ejectedLines, instructions, batchChecks, builds,
+    /** With `oneQuery`: the rows the rounds read, which answer the conditional reads (not compared by the shadow check). */
+    round,
     /** The conditional reads, by needKey. */
     later: new Map<string, unknown>(),
   };
@@ -1737,9 +1814,39 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
   const manifestOf = (repo: string): Promise<string> => manifests.get(repo) ?? manifests.set(repo, repoToolchain(db, repo).then((c) => buildManifestOf(c.toolchain))).get(repo)!;
   // The repos' failed CI reads (core pass faults), read once and only when a head is unread.
   let ciFaults: Promise<Map<string, string>> | undefined;
+  // With `oneQuery` the needs' database reads come from the round's rows (gather's statement, and one more per round of needs for
+  // what it did not foresee); the layers' health comes from the context's core health, as storedLayerHealthy reads it.
+  const oneQuery = deps.oneQuery === true, ownHealth = oneQuery && deps.layerHealthy === realLayerHealthy;
+  const asked = (set: string, key: string): boolean => g.round?.asked.has(`${set}:${key}`) === true;
+  const stored: StoredReads | undefined = oneQuery ? {
+    prHead: (repo, head) => (asked("prHeadFailures", `${repo}@${head}`) ? g.round!.prHeadFailures.get(`${repo}@${head}`) ?? null : undefined),
+    latestMain: (repo) => g.latestMain.get(repo) ?? null,
+  } : undefined;
+  /** What a round reads for `needs` that the rows read so far do not answer. */
+  const missing = (needs: readonly Need[]): RoundAsks => {
+    const a = { ciRuns: [] as { repo: string; number: number; head: string }[], tasks: [] as number[], questions: [] as ItemKey[], history: [] as ItemKey[], ciTimes: [] as string[], required: [] as string[], prHeadFailures: [] as [string, string][], mainCi: [] as string[] };
+    let fault = false;
+    for (const n of needs) {
+      if (n.kind === "healthy" && n.layer === "harness" && ownHealth && g.round?.ownFault == null) fault = true;
+      else if (n.kind === "ci-run" && !asked("ciRuns", `${keyOf(n.item)}@${n.head}`)) a.ciRuns.push({ repo: n.item.repo, number: n.item.number, head: n.head });
+      else if (n.kind === "task" && !asked("tasks", String(n.id))) a.tasks.push(n.id);
+      else if ((n.kind === "questions" || n.kind === "history") && !asked(n.kind, keyOf(n.item))) a[n.kind].push(n.item);
+      else if (n.kind === "ci-times" && !asked("ciTimes", n.repo)) a.ciTimes.push(n.repo);
+      else if (n.kind === "required" && !recalledRequired(n.repo) && !asked("required", n.repo)) a.required.push(n.repo);
+      else if (n.kind === "no-new" || n.kind === "triage" || n.kind === "from-default") {
+        const head = n.kind === "triage" ? n.sum.head : n.head;
+        if (!asked("prHeadFailures", `${n.item.repo}@${head}`)) a.prHeadFailures.push([n.item.repo, head]);
+        if (n.kind === "from-default" && !asked("mainCi", n.item.repo)) a.mainCi.push(n.item.repo);
+      }
+    }
+    return { ...a, ...(fault ? { ownFault: { after: g.releasedAt } } : {}) };
+  };
   const one = async (n: Need): Promise<unknown> => {
     switch (n.kind) {
-      case "healthy": return await deps.layerHealthy(n.layer, db);
+      case "healthy":
+        if (ownHealth && n.layer !== "harness") return g.layerChecks[n.layer]?.healthy ?? true;
+        if (ownHealth && g.round?.ownFault != null) return !g.round.ownFault;
+        return await deps.layerHealthy(n.layer, db);
       case "known-build": {
         const manifest = await manifestOf(n.repo);
         const hit = knownBuildCache.get(`${n.repo}@${n.head}:${manifest}`);
@@ -1756,36 +1863,44 @@ function needReader(db: Db, g: Gathered, deps: FactsDeps, repoReads: RepoReads):
         return await workflowsSinceSeen(deps.ownDiffs, { row: g.rows.get(key)!, head: n.head, baseRef: n.baseRef, edges: ownEdges(g.made.get(key) ?? [], tasks), tasks },
           deferred ? (read) => deps.readLater!(`workflows:${key}@${n.head}`, read) : undefined);
       }
-      case "ci-times": return await ciTimesMsOf(db, n.repo);
+      case "ci-times": return asked("ciTimes", n.repo) ? g.round!.ciTimes.get(n.repo) ?? [] : await ciTimesMsOf(db, n.repo);
       case "required": {
         // The checks the default branch requires: the merge train's reading of its rules, else what its recent cars stored, else the gate checks.
         const rules = recalledRequired(n.repo)?.names;
         if (rules) return (name: string) => rules.has(name);
-        const cars = await loadRequiredCheckNames(db, n.repo);
+        const cars = asked("required", n.repo) ? g.round!.required.get(n.repo) ?? new Set<string>() : await loadRequiredCheckNames(db, n.repo);
         return cars.size ? (name: string) => cars.has(name) : (name: string) => GATE_CHECK.test(name);
       }
       case "no-new": {
         const { item: { repo }, head, failing, failingChecks, redMain } = n;
-        return await noNew(db, repo, head, failing, failingChecks, redMain, deps.readHead, deferred ? {
-          given: deps.headRead,
-          missed: () => deps.readLater!(`logs:${headReadKey(repo, head)}`, () => noNew(db, repo, head, failing, failingChecks, redMain, deps.readHead)),
-        } : {});
+        return await noNew(db, repo, head, failing, failingChecks, redMain, deps.readHead, {
+          ...(deferred ? { given: deps.headRead, missed: () => deps.readLater!(`logs:${headReadKey(repo, head)}`, () => noNew(db, repo, head, failing, failingChecks, redMain, deps.readHead)) } : {}),
+          ...(stored ? { stored } : {}),
+        });
       }
-      case "triage": return await triageAt(db, n.item.repo, n.sum, n.prFiles);
+      case "triage": return await triageAt(db, n.item.repo, n.sum, n.prFiles, oneQuery ? { ...(stored ? { stored } : {}), config: g.cfg } : {});
       case "read-error":
         return (await (ciFaults ??= loadPassFaults(db).then((fs) => new Map(fs.filter((p) => p.pass === "ci").map((p) => [p.repo, p.error]))))).get(n.repo) ?? null;
-      case "questions": return await questionsOf(db, n.item);
+      case "questions": return asked("questions", keyOf(n.item)) ? g.round!.questions.get(keyOf(n.item)) ?? [] : await questionsOf(db, n.item);
       case "from-default":
         return await fromDefault(db, repoReads, n.item, n.head, n.failing, n.current, g.nowMs, deps,
-          deferred ? (read) => deps.readLater!(`tested:${keyOf(n.item)}@${n.head}`, read) : undefined);
+          deferred ? (read) => deps.readLater!(`tested:${keyOf(n.item)}@${n.head}`, read) : undefined, stored);
       case "merge-call": return await mergeCallLive(db, n.started);
-      case "history": return await tasksOf(db, n.item);
+      case "history": return asked("history", keyOf(n.item)) ? g.round!.history.get(keyOf(n.item)) ?? [] : await tasksOf(db, n.item);
       case "ci-run": case "task": return await ciNeed(db, n, (l) => deps.layerHealthy(l, db));
     }
   };
   return async (needs) => {
-    const runs = needs.flatMap((n) => (n.kind === "ci-run" ? [{ n, at: { repo: n.item.repo, number: n.item.number, head: n.head } }] : []));
-    const ids = needs.flatMap((n) => (n.kind === "task" ? [n.id] : []));
+    if (oneQuery) {
+      const more = missing(needs);
+      if (roundAsks(more)) repoReads.round = g.round = await loadFactsRound(db, more, g.round ?? emptyRound());
+      for (const n of needs) {
+        if (n.kind === "ci-run") g.later.set(needKey(n), g.round!.ciRuns.get(`${keyOf(n.item)}@${n.head}`) ?? null);
+        if (n.kind === "task") g.later.set(needKey(n), g.round!.tasks.get(n.id) ?? null);
+      }
+    }
+    const runs = oneQuery ? [] : needs.flatMap((n) => (n.kind === "ci-run" ? [{ n, at: { repo: n.item.repo, number: n.item.number, head: n.head } }] : []));
+    const ids = oneQuery ? [] : needs.flatMap((n) => (n.kind === "task" ? [n.id] : []));
     const rest = needs.filter((n) => n.kind !== "ci-run" && n.kind !== "task");
     await db.together(() => Promise.all([
       runs.length ? loadCiRunsAt(db, runs.map((r) => r.at)).then((m) => { for (const r of runs) g.later.set(needKey(r.n), m.get(ciRunKey(r.at)) ?? null); }) : null,
