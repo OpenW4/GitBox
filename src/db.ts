@@ -726,6 +726,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["item_state", "head_left", "TEXT"],
   // The pull request head in the mirror when a Discord thread's post was written (src/discord/results.ts); '' for an issue or a post before the column.
   ["discord_follow_posts", "head", "TEXT NOT NULL DEFAULT ''"],
+  // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
+  // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
+  ["merge_batches", "rerun_refused_at", "TEXT"],
 ];
 
 const STATE_INDEXES = [

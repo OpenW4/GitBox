@@ -15,7 +15,7 @@ import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } f
 
 const CAR_COLUMNS = [
   "b.id", "b.repo", "b.branch", "b.state", "b.base_sha", "b.commit_sha", "b.below_id", "b.root_sha", "b.burst_id", "b.split_of", "b.parent_id",
-  "b.pr_number", "b.pr_url", "b.fork", "b.pr_at", "b.run_ids", "b.first_failed_at", "b.failed_job", "b.ci_reruns", "b.ci_rerun_at", "b.culprit_call",
+  "b.pr_number", "b.pr_url", "b.fork", "b.pr_at", "b.run_ids", "b.first_failed_at", "b.failed_job", "b.ci_reruns", "b.ci_rerun_at", "b.rerun_refused_at", "b.culprit_call",
   "b.silent_rebuilt", "b.branch_gone", "b.task_id", "b.build_state", "b.merge_sha", "b.fix_at", "b.fix_task", "b.car_fixes", "b.moved", "b.summary", "b.alone", "b.created_at", "b.updated_at",
 ] as const;
 
@@ -30,7 +30,7 @@ type CarRaw = {
   id: number; repo: string; branch: string; state: string; base_sha: string; commit_sha: string; below_id: number | null; root_sha: string | null;
   burst_id: number | null; split_of: number | null; parent_id: number | null; pr_number: number | null; pr_url: string | null; fork: string | null;
   pr_at: string | null; run_ids: string | null; first_failed_at: string | null; failed_job: string | null; ci_reruns: number; ci_rerun_at: string | null;
-  culprit_call: number | null; silent_rebuilt: number; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
+  rerun_refused_at: string | null; culprit_call: number | null; silent_rebuilt: number; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
   fix_at: string | null; fix_task: number | null; car_fixes: string | null; moved: number; summary: string | null; alone: string | null; created_at: string; updated_at: string; members: string | null;
 };
 
@@ -54,7 +54,7 @@ function toCar(raw: unknown): Car {
     root: r.root_sha ?? r.base_sha, members, burstId: numOrNull(r.burst_id), splitOf: numOrNull(r.split_of), parentId: numOrNull(r.parent_id),
     pr: r.pr_number !== null && r.pr_url !== null ? { number: Number(r.pr_number), url: r.pr_url } : null, fork: r.fork, prAt: r.pr_at,
     runIds: runIdsOf(r.run_ids), firstFailedAt: r.first_failed_at, failedJob: r.failed_job, ciReruns: Number(r.ci_reruns), ciRerunAt: r.ci_rerun_at,
-    culpritCall: numOrNull(r.culprit_call), silentRebuilt: !!Number(r.silent_rebuilt), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
+    rerunRefusedAt: r.rerun_refused_at, culpritCall: numOrNull(r.culprit_call), silentRebuilt: !!Number(r.silent_rebuilt), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
     buildState: r.build_state as Car["buildState"], mergeSha: r.merge_sha, fixAt: r.fix_at, fixTask: numOrNull(r.fix_task), carFixes: r.car_fixes ? (JSON.parse(r.car_fixes) as number[]) : [], moved: !!Number(r.moved), summary: r.summary, alone: r.alone ?? null, createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
@@ -141,7 +141,7 @@ export async function openBurst(db: Db, cars: readonly NewCar[], at: string, run
 
 /** The fields of a car the train changes after it opens. */
 export type CarPatch = Partial<Pick<Car,
-  "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha" | "fixAt" | "fixTask">> & {
+  "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "rerunRefusedAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha" | "fixAt" | "fixTask">> & {
   /** Set with `state: "superseded"` by a train rebuild: why it rebuilt the car. */
   rebuildReason?: RebuildReason | CloseReason;
 };
@@ -161,6 +161,7 @@ function columnsOf(p: CarPatch): Record<string, string | number | null> {
   if (p.failedJob !== undefined) out.failed_job = p.failedJob;
   if (p.ciReruns !== undefined) out.ci_reruns = p.ciReruns;
   if (p.ciRerunAt !== undefined) out.ci_rerun_at = p.ciRerunAt;
+  if (p.rerunRefusedAt !== undefined) out.rerun_refused_at = p.rerunRefusedAt;
   if (p.culpritCall !== undefined) out.culprit_call = p.culpritCall;
   if (p.branchGone !== undefined) out.branch_gone = p.branchGone ? 1 : 0;
   if (p.taskId !== undefined) out.task_id = p.taskId;
