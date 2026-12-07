@@ -417,7 +417,7 @@ export type TaskResult = {
  * the scope or design (`why`). For changes: the points they asked for, each proven or not with path:line evidence at `commit`, the
  * head the proof read (the pushed head, or the start head when nothing needed a push), and `error` when the proof could not run.
  * `infra`: the proof was stopped by a layer's failure (a Task Runner with no room, a failed call, a commit GitHub did not give):
- * the reducer asks nothing about it, and next() runs the proof again at `commit` after the infra backoff (TaskTrigger.takeover.proof).
+ * the reducer asks nothing about it, and next() runs the proof again at the PR's head after the infra backoff (TaskTrigger.takeover.proof).
  */
 export type TakeoverResult = {
   reviews: StandingReview[];

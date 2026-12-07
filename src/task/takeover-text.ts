@@ -31,8 +31,10 @@ export function sameTakeover(trigger: Task["trigger"], reviews: readonly Standin
 /**
  * What ran for the takeover of `reviews` at `clock` (MergeFacts.changesRequested.takeover): its update of the branch, and the
  * takeover task, each counted once ended. Author activity moves the clock, so a later takeover starts afresh. A takeover whose
- * newest ended `do` had its proof stopped by a layer's failure (TakeoverResult.infra) has not run: `proof` names that task, the
- * commit and points it was to prove, and when its proof-only retry is due (INFRA_BACKOFF_MS after it ended).
+ * newest ended `do` had its proof stopped by a layer's failure (TakeoverResult.infra), or was a proof-only retry that ended at the
+ * infra bound (`cannot` infra-repeats: its question holds the item until another try is due), has not run: `proof` names the task
+ * whose session the proof is of, the commit and points it was to prove, and when its proof-only retry is due (INFRA_BACKOFF_MS
+ * after the newest one ended).
  */
 export function takeoverRan(tasks: readonly Pick<Task, "id" | "kind" | "trigger" | "state" | "result" | "endedAt">[], reviews: readonly StandingReview[], clock: string | null): TakeoverRan {
   const ended = tasks.filter((t) => t.state === "done" && sameTakeover(t.trigger, reviews, clock));
@@ -41,9 +43,10 @@ export function takeoverRan(tasks: readonly Pick<Task, "id" | "kind" | "trigger"
   const newest = dos.reduce<(typeof dos)[number] | null>((a, t) => (!a || (t.endedAt ?? "") > (a.endedAt ?? "") || ((t.endedAt ?? "") === (a.endedAt ?? "") && t.id > a.id) ? t : a), null);
   const tk = newest?.result?.takeover;
   const end = newest?.endedAt ? Date.parse(newest.endedAt) : NaN;
-  if (newest && tk?.infra && tk.commit && Number.isFinite(end)) {
-    return { updated, ran: false, proof: { taskId: newest.id, commit: tk.commit, points: tk.points.map((p) => p.text), at: new Date(end + INFRA_BACKOFF_MS[0]!).toISOString() } };
-  }
+  const unproven = tk?.infra && tk.commit
+    ? { taskId: newest!.id, commit: tk.commit, points: tk.points.map((p) => p.text) }
+    : newest?.result?.cannot?.rule === "infra-repeats" ? newest.trigger.takeover?.proof : undefined;
+  if (unproven && Number.isFinite(end)) return { updated, ran: false, proof: { ...unproven, at: new Date(end + INFRA_BACKOFF_MS[0]!).toISOString() } };
   return { updated, ran: dos.length > 0 };
 }
 

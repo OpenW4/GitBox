@@ -22,6 +22,8 @@ import type { SessionDeps } from "../src/task/session.ts";
 import { takeoverDeps, takeoverRun, type TakeoverDeps } from "../src/task/takeover.ts";
 import { takeoverRan } from "../src/task/takeover-text.ts";
 import { InfraError } from "../src/effects/infra.ts";
+import { CancelledError, StoppedError } from "../src/agents/call.ts";
+import { insertTask } from "../src/data/task/index.ts";
 import type { ReviewText } from "../src/merge/changes-requested.ts";
 import { testDatabase } from "./test-db.ts";
 
@@ -50,7 +52,7 @@ const reviewText = (state = "CHANGES_REQUESTED"): ReviewText => ({
 });
 
 /** The world of one takeover: the readings, the tree at the head, and a session whose push the gate passes. */
-function world(o: { verdicts?: { proven: boolean; evidence: { path: string; line: number }[] }[]; objection?: string; state?: string; proof?: Error | null } = {}) {
+function world(o: { verdicts?: { proven: boolean; evidence: { path: string; line: number }[] }[]; objection?: string; state?: string; proof?: Error | null; unnamed?: boolean } = {}) {
   const gates: GateInput[] = [], turns: string[] = [], proofs: { head: string; diff: string }[] = [];
   let classified = 0;
   const replies: SessionReport[] = [{ outcome: "pushed", summary: "Made both changes" }];
@@ -71,7 +73,7 @@ function world(o: { verdicts?: { proven: boolean; evidence: { path: string; line
     },
   };
   const d: TakeoverDeps = {
-    read: async () => [reviewText(o.state)],
+    read: async () => [{ ...reviewText(o.state), ...(o.unnamed && { commit: null }) }],
     async classify(_db, _task, input) {
       classified++;
       assert.match(input.reviews[0]!.threads[0]!.comments[0]!.body, /Return None/, "the reading sees the reviewer's unresolved thread");
@@ -255,6 +257,29 @@ test("a proof whose reply gives no answer still asks the maintainers, with the p
   assert.match(it.asks[0]!.text, /could not run/);
   const first = { ...task(), state: "done" as const, outcome: "pushed" as const, result: end.result, endedAt: AT };
   assert.ok(takeoverRan([first], [DANA], AT).ran, "a proof with no answer is not run again");
+  await t.close();
+});
+
+test("a stopped job leaves the proof to be run again; a retry of reviews that name no commit diffs from the takeover's start, and says when it could not check", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(PUSHED);
+  const first = await insertTask(db, { ...task(), headAtStart: HEAD }, AT);
+  const retry = task({ id: first.id + 1, headAtStart: PUSHED, trigger: { ...TAKEOVER_TRIGGER, takeover: { reviews: [DANA], clock: AT, proof: { taskId: first.id, commit: PUSHED, points: POINTS } } } });
+
+  for (const stop of [new StoppedError("the pipeline was switched off"), new CancelledError("cancelled while waiting")]) {
+    const w = world({ proof: stop });
+    const end = await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+    assert.ok(end.end === "outcome" && end.outcome === "pushed" && end.result.takeover!.infra && end.result.takeover!.error === undefined, JSON.stringify(end));
+    const again = world({ proof: stop });
+    await assert.rejects(takeoverRun(db, retry, run, doKind, { session: again.session, gate: gateDeps }, again.d), (e) => e === stop);
+  }
+
+  const w = world({ unnamed: true, proof: null });
+  const end = await takeoverRun(db, retry, run, doKind, { session: w.session, gate: gateDeps }, w.d);
+  assert.equal(w.proofs[0]!.diff, `diff from ${HEAD} to ${PUSHED}`);
+  assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do" && end.result.takeover!.error, JSON.stringify(end));
+  assert.match(end.result.summary, /could not be checked/);
   await t.close();
 });
 

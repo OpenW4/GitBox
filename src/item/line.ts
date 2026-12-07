@@ -336,8 +336,8 @@ function waitDraft(wait: Wait): Draft {
           const reviewer = d.reviewer ?? t("A reviewer");
           if (d.takeoverAt && d.proof) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
-            return shown(said(t("AutoCraft made the changes {reviewer} requested, but the check of them could not run; it runs again at {at} and dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
-              t("{reviewer} requested changes; AutoCraft checks its changes again at {at}", { reviewer, at })));
+            return shown(said(t("The check of the changes {reviewer} requested could not run; it runs again at {at}, and AutoCraft dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
+              t("{reviewer} requested changes; AutoCraft checks for them again at {at}", { reviewer, at })));
           }
           if (d.takeoverAt) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
