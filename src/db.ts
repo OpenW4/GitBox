@@ -724,6 +724,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["job_workers", "over_since", "TEXT"],
   // JSON HeadLeft: a run found the PR's live head moved while the mirror still showed the old one (src/item/contract.ts ItemRow.headLeft).
   ["item_state", "head_left", "TEXT"],
+  // JSON MergeQueued: the head a PR held out of the merge queue only by a merge pause or unread pins was queued at
+  // (src/item/contract.ts ItemRow.mergePaused).
+  ["item_state", "merge_paused", "TEXT"],
 ];
 
 const STATE_INDEXES = [

@@ -111,9 +111,14 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
   const g = await guardLand(ctx.db, repo, members, liveOf(ctx.db, ctx.deps.querier));
   if ("refused" in g) {
     ctx.log(`  ${repo}: not landed: ${g.refused}`);
-    // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it.
+    // A member that is no longer queued or open at its car head leaves, and the cars from its own are rebuilt without it. One held
+    // out of the queue only by a merge pause or unread pins at its car head (PassCtx.paused) stays: the landing waits for it.
     const from = g.number === undefined ? -1 : cars.findIndex((c) => c.members.some((m) => m.number === g.number));
     if (from < 0) return train;
+    if (cars[from]!.members.some((m) => m.number === g.number && ctx.paused?.get(m.number) === m.head)) {
+      ctx.log(`  ${cars[from]!.branch}: #${g.number} is held by a merge pause; the landing waits until it is back in the merge queue`);
+      return train;
+    }
     return await rebuildFrom(ctx, train, from, cars[from]!.base, { text: `${repo}#${g.number} left the train: ${g.refused}`, cause: "left" }, { drop: new Set([g.number!]) });
   }
 

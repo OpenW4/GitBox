@@ -438,6 +438,11 @@ export type PassCtx = {
   queue: readonly Waiting[];
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
+  /**
+   * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
+   * car keeps such a member at that head, unstarted and unlanded until it is queued again. Absent: none.
+   */
+  paused?: ReadonlyMap<number, string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;

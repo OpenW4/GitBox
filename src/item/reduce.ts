@@ -437,7 +437,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -1576,10 +1576,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         queued = null;
         break;
     }
+    // Held out of the queue only by a merge pause or unread pins, at the head it was queued at: the PR stays in its car, whose
+    // landing the guard refuses until next() queues it again (ItemRow.mergePaused). Every other result clears the mark.
+    const was = original.mergeQueued ?? original.mergePaused ?? null;
+    const paused = !queued && was && facts.kind === "pr" && was.head === facts.github.head && mergePauseOf(n) ? was : null;
     // Out of the merge queue: the repo's pass is woken to take the PR out of any car that holds it. Compared with the stored row:
-    // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none.
-    const left = original.mergeQueued;
-    if (left && !queued && it.merged === null && event?.kind !== "merge-event") {
+    // the provisional row of a hold has the queue cleared already. A landing, and a step on the train's own event, need none, and
+    // neither does a merge pause, which keeps the PR in its car.
+    const left = was;
+    if (left && !queued && !paused && it.merged === null && event?.kind !== "merge-event") {
       effects.push({ item, as: null, key: `leave-merge:${itemId(item)}:${left.head}:${at}`, kind: "leave-merge", head: left.head });
     }
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
@@ -1632,7 +1637,10 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);
     if (send.length) await d.enqueue(db, send, at);
 
-    const final: ItemRow = { ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at };
+    const final: ItemRow = {
+      ...row2, state, wait, parked: state === "parked" ? row2.parked : null, mergeQueued: queued, ...(paused || row2.mergePaused ? { mergePaused: paused } : {}),
+      redMain: facts.kind === "pr" ? facts.redMain : null, updatedAt: at,
+    };
     const rowWritten = !sameRow(final, stored);
     if (rowWritten) await writeRow(db, d, final, version);
 
@@ -1713,11 +1721,25 @@ function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
 }
 
 /**
+ * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
+ * merge limit) or for its head's pins not read yet: each lifts by itself, and the PR goes back in the queue at the same head.
+ */
+function mergePauseOf(n: Next): boolean {
+  if (n.type !== "wait") return false;
+  const w = n.wait;
+  if (w.kind === "paused") {
+    const d = w.detail;
+    return (d.by === "switch" || d.by === "surge" || d.by === "breaker" || d.by === "limit") && d.step === "merge";
+  }
+  return w.kind === "github" && w.detail.what === "deps";
+}
+
+/**
  * The row as written before next() runs: the event's intent with a state the table's checks accept (a goal on an idle row,
  * a hold on an open one, a resumed parked row). Only this transaction sees it; the step's final write sets the real state.
  */
 function provisional(row: ItemRow): ItemRow {
-  if (row.parked) return { ...row, state: "parked", wait: null, mergeQueued: null };
+  if (row.parked) return { ...row, state: "parked", wait: null, mergeQueued: null, ...(row.mergePaused ? { mergePaused: null } : {}) };
   const fits = row.state !== "parked" && !(row.state === "idle" && row.goal !== null) && (row.mergeQueued === null || row.state === "waiting" || row.state === "working");
   return fits ? row : { ...row, state: "working", wait: null };
 }
