@@ -27,6 +27,7 @@ import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
+import { BACKSTOP_MS, pollRunState } from "./mirror.ts";
 
 /** Thresholds, in one place. */
 export const THRESHOLDS = {
@@ -46,6 +47,10 @@ export const THRESHOLDS = {
   syncStaleMs: 10 * 60_000,
   /** Consecutive failed sync runs that make a failure of the run itself. */
   syncFailStreak: 3,
+  /** Polls in a row that stopped at their time budget (pollRunState), not counting runs with no poll or no budget: the poll keeps falling behind. */
+  pollStoppedStreak: 3,
+  /** With tracked repos, a poll finishes at least every BACKSTOP_MS; past three of those, polls keep stopping or leaving a repo unread. */
+  pollStaleMs: 3 * BACKSTOP_MS,
   /** GitHub API points left in the hour: warn below `warn`, fail below `fail`. */
   rateWarn: 500,
   rateFail: 100,
@@ -299,7 +304,36 @@ async function syncCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const text = `No successful sync in ${minutes(nowMs - last)}`;
     return [{ id: "sync", state: "fail", text, brief: text, since: good!.ended_at, to: "/pipeline" }];
   }
-  return [ok("sync", "/pipeline")];
+  return [pollBehind(nowMs, f) ?? ok("sync", "/pipeline")];
+}
+
+const clock = (at: string): string => `${new Date(at).toISOString().slice(11, 16)} UTC`;
+
+/**
+ * The sync's warning when its polls keep falling behind: the last pollStoppedStreak runs that polled under a time budget
+ * all stopped at it (src/mirror.ts pollRunState; no-poll and unbudgeted runs are passed over), or, with tracked repos,
+ * polled_at (the last finished poll) is older than pollStaleMs. Null when neither holds.
+ */
+function pollBehind(nowMs: number, f: HealthFacts): Check | null {
+  const polls = f.syncRuns.flatMap((r) => {
+    const s = pollRunState(r.mode);
+    return s ? [{ s, at: r.started_at }] : [];
+  });
+  const finished = polls.findIndex((p) => p.s === "finished");
+  const stopped = finished === -1 ? polls.length : finished;
+  const parts: string[] = [];
+  let since: string | null = null;
+  if (stopped >= THRESHOLDS.pollStoppedStreak) {
+    since = polls[stopped - 1]!.at;
+    parts.push(`${stopped} polls in a row stopped at the time budget, since ${clock(since)}`);
+  }
+  const polled = f.syncState.polled_at, at = polled ? Date.parse(polled) : NaN;
+  if (f.tracked.size && !Number.isNaN(at) && nowMs - at > THRESHOLDS.pollStaleMs) {
+    since ??= polled;
+    parts.push(`No poll has finished in ${minutes(nowMs - at)} (since ${clock(polled!)})`);
+  }
+  if (!parts.length) return null;
+  return { id: "sync", state: "warn", text: parts.join("; "), brief: "Sync polls keep falling behind", since, to: "/pipeline" };
 }
 
 /** `owner/name` for a check's text; a repo without a known owner still gets its check, never a throw that fails every check. */
