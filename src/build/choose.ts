@@ -1,6 +1,6 @@
 // Which queued tasks an environment takes: the rules of the claim over what `loadClaimInputs` read. No statements run here.
 import type { Capabilities, Requires, TaskStep } from "../../web/src/api/types.ts";
-import type { ClaimInputs, ClaimPick, TaskRecord } from "../data/build/index.ts";
+import type { ClaimInputs, ClaimPick, EnvRecord, TaskRecord } from "../data/build/index.ts";
 import { AUTOCRAFT_CI_STEP, PRIVATE_STEPS, WARM_STEP } from "../data/build/index.ts";
 import type { Config } from "../data/control/index.ts";
 import { envSettings } from "./envs.ts";
@@ -20,7 +20,8 @@ export type ClaimFit = (t: FitTask) => Promise<"fit" | "misfit" | "skip" | { fai
 
 /**
  * The build claim's order: the highest priority first, then the oldest task (lowest id). The claim reads its candidates in this
- * order (src/data/build/claim.ts, index build_tasks_queue) and chooseTasks takes them in it; the wait line places a queued task by it.
+ * order (src/data/build/claim.ts, index build_tasks_queue) and chooseTasks takes them in it; the wait line places a queued task by it
+ * among the queued tasks some environment would take (claimable).
  */
 export const byClaimOrder = (a: Pick<TaskRecord, "id" | "priority">, b: Pick<TaskRecord, "id" | "priority">): number => b.priority - a.priority || a.id - b.id;
 
@@ -73,11 +74,48 @@ export const claimConfigKeys = (inputs: Pick<ClaimInputs, "candidates">): string
 const runsPrCode = (t: Pick<TaskRecord, "step" | "number">): boolean => t.step === "pr-build" || t.step === "merge-batch" || t.step === "merge-repin" || t.number !== null;
 
 /** The refs of the items a task builds: its PR, the members of its batch, or the members that moved the pins of its car repin. */
-function refsOf(t: TaskRecord, inputs: ClaimInputs): string[] {
+function refsOf(t: TaskRecord, inputs: Pick<ClaimInputs, "batches" | "repinMovers">): string[] {
   if (t.number !== null) return [`${t.repo}#${t.number}`];
   const b = inputs.batches.get(t.id);
   if (b) return b.members.map((n) => `${b.repo}#${n}`);
   return (inputs.repinMovers.get(t.id) ?? []).map((n) => `${t.repo}#${n}`);
+}
+
+type KubeSettings = ReturnType<typeof envSettings>;
+
+/** The environment's kubernetes settings, or null for another kind. Callers that test many tasks read it once and pass it to `claimable`. */
+export const kubeOf = (env: EnvRecord): KubeSettings | null => (env.kind === "kubernetes" ? envSettings(env) : null);
+
+/**
+ * Whether the environment would take the task by the claim's own per-task rules: its requirements, the warm producer's and
+ * private tasks' lanes, the crate mirror, the build switches and the task's scope. The warm build's interval and the environment's
+ * room are not part of it: they change from pass to pass. False without reported capabilities. Pure: chooseTasks applies it to
+ * every candidate, and the wait line counts the queued tasks some environment passes.
+ */
+export function claimable(env: EnvRecord, t: TaskRecord, inputs: Pick<ClaimInputs, "tracked" | "startedRefs" | "batches" | "repinMovers">, config: Config, kube: KubeSettings | null = kubeOf(env)): boolean {
+  const caps = env.capabilities;
+  if (!caps) return false;
+  if (!satisfies(caps, t.requires)) return false;
+  // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
+  if (!!kube?.warmWriter !== (t.step === WARM_STEP)) return false;
+  // A worker's warm build fills its own warm dirs; build pods have none.
+  if (kube && t.warmRole === "build" && t.step !== WARM_STEP) return false;
+  if (t.plan.some((s) => s.network === "mirror") && !kube?.crateMirror) return false;
+  // A worker that holds the warm-snapshot signing key runs only default-branch code as it is: no PR, no patch, no merge batch.
+  if (caps.warmSigner && (runsPrCode(t) || t.hasPatch)) return false;
+  // A security finding's private tasks go only to environments an operator marked confidential, which take no PR code.
+  if (env.confidential ? runsPrCode(t) : PRIVATE_STEPS.includes(t.step)) return false;
+  // The CI gate of a PR build comes from its base commit.
+  if (t.step === "pr-build" && t.baseSha === null) return false;
+  // Untrusted-code builds run only while their feature's switch is on for the repo.
+  const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
+  if (feature && !config.repo(t.repo).buildFeature(feature)) return false;
+  // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere,
+  // and a warm build in any tracked repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch.
+  // Pipeline builds run only where taskInScope says so.
+  if (t.step === WARM_STEP ? !inputs.tracked.has(t.repo)
+    : t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) return false;
+  return true;
 }
 
 /** `plan` with no step's `parallel` key: what an environment that runs its steps one after another runs. */
@@ -100,35 +138,16 @@ export async function chooseTasks(inputs: ClaimInputs, o: ChooseOptions): Promis
   const caps: Capabilities | null = env?.capabilities ?? null;
   if (!env || !env.enabled || !caps || env.pausedReason || !Number.isInteger(o.free) || o.free <= 0) return out;
   if (env.kind === "local-sandbox" && inputs.pendingUpdate !== null) return out;
-  const kube = env.kind === "kubernetes" ? envSettings(env) : null;
+  const kube = kubeOf(env);
   const room = Math.min(o.free, (o.fit ? env.operatorSlots : env.slots) - inputs.running);
   if (room <= 0) return out;
   for (const t of [...inputs.candidates].sort(byClaimOrder)) {
     if (out.picks.length >= room) break;
-    if (!satisfies(caps, t.requires)) continue;
-    // The warm producer builds trusted default-branch heads with the cache's write credentials: it takes nothing else, and nothing else takes its builds.
-    if (!!kube?.warmWriter !== (t.step === WARM_STEP)) continue;
-    // A worker's warm build fills its own warm dirs; build pods have none.
-    if (kube && t.warmRole === "build" && t.step !== WARM_STEP) continue;
+    if (!claimable(env, t, inputs, o.config, kube)) continue;
     let plan: TaskStep[] = t.plan;
     // Only build pods run a parallel run's steps at the same time; a worker's claim stores the plan as it runs it, in order.
     const ordered = !kube && plan.some((s) => s.parallel !== undefined);
     if (ordered) plan = inOrder(plan);
-    if (plan.some((s) => s.network === "mirror") && !kube?.crateMirror) continue;
-    // A worker that holds the warm-snapshot signing key runs only default-branch code as it is: no PR, no patch, no merge batch.
-    if (caps.warmSigner && (runsPrCode(t) || t.hasPatch)) continue;
-    // A security finding's private tasks go only to environments an operator marked confidential, which take no PR code.
-    if (env.confidential ? runsPrCode(t) : PRIVATE_STEPS.includes(t.step)) continue;
-    // The CI gate of a PR build comes from its base commit.
-    if (t.step === "pr-build" && t.baseSha === null) continue;
-    // Untrusted-code builds run only while their feature's switch is on for the repo.
-    const feature = SWITCHED.find(([step]) => step === t.step)?.[1];
-    if (feature && !o.config.repo(t.repo).buildFeature(feature)) continue;
-    // Operator smoke tests, the security fix's builds and a repo's CI (src/autoci, on by the repo's own setting) run anywhere,
-    // and a warm build in any tracked repo: warmPass queued it for a covered repo (warm-queue.ts warmCoverage), whatever its switch.
-    // Pipeline builds run only where taskInScope says so.
-    if (t.step === WARM_STEP ? !inputs.tracked.has(t.repo)
-      : t.step !== "smoke-test" && t.step !== "fix-check" && t.step !== AUTOCRAFT_CI_STEP && !taskInScope(inputs.tracked.get(t.repo), refsOf(t, inputs), inputs.startedRefs)) continue;
     // A warm build waits for its repo's interval and takes the newest default-branch head, with the plan this environment runs.
     let head = t.headSha, base = t.baseSha;
     if (t.step === WARM_STEP) {
