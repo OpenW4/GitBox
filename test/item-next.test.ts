@@ -2,11 +2,11 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AUTO_RULE, INFRA_RECHECK_MS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { AUTO_RULE, INFRA_RECHECK_MS, itemId, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { causeHolds, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
-import { pausesOf, podsOf, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
+import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
@@ -461,10 +461,25 @@ describe("next() on a pull request", () => {
       assert.equal(again.task.trigger.ciAt, "ddd4444", "the failures are still read at the car's tip");
     }
     assert.equal(causeHolds(q, onMainFacts({ question: q })), false);
-    // A question of the PR's own red CI (no failed batch in its cause) is not the ejection's: it holds as before.
-    const own: Question = { ...q, id: 9, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 0 } };
-    assert.equal(causeHolds(own, onMainFacts({ question: own })), causeHolds(own, pr({ row: approved(), review: covered, ci: stale, merge: alone, tries, question: own })));
-    assert.equal(causeHolds(own, onMainFacts({ question: own })), true);
+    // A question of the PR's own red CI (no failed batch in its cause, the checks it names still failing) is not the ejection's:
+    // it holds as before.
+    const red = { ...pr().ci, state: "red" as const, failing: [{ id: "check:test", check: "test" }], failingChecks: ["test"], noNewFailures: false as const };
+    const own: Question = { ...q, id: 9, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: 0, trigger: "test" } };
+    assert.equal(causeHolds(own, onMainFacts({ ci: red, question: own })), causeHolds(own, pr({ row: approved(), review: covered, ci: red, merge: alone, tries, question: own })));
+    assert.equal(causeHolds(own, onMainFacts({ ci: red, question: own })), true);
+    // A question of the ejection stored before its cause named the failed batch: with the PR's own CI green it is the ejection's,
+    // and gives way to the CI fix on the moved default branch.
+    const old: Question = { ...q, id: 10, cause: { kind: "failed-twice", head: "aaa1111", task: "ci-fix", taskId: q.cause.kind === "failed-twice" ? q.cause.taskId : 0, trigger: "test" } };
+    assert.equal(causeHolds(old, onMainFacts({ question: old })), false);
+    const oldGone = decide(onMainFacts({ question: old }));
+    assert.ok(oldGone.type === "start-task" && oldGone.task.kind === "ci-fix", `a CI fix on the new default branch, not the old question (${JSON.stringify(oldGone)})`);
+    assert.equal(oldGone.task.trigger.onMain, "eee5555");
+    assert.equal(oldGone.task.trigger.failedBatch?.id, 8);
+    // So it does when the PR's own CI is red only without failures of its own: optional checks, or the default branch's failures.
+    const optionalOnly = { ...pr().ci, state: "red" as const, failing: [{ id: "check:sonar", check: "sonar" }], failingChecks: ["sonar"], noNewFailures: true as const };
+    const fromDefault = { ...red, fromDefault: "ccc3333" };
+    const onDefault = { ...red, onDefault: { sha: "ccc3333", checks: ["test"] } };
+    for (const ci of [optionalOnly, fromDefault, onDefault]) assert.equal(causeHolds(old, onMainFacts({ ci, question: old })), false, JSON.stringify(ci));
     // Two failed tries of that CI fix ask, in their own question, which holds.
     const mainTries = { ...tries, "ci-fix:main": { head: "aaa1111", since: null, work: 2, infra: 0 } };
     const twiceMain = decide(onMainFacts({ tries: mainTries }));
@@ -525,6 +540,67 @@ describe("next() on a pull request", () => {
     assert.equal((await ejected())?.onMain, null);
     await fixEnded(OLD);
     assert.equal((await ejected())?.onMain, null, "a CI fix at another head");
+  });
+
+  test("a head ejected again after its CI fix on the moved default branch set the first ejection aside is held again, in the facts and the merge guard", async () => {
+    const { connectDb } = await import("./helpers/raw-db.ts");
+    const { loadFacts } = await import("../src/item/facts.ts");
+    const { ensureItemRow, loadItemRow, writeItemRow } = await import("../src/data/item/index.ts");
+    const { openBatch, recordEjections } = await import("../src/data/merge/index.ts");
+    const { endRun, insertRun, insertTask, moveTask } = await import("../src/data/task/index.ts");
+    const { reduceItem } = await import("../src/item/reduce.ts");
+    const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+    const { guardQueuedMerge } = await import("../src/github/guard.ts");
+    const db = await connectDb(":memory:");
+    const H = "a".repeat(40), BASE = "b".repeat(40), TIP = "d".repeat(40), TIP2 = "f".repeat(40), MOVED = "e".repeat(40);
+    const T2 = "2026-11-29T11:00:00.000Z", T3 = "2026-11-29T12:00:00.000Z";
+    await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1);
+      INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main');
+      INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES ('app', 5, 'pr', 'OPEN', '${H}', 'five', 'lee/app', '');`);
+    await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+    const item = { repo: "app", number: 5 };
+    await ensureItemRow(db, item, "pr", NOW);
+    const r = (await loadItemRow(db, item))!;
+    await writeItemRow(db, { ...r, state: "working", goal: "merge", approved: MIRA, started: MIRA }, r.version);
+    const members = [{ number: 5, head_oid: H }];
+    const { id: car7 } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP, parentId: null, taskId: null, members, at: NOW, build: null, runId: "1", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car: car7, at: NOW, source: "trace", reason: "its change breaks a test" }]);
+    const facts = async () => { const f = await loadFacts(db, item, T3); assert.ok(f?.kind === "pr"); return f; };
+    const ejected = async () => (await facts()).merge.ejected;
+    const live = async () => ({ state: "OPEN" as const, head: H, draft: false, mergeable: "MERGEABLE" });
+    // The guard reads the ejection only of a queued head, so the head is put in the queue before each ask.
+    const refused = async () => {
+      const cur = (await loadItemRow(db, item))!;
+      await writeItemRow(db, { ...cur, state: "working", mergeQueued: { head: H, at: NOW } }, cur.version);
+      const g = await guardQueuedMerge(db, item, H, live);
+      return "refused" in g ? g.refused : null;
+    };
+    const ciFix = (onMain?: string) => insertTask(db, { item, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { failedBatch: { id: car7, summary: null }, ciAt: TIP, ...(onMain ? { onMain } : {}) }, requestedBy: null, headAtStart: H }, NOW);
+    assert.equal((await ejected())?.car, car7);
+    assert.match((await refused()) ?? "", /ejected from a merge car/);
+
+    // Both tries of the CI fix on the car's base failed. The one on the moved default branch (`ci-fix:main`) ends nothing-to-do,
+    // and the core's step on that end sets the ejection aside at the step's time.
+    const onBase = await ciFix();
+    await moveTask(db, onBase.id, ["queued"], { state: "done", at: NOW, outcome: "failed", result: { summary: "no luck" }, tries: 2 });
+    const onMain = await ciFix(MOVED);
+    await moveTask(db, onMain.id, ["queued"], { state: "running", at: NOW });
+    const run = await insertRun(db, { taskId: onMain.id, try: 1, runner: { login: "mira", helper: null }, callId: null, workspaceId: null, claimedAt: NOW });
+    await endRun(db, run.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "flaky", notThePrs: true } }, { at: T2 });
+    await reduceItem(db, { item, at: T2, kind: "run-ended", taskId: onMain.id, runId: run.id }, { prefetchSensitive: async () => {}, prefetchReads: async () => new Map() });
+    assert.equal(await ejected(), null, "the set-aside clears the ejection");
+    assert.equal(await refused(), null, "the guard lets the set-aside head through");
+
+    // The head goes into a new car and is ejected again from it: the earlier set-aside does not cover the new ejection.
+    const { id: car9 } = await openBatch(db, { repo: "app", baseSha: BASE, commitSha: TIP2, parentId: null, taskId: null, members, at: T2, build: null, runId: "2", prs: [5] });
+    await recordEjections(db, [{ repo: "app", number: 5, head: H, car: car9, at: T3, source: "trace", reason: "its change breaks a test again" }]);
+    assert.equal((await ejected())?.car, car9, "the new ejection holds the head");
+    assert.match((await refused()) ?? "", /ejected from a merge car/);
+    // The failed tries on the car's base count at the head, whatever the car: the new ejection gets no further CI fix but a question.
+    const { merge, tries } = await facts();
+    const held = decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, merge: { ...pr().merge, ejected: merge.ejected }, tries }));
+    assert.ok(held.type === "ask" && held.ask.cause.kind === "failed-twice", JSON.stringify(held));
+    assert.equal(held.ask.cause.batch, car9);
   });
 
   test("a CI fix that finds the failure not the PR's is no failed try: the branch takes the default branch, the failed jobs rerun, and only then a person is asked", async () => {
@@ -1544,6 +1620,15 @@ describe("next() on a pull request", () => {
     const fix = { item: pr().item, kind: "fix" as const, scope: null, pushes: true, instruction: "tidy", trigger: {}, requestedBy: MIRA, headAtStart: "aaa1111" };
     const holds = decide(pr({ row: approved({ requests: [fix] }), pods: held }));
     assert.ok(holds.type === "start-task" && holds.task.pushes && holds.hold !== "harness" && holds.hold.kind === "runner", "its own ready workspace is reused");
+    // Routing's pre-filter reads the same pod rule: a full pool takes a pushing task only of a holder and no read-only task.
+    const item = pr().item, other = { ...item, number: item.number + 1 };
+    const fullPool = poolTakes([env], { active: 2, holders: new Set([itemId(item)]) });
+    assert.equal(fullPool({ item, pushes: true }), true, "a holder's pushing task reuses its workspace");
+    assert.equal(fullPool({ item: other, pushes: true }), false, "another item's pushing task waits for a slot");
+    assert.equal(fullPool({ item, pushes: false }), false, "a read-only task never takes the held workspace");
+    const oneFree = poolTakes([env], { active: 1, holders: new Set() });
+    assert.equal(oneFree({ item, pushes: true }), true, "a pushing task takes the last free slot");
+    assert.equal(oneFree({ item, pushes: false }), false, "a read-only task leaves the last slot to pushing tasks");
 
     // Under cluster capacity the pool is what the launcher last found fits, below the setting.
     assert.equal(podsOf([{ ...env, reportedWorkspaceSlots: 1 }], { active: 1 }).workspace, false, "a pool sized to the cluster's room is full sooner");
@@ -1817,6 +1902,25 @@ describe("a task whose source was over the repo's size limit", () => {
   test("names the setting in force now, not the one the run ended under", () => {
     const h = queuedHold(task("review"), pr({ tries: { review: source("aaa1111", "pr") }, sourceMaxBytes: 512 * MIB, sourceSetting: "source_max_mib" }));
     assert.ok(h !== "harness" && h.kind === "paused" && h.detail.by === "source-size" && h.detail.setting === "source_max_mib", JSON.stringify(h));
+  });
+});
+
+describe("a task whose seed AutoCraft's clone could not complete", () => {
+  const missing = ["b".repeat(40), "c".repeat(40)];
+  const clone = (head: string, on: "pr" | "default") => ({ head: "aaa1111", since: null, work: 0, infra: 0, lastClone: { head, on, missing, lacks: missing.length } });
+
+  test("holds on the clone wait at the refused head, naming the missing objects, with no time", () => {
+    const h = queuedHold(task("review"), pr({ tries: { review: clone("aaa1111", "pr") } }));
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `clone:${REPO}`, JSON.stringify(h));
+    assert.ok(h.detail.by === "clone-incomplete" && h.detail.head === "aaa1111" && h.detail.missing.length === missing.length, JSON.stringify(h.detail));
+    assert.equal(h.until, undefined, "no time ends it");
+  });
+
+  test("goes on once the task seeds at another commit", () => {
+    const moved = queuedHold(task("review"), pr({ tries: { review: clone("bbb2222", "pr") } }));
+    assert.ok(moved === "harness" || moved.ref !== `clone:${REPO}`, JSON.stringify(moved));
+    const issueMoved = queuedHold(task("implement"), issue({ tries: { implement: clone("fff0000", "default") }, github: { ...issue().github, defaultHead: "eee1111" } }));
+    assert.ok(issueMoved === "harness" || issueMoved.ref !== `clone:${REPO}`, JSON.stringify(issueMoved));
   });
 });
 

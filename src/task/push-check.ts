@@ -74,7 +74,7 @@ export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]
  * One read-only call of a registered prompt with no tools (the push check's, a review takeover's readings) on the Task Runner of the
  * task's open run, in one of that runner's slots or in the maintainer's own lane for their own `do` task on their own runner: the
  * call's id and its reply text. The wait follows a session turn's give-back rule (src/task/session.ts): a call whose bound runner
- * can no longer take it (offline, not ready, holding with no known end) is given back after GIVE_BACK_AFTER_MS, and one whose
+ * can no longer take it (offline, not ready, holding or refreshing its login, whether its end is known or not: only an item session's turn is kept for a hold's end, as the no-taker sweep keeps it) is given back after GIVE_BACK_AFTER_MS, and one whose
  * runner stayed full until PUSH_CHECK_QUEUE_WAIT_MS is given back then; both are a runner infra error starting with GIVEN_BACK,
  * which src/task/retry.ts retries at once when it ends the try. No runner, a runner that had room but took nothing within
  * PUSH_CHECK_QUEUE_WAIT_MS, one that became offline or not ready less than GIVE_BACK_AFTER_MS before that limit (both NO_ROOM,
@@ -94,7 +94,7 @@ export async function askTaskRunner<K extends ClaudePromptId>(db: Db, task: Task
   const tier = tierOfModel(model);
   const lane = runLane(task, login);
   const own = lane === "own";
-  const giveBack = o.giveBack === false ? undefined : giveBackCheck(db, login, task.item.repo, tier, lane, PUSH_CHECK_QUEUE_WAIT_MS);
+  const giveBack = o.giveBack === false ? undefined : giveBackCheck(db, login, task.item.repo, tier, lane);
   const args = claudeArgs(promptId, model, false, undefined, parts.system);
   let out: Awaited<ReturnType<typeof awaitCall>>, id: number;
   try {

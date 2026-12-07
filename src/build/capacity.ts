@@ -15,7 +15,11 @@ import { BUILD_LABEL, FETCH_LABEL, WORKSPACE_APP } from "./workspace-pods.ts";
 export type Res = { cpu: number; mem: number; limCpu?: number; limMem?: number; ephReq?: number; ephLim?: number };
 type QuotaKey = keyof Res;
 
-export type CapNode = { name: string; ready: boolean; unschedulable: boolean; arch: string | undefined; labels: Record<string, string>; allocatable: Res };
+/**
+ * A node as capacity sees it. `tainted`: it carries a NoSchedule or NoExecute taint, which our pods (no tolerations) do not
+ * get past; such a node, like one not ready or cordoned, is not eligible for them.
+ */
+export type CapNode = { name: string; ready: boolean; unschedulable: boolean; tainted?: boolean; arch: string | undefined; labels: Record<string, string>; allocatable: Res };
 export type CapPod = {
   name: string;
   /** null while the scheduler has not placed it. */
@@ -72,20 +76,26 @@ const cpuOf = (q: string | undefined): number => (q === undefined ? 0 : Math.rou
 const memOf = (q: string | undefined): number => (q === undefined ? 0 : Math.round(quantity(q)) || 0);
 const resOf = (r: Record<string, string> | undefined): Res => ({ cpu: cpuOf(r?.cpu), mem: memOf(r?.memory) });
 
+/** The first taint of a node that keeps a pod without tolerations off it (NoSchedule or NoExecute), or undefined. */
+const refusingTaint = (n: KNode) => n.spec?.taints?.find((t) => t.effect === "NoSchedule" || t.effect === "NoExecute");
+
 export function toCapNode(n: KNode): CapNode {
   const ready = n.status?.conditions?.find((c) => c.type === "Ready")?.status === "True";
   return {
-    name: n.metadata.name, ready, unschedulable: n.spec?.unschedulable === true,
+    name: n.metadata.name, ready, unschedulable: n.spec?.unschedulable === true, tainted: refusingTaint(n) !== undefined,
     arch: n.metadata.labels?.["kubernetes.io/arch"], labels: n.metadata.labels ?? {}, allocatable: resOf(n.status?.allocatable),
   };
 }
 
-/** Why the scheduler puts no new workspace pod on a node (they carry no tolerations), or null when it may. */
+/**
+ * Why the scheduler puts no new workspace pod on a node (they carry no tolerations), or null when it may. The same nodes are
+ * not eligible in computeCapacity (CapNode's ready, unschedulable and tainted).
+ */
 export function nodeRefusal(n: KNode): string | null {
   const { ready, unschedulable } = toCapNode(n);
   if (!ready) return "not ready";
   if (unschedulable) return "cordoned";
-  const taint = n.spec?.taints?.find((t) => t.effect === "NoSchedule" || t.effect === "NoExecute");
+  const taint = refusingTaint(n);
   return taint ? `tainted ${taint.key}:${taint.effect}` : null;
 }
 
@@ -197,7 +207,8 @@ export function computeCapacity(input: CapacityInput): Capacity {
   for (const [node, r] of input.reservations) add(node, r);
 
   const nodes: NodeFree[] = input.nodes
-    .filter((n) => n.ready && !n.unschedulable && n.arch === settings.archLabel)
+    // Only nodes that take our pods now: Ready, uncordoned and without a taint they do not tolerate.
+    .filter((n) => n.ready && !n.unschedulable && !n.tainted && n.arch === settings.archLabel)
     .map((n) => {
       const u = used.get(n.name) ?? { cpu: 0, mem: 0 };
       return {
