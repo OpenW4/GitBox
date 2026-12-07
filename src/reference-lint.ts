@@ -97,10 +97,10 @@ function rebuild(dir: string, file: string, stamp: string, why: string): string 
   // As no job's: the rebuild serves every job of the process, and its log lines go to the process log.
   const running = outsideJob(() => {
     const t0 = Date.now();
-    console.log(`reference shingles of ${dir}: rebuilding ${file} on a worker thread (${why})`);
+    console.log(`reference shingles of ${dir}: queued ${file} for the shared worker thread (${why})`);
     return shingleThread.call({ dir, file }).then(
       (b) => {
-        console.log(`reference shingles of ${dir}: built ${b.shingles} shingles of ${b.pages} pages in ${Date.now() - t0} ms`);
+        console.log(`reference shingles of ${dir}: built ${b.shingles} shingles of ${b.pages} pages in ${Date.now() - t0} ms after queueing (the wait for the worker included)`);
         rebuilds.delete(dir);
         loaded.delete(dir);
       },

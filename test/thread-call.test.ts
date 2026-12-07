@@ -17,12 +17,12 @@ test("a call past its timeout fails clearly, and the stopped worker never fails 
 const worker = new URL("./helpers/thread-worker.ts", import.meta.url);
 
 test('with timeFrom "start", a call\'s time counts from when it runs, not while it waits behind another call', async () => {
-  const t = new ThreadCall<{ ms: number }, number>(worker, "test", undefined, { timeoutMs: 3000, timeFrom: "start" });
+  const t = new ThreadCall<{ ms: number }, number>(worker, "test", undefined, { timeoutMs: 2000, timeFrom: "start" });
   try {
     // The worker's start is not part of what this test measures.
     assert.equal(await t.call({ ms: 0 }), 0);
     // Each call takes less than the timeout; the second waits for the first, and both together take more.
-    assert.deepEqual(await Promise.all([t.call({ ms: 2000 }), t.call({ ms: 2000 })]), [2000, 2000]);
+    assert.deepEqual(await Promise.all([t.call({ ms: 1200 }), t.call({ ms: 1200 })]), [1200, 1200]);
   } finally {
     await t.close();
   }
