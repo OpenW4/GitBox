@@ -159,9 +159,10 @@ export type CapacityInput = {
 };
 
 /**
- * `want`, the summed request of a plan's parallel run, lowered to what one node (of `rooms`) and the quota's hard total `hard`
- * can hold, so the run's steps share it (pods.ts runCpu, RunCap) instead of the task never fitting. Never below `least`, what
- * the plan needs with its steps one at a time: a task that does not fit even so is still too large.
+ * `want`, a run's request (its largest step's, or the summed request of a plan's parallel run), lowered to what one node (of
+ * `rooms`) and the quota's hard total `hard` can hold, so its step containers request at most it and a parallel run's steps
+ * share it (pods.ts cpuCap, runCpu, RunCap) instead of the task never fitting. Never below `least`, what the plan needs with
+ * its steps one at a time at the environment's cpuRequest: a task that does not fit even so is still too large.
  */
 export function capRequest(want: Res, least: Res, rooms: readonly Res[], hard: Res | null): Res {
   const out: Res = { ...want };

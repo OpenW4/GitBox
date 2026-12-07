@@ -314,6 +314,40 @@ test("under cluster capacity, a parallel run larger than a node runs capped to i
   kube.nodes = [];
 });
 
+test("under cluster capacity, a step whose request is above a node's room or the quota's hard requests.cpu runs with its request capped to them", async () => {
+  // A test step sized from the CPU request, with no history, asks for more than the environment's cpuRequest.
+  const cpuRequest = quantity(DEFAULT_SETTINGS.cpuRequest);
+  const runCapped = async (room: number) => {
+    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+    await capacityPass();
+    assert.equal((await queued(id)).state, "running", "it fits at the environment's cpuRequest, so it is not too large");
+    kube.end(kube.only(id));
+    await capacityPass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await capacityPass();
+    const spec = kube.only(id).spec as { containers: { name: string; resources: { requests: { cpu: string } } }[]; initContainers?: { restartPolicy?: string; resources: { requests: { cpu: string } } }[] };
+    const step = spec.containers.find((c) => c.name.startsWith("step-"))!;
+    const want = quantity(step.resources.requests.cpu);
+    assert.ok(want <= room, "the step container's request fits the room");
+    assert.ok(want > cpuRequest, "and keeps what the room holds above the cpuRequest");
+    const running = [...spec.containers, ...(spec.initContainers ?? []).filter((c) => c.restartPolicy === "Always")];
+    assert.ok(running.reduce((n, c) => n + quantity(c.resources.requests.cpu), 0) <= room, "the pod's running containers fit it too");
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+    for (let i = 0; i < 3 && kube.pods.size; i++) await capacityPass();
+    assert.equal(kube.pods.size, 0);
+  };
+  const nodeRoom = 6;
+  kube.nodes = [node("node-a", String(nodeRoom))];
+  await runCapped(nodeRoom);
+
+  const quotaCpu = 5;
+  kube.nodes = [node("node-a", "64")];
+  kube.quotas = [{ metadata: { name: "q" }, status: { hard: { "requests.cpu": String(quotaCpu) }, used: { "requests.cpu": "0" } } }];
+  await runCapped(quotaCpu);
+  kube.quotas = [];
+  kube.nodes = [];
+});
+
 test("a task whose pod disappears is requeued once, then failed", async () => {
   const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await pass();

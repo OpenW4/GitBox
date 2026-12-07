@@ -46,7 +46,7 @@ import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
   ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
-  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, copyRoom, parallelRun, parallelRuns, type RunCap, planCpu, shrunkCpu, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
+  stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, copyRoom, parallelRun, type RunCap, planCpu, shrunkCpu, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
 import { workspacePass, WorkspaceState } from "./workspace-launch.ts";
@@ -120,7 +120,7 @@ export type CapView = {
   cap: Capacity;
   /** Why a request can never fit (`by` names what bounds it: the arch's nodes, or the namespace's quota); null when it can. */
   tooLarge: (r: Res) => { text: string; by: "nodes" | "quota" } | null;
-  /** A parallel run's summed request lowered to what a node and the quota can hold (capacity.ts capRequest). */
+  /** A run's request (its largest step's, or a parallel run's sum) lowered to what a node and the quota can hold (capacity.ts capRequest). */
   capped: (want: Res, least: Res) => Res;
   /** The quota's hard totals (quotaHard), or null with none. */
   hard: Res | null;
@@ -489,7 +489,9 @@ const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) 
  * The repository's step memory and what one of its runs reserves on its node (pods.ts taskRequest): its largest step's CPU
  * request or its widest parallel run's sum (planCpu, widestRun) and its memory, with an in-memory warm target: a producer's,
  * or a consumer's sized from the key's last published version (decideWarm checks the node's version against what was reserved).
- * Under cluster capacity a parallel run's sum is at most what a node and the quota hold (capRequest); its steps share it.
+ * Under cluster capacity the run's request, a single step's or a parallel run's sum, is at most what a node and the quota's hard
+ * totals hold (capRequest), and at least the plan with every step at the environment's cpuRequest; the step containers request
+ * at most it (the run's reserved_cpu_m, cpuCap) and a parallel run's steps share it.
  */
 async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; memory: StepMemory }> {
   const sizing = await sizingOf(c, repo);
@@ -501,16 +503,18 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const cpu = stepCpuOf(c.s, sizing, plan);
-  const reserve = (steps: readonly TaskStep[]): Res => {
+  const reserve = (steps: readonly TaskStep[], stepCpus: StepCpu = cpu): Res => {
     // A parallel run's containers run at the same time: their requests and limits add up.
-    const run = widestRun(c.s, cpu, steps);
+    const run = widestRun(c.s, stepCpus, steps);
     const lim = taskLimits(c.s, memory, extra, postgres, run);
-    return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
+    return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpus, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
   };
   let res = reserve(plan);
-  if (c.cluster && parallelRuns(plan).length) {
+  if (c.cluster) {
     const view = await capacityView(c);
-    if (!("error" in view)) res = view.capped(res, reserve(plan.map(({ parallel: _, ...step }) => step)));
+    // The least: the steps one at a time, each at the environment's cpuRequest (no learned CPU, and without cpuFromRequest,
+    // whose step without history asks for half the cpuLimit). A task that does not fit even so is still too large.
+    if (!("error" in view)) res = view.capped(res, reserve(plan.map(({ parallel: _, cpuFromRequest: __, ...step }) => step), {}));
   }
   return { res, memory };
 }
