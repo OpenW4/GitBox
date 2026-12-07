@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { causeHolds, next } from "../src/item/next.ts";
 import { ciSummary } from "../src/item/facts.ts";
 import type { CiFacts, ItemRow, Next, PrFacts, Question } from "../src/item/contract.ts";
+import { delayed } from "../src/item/line.ts";
 import { waitsDue } from "../src/data/item/index.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
@@ -115,4 +116,12 @@ test("a mirror wait on an unread head comes due at the end of its report bound, 
   const iso = (t: number): string => new Date(t).toISOString();
   assert.equal((await waitsDue(db, iso(ms - 60_000), { after: at(10) })).length, 0);
   assert.deepEqual(await waitsDue(db, iso(ms + 60_000), { after: iso(ms - 60_000) }), [{ repo: REPO, number: 7 }]);
+});
+
+test("a mirror wait on an unread head reads Delayed at its own bound, not at the table's 30 minutes", () => {
+  const w = next(pr(at(10), summaryOf(null)));
+  assert.ok(w.type === "wait" && w.wait.kind === "github");
+  const until = Date.parse((w.wait.detail as { until?: string }).until!);
+  assert.equal(delayed(w.wait, new Date(until - 60_000).toISOString(), null), false);
+  assert.equal(delayed(w.wait, new Date(until + 60_000).toISOString(), null), true);
 });

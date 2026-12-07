@@ -137,6 +137,12 @@ export function readPlan(due: ReadonlyMap<string, readonly { number: number }[]>
   return { queries, failed };
 }
 
+/** Adds `error` to the error `repo` already has, so a later part of the repo does not replace an earlier part's. */
+function addError(failed: Map<string, string>, repo: string, error: string): void {
+  const before = failed.get(repo);
+  failed.set(repo, before === undefined ? error : before.split("; ").includes(error) ? before : `${before}; ${error}`);
+}
+
 /**
  * Reads the checks of the PRs due, several repos per query (readPlan), stores them together, then follows up each repo's
  * mergeable states; a repo whose read fails is reported in its pass and the others go on. A query GitHub fails as a whole is
@@ -159,12 +165,12 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
     try {
       answers = await perAlias(q, parts.map((p) => p.field));
     } catch (e) {
-      for (const p of parts) failed.set(p.repo, e instanceof Error ? e.message : String(e));
+      for (const p of parts) addError(failed, p.repo, e instanceof Error ? e.message : String(e));
       continue;
     }
     parts.forEach((p, k) => {
       const a = answers[k]!;
-      if ("error" in a) { failed.set(p.repo, a.error); return; }
+      if ("error" in a) { addError(failed, p.repo, a.error); return; }
       const parsed = parseChecks(p.repo, (a.node ?? {}) as Parameters<typeof parseChecks>[1]);
       read.set(p.repo, [...(read.get(p.repo) ?? []), ...parsed]);
       // A PR GitHub gave no node for (null, or the repository itself null) has no reading: its repo's pass says so.
@@ -172,8 +178,7 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
       const missing = p.numbers.filter((n) => !got.has(n));
       if (missing.length) {
         const error = `GitHub returned no pull request for ${missing.map((n) => `#${n}`).join(", ")} in the checks query`;
-        const before = failed.get(p.repo);
-        failed.set(p.repo, before !== undefined ? `${before}; ${error}` : error);
+        addError(failed, p.repo, error);
       }
     });
   }
