@@ -13,6 +13,8 @@ import { loadItems, loadRepos } from "../data/mirror/index.ts";
 
 /** The MCP server of a call's reference documentation in the user-local mode, served per lease; there is no /reference mount. */
 export const REFERENCE_SERVER = "reference";
+/** The MCP server of the uses of a repo's public items in its downstream consumers (src/deps/consumers.ts), served per lease. */
+export const CONSUMERS_SERVER = "consumers";
 
 /** The tier of a prompt: that of its default model. */
 export const promptTier = (id: ClaudePromptId): Tier => tierOfModel(CLAUDE_PROMPTS[id].models[0]!);

@@ -102,6 +102,11 @@ export type ItemResponse = ItemFacts & StateFields & {
   planned: boolean;
   /** An issue's newest investigation of its bug (View.investigation); null when it has none or is veiled. */
   investigation: ViewInvestigation | null;
+  /**
+   * A pull request's downstream consumers that its newest full review found the change breaks, with their uses (View.breaks); those
+   * the reader cannot see are left out, and it is empty when there are none or the item is veiled.
+   */
+  breaks: { consumer: string; uses: number }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
