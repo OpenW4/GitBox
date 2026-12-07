@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
 import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
-import { stopsOfRuns } from "../src/data/task/stops.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
@@ -54,6 +53,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger, o: { parts?: Part[]; ow
   };
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async () => structuredClone(s.row),
+    lockItemRowApplied: async () => ({ row: structuredClone(s.row), applied: false }),
     writeItemRow: async (_db, r, version) => {
       if (s.row.version !== version) return false;
       s.row = structuredClone({ ...r, version: version + 1 });
@@ -63,9 +63,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger, o: { parts?: Part[]; ow
     insertEventLine: async (_db, line) => s.lines.push(line.line),
     insertTask: async (_db, sp, createdAt) => structuredClone(add(sp, createdAt)),
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
-    loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
-    newestRunOf: async (_db, taskId) => { const r = [...s.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
-    taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
+    loadTaskRuns: async (_db, taskId) => ({ task: structuredClone(s.tasks.get(taskId) ?? null), runs: structuredClone([...s.runs.values()].filter((r) => r.taskId === taskId).sort((a, b) => a.id - b.id)) }),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);
       if (!t || !from.includes(t.state)) return false;

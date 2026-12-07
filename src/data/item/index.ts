@@ -228,6 +228,20 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
   return r ? itemRowOf(r as StateDbRow) : null;
 }
 
+/**
+ * lockItemRow and whether the event under `eventKey` was applied to the item (eventApplied), in one statement; `applied` is
+ * false without a key, and when the item has no row (the caller reads it again once it made the row).
+ */
+export async function lockItemRowApplied(db: Db, item: ItemKey, eventKey: string | null): Promise<{ row: ItemRow | null; applied: boolean }> {
+  const q = queryDb(db);
+  const sel = q.k.selectFrom("item_state as s").select(STATE_COLS.map((c) => `s.${c}` as const))
+    .select((eb) => (eventKey === null ? eb.lit(0) : eb.exists(eb.selectFrom("item_events as e").select(eb.lit(1).as("one"))
+      .whereRef("e.repo", "=", "s.repo").whereRef("e.number", "=", "s.number").where("e.event_key", "=", eventKey))).as("applied"))
+    .where("s.repo", "=", item.repo).where("s.number", "=", item.number);
+  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("s") : sel)) as (StateDbRow & { applied: unknown }) | undefined;
+  return r ? { row: itemRowOf(r), applied: r.applied === true || Number(r.applied) === 1 } : { row: null, applied: false };
+}
+
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
   const q = queryDb(db);

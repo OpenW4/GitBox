@@ -39,6 +39,8 @@ import { section } from "../loop-sections.ts";
  */
 export type ReduceDeps = {
   lockItemRow: typeof itemData.lockItemRow;
+  /** The step's first read in its transaction: lockItemRow and whether its event was applied. */
+  lockItemRowApplied: typeof itemData.lockItemRowApplied;
   ensureItemRow: typeof itemData.ensureItemRow;
   writeItemRow: typeof itemData.writeItemRow;
   itemsWaitingOn: typeof itemData.itemsWaitingOn;
@@ -51,11 +53,11 @@ export type ReduceDeps = {
   insertEventLine: typeof itemData.insertEventLine;
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
-  loadRun: typeof taskData.loadRun;
-  /** For a run's end and the sweep's correction: the task's newest run, which alone may end its try. */
-  newestRunOf: typeof taskData.newestRunOf;
-  /** For a run's end: the task's progress stops before it (whether one went on, and one its next run goes on from). */
-  taskStops: typeof taskData.taskStops;
+  /**
+   * For a run's end and the sweep's correction: the task with its runs. The newest run alone may end its try; the runs before the
+   * ended one give its progress stops (whether one went on, and one its next run goes on from).
+   */
+  loadTaskRuns: typeof taskData.loadTaskRuns;
   moveTask: typeof taskData.moveTask;
   insertRun: typeof taskData.insertRun;
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
@@ -124,10 +126,10 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 }
 
 export const REDUCE_DEPS: ReduceDeps = {
-  lockItemRow: itemData.lockItemRow, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
+  lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
   insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
-  loadTask: taskData.loadTask, loadRun: taskData.loadRun, newestRunOf: taskData.newestRunOf, taskStops: taskData.taskStops, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
+  loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, refreshFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
@@ -135,7 +137,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts,
   trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
-  stopTasks: (db, ids, at) => stopTasks(db, ids, at),
+  stopTasks: (db, ids, at, known) => stopTasks(db, ids, at, known),
   endItemSessions: (db, item, at, why) => endItemSessions(db, item, at, why),
   steerReviews: (db, item, taskIds, head) => steerKeptReviews(db, item, taskIds, head),
 };
@@ -1602,7 +1604,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
   const apply = async (d: ReduceDeps): Promise<Reduced> => {
     const key = event ? eventKeyOf(event) : null;
-    let row = await d.lockItemRow(db, item);
+    const locked = await d.lockItemRowApplied(db, item, key);
+    let row = locked.row;
     let created = false;
     if (!row) {
       if (!event) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
@@ -1615,7 +1618,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
     const original = row;
     const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
-    if (key && (await d.eventApplied(db, item, key))) { appliedBefore = true; return unchanged("the event was applied before"); }
+    if (key && (created ? await d.eventApplied(db, item, key) : locked.applied)) { appliedBefore = true; return unchanged("the event was applied before"); }
     const facts0 = await d.loadFacts(db, item, at, factsDeps);
     if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
 
@@ -1623,12 +1626,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     let task: Task | null = null;
     let end: RunEnd | null = null;
     let newest: { id: number; open: boolean } | null = null;
+    let stops: taskData.TaskStops | null = null;
     if (event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded") {
-      task = await d.loadTask(db, event.taskId);
-      newest = await d.newestRunOf(db, event.taskId);
+      const read = await d.loadTaskRuns(db, event.taskId);
+      task = read.task;
+      const last = read.runs.at(-1);
+      newest = last ? { id: last.id, open: last.endedAt === null } : null;
+      if (event.kind === "run-ended") end = read.runs.find((r) => r.id === event.runId)?.end ?? null;
+      if (task && event.kind !== "task-stranded") stops = taskData.stopsOfRuns(read.runs, event.runId);
     }
-    if (event?.kind === "run-ended") end = (await d.loadRun(db, event.runId))?.end ?? null;
-    const stops = task && (event?.kind === "run-ended" || event?.kind === "run-lost") ? await d.taskStops(db, task.id, event.runId) : null;
     const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
@@ -1869,7 +1875,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
         started = true;
       }
     }
-    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at);
+    // The task whose run ended, when this step ended it done, is as read but for its state.
+    const doneTask = task && endedDone.includes(task.id) && !cancelled.includes(task.id) ? new Map([[task.id, { ...task, state: "done" as const }]]) : undefined;
+    if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at, doneTask);
     if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);

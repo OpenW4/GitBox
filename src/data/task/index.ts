@@ -970,6 +970,17 @@ export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
   return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
+/** A task and its runs, oldest first, in one statement: what a run's end reads (its newest run, the run, its stops). */
+export async function loadTaskRuns(db: Db, taskId: number): Promise<{ task: Task | null; runs: TaskRun[] }> {
+  const k = queryDb(db).k;
+  const r = await kx.readColumns(db, {
+    task: k.selectFrom("tasks").select(TASK_COLS).where("id", "=", taskId),
+    runs: k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"),
+  }, "task.loadTaskRuns");
+  const task = r.task?.[0];
+  return { task: task ? taskOf(task as unknown as TaskDbRow) : null, runs: (r.runs ?? []).map((x) => runOf(x as unknown as RunDbRow)) };
+}
+
 /** A task's progress stops as its runs show them (stopsOfRuns); `exclude`: the run whose end is being applied. 1 statement. */
 export async function taskStops(db: Db, taskId: number, exclude: number | null = null): Promise<TaskStops> {
   return stopsOfRuns(await runsOf(db, taskId), exclude);

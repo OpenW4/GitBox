@@ -22,7 +22,7 @@ import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
 import { ensureItemRow, itemsWaitingOn, loadItemRow, lockItemRow, openQuestion, questionsOf, writeItemRow } from "../src/data/item/index.ts";
-import { endRun, insertRun, insertTask, loadRun, moveTask, newestRunOf, runsOf, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, insertRun, insertTask, loadTask, loadTaskRuns, moveTask, runsOf, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { loadCoreHealth, releaseFaults } from "../src/runner/core-health.ts";
 import { ask } from "../src/item/questions.ts";
 import { testDatabase, testDb } from "./test-db.ts";
@@ -68,6 +68,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
   const liveOf = (item: ItemKey) => [...s.tasks.values()].filter((t) => itemId(t.item) === itemId(item) && (t.state === "queued" || t.state === "running"));
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async (_db, item) => structuredClone(s.rows.get(itemId(item)) ?? null),
+    lockItemRowApplied: async (_db, item, k) => ({ row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: k !== null && s.lines.some((l) => l.item === itemId(item) && l.key === k) }),
     ensureItemRow: async (_db, item, kind) => { const r = rowOf(item.number, { item, kind }); s.rows.set(itemId(item), r); return r; },
     writeItemRow: async (_db, row, version) => {
       const cur = s.rows.get(itemId(row.item));
@@ -94,9 +95,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
       return structuredClone(t);
     },
     loadTask: async (_db, id) => structuredClone(s.tasks.get(id) ?? null),
-    loadRun: async (_db, id) => structuredClone(s.runs.get(id) ?? null),
-    newestRunOf: async (_db, taskId) => { const r = [...s.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
-    taskStops: async (_db, taskId, ex) => stopsOfRuns([...s.runs.values()].filter((r) => r.taskId === taskId), ex),
+    loadTaskRuns: async (_db, taskId) => ({ task: structuredClone(s.tasks.get(taskId) ?? null), runs: structuredClone([...s.runs.values()].filter((r) => r.taskId === taskId).sort((a, b) => a.id - b.id)) }),
     moveTask: async (_db, id, from, patch) => {
       const t = s.tasks.get(id);
       if (!t || !from.includes(t.state)) return false;
@@ -257,9 +256,7 @@ function realDeps(o: { optedIn: boolean; runs: Map<number, TaskRun>; conflicting
   const route = { first: null, ready: o.optedIn, ...(o.optedIn ? {} : { why: "not-opted-in" as const }) };
   return {
     itemKindOf: async () => "pr",
-    loadRun: async (_db, id) => structuredClone(o.runs.get(id) ?? null),
-    newestRunOf: async (_db, taskId) => { const r = [...o.runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
-    taskStops: async (_db, taskId, ex) => stopsOfRuns([...o.runs.values()].filter((r) => r.taskId === taskId), ex),
+    loadTaskRuns: async (db, taskId) => ({ task: await loadTask(db, taskId), runs: structuredClone([...o.runs.values()].filter((r) => r.taskId === taskId).sort((a, b) => a.id - b.id)) }),
     emit: async () => {},
     loadFacts: async (db, item, now) => {
       const row = await loadItemRow(db, item);
@@ -419,7 +416,7 @@ test("two failed tries at one head ask once, and nothing more starts", async () 
 test("a weight keeps the tries window, and a task queued before a reset still reaches failed-twice", async () => {
   const db = await connectDb(":memory:");
   try {
-    const deps = { ...realDeps({ optedIn: true, runs: new Map() }), loadRun, newestRunOf };
+    const deps = { ...realDeps({ optedIn: true, runs: new Map() }), loadTaskRuns };
     const by = (min: number) => ({ login: "mira", at: at(min), via: "github" as const });
     const command = (min: number, commands: Command[], text: string) =>
       reduceItem(db, { item: key(1), at: at(min), key: `comment:c${min}`, kind: "command", by: by(min), commands, text }, deps);
@@ -456,7 +453,7 @@ test("a weight keeps the tries window, and a task queued before a reset still re
 test("new code tries again what failed for AutoCraft's own fault and what waits on an infra layer; the work's failures keep asking", async () => {
   const db = await connectDb(":memory:");
   try {
-    const deps = { ...realDeps({ optedIn: true, runs: new Map(), conflicting: true }), loadRun, newestRunOf };
+    const deps = { ...realDeps({ optedIn: true, runs: new Map(), conflicting: true }), loadTaskRuns };
     // Approved for merge at h1 with a final review covering it, while the branch conflicts with the default branch.
     const approve = async (n: number) => {
       await reduceItem(db, { item: key(n), at: T0, key: `comment:m${n}`, kind: "command", by: { login: "mira", at: T0, via: "github" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, deps);
@@ -587,7 +584,7 @@ test("a review stopped on a question that the change is too large to review runs
   const db = await connectDb(":memory:");
   try {
     const runs = new Map<number, TaskRun>();
-    const deps = { ...realDeps({ optedIn: true, runs }), loadRun };
+    const deps = realDeps({ optedIn: true, runs });
     const by = { login: "mira", at: T0, via: "github" as const };
     await reduceItem(db, { item: key(1), at: T0, key: "comment:m1", kind: "command", by, commands: [{ word: "merge", fullReview: true }], text: "review and merge" }, deps);
     const review = (await tasksOf(db, key(1))).find((t) => t.kind === "review" && t.scope === "full")!;

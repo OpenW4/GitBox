@@ -21,7 +21,7 @@ import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { ownEdges, reviewFacts, unbuildableBase } from "../src/item/facts.ts";
 import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.ts";
-import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
+import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
 import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
@@ -927,9 +927,7 @@ function conflictWorld(mergeable: "conflicting" | "unknown", defaultHead: string
   const route = { first: null, ready: true };
   const deps: Partial<ReduceDeps> = {
     itemKindOf: async () => "pr",
-    loadRun: async (_db, id) => structuredClone(runs.get(id) ?? null),
-    newestRunOf: async (_db, taskId) => { const r = [...runs.values()].filter((x) => x.taskId === taskId).sort((a, b) => b.id - a.id)[0]; return r ? { id: r.id, open: r.endedAt === null } : null; },
-    taskStops: async (_db, taskId, ex) => stopsOfRuns([...runs.values()].filter((r) => r.taskId === taskId), ex),
+    loadTaskRuns: async (db, taskId) => ({ task: await loadTask(db, taskId), runs: structuredClone([...runs.values()].filter((r) => r.taskId === taskId).sort((a, b) => a.id - b.id)) }),
     emit: async () => {},
     loadFacts: async (db, item, now) => {
       const row = await loadItemRow(db, item);
