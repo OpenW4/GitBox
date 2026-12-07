@@ -172,6 +172,12 @@ export type SessionDeps = {
   /** The task's current state, null when its row is gone; read from `tasks` when absent. */
   taskState?: (db: Db, taskId: number) => Promise<TaskState | null>;
   inputs?: Partial<InputDeps>;
+  /**
+   * Called once the try's inputs, read for this execution (sessionInput), are written into its workspace before its first turn:
+   * a try that starts, starts again after a restart, or goes on from a progress stop. Not called when a try a restart cut off goes
+   * on in the workspace that holds the inputs it was first given (cutOff). An error it throws ends the execution before any turn.
+   */
+  inputsPlaced?: (db: Db) => Promise<void>;
   now?: () => string;
 };
 
@@ -840,6 +846,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await noteRun(db, run.id, { workspaceId: ws.id });
       const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
       await w.placeInputs(db, ws, input, files);
+      await deps.inputsPlaced?.(db);
       const quiet = task.pushes && await d.quiet(db, task.item);
       const docs = files.filter(isDocFile);
       const own = await taskPrompt(input, ws);
@@ -866,6 +873,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
     await w.placeInputs(db, ws, input, files);
+    await deps.inputsPlaced?.(db);
     const quiet = task.pushes && await d.quiet(db, task.item);
     const prompt = await taskPrompt(input, ws);
     const given = await givenParts(db, task, run, input, false, now);

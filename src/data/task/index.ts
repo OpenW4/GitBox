@@ -657,7 +657,7 @@ export async function pinMergedDefault(db: Db, runId: number, sha: string): Prom
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ merged_default: sha }).where("id", "=", runId).where("ended_at", "is", null))));
 }
 
-/** Records what an open ci-fix run's first log read found (TaskRun.noLogChecks): the unread checks, or null when a log was read. 1 statement. */
+/** Records what the logs an open ci-fix run's session was given showed (TaskRun.noLogChecks): the unread checks, or null when a log was read. 1 statement. */
 export async function pinNoLogChecks(db: Db, runId: number, checks: string[] | null): Promise<void> {
   const q = queryDb(db);
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ no_log_checks: json(checks) }).where("id", "=", runId).where("ended_at", "is", null))));

@@ -586,8 +586,9 @@ export type TaskRun = {
   /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
   mergedDefault?: string;
   /**
-   * What a ci-fix run's first read of the failing checks' logs found, which a resumed run takes instead of reading them again:
-   * the checks with no readable log, or null when a log was read; absent when the run recorded none.
+   * What the failing checks' logs a ci-fix run's session was given showed: the checks with no readable log, or null when a log
+   * was read; absent when the run recorded none. A resumed run that goes on in the workspace holding those logs takes it; one
+   * whose session starts again with logs read afresh records what those show instead.
    */
   noLogChecks?: string[] | null;
 };

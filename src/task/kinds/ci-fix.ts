@@ -76,7 +76,7 @@ export type CiFixDeps = {
   now?: () => string;
   /** Whether the default branch fails these checks too (`checksRedOnDefault`), for an end with no log to judge by (TaskResult.noLog). */
   redOnDefault?: (db: Db, repo: string, checks: readonly string[]) => Promise<boolean>;
-  /** Records what the run's first log read found (TaskRun.noLogChecks); `pinNoLogChecks` when absent. */
+  /** Records what the logs the run's session was given showed (TaskRun.noLogChecks); `pinNoLogChecks` when absent. */
   pinNoLog?: (db: Db, runId: number, checks: string[] | null) => Promise<void>;
 };
 
@@ -186,26 +186,50 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
  * branch that the merge would give workflow changes gets the session's change alone, on its head (`onHeadSession`).
  */
 export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDeps): Promise<RunEnd> {
-  // A run resumed after a restart goes on with its call (session.ts cutOff), whose inputs were read when it began.
+  // A run resumed after a restart (its call set) does not read the logs first: it may go on with its call in the workspace that
+  // holds the inputs it was first given (session.ts cutOff), or start again with inputs its session reads then.
   const first = run.callId === null ? await logsFirst(db, task, depsIn.session) : { deps: depsIn.session };
   if ("end" in first) return first.end;
-  const deps: CiFixDeps = { ...depsIn, session: first.deps };
+  let deps: CiFixDeps = { ...depsIn, session: first.deps };
   if (task.trigger.carFix) return await runCarFix(db, task, run, deps, task.trigger.carFix);
   // Whether the session had any failed step's log to judge by. The first execution records what its read found on the run,
-  // before the session starts, so a run resumed after a restart takes that instead of the logs as they are later.
+  // before the session starts. A resumed run that goes on in its workspace takes that record; one whose session starts again
+  // with logs read afresh judges and records those instead (`fresh`).
   let unread: string[] | null = null;
+  const fresh: { unread?: string[] | null } = {};
   if (noLogNeeded(task)) {
+    const pin = deps.pinNoLog ?? pinNoLogChecks;
     if ("logs" in first) {
       unread = unreadChecks(task, first.logs);
       try {
-        await (deps.pinNoLog ?? pinNoLogChecks)(db, run.id, unread);
+        await pin(db, run.id, unread);
       } catch (e) {
         return harnessError(e);
       }
-    } else unread = run.noLogChecks !== undefined ? run.noLogChecks : await logsAgain(db, task, deps);
+    } else {
+      unread = run.noLogChecks !== undefined ? run.noLogChecks : await logsAgain(db, task, deps);
+      const reader = deps.session.inputs?.ciLogs ?? inputDeps.ciLogs;
+      const placed = deps.session.inputsPlaced;
+      let read: CiLogs | null = null;
+      deps = {
+        ...deps,
+        session: {
+          ...deps.session,
+          inputs: { ...deps.session.inputs, ciLogs: async (d, t) => (read = await reader(d, t)) },
+          inputsPlaced: async (d) => {
+            await placed?.(d);
+            if (!read) return;
+            const checks = unreadChecks(task, read);
+            await pin(d, run.id, checks);
+            fresh.unread = checks;
+          },
+        },
+      };
+    }
   }
   const end = await runCiFixOn(db, task, run, deps);
-  return unread ? await withNoLog(db, task, end, unread, deps) : end;
+  const judged = fresh.unread !== undefined ? fresh.unread : unread;
+  return judged ? await withNoLog(db, task, end, judged, deps) : end;
 }
 
 /** Whether a CI fix's end can count as not the PR's (notOursEnd), and so needs to say when it had no log to judge by. */
@@ -213,8 +237,8 @@ const noLogNeeded = (task: Task): boolean => !onRedMain(task) && !task.trigger.f
 
 /**
  * The checks with no readable log, from the failing checks' logs read once more, for a resumed run that recorded no first read
- * (it started before TaskRun.noLogChecks). A read that fails or finds no entry says nothing of what the session read when it
- * began, so it gives null: no noLog mark.
+ * (it started before TaskRun.noLogChecks). An empty read counts as no readable log, as a first read's does (unreadChecks). A
+ * read that fails says nothing of what the session read when it began, so it gives null: no noLog mark.
  */
 async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<string[] | null> {
   let logs: CiLogs;
@@ -224,7 +248,7 @@ async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<string[] 
     console.error(`task ${task.id}: the failing checks' logs could not be read again for a resumed run: ${(e as Error).message}`);
     return null;
   }
-  return logs.length ? unreadChecks(task, logs) : null;
+  return unreadChecks(task, logs);
 }
 
 /**
