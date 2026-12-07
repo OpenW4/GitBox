@@ -390,7 +390,8 @@ export type TaskResult = {
    * `update` (nothing-to-do): the default branch at `base` does not merge cleanly into the head (conflicts in `files`), whatever
    * GitHub's mergeability says. That moves the item on to `conflict` (Tries.unclean), so the end is no try without progress.
    * `problems`: the merge is clean (`files` is empty), but the gate refused the merged tree at lint (a semantic conflict: the
-   * default branch changed what the PR's code uses); each is `path[:line]: detail`, capped (LINT_PROBLEMS_MAX).
+   * PR's change and the default branch's do not fit together); each is `path[:line]: detail`, or the detail alone when the
+   * problem names no path, each detail cut to LINT_DETAIL_MAX; the first LINT_PROBLEMS_MAX, then one entry that counts the rest.
    */
   unclean?: { base: string; files: string[]; problems?: string[] };
   /**

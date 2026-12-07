@@ -15,7 +15,7 @@ import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
 import { runCiFix } from "../src/task/kinds/ci-fix.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import { defaultHeadOf, reportEnd, runUpdate, updateKind, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
+import { cutDetail, defaultHeadOf, LINT_DETAIL_MAX, reportEnd, runUpdate, updateKind, type MergeSide, type MergeSource } from "../src/task/kinds/update.ts";
 import { TAKEOVER_BEHIND_COMMITS } from "../src/task/takeover-text.ts";
 import type { Facts, ItemKey } from "../src/item/contract.ts";
 import { recheckItem, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
@@ -24,7 +24,7 @@ import { loadItemRow, openQuestion, questionsOf } from "../src/data/item/index.t
 import { endRun, endsWithoutProgress, insertRun, insertTask, loadRun, loadTask, moveTask, pinMergedDefault, stopsOfRuns, tasksOf, triesAt } from "../src/data/task/index.ts";
 import { saveSettings } from "../src/data/control/settings.ts";
 import { failQueuedTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
+import { awaitBuildTask, GateCannot, gateTaskOnce, LINT_STEP, SourceRefusedError } from "../src/task/build-check.ts";
 import { readLint } from "../src/task/lint/index.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { downloadAndExtract, SourceRefused, sourceFailure, TarError } from "../src/worker/tarball.ts";
@@ -103,6 +103,12 @@ test("a finding that a car base cannot be built holds only at the head it was fo
   assert.equal(unbuildableBase(tasks, [asked("h1", "m0")], base, "h1", "m1")?.asked, false, "asked at another default head");
 });
 
+test("a cut lint detail never starts its kept end inside a surrogate pair", () => {
+  const cut = cutDetail(`${"x".repeat(100)}${"😀".repeat(LINT_DETAIL_MAX)}`);
+  assert.ok(cut.length <= LINT_DETAIL_MAX);
+  assert.ok(cut.isWellFormed(), JSON.stringify(cut.slice(0, 20)));
+});
+
 test("a clean update needs no model and pushes a merge commit; a conflict or a lint refusal of the clean merge hands over to a conflict task; a refused push is no fault of AutoCraft's own", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -145,6 +151,18 @@ test("a clean update needs no model and pushes a merge commit; a conflict or a l
     assert.deepEqual(lint.result.unclean?.files, []);
     assert.ok(lint.result.unclean?.problems?.some((p) => p.includes("b.txt") && p.includes("commandItems")), JSON.stringify(lint.result));
     assert.equal(endsWithoutProgress({ kind: "update", scope: null, pushes: true }, lint.outcome, lint.result), false);
+    // A long log tail keeps what failed and its end, where the error is.
+    const log = `pnpm run check failed on the changed tree (it passes on the base):\n${"ok line\n".repeat(LINT_DETAIL_MAX)}error TS2741 at the end`;
+    const long = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "lint-script", detail: log }] }, source: async () => r.side(r.clean) });
+    const kept = long.end === "outcome" ? long.result?.unclean?.problems?.[0] ?? "" : "";
+    assert.ok(kept.length <= LINT_DETAIL_MAX && kept.length < log.length, `${kept.length}`);
+    assert.ok(kept.startsWith("pnpm run check failed") && kept.endsWith("error TS2741 at the end"), kept.slice(0, 200));
+    // A problem of the PR's own change, and what only a person can change, are no conflict with the default branch.
+    const large = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => [{ step: "lint", code: "too-large", detail: "Make the change smaller" }] }, source: async () => r.side(r.clean) });
+    assert.ok(large.end === "outcome" && large.outcome === "failed" && !large.result?.unclean, JSON.stringify(large));
+    const sources = { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" };
+    const cannot = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => { throw new GateCannot(sources); } }, source: async () => r.side(r.clean) });
+    assert.ok(cannot.end === "outcome" && cannot.outcome === "failed" && cannot.cannot?.rule === "package-sources" && !cannot.result?.unclean, JSON.stringify(cannot));
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
@@ -1029,6 +1047,25 @@ test("an update whose clean merge the lint checks refuse starts a conflict task 
     const after = await nothing(second.id, 903, 10);
     assert.equal(after.after, "asking");
     assert.equal((await openQuestion(db, pr))?.kind, "failed-twice");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a conflict for a lint refusal that finds the branch cannot take the merge ends the update's hold", async () => {
+  const db = await connectDb(":memory:");
+  const T0 = "2026-11-29T10:00:00.000Z";
+  const at = (min: number) => new Date(Date.parse(T0) + min * 60_000).toISOString();
+  const pr = { repo: "demo", number: 7 };
+  try {
+    const problems = ["b.txt:1: TS2741: Property 'commandItems' is missing"];
+    const update = await insertTask(db, { item: pr, kind: "update", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(1));
+    await moveTask(db, update.id, ["queued"], { state: "done", at: at(2), outcome: "nothing-to-do", result: { summary: "lint", unclean: { base: "m1", files: [], problems } } });
+    assert.deepEqual((await triesAt(db, pr, "h1", null)).update?.unclean?.problems, problems);
+    const conflict = await insertTask(db, { item: pr, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { lintRefused: { base: "m1", problems } }, requestedBy: null, headAtStart: "h1" }, at(3));
+    const landing = { why: "push-denied" as const, detail: "the branch is on the author's fork, which does not allow edits by maintainers" };
+    await moveTask(db, conflict.id, ["queued"], { state: "done", at: at(4), outcome: "nothing-to-do", result: { summary: "Nothing was pushed.", landing } });
+    assert.equal((await triesAt(db, pr, "h1", null)).update?.unclean, undefined, "the merge batch takes the merge on AutoCraft's side");
   } finally {
     await db.close();
   }

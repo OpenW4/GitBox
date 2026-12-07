@@ -191,11 +191,17 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   if (refused) return await landsOwnSide(db, task, { ...refused, detail: `GitHub refused the merge on the pull request's branch (${refused.detail})` }, now);
   // A moved head or GitHub's refusal of the push ends the try as a session's push does.
   if (g.step === "lease" || g.step === "push") return superseded(g);
-  // A lint refusal is the merged tree failing its checks: the default branch changed what the PR's code uses, a conflict with it
-  // that git does not see. next() starts `conflict` on it (TaskResult.unclean `problems`), as on an unclean merge.
-  if (g.step === "lint") {
+  // What only a person can change (the default branch's own package sources): the try ends asking, as a session's does.
+  if (g.cannot) {
+    const why = `Nothing was pushed: ${g.cannot.detail}`;
+    return { end: "outcome", outcome: "failed", why, result: { summary: why }, cannot: g.cannot };
+  }
+  // A lint refusal is the merged tree failing its checks: the two sides' changes do not fit together, a conflict with the default
+  // branch that git does not see. next() starts `conflict` on it (TaskResult.unclean `problems`), as on an unclean merge. A
+  // problem of the PR's own change (too large for a build task, a package source it names) is no such conflict.
+  if (g.step === "lint" && g.problems.length && g.problems.every((p) => !OWN_LINT_CODES.includes(p.code))) {
     const problems = lintProblems(g.problems);
-    const summary = `${side.defaultBranch} at ${short(side.defaultHead)} merges cleanly, but the merged tree fails the lint checks: ${problems.join("; ")}. A conflict fix adapts the pull request to it.`;
+    const summary = `${side.defaultBranch} at ${short(side.defaultHead)} merges cleanly, but the merged tree fails the lint checks (${g.problems.length === 1 ? "1 problem" : `${g.problems.length} problems`}). A conflict fix adapts the merge to it.`;
     return { end: "outcome", outcome: "nothing-to-do", result: { summary, unclean: { base: side.defaultHead, files: [], problems } } };
   }
   const why = `the gate refused the merge at ${g.step}: ${g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ")}`;
@@ -204,18 +210,42 @@ export async function pushCleanMerge(db: Db, task: Task, run: TaskRun, side: Mer
   return g.step === "mechanical" || g.step === "dependencies" ? ownFailed(why) : failed(why);
 }
 
+/**
+ * Lint problems that are the PR's own change, not a conflict with the default branch: a change too large for a build task
+ * (measured as the PR's own change on its default-branch parent), and a package source or setting the change names.
+ */
+const OWN_LINT_CODES: readonly GateProblem["code"][] = ["too-large", "package-source"];
+
 /** The most lint problems of a refused clean merge an end keeps, and the most characters of each one's detail. */
 export const LINT_PROBLEMS_MAX = 50;
 export const LINT_DETAIL_MAX = 2_000;
 
-/** The lint problems of a refused merge as `path[:line]: detail`, capped (LINT_PROBLEMS_MAX, LINT_DETAIL_MAX); never empty. */
+/**
+ * A detail cut to LINT_DETAIL_MAX characters: its first line (what failed) and the end of the rest, where a log tail has its
+ * error, never splitting a surrogate pair.
+ */
+export function cutDetail(detail: string): string {
+  if (detail.length <= LINT_DETAIL_MAX) return detail;
+  const nl = detail.indexOf("\n");
+  const head = nl >= 0 && nl <= LINT_DETAIL_MAX / 4 ? detail.slice(0, nl) : "";
+  const mark = "\n(cut)\n";
+  let tail = detail.slice(-(LINT_DETAIL_MAX - head.length - mark.length));
+  if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1);
+  return `${head}${mark}${tail}`;
+}
+
+/**
+ * The lint problems of a refused merge: each `path[:line]: detail`, or the detail alone when the problem names no path (a
+ * lint script's or a build's log tail), with the detail cut (cutDetail). The first LINT_PROBLEMS_MAX are kept, and one more
+ * entry counts the rest.
+ */
 function lintProblems(problems: readonly GateProblem[]): string[] {
   const out = problems.slice(0, LINT_PROBLEMS_MAX).map((p) => {
-    const detail = p.detail.length > LINT_DETAIL_MAX ? `${p.detail.slice(0, LINT_DETAIL_MAX)} (cut)` : p.detail;
+    const detail = cutDetail(p.detail);
     return p.path ? `${p.path}${p.line !== undefined ? `:${p.line}` : ""}: ${detail}` : detail;
   });
   if (problems.length > LINT_PROBLEMS_MAX) out.push(`and ${problems.length - LINT_PROBLEMS_MAX} more problems`);
-  return out.length ? out : ["the lint checks failed and named no problem"];
+  return out;
 }
 
 /** The lint problems of a clean merge the gate refused at lint (`pushCleanMerge`'s end with TaskResult.unclean `problems`); null for any other end. */

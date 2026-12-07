@@ -878,6 +878,10 @@ describe("next() on a pull request", () => {
     assert.equal(n.task.instruction, null, "never as a person's instruction");
     const moved = decide(facts("eee9999"));
     assert.ok(!(moved.type === "start-task" && moved.task.kind === "conflict"), JSON.stringify(moved));
+    // GitHub calls the PR conflicting: git no longer merges it cleanly, so the conflict is one of files, not the old lint refusal.
+    const conflicting = facts("eee9999");
+    const textual = decide({ ...conflicting, merge: { ...conflicting.merge, mergeable: "conflicting" } });
+    assert.ok(textual.type === "start-task" && textual.task.kind === "conflict" && !textual.task.trigger.lintRefused && !/lint/.test(textual.why), JSON.stringify(textual));
     const twice = decide(facts("fff0000", 2));
     assert.ok(twice.type === "ask" && twice.ask.cause.kind === "failed-twice" && twice.ask.cause.task === "conflict", JSON.stringify(twice));
   });

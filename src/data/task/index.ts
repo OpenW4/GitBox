@@ -441,10 +441,11 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       }
       else delete e.unclean;
     }
-    // A conflict that did not fail ends the unclean update's hold. One started for a lint refusal ends it only once it pushed or
-    // found the default branch merged: a session that changed nothing leaves the problems in place, so it counts toward the
-    // conflict's tries instead of sending the PR back to an update that fails at lint again.
-    const conflictEnded = t.outcome !== "failed" && (!trigger.lintRefused || t.outcome === "pushed" || !!result?.mergedDefault);
+    // A conflict that did not fail ends the unclean update's hold. One started for a lint refusal ends it only once it pushed,
+    // found the default branch merged, or found the branch cannot take the merge (a landing refusal: the merge batch merges on
+    // AutoCraft's side): a session that changed nothing leaves the problems in place, so it counts toward the conflict's tries
+    // instead of sending the PR back to an update that fails at lint again.
+    const conflictEnded = t.outcome !== "failed" && (!trigger.lintRefused || t.outcome === "pushed" || !!result?.mergedDefault || !!result?.landing);
     if (t.kind === "conflict" && t.state === "done" && conflictEnded && out.update?.unclean) delete out.update.unclean;
     const notOurs = t.state === "done" && notOursEnd(shape, t.outcome as Task["outcome"], result);
     if (notOurs) (e.notOurs ??= []).push({ taskId: Number(t.id), tests: trigger.failingTests ?? [] });
