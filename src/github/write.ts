@@ -291,11 +291,14 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
         const wait = secondaryPause(db, pace, now);
         c = { at: now, wait };
         checked.set(key, c);
-        // A read that failed is made again by the next write.
-        wait.catch(() => { if (checked.get(key) === c) checked.delete(key); });
       }
-      const wait = await c.wait;
-      return Math.max(0, wait - (now - c.at));
+      try {
+        return Math.max(0, await c.wait - (now - c.at));
+      } catch (e) {
+        // A read that failed is made again by the next write.
+        if (checked.get(key) === c) checked.delete(key);
+        throw e;
+      }
     },
     async release() {
       const all = made.splice(0);
