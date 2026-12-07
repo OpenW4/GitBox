@@ -596,7 +596,11 @@ async function readView(c: CapCtx): Promise<CapView> {
           l = kube.listPods(wns, `app.kubernetes.io/name=${WORKSPACE_APP}`).then((ps) => new Map(ps.map((p) => [p.metadata.name, {
             node: p.spec?.nodeName || null,
             cpu: podRequest({ containers: (p.spec?.containers ?? []).filter((k) => k.name === WS_CONTAINER) }).cpu,
-          }])));
+          }]))).catch((e: Error) => {
+            // A list that fails shows no pod; it must not fail the view every environment of this key shares.
+            c.d.log(`pod launcher: could not list the workspace pods in ${wns} (${e.message}); they count at their environment's request`);
+            return new Map();
+          });
           reads.wsPods.set(wns, l);
         }
         listed.set(wns, await l);
