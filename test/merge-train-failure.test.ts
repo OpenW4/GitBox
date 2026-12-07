@@ -357,6 +357,23 @@ test("a rerun of a car whose runs still go cancels them first and reruns only in
   }
 });
 
+test("a red car with a paused member asks no rerun, which could count as used, until the pause lifts", async () => {
+  const db = await migrated();
+  try {
+    const [car] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2)], state: "open" }], AT, "test");
+    const w = worldOf(db, [waiting(2)]);
+    const facts = noFacts({ knownFlake: true });
+    const verdict = decideFailure(car!, failed(), facts, PARAMS);
+    const held = await applyVerdict({ ...w.ctx, paused: new Map([[1, "head1"]]) }, await loadTrain(db, REPO), car!, failed(), facts, verdict, { start: startInto(w) });
+    assert.deepEqual(w.reran, [], "no rerun is asked while the pause holds");
+    assert.equal(held.cars.find((c) => c.id === car!.id)?.ciReruns, 0, "the rerun is not used up");
+    await applyVerdict({ ...w.ctx, queue: [waiting(1), waiting(2)] }, held, car!, failed(), facts, verdict, { start: startInto(w) });
+    assert.equal(w.reran.length, 1, "the failed jobs are rerun once the pause lifted");
+  } finally {
+    await db.close();
+  }
+});
+
 /** A red car of one (#2) on a car of #1, under a car of #3; the car below has a reading, so the red car's failure is read. */
 async function aloneWorld(db: Db, failing: FailingTest[], log: string | null, rerun: RerunStart = "started") {
   const [below, red, above] = await openBurst(db, [
