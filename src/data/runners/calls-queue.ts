@@ -343,6 +343,15 @@ export async function markCallersSeen(db: Db, ids: number[], now: number): Promi
 }
 
 /**
+ * Stamps `room_seen_at` on call `id` unless it holds one: a give-back check's first look that found the call's bound login able
+ * to take it or not full (src/runner/core-route.ts giveBackCheck). Takes only its row lock, as markCallersSeen.
+ */
+export async function noteRoomSeen(db: Db, id: number, now: number): Promise<void> {
+  const q = queryDb(db);
+  await atomically(db, 1, () => q.run(q.k.updateTable("main.remote_calls").set({ room_seen_at: now }).where("id", "=", id).where("room_seen_at", "is", null)));
+}
+
+/**
  * Clears `reply` on the done calls of the jobs and marks them read (`consumed_at`), as takeReplies does: a done call whose reply
  * is gone must not count as open, or a task's next job would take its run over and adopt an empty reply (src/task/session.ts
  * earlierCallOf). With `keepOpenRuns` (as withdrawJobCalls) not an unread reply an open task run waits on.

@@ -1164,7 +1164,7 @@ const pollerOf = (db: Db): CallPoller => {
 /**
  * Waits for the call's result. The process's poller reads every waiting call together every allocation.pollMs (CallPoller)
  * and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
- * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full), and, for a follow-up, after STICKY_MS while its session's helper
+ * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full at every look of the wait, parks included), and, for a follow-up, after STICKY_MS while its session's helper
  * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
  * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
  * why. A call the dashboard withdrew because no Task Runner could take it
@@ -1191,12 +1191,15 @@ type AwaitOptions = {
   onProgress?: (line: string) => void; maxWaitMs?: number; log?: (line: string) => void; workspace?: (db: Db, workspaceId: number) => ToolSession;
   /**
    * Asked on each poll while the call is queued, with the call's time in the queue so far: a reason withdraws it, tells
-   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it). At `maxWaitMs`, a
-   * call whose bound runner was full at every look of the check, the last one taken then (`look`, `full`), is given back the same way, without `gaveBack` (a full
-   * runner is not at fault); otherwise the WaitLimitError names `login`'s last `state`.
+   * `gaveBack` the withdrawn call's id, and throws a GivenBackError (its bound runner can no longer take it). Each such poll first
+   * tells `watch` the call's id and its stored `room_seen_at`, before any look or park, so the check's looks record on the call
+   * when its runner had room. At `maxWaitMs`, a call whose bound runner was full at every look of its whole wait, the looks of
+   * earlier runs that parked on it included through that record and the last one taken then (`look`, `full`), is given back the
+   * same way, without `gaveBack` (a full runner is not at fault); otherwise the WaitLimitError names `login`'s last `state`.
    */
   giveBack?: ((nowMs: number, queuedMs?: number) => Promise<string | null>) & {
-    gaveBack?: (callId: number, nowMs: number) => Promise<void>; look?: (nowMs: number) => Promise<void>; full?: () => boolean; state?: () => string | null; login?: string;
+    gaveBack?: (callId: number, nowMs: number) => Promise<void>; look?: (nowMs: number) => Promise<void>; watch?: (callId: number, roomSeenAt: number | null) => void;
+    full?: () => boolean; state?: () => string | null; login?: string;
   };
   /**
    * False: a follow-up waits for its session's connected helper as long as `maxWaitMs` and `giveBack` let any call, with no
@@ -1287,6 +1290,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         }
         // Only time in the queue counts; a helper running the call is not waiting.
         const inQueue = queued.queuedMs + (queued.queuedSince === null ? 0 : nowMs - queued.queuedSince);
+        // The check's looks below record room on this call before the park further down, and start from what earlier runs saw.
+        opts.giveBack?.watch?.(id, queued.roomSeenAt);
         // At the limit the check looks once more, so the call is read by its runner's state now, not up to 15 s ago.
         if (opts.maxWaitMs !== undefined && inQueue >= opts.maxWaitMs) await opts.giveBack?.look?.(nowMs);
         const back = opts.giveBack ? await opts.giveBack(nowMs, inQueue) : null;

@@ -1470,7 +1470,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner can no longer take it goes back, so the task is bound again to a runner that can (core-route.ts); one
   // whose runner refreshes its login or holds for its reserve until a known time within TURN_QUEUE_WAIT_MS of queueing waits for
   // it instead. A turn whose runner stays full (busy or at its Max calls at once) until TURN_QUEUE_WAIT_MS is given back at that
-  // limit: the try ends as GIVEN_BACK, retried at once with no infra failure counted, so routing binds it to a runner with room.
+  // limit (stays full over the whole wait: the call records when a look first found room, so the looks before a park count too): the try ends as GIVEN_BACK, retried at once with no infra failure counted, so routing binds it to a runner with room.
   // A turn whose runner is in any other state at that limit (room but not taking it, or offline or not ready for under 2 minutes)
   // ends as NO_ROOM, its error naming that state; so does an own-lane call, which uses no slots. A sibling pass
   // sets no queue limit and waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
