@@ -61,6 +61,8 @@ export const report = (slowest: number, why?: (file: string) => string | undefin
     const err = d.details?.error;
     // A parent whose subtests failed is not a failure of its own.
     if (err?.failureType === "subtestsFailed") continue;
+    // A failing TODO is no failure (node:test sets `todo` to true or to its message).
+    if (d.todo !== undefined && d.todo !== false) continue;
     const f = files.get(file) ?? { fails: 0 };
     files.set(file, f);
     // A suite is not counted as a test, but its failing before/after hook is often the first real error.

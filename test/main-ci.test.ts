@@ -138,6 +138,23 @@ test("a superseded head after a red one keeps the branch red at the red head and
   assert.equal((await settledMainHeads(db, ms(25))).has("app"), false);
 });
 
+test("a superseded head after a green one lists none of its run's failed non-gate checks", async () => {
+  mkdirSync(SCRATCH, { recursive: true });
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));
+  const at = (min: number) => new Date(Date.parse("2026-01-01T00:00:00Z") + min * 60_000).toISOString();
+  const ms = (min: number) => Date.parse(at(min));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "app", added_by: "op", added_at: at(0), pipeline: 1 }));
+  const poll = async (sha: string, min: number, state: string, failing: string[] = []) => await saveMainHeads(db, [{
+    repo: "app", sha, branch: "main", state, failing: JSON.stringify(failing.map((name) => ({ name, url: null }))), checks: "[]", committed_at: at(min), headline: `Change ${sha}`,
+  }], at(min));
+  await poll("a", 0, "green");
+  await poll("b", 10, "superseded", ["lint"]);
+  const r = (await mainCiRepos(db, [], ms(15)))[0]!;
+  assert.deepEqual([r.state, r.headState, r.headSha, r.lastGreenSha], ["superseded", "superseded", "b", "a"]);
+  assert.deepEqual(r.failing, []);
+  assert.equal((await redMainHeads(db, ms(15))).has("app"), false);
+});
+
 test("a red main after AutoCraft's merge trips no merge breaker, and the cut-over retires the old core's push and merge breakers", async () => {
   mkdirSync(SCRATCH, { recursive: true });
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "main-ci-")), "t.db"));

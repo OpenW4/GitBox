@@ -1,23 +1,38 @@
-// The effects job (src/runner/core-steps.ts effectsStep, src/effects/outbox.ts runOutbox): a status comment or a merge check costs
-// a fixed handful of statements whatever the number sent in one run, and a job whose time is up leaves the writes and merge passes
-// it did not reach to the next job, which sends each of them once.
+// The effects job (src/runner/core-steps.ts effectsStep, src/effects/outbox.ts runOutbox): a comment, a status comment or a merge
+// check costs a fixed handful of statements whatever the number sent in one run, the round's grant reads and write budget still
+// refuse and pace what they did per write, a stop waits for the writes being recorded, a merge pass's events cost fewer statements
+// each than the same events applied outside a pass, and a job whose time is up leaves the writes, merge passes and places it did
+// not reach to the next jobs, which send each of them once.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { createEnv } from "../src/build/envs.ts";
+import { withSettingsSnapshot } from "../src/data/control/index.ts";
 import type { Exec } from "../src/github/exec.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
+import { emit } from "../src/item/events.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
+import { withSharedReads } from "../src/item/pass-reads.ts";
+import { runQueue, type ApplyMergeEvent, type MergeAdapter } from "../src/merge/adapter.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../src/merge/check.ts";
+import { forgetTold } from "../src/merge/train/pass.ts";
+import type { CarCi, TrainDeps } from "../src/merge/train/types.ts";
+import type { Querier } from "../src/mirror.ts";
 import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts";
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
-import { effectsStep, effectsWork, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
+import { coreWriters } from "../src/effects/writers.ts";
+import type { Effect } from "../src/effects/contract.ts";
+import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/write.ts";
+import { setRepoSwitches } from "../src/data/control/index.ts";
+import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE } from "../src/runner/core-steps.ts";
+import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
-import { T0, T1, world, type World } from "./world-db.ts";
+import { T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
 /** T1 as the service writes times: the outbox moves its `now` on as it runs and compares times as text, milliseconds included. */
 const AT = new Date(T1).toISOString();
 
 let current: World[] = [];
-afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); installEffectWriters({}); });
+afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); installEffectWriters({}); forgetTold(); });
 
 /** Tracked repo "app" with its merge check on and PRs 1..n approved for merge and queued, the item core on. */
 async function setup(n: number): Promise<World> {
@@ -58,8 +73,29 @@ function install(exec: Exec): void {
   });
 }
 
-/** Statements each write may add: the claim, the guard, the audit around the call, the writer's own reads and save, the settle. */
-const PER_WRITE = 16;
+/**
+ * Statements each write may add: the item's claim, the identity the write is made as (read for its lane and its audit row), the
+ * audit row added before the call, and its finish with the settle after it. The round reads the grant's switches and rows, and
+ * books the write budget, once.
+ */
+const PER_WRITE = 6;
+
+/** A status comment's writer also reads the PR's status row and item row and its repo's grant (two), and saves the status row. */
+const PER_STATUS = PER_WRITE + 5;
+/** A merge check's writer also reads what the check is wanted for (five) and its repo's grant (two); its check run is not paced. */
+const PER_CHECK = PER_WRITE + 7;
+
+/** `n` comment effects, one on each of PRs 1..n. */
+const comments = (n: number): Effect[] => Array.from({ length: n }, (_, i) => ({ kind: "comment", item: { repo: "app", number: i + 1 }, as: null, key: `comment:${i + 1}`, body: `hello ${i + 1}` }));
+
+test("a comment costs a fixed number of statements, however many one run sends", async () => {
+  await expectFlat(async (size) => {
+    const w = await setup(size);
+    installEffectWriters(coreWriters({ exec: fakeGitHub().exec }));
+    await enqueue(w.db, comments(size), AT);
+    return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
+  }, 3, 8, { perEffect: PER_WRITE });
+});
 
 test("a status comment costs a fixed number of statements, however many one run sends", async () => {
   await expectFlat(async (size) => {
@@ -67,7 +103,7 @@ test("a status comment costs a fixed number of statements, however many one run 
     install(fakeGitHub().exec);
     assert.equal(await queueStatusEffects(w.db, AT), size);
     return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
-  }, 3, 8, { perEffect: PER_WRITE });
+  }, 3, 8, { perEffect: PER_STATUS });
 });
 
 test("a merge check costs a fixed number of statements, however many one run sends", async () => {
@@ -76,7 +112,21 @@ test("a merge check costs a fixed number of statements, however many one run sen
     install(fakeGitHub().exec);
     assert.equal(await queueMergeCheckEffects(w.db, AT), size);
     return { db: w.db, run: async () => assert.equal((await runOutbox(w.db, AT)).sent, size) };
-  }, 3, 8, { perEffect: PER_WRITE });
+  }, 3, 8, { perEffect: PER_CHECK });
+});
+
+test("the status pass reads the views of queued PRs once per chunk of up to a hundred, not once per PR", async () => {
+  await expectFlat(async (size) => {
+    const w = await setup(size);
+    return { db: w.db, run: async () => assert.equal(await queueStatusEffects(w.db, AT), size) };
+  }, 2, 12);
+});
+
+test("the merge-check pass reads the views of queued PRs once per chunk of up to a hundred, not once per PR", async () => {
+  await expectFlat(async (size) => {
+    const w = await setup(size);
+    return { db: w.db, run: async () => assert.equal(await queueMergeCheckEffects(w.db, AT), size) };
+  }, 2, 12);
 });
 
 const noMerge = { run: async () => ({ events: [], batches: [] }) } as never;
@@ -138,4 +188,217 @@ test("a job whose time is up starts no merge pass past each worker's first, and 
   assert.equal(await effectsWork(w.db, T1, { queues: true, ci: false }), true);
   const all = await passOf(false)();
   assert.deepEqual([...all].sort(), repos, "with time left every due repo is passed");
+});
+
+/** The comment effects' state and error, by PR number. */
+const effectStates = async (w: World): Promise<Map<number, { state: string; error: string | null }>> =>
+  new Map((await w.rows("SELECT number, state, error FROM effects WHERE kind = 'comment' ORDER BY id")).map((r) => [Number(r.number), { state: String(r.state), error: r.error === null ? null : String(r.error) }]));
+
+test("a round's grant reads refuse a comment in a repo whose switch is off and one on an item the core does not hold", async () => {
+  const w = await setup(2);
+  await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('other', 'op', ?, 0)").run(T0);
+  await setRepoSwitches(w.db, [{ repo: "other", on: false }], "op");
+  await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('other', 1, 'pr', 'idle', ?)").run(T0);
+  await w.db.prepare("DELETE FROM item_state WHERE repo = 'app' AND number = 2").run();
+  const gh = fakeGitHub();
+  installEffectWriters(coreWriters({ exec: gh.exec }));
+  await enqueue(w.db, [...comments(2), { kind: "comment", item: { repo: "other", number: 1 }, as: null, key: "comment:other", body: "hello other" }], AT);
+  const out = await runOutbox(w.db, AT);
+  assert.equal(out.sent, 1);
+  assert.deepEqual(gh.seen, ["comment 1"], "only the comment its grant lets through reaches GitHub");
+  const rows = await w.rows("SELECT repo, number, state, error FROM effects WHERE kind = 'comment' ORDER BY id");
+  assert.equal(rows[1]!.state, "pending");
+  assert.match(String(rows[1]!.error), /not an item the item core holds/);
+  assert.equal(rows[2]!.state, "pending");
+  assert.match(String(rows[2]!.error), /the repo's switch is off/);
+});
+
+test("a round books the write budget once: it sends what the minute has room for and leaves the rest pending as paced", async () => {
+  const w = await setup(5);
+  // The box account's writes have used all but two of the minute's budget, ten seconds ago: the minute frees too late to wait for.
+  const room = 2;
+  const used = new Date(Date.now() - 10_000).toISOString();
+  for (let i = 0; i < 80 - room; i++) {
+    await w.db.prepare("INSERT INTO audit (at, login, action, target, details) VALUES (?, 'core', 'core-comment', 'app#99', ?)").run(used, JSON.stringify({ identity: "legacy", paceOwner: "", state: "done" }));
+  }
+  const gh = fakeGitHub();
+  installEffectWriters(coreWriters({ exec: gh.exec }));
+  await enqueue(w.db, comments(5), AT);
+  let bookings = 0;
+  const stop = w.db.observe((e) => { if (e.kind === "query" && /^insert into "write_pace"/i.test(e.sql.trim())) bookings++; });
+  const out = await runOutbox(w.db, AT);
+  stop();
+  assert.equal(out.sent, room);
+  assert.equal(gh.seen.length, room, "no write past the room reaches GitHub");
+  assert.equal(out.paced, 5 - room);
+  assert.equal(bookings, 1, "the round books its budget in one insert");
+  const states = [...(await effectStates(w)).values()];
+  assert.equal(states.filter((s) => s.state === "pending" && /write budget/.test(s.error ?? "")).length, 5 - room);
+  assert.deepEqual(await w.rows("SELECT at FROM write_pace"), [], "the booking is gone once the round is over");
+  const sent = await w.rows("SELECT details FROM audit WHERE action = 'core-comment' AND target <> 'app#99'");
+  assert.equal(sent.length, room);
+  for (const r of sent) {
+    const d = JSON.parse(String(r.details)) as { state?: string; paceOwner?: string };
+    assert.equal(d.state, "done");
+    assert.equal(d.paceOwner, "", "a write made on the booking still counts toward its key");
+  }
+});
+
+test("a booked slot is not used while another writer's secondary-limit failure pauses its key", async () => {
+  const w = await setup(1);
+  const pace = { identity: "legacy", owner: "" };
+  const budget = writeBudget(w.db, async () => [{ target: "app#1" }]);
+  const now = Date.now();
+  assert.equal(await budget.pausedFor(pace, now), 0, "nothing pauses the key yet");
+  // Another job's write on the key fails with the secondary limit after the booking.
+  await w.db.prepare("INSERT INTO audit (at, login, action, target, details) VALUES (?, 'core', 'core-comment', 'app#99', ?)")
+    .run(new Date(now + 1500).toISOString(), JSON.stringify({ identity: "legacy", paceOwner: "", state: "failed", error: "You have exceeded a secondary rate limit" }));
+  assert.ok(await budget.pausedFor(pace, now + 2000) > 0, "the pause is seen by the writes on the booking");
+  assert.equal(await budget.pausedFor({ identity: "legacy", owner: "other" }, now + 2000), 0, "another key is not paused");
+});
+
+test("a stop waits until a sent comment's audit row and its effect's settle are recorded", async () => {
+  const w = await setup(1);
+  const gh = fakeGitHub();
+  const real = coreWriters({ exec: gh.exec });
+  let posted = (): void => {};
+  const reached = new Promise<void>((r) => { posted = r; });
+  let go = (): void => {};
+  const held = new Promise<void>((r) => { go = r; });
+  installEffectWriters({ comment: async (db, e, row, batch) => { const r = await real.comment!(db, e, row, batch); posted(); await held; return r; } });
+  await enqueue(w.db, comments(1), AT);
+  try {
+    const run = runOutbox(w.db, AT);
+    await reached;
+    let stopped = false;
+    const stopping = stopWrites("the job is stopping", 10_000).then((n) => { stopped = true; return n; });
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(stopped, false, "the stop waits for the write being recorded");
+    go();
+    assert.equal(await stopping, 0, "nothing is left in flight");
+    assert.equal((await effectStates(w)).get(1)?.state, "done", "the effect settled before the stop returned");
+    assert.deepEqual((await run).sent, 1);
+    const audit = await w.rows("SELECT details FROM audit WHERE action = 'core-comment'");
+    assert.deepEqual(audit.map((r) => (JSON.parse(String(r.details)) as { state: string }).state), ["done"], "no started row is left");
+    assert.deepEqual(gh.seen, ["comment 1"]);
+  } finally {
+    resumeWritesForTests();
+  }
+});
+
+/**
+ * Repo "app" with PRs 1..n queued as setup() has them, approved by a maintainer, whose final review covers each head, in a repo
+ * with a workspace environment: next() keeps each in the queue after the train tells it its place, so a later pass sees it again.
+ */
+async function queuedSetup(n: number): Promise<World> {
+  const w = await setup(n);
+  await w.db.prepare("UPDATE item_state SET approved_by = 'maint' WHERE repo = 'app'").run();
+  for (let i = 1; i <= n; i++) {
+    await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+      VALUES ('app', ?, 'review', 'final', 0, '{}', ?, 'done', 'replied', ?, ?)`).run(i, `${i}`.padEnd(40, "a"), T0, T0);
+  }
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test" } }, "op");
+  return w;
+}
+
+/**
+ * The train's outside world for the real merge pass (runQueue and the train, src/merge/adapter.ts): the default branch head reads,
+ * nothing else does, so no car is built, the close rule waits (the clock is at the PRs' approval) and every queued PR is told its
+ * place, as a `car-place` event.
+ */
+function trainDeps(): TrainDeps {
+  const ci: CarCi = {
+    start: async () => ({ ok: false, error: "not in this test" }),
+    read: async () => { throw new Error("not in this test"); },
+    failing: async () => [],
+    rerunFailed: async () => "used" as const,
+    cancel: async () => true,
+    close: async () => {},
+    tipGreen: async () => ({ green: false, why: "not in this test", pending: true }),
+  };
+  return {
+    exec: async () => ({ code: 1, stdout: "", stderr: "not in this test" }), querier: {} as Querier, now: () => new Date(T0), root: tmpdir("effects-job-git"),
+    mainHead: async () => "m".repeat(40), ci,
+  };
+}
+
+/** The real merge pass as effectsStep's merge dep; `told` counts the `car-place` events it applies, by PR number. */
+function trainMerge(): MergeAdapter & { told: Map<number, number> } {
+  const train = trainDeps();
+  const told = new Map<number, number>();
+  const counted = (apply: ApplyMergeEvent): ApplyMergeEvent => async (e) => {
+    if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
+    await apply(e);
+  };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }) };
+}
+
+const total = (m: ReadonlyMap<number, number>): number => [...m.values()].reduce((a, b) => a + b, 0);
+
+const noWrites = async () => ({ ok: true as const, result: null });
+
+/**
+ * The statements each event of a merge pass adds, from runs at two sizes: the real pass over `size` queued PRs, each told its
+ * place, as a job runs it (in a settings snapshot that sees the job's own writes), its events applied as effectsStep applies them,
+ * inside a pass's shared reads (`inPass`) or each on its own.
+ */
+async function perEvent(inPass: boolean): Promise<number> {
+  const statements = async (size: number): Promise<number> => {
+    forgetTold();
+    const w = await queuedSetup(size);
+    const merge = trainMerge();
+    const apply: ApplyMergeEvent = async (e) => { await emit(w.db, { item: e.item, at: AT, kind: "merge-event", event: e }); };
+    const pass = () => merge.run(w.db, "app", { id: 0, resumes: 0 }, apply);
+    const { stats } = await w.db.meter(() => withSettingsSnapshot(w.db, () => (inPass ? withSharedReads(w.db, pass) : pass()), undefined, { watchWrites: true }));
+    assert.equal(total(merge.told), size, "every queued PR is told its place");
+    return stats.statements;
+  };
+  const small = await statements(3), large = await statements(8);
+  return (large - small) / (8 - 3);
+}
+
+test("a merge pass's events share the repo-wide reads: each costs fewer statements than the same event outside a pass", async () => {
+  const inside = await perEvent(true), outside = await perEvent(false);
+  assert.ok(inside < outside, `statements per event: ${inside} inside a pass, ${outside} outside one`);
+});
+
+test("a merge pass started before its time is up stops between places, and later jobs tell each PR its place once", async () => {
+  const n = 6, k = 2;
+  const w = await queuedSetup(n);
+  const merge = trainMerge();
+  await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => total(merge.told) >= k });
+  const first = total(merge.told);
+  assert.ok(first >= k && first < n, `the pass stops once its time is up: ${first} of ${n} places told, time up after ${k}`);
+  assert.equal(await effectsWork(w.db, AT, { queues: true, ci: false }), true, "the repo's queue keeps the next job due");
+
+  // Jobs whose time is up before their passes start still tell a place each, until every PR has heard its place.
+  for (let job = 0; job < n && total(merge.told) < n; job++) {
+    const before = total(merge.told);
+    await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => true });
+    assert.ok(total(merge.told) > before, "a pass that starts after the job's time is up tells a place");
+  }
+  await effectsStep(w.db, AT, { querier: null, merge, send: noWrites }, { timeUp: async () => false });
+  assert.deepEqual([...merge.told].sort(([a], [b]) => a - b), Array.from({ length: n }, (_, i) => [i + 1, 1]), "each PR's place is told once");
+});
+
+test("a car that forms re-checks its members, not every PR waiting in the repo's queue", async () => {
+  const k = 2;
+  const cars: number[] = [];
+  let db: World["db"] | null = null;
+  await expectFlat(async (size) => {
+    const w = await setup(size);
+    // Each queued PR's final and pre-merge reviews are done at its head, so next() holds its merge on the queue, or on the car it joined.
+    for (let n = 1; n <= size; n++) for (const scope of ["final", "pre-merge"]) {
+      await w.db.prepare(`INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, head_at_start, state, outcome, created_at, ended_at)
+        VALUES ('app', ?, 'review', ?, 0, '{}', ?, 'done', 'replied', ?, ?)`).run(n, scope, `${n}`.padEnd(40, "a"), T0, T0);
+    }
+    const members = Array.from({ length: k }, (_, i) => ({ number: i + 1, head: `${i + 1}`.padEnd(40, "a"), resolved: false }));
+    const [car] = await openBurst(w.db, [{ repo: "app", base: "b".repeat(40), tip: "c".repeat(40), below: null, root: "b".repeat(40), members, state: "open" }], AT, "t");
+    cars.push(car!.id);
+    db = w.db;
+    const events = members.map((m) => ({ kind: "joined-car" as const, item: { repo: "app", number: m.number }, head: m.head, car: car!.id, place: { in: "car" as const, car: car!.id, index: 1, of: 1, minutesLeft: null } }));
+    return { db: w.db, run: () => emitPass(w.db, { events, batches: [{ repo: "app", batch: car!.id, change: "formed" }] }, AT) };
+  }, 4, 12);
+  const waits = await db!.prepare("SELECT number, wait_ref FROM item_state WHERE repo = 'app' AND number <= ? ORDER BY number").all(k);
+  assert.deepEqual(waits, Array.from({ length: k }, (_, i) => ({ number: i + 1, wait_ref: `batch:${cars[1]}` })), "the members wait on their car");
 });
