@@ -889,11 +889,16 @@ export async function handleFailures(ctx: PassCtx, train: Train, readings: Reado
  */
 async function movedInTriage(ctx: PassCtx, train: Train, readings: ReadonlyMap<number, CarCiReading>): Promise<Car | null> {
   for (const c of stackOf(train)) {
-    if (!c.moved || c.fixAt === null || readings.get(c.id)?.state === "green" || ctx.now.toISOString() >= fixUntil(ctx, c.fixAt)) continue;
-    const task = await carFixTask(ctx, c);
-    if (task && (isLive(task) || (task.state === "done" && task.outcome === "pushed"))) return c;
+    if (readings.get(c.id)?.state !== "green" && await triageWaits(ctx, c)) return c;
   }
   return null;
+}
+
+/** Whether moved car `car`'s triage still runs, or made a fix it is about to be rebuilt with, within the car's wait. */
+async function triageWaits(ctx: PassCtx, car: Car): Promise<boolean> {
+  if (!car.moved || car.fixAt === null || ctx.now.toISOString() >= fixUntil(ctx, car.fixAt)) return false;
+  const task = await carFixTask(ctx, car);
+  return !!task && (isLive(task) || (task.state === "done" && task.outcome === "pushed"));
 }
 
 /**
@@ -930,11 +935,22 @@ async function redSince(ctx: PassCtx, car: Car): Promise<string> {
 const redHolds = async (ctx: PassCtx, car: Car): Promise<boolean> => ctx.now.getTime() < Date.parse(await redSince(ctx, car)) + redHoldMs(ctx.params.ciMs);
 
 /**
- * Whether red car `car`, as the last pass left it, keeps waiting PRs off it: it waits for the car below (its stored summary is that
- * wait's note) within its hold (redHolds). Read before the pass's failure step, by a rebuild above it that would otherwise pack them
- * (pass.ts leftQueue). Only that wait counts: the culprit call and the default branch's rerun hold no new car off a red car anywhere.
+ * Whether red car `car` of `train`, as the last pass left it, keeps waiting PRs off it, as pass step 5 would: within its hold
+ * (redHolds), either it failed and waits for a car below that still runs (its stored summary is that wait's note, and a car below
+ * has no failed job yet), or it is a moved car whose triage still runs (movedInTriage). Read before the pass's failure step, by a
+ * rebuild above it that would otherwise pack them (pass.ts leftQueue), so it reads stored facts, not the cars' readings: the note
+ * of a wait that ended, or a moved car's note outside its triage, holds nothing. The culprit call and the default branch's rerun
+ * hold no new car off a red car anywhere.
  */
-export const holdsNewCarsOff = async (ctx: PassCtx, car: Car): Promise<boolean> => car.summary === WAIT_NOTE["below-running"] && await redHolds(ctx, car);
+export async function holdsNewCarsOff(ctx: PassCtx, train: Train, car: Car): Promise<boolean> {
+  const idx = train.cars.findIndex((c) => c.id === car.id);
+  if (idx < 0) return false;
+  // A moved car holds only while its triage runs: step 5 stacks cars on it otherwise, whatever note it carries.
+  if (car.moved) return await triageWaits(ctx, car) && await redHolds(ctx, car);
+  if (car.summary !== WAIT_NOTE["below-running"] || car.burstId === null || car.firstFailedAt === null) return false;
+  if (!train.cars.slice(0, idx).some((c) => c.burstId !== null && c.firstFailedAt === null)) return false;
+  return await redHolds(ctx, car);
+}
 
 /**
  * The train after handleFailures, and the car known not to land as it is (`red`): its new failures stay while it waits for its

@@ -264,7 +264,7 @@ export async function leftQueue(ctx: PassCtx, train: Train, rebuild: RebuildOpti
     }
     // A red car below that waits for the car below it takes no waiting PR on top of it (as pass step 5 stacks no car on it).
     let red: Car | undefined;
-    for (const c of stack.slice(0, idx)) if (await holdsNewCarsOff(ctx, c)) { red = c; break; }
+    for (const c of stack.slice(0, idx)) if (await holdsNewCarsOff(ctx, train, c)) { red = c; break; }
     ctx.log(`  ${car.branch}: ${text}; rebuilt without ${gone.length === 1 ? "it" : "them"}${red ? `; the waiting PRs stay out while ${red.branch} waits for the car below` : ""}`);
     return await rebuildUnder(ctx, train, idx, car.base, { text, cause: "left" }, { ...rebuild, drop: new Set(gone.map((m) => m.number)), pack: true, ...(red ? { keepWaiting: true } : {}) });
   }
