@@ -25,6 +25,7 @@ import { waitLine } from "../src/item/line.ts";
 import { AUTO_RULE, type ItemEvent, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
 import { HeadMovedError, type FindingClass, type RunEnd, type SessionInput, type Task, type TaskResult } from "../src/task/contract.ts";
 import type { Db } from "../src/db/index.ts";
+import { InfraError } from "../src/effects/infra.ts";
 
 const NOW = "2026-11-29T10:00:00.000Z";
 const REPO = "acme/widget";
@@ -231,6 +232,18 @@ test("a diff neither GitHub nor git gives backs off with its reason named, and t
   const ask = third.asks[0];
   assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.rule === "diff-unread" && ask.text.includes(error), "the third failure asks a person, naming the reason");
   assert.equal(third.moves.find((m) => m.id === review.id)?.patch.state, "done");
+});
+
+test("a diff read GitHub's rate limit refused is a github infra failure, not an unread diff that counts toward a diff-unread question", async () => {
+  const error = "the pull request: gh: API rate limit exceeded for installation ID 123. (HTTP 403)";
+  const limited = async () => ({ ok: false as const, tooLarge: false, error });
+  const github = (e: unknown) => e instanceof InfraError && e.layer === "github" && e.message.includes(error);
+  // No unread end comes back, so nothing adds to tries.unread and no `cannot` diff-unread question is asked, whatever the number of reads.
+  for (let i = 0; i < 3; i++) await assert.rejects(reviewBeforeRun({} as Db, task(), deps({ prDiff: limited })), github);
+  await assert.rejects(reviewBeforeRun({} as Db, task({ scope: "post-merge" }), deps({ merged: limited })), github);
+  // A diff GitHub serves but git cannot read still ends as unread.
+  const unread = await reviewBeforeRun({} as Db, task(), deps({ prDiff: async () => ({ ok: false, tooLarge: false, error: "GitHub does not serve the diff (too large); git: fetch failed" }) }));
+  assert.ok("end" in unread && unread.end.end === "unread");
 });
 
 test("a PR diff read whose head moved since the task started throws HeadMovedError instead of ending as unread", async () => {

@@ -10,6 +10,7 @@ import { tasksOf } from "../../data/task/index.ts";
 import { investigationLines, latestInvestigation } from "../investigate.ts";
 import { loadItems, refKey } from "../../data/mirror/index.ts";
 import { InfraError } from "../../effects/infra.ts";
+import { rateLimited } from "../../github/unsent.ts";
 import { mergedVia, splitDiff, type DiffResult, type MergedFetcher } from "./diff.ts";
 import { changedHunks } from "./own-diff.ts";
 import { carFixDiff, prDiffOrGit, roundOwnDiffs, type OwnDiffReader } from "./own-diffs.ts";
@@ -111,7 +112,8 @@ async function deltaOf(db: Db, task: Task, deps: ReviewContextDeps): Promise<Del
  * neither GitHub nor git gives at the head ends the run as UnreadEnd (the item's named wait, then a `cannot` question). A head that
  * moved since the task started is no unread diff: the read throws HeadMovedError. When the head-moved event cancelled the task,
  * runTask rethrows its stop and no try is counted; otherwise it ends the run as headMovedEnd's github-layer end, on which the
- * reducer cancels a review of a head the PR has left. For a delta review,
+ * reducer cancels a review of a head the PR has left. A read GitHub's rate limit refused is no unread diff either: it is an infra
+ * failure of layer github, which counts nothing toward the unread series and asks nobody. For a delta review,
  * commits that leave the PR's own diff as it was (a merge of the base branch, a rebase) are accepted with no model call (owner,
  * 11-26). Every other review runs, whatever the size of its change.
  */
@@ -121,6 +123,7 @@ export async function reviewBeforeRun(db: Db, task: Task, deps: ReviewContextDep
   if (head && !isIssueReview(task)) {
     const r = task.scope === "post-merge" ? await deps.merged(task.item.repo, task.item.number) : await deps.prDiff(db, task);
     if (r && !r.ok && "moved" in r && typeof r.moved === "string") throw new HeadMovedError(head, r.moved);
+    if (r && !r.ok && rateLimited(r.error)) throw new InfraError("github", `the diff of ${task.item.repo}#${task.item.number} could not be read: ${r.error}`);
     if (r && !r.ok) return { end: { end: "unread", head, error: r.error } };
   }
   if (task.scope !== "delta") return { task };
