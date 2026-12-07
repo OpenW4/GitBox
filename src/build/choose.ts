@@ -27,8 +27,9 @@ export const byClaimOrder = (a: Pick<TaskRecord, "id" | "priority">, b: Pick<Tas
 export type ChooseOptions = {
   free: number; nowMs: number; fit?: ClaimFit; config: Config; warmMinIntervalMinutes: number;
   /**
-   * Holds room for the head (the first task `fit` called a misfit) once it was queued at least `holdAfterMs` before `nowMs`, before
-   * any later task is tried, so only tasks that fit beside it are taken. Called with what `fit` was given.
+   * Holds room for the head (the first task `fit` called a misfit; with `headOnly`, the first it called a fit or a misfit) once it
+   * was queued at least `holdAfterMs` before `nowMs`, before any later task is tried, so only tasks that fit beside it are taken.
+   * Called with what `fit` was given.
    */
   hold?: (t: FitTask) => void | Promise<void>;
   holdAfterMs?: number;
@@ -42,8 +43,8 @@ export type ChooseOptions = {
 export type Chosen = {
   picks: ClaimPick[]; failed: { id: number; summary: string }[];
   /**
-   * The first task `fit` called a misfit (with `headOnly`, a fit or a misfit), and whether its room was held; null when every task
-   * tried fit.
+   * The first task `fit` called a misfit (with `headOnly`, a fit or a misfit), and whether its room was held; null when no task
+   * tried was one.
    */
   head: { id: number; held: boolean } | null;
 };
