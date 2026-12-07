@@ -153,7 +153,13 @@ test("after a close's colon, the words are its closing comment; words that doubt
   // A reason after the colon is the reason, as without the colon; words after it are the comment.
   assert.deepEqual(closeOf("close: duplicate of #12"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } } });
   assert.deepEqual(closeOf("close: duplicate of #12: same loader bug"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } }, comment: "same loader bug" });
-  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged"]) {
+  // The reason may also end at a comma or a space, and `dupe` or `dup` names a duplicate as `duplicate` does.
+  const dup12 = { as: "duplicate", of: { repo: null, number: 12 } };
+  assert.deepEqual(closeOf("close: duplicate of #12, same bug"), { word: "close", reason: dup12, comment: "same bug" });
+  assert.deepEqual(closeOf("close: duplicate of #12 same bug"), { word: "close", reason: dup12, comment: "same bug" });
+  assert.deepEqual(closeOf("close: dupe of #12"), { word: "close", reason: dup12 });
+  assert.deepEqual(closeOf("close: dup of photocraft#12"), { word: "close", reason: { as: "duplicate", of: { repo: "photocraft", number: 12 } } });
+  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged", "duplicate of the loader issue"]) {
     assert.equal(parse(`close: ${unclear}`).kind, "ambiguous", unclear);
   }
   assert.deepEqual(closeOf("close: thanks"), { word: "close" }, "a tail of only thanks adds no comment");

@@ -10,7 +10,7 @@
 //   merge urgent / implement weight 3 a weight after a command word, in the same list item (statedWeight finds these for the router)
 //   yes / lgtm / go                   runs the open recommendation (alone, or with a weight)
 //   yes but drop 3                    a yes, then the commands that change it
-//   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate of an item
+//   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate (dupe, dup) of an item
 //   ask author [<words>]              the person's words for the author run to the end
 //   autorepin <pr> [via <branch>], ignore <pr> | [owner/]<repo>@<commit>
 //   implement and merge after #443    goal work that waits until the items named after `after` (`#n` or `owner/repo#n`, joined by
@@ -23,7 +23,9 @@
 //                                     that doubt or take it back anywhere in the tail ("merge: cancel that") are the router's,
 //                                     and a tail of only yes or thanks adds nothing
 //   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; words that
-//                                     doubt or take it back, a condition or a clause about the process are the router's
+//                                     doubt or take it back, a condition or a clause about the process are the router's. After
+//                                     a bare close the words may open with the reason, then a colon, comma, full stop or space
+//                                     (close: duplicate of #12, same bug)
 //   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
 //   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
 //                                     "for now" only beside a hold ("no, wait", "hold for now")
@@ -60,7 +62,14 @@ const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
 const closeText = (r: CloseReason): string =>
   r.as === "duplicate" ? `as duplicate of ${r.of.repo ?? ""}#${r.of.number}` : r.as === "not-planned" ? "as not planned" : "as completed";
 
-const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?duplicate\s+of\s+(\S+))$/i;
+const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?(?:duplicate|dupe|dup)\s+of\s+(\S+))$/i;
+/**
+ * A reason at the start of a bare close's colon tail, then a comma, semicolon, full stop or space and the comment
+ * (`close: duplicate of #12, same bug`). A full stop ends the reason only before a space or the end, so `a.b#12` stays one ref.
+ */
+const LEAD_REASON = /^((?:as\s+)?(?:completed|not[-\s]planned|(?:a\s+)?(?:duplicate|dupe|dup)\s+of\s+[^\s,;]+?))(?:[,.;](?:\s+|$)|\s+)([\s\S]*)$/i;
+/** A tail that opens with a duplicate wording: it never becomes a plain close, as its reason is the duplicate. */
+const DUPLICATE_LEAD = /^(?:as\s+)?(?:a\s+)?(?:duplicate|dupe|dup)(?![\w-])/i;
 
 /** The reason after `close`, or null for anything else. */
 export function readClose(seg: string): CloseReason | null {
@@ -246,12 +255,19 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   // clause about the process.
   const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
   if (closes && !r.items.length && !r.yes) {
-    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
+    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does (`dupe` and `dup` too); words after
+    // it, past a second colon, a comma, a semicolon, a full stop or a space, are the comment. A duplicate wording whose reason cannot
+    // be read is the router's, never a plain close.
     const bare = r.parts.some((p) => p.word === "close" && !p.reason);
     const whole = bare ? readClose(`close ${tail}`) : null;
     const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
-    const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
-    const said = whole ? "" : named ? split![2]!.trim() : tail;
+    const byColon = split ? readClose(`close ${split[1]!}`) : null;
+    const lead = bare && !whole && !byColon ? LEAD_REASON.exec(tail) : null;
+    const byLead = lead ? readClose(`close ${lead[1]!}`) : null;
+    const named = whole ?? byColon ?? byLead;
+    const rest = byColon ? split![2]! : byLead ? lead![2]! : "";
+    const said = whole ? "" : named ? (emptyTail(rest) ? "" : rest.trim()) : tail;
+    if (bare && !named && DUPLICATE_LEAD.test(tail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
     if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
       const comment = said.slice(0, COMMAND_TEXT_MAX);
       const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
@@ -588,7 +604,7 @@ function pullItems(text: string, repo: string | undefined): { text: string; item
   let last = repo ?? null;
   const out = text.replace(/(^|[\s,;(])(https?:\/\/[^\s,;]+|(?:[\w.-]+\/)?[\w.-]*#\d+)(?=$|[\s,;)!?]|\.(?:\s|$))/g, (m, pre: string, raw: string, at: number) => {
     const before = text.slice(0, at + pre.length);
-    if (/auto[-\s]?repin\s*$/i.test(before) || /\bignore\s*$/i.test(before) || /\bduplicate\s+of\s*$/i.test(before)) return m;
+    if (/auto[-\s]?repin\s*$/i.test(before) || /\bignore\s*$/i.test(before) || /\b(?:duplicate|dupe|dup)\s+of\s*$/i.test(before)) return m;
     const tok = raw.replace(/[.)!?]+$/, "");
     let ref = refOf(tok);
     if (!ref && /^#\d+$/.test(tok)) {
