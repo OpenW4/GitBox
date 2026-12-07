@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { namedKeys, type Ref } from "../keys.ts";
 import { loadAuditMax } from "../control/audit.ts";
 import { loadShown } from "../mirror/items.ts";
-import { NEWER_STATE_FAILED, RUNNER_STOPPED } from "./fragments.ts";
+import { NEWER_STATE_FAILED, RUNNER_CRASH_LIMIT, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLogTail } from "./logs.ts";
 import { hasFilter, numberOf, repoVisible } from "./sql.ts";
 import type { ActiveJob, DeadlineStop, FailedJob, HiddenRepos, ItemsByBucket, JobDetail, JobItemRow, JobRow, JobState, JobStamp, LiveBoard, RefKey, StageState, StepRun } from "./types.ts";
@@ -220,15 +220,15 @@ export async function loadStepRuns(db: Db, o: { requestedBy: string; sinceDays: 
 }
 
 /**
- * Jobs the runner stopped for running past their step's limit that nobody has acknowledged and no later job of the step has
- * beaten: failed stop rows of the last 5000 ids and the last done id per step in one wave, then the acknowledgements of the stopped steps
+ * Jobs the runner stopped for running past their step's limit, or ended at the crash limit (RUNNER_CRASH_LIMIT), that nobody has
+ * acknowledged and no later job of the step has beaten: failed stop rows of the last 5000 ids and the last done id per step in one wave, then the acknowledgements of the stopped steps
  * (only when there are any).
  */
 export async function loadDeadlineStops(db: Db): Promise<DeadlineStop[]> {
   const q = queryDb(db);
   const stopped = () => q.k.selectFrom("jobs").select(["step", "id", "error", "ended_at"])
     .where("id", ">", (eb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STOP_WINDOW)).where("state", "=", "failed")
-    .where((eb) => eb.or([kx.like(db, "error", eb.val("stopped: ran past %")), kx.like(db, "error", eb.val("stopped: no progress for %"))]));
+    .where((eb) => eb.or([kx.like(db, "error", eb.val("stopped: ran past %")), kx.like(db, "error", eb.val("stopped: no progress for %")), eb("error", "=", RUNNER_CRASH_LIMIT)]));
   const [rows, done] = await db.together(() => Promise.all([
     q.all(stopped().orderBy("id", "desc")),
     q.all(q.k.selectFrom("jobs").select((eb) => ["step", eb.fn.max<number>("id").as("m")]).where("state", "=", "done").where("step", "in", (eb) => eb.selectFrom(stopped().as("s")).select("s.step")).groupBy("step")),

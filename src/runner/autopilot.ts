@@ -24,7 +24,7 @@ import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, RUNNER_CRASH_LIMIT, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
@@ -192,6 +192,8 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   },
   {
     // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
+    // An eval the runner kept going down under (RUNNER_CRASH_LIMIT) would fail the same way each hour: none is queued until an operator
+    // acknowledges its warning (ackDeadline).
     name: "eval",
     topics: [],
     scope: "cleanup",
@@ -201,6 +203,10 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       const repo = await evalRepo(db);
       if (!repo) return [];
       const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
+      if (last?.state === "failed" && last.error === RUNNER_CRASH_LIMIT && (await loadDeadlineStops(db)).some((d) => d.step === "eval" && d.jobId === last.id)) {
+        ctx.notes.eval = `eval job ${last.id} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
+        return [];
+      }
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
       return [{ step: "eval", params: { repo } }];
@@ -487,12 +493,12 @@ export async function setEnabled(db: Db, enabled: boolean, by: string, mode: "of
   await switchesChanged(db, [null]);
 }
 
-/** Jobs the runner stopped for running past their step's limit that nobody has acknowledged and no later job of the step has beaten. */
+/** Jobs the runner stopped for running past their step's limit, or that ended at the crash limit, that nobody has acknowledged and no later job of the step has beaten. */
 export async function deadlineStops(db: Db): Promise<DeadlineStop[]> {
   return await loadDeadlineStops(db);
 }
 
-/** An operator acknowledges the deadline stops of a step: they leave the warnings until the next one. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step: they leave the warnings until the next one, and an eval held by one is queued again. */
 export async function ackDeadline(db: Db, step: string, by: string): Promise<void> {
   await ackDeadlines(db, [step], by);
 }
