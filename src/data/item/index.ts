@@ -278,7 +278,7 @@ export async function writeItemRow(db: Db, row: ItemRow, version: number): Promi
       .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version);
     // Deferred in a pipelined write (predicted: the version still matched).
     if (q.defers()) {
-      q.defer(q.k.with("w", () => write.returning("version")).selectNoFrom([kx.deferredCheck("w", 1, `item_state ${row.item.repo}#${row.item.number}`)]));
+      await q.defer(q.k.with("w", () => write.returning("version")).selectNoFrom([kx.deferredCheck("w", 1, `item_state ${row.item.repo}#${row.item.number}`)]));
       return true;
     }
     return (await q.run(write)).changes === 1;
@@ -739,7 +739,7 @@ export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, event
     }).onConflict((oc) => oc.doNothing()).returning("id");
     // Deferred in a pipelined write (predicted: inserted, its key not applied before); its id is not known then: 0.
     if (q.defers()) {
-      q.defer(q.k.with("w", () => insert).selectNoFrom([kx.deferredCheck("w", 1, `event line ${line.item.repo}#${line.item.number}`)]));
+      await q.defer(q.k.with("w", () => insert).selectNoFrom([kx.deferredCheck("w", 1, `event line ${line.item.repo}#${line.item.number}`)]));
       return 0;
     }
     const r = await q.get(insert);

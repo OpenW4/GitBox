@@ -48,7 +48,7 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
           eb.or([eb("effects.leased_until", "is", null), eb("effects.leased_until", "<=", at)])]))
         .returning("effects.id"));
     }
-    q.defer(qb.selectFrom("ins").select("ins.id").orderBy("ins.id"), { onRows: (rows) => { ids.push(...rows.map((r) => Number(r.id))); } });
+    await q.defer(qb.selectFrom("ins").select("ins.id").orderBy("ins.id"), { onRows: (rows) => { ids.push(...rows.map((r) => Number(r.id))); } });
     return ids;
   }
   await db.write(async () => {

@@ -862,9 +862,11 @@ export class Handle implements QueryDb {
     return tx?.mode === "write" && tx.state === "open" && !!tx.pipeline && !tx.committed && !tx.attempts;
   }
 
-  defer(q: Compilable<unknown>, o: { onRows?: (rows: Row[]) => void } = {}): void {
+  async defer(q: Compilable<unknown>, o: { onRows?: (rows: Row[]) => void } = {}): Promise<void> {
     const tx = this.#current();
     if (!tx || !this.defers() || !this.#engine.defer) throw new Error("db.defer outside a pipelined write transaction");
+    // Reads waiting in a `together` wave were issued before the write: they go first, as for any write (#all).
+    if (this.#together.getStore() && tx.trx) await this.#flush(tx.trx);
     const m = this.#meters.getStore();
     if (m) m.statements++;
     this.#engine.defer(q.compile(), tx, o);

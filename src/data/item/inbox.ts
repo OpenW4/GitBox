@@ -16,7 +16,7 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
   const q = queryDb(db);
   const ids: number[] = [];
   if (q.defers()) {
-    q.defer(q.k.with("ins", () => q.k.insertInto("main.item_event_inbox").values(events.map((e) => ({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }))).returning("id"))
+    await q.defer(q.k.with("ins", () => q.k.insertInto("main.item_event_inbox").values(events.map((e) => ({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }))).returning("id"))
       .selectFrom("ins").select("ins.id").orderBy("ins.id"), { onRows: (rows) => { ids.push(...rows.map((r) => Number(r.id))); } });
     return ids;
   }

@@ -27,7 +27,7 @@ export interface QueryDb extends Db {
    * message or with its COMMIT. A write whose result the caller predicts checks it in its own SQL and raises when it differs
    * (deferredCheck). `onRows` gets the statement's rows once it was sent, before the transaction's next statement settles.
    */
-  defer(q: Compilable<unknown>, o?: { onRows?: (rows: Row[]) => void }): void;
+  defer(q: Compilable<unknown>, o?: { onRows?: (rows: Row[]) => void }): Promise<void>;
   /** Runs several statements with no parameters (schema scripts, PRAGMAs). */
   script(text: string): Promise<void>;
   /**

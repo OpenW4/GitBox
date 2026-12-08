@@ -1110,7 +1110,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     defer: (statement, tx, o) => {
       const pipe = pipes.get(tx);
       if (!pipe) throw new Error("db.defer: the transaction is not pipelined");
-      pipe.deferred.push({ sql: statement.sql, params: statement.parameters, ...(o.onRows ? { onRows: o.onRows } : {}) });
+      // After statements already gathered for the next message it takes its place among them, in the order it was issued.
+      (pipe.gather.length ? pipe.gather : pipe.deferred).push({ sql: statement.sql, params: statement.parameters, ...(o.onRows ? { onRows: o.onRows } : {}) });
     },
     // One simple-query message: a failed statement skips the rest, COMMIT included, and leaves an open transaction aborted.
     batch: async (statements, tx, o) => {

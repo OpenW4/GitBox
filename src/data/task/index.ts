@@ -287,7 +287,7 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
       if (wakes) qb = qb.with("w", () => wakeUpdate(db, [wakeKey.task(id)], at).where(moved).returning("dispatched_at"));
       // Deferred in a pipelined write (predicted: moved): a dispatched job's NOTIFY goes from the statement itself, at the commit.
       if (q.defers()) {
-        q.defer(qb.selectNoFrom((eb: kx.AnyEb) => [kx.deferredCheck("t", 1, `task ${id} move`),
+        await q.defer(qb.selectNoFrom((eb: kx.AnyEb) => [kx.deferredCheck("t", 1, `task ${id} move`),
           ...(wakes ? [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified")] : [])]));
         return true;
       }
@@ -944,7 +944,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
           .$if(end.end === "infra", (qb: any) => qb.where(keepsGate)).returning("run_id"));
       // Deferred in a pipelined write (predicted: the run was open).
       if (q.defers()) {
-        q.defer(qb.selectNoFrom([kx.deferredCheck("e", 1, `run ${id} end`)]));
+        await q.defer(qb.selectNoFrom([kx.deferredCheck("e", 1, `run ${id} end`)]));
         return true;
       }
       const row = await q.get(qb.selectFrom("e").select("e.id"));
