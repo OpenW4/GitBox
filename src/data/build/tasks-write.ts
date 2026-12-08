@@ -5,6 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
+import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
 import { taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
@@ -144,6 +145,22 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
   });
   await taskEnded(db, out.filter((o) => o.result === "cancelled").map((o) => o.id));
   return out;
+}
+
+/**
+ * Cancels the queued build tasks of core task jobs that ended once their item task is over (endedTaskJob): a gate awaits its
+ * build tasks in its own job, and a lost run's tasks wait only for that task's next try (src/runner/core-steps.ts lose). Build
+ * tasks other jobs queue for later readers (the outbox's build checks) are left alone. Returns how many it cancelled. 1
+ * statement without a match.
+ */
+export async function cancelOrphanTasks(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks as t").select(["t.id", "t.job_id"]).where("t.state", "=", "queued").where("t.job_id", "is not", null)
+    .where((eb) => endedTaskJob(db, eb, "t.job_id")).orderBy("t.id"), { label: "build.cancelOrphanTasks" });
+  if (!rows.length) return 0;
+  const jobOf = new Map(rows.map((r) => [r.id, r.job_id]));
+  const out = await cancelTasks(db, { ids: rows.map((r) => r.id) }, "core", (t) => `Cancelled: job ${jobOf.get(t.id)} that queued it ended before it started.`);
+  return out.filter((o) => o.result === "cancelled").length;
 }
 
 /**
