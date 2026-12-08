@@ -113,7 +113,8 @@ export class RunRows {
    */
   async wake(o: { item: ItemKey; callId: string | null; workspaceId: string | null }): Promise<void> {
     const id = o.callId === null ? NaN : Number(o.callId);
-    await this.#look(o.workspaceId === null ? null : Number(o.workspaceId), { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [] });
+    const ws = o.workspaceId === null ? NaN : Number(o.workspaceId);
+    await this.#look(Number.isSafeInteger(ws) ? ws : null, { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [] });
   }
 
   /** The task as it is now; null when it is gone. */
