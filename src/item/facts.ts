@@ -1881,14 +1881,15 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
   // Wave 1: the rows and what every item reads. The repo-wide rows come from the facts context (src/item/facts-context.ts); the
   // repo-wide reads `shared` names are read once per merge pass (src/item/pass-reads.ts).
   const mergedSince = (l: Map<string, LimitRow>): string | null => ((l.get("merge")?.perDay ?? null) === null ? null : maxIso(dayStartOf(now), l.get("merge")?.resetAt) ?? dayStartOf(now));
-  // With `oneQuery` the per-item rows come from one statement (loadFactsRows), each map narrowed to the keys its loader takes.
+  // With `oneQuery` the per-item rows come as one set of columns (factsColumns), each map narrowed to the keys its loader takes.
   const unless = <T>(read: () => Promise<T>): Promise<T | null> => (oneQuery ? Promise.resolve(null) : read());
   // The runner routing view, the environments and the workspace slot use, where waves 2 and 3 read them as kept reads, come in
   // the context statement.
   const fresh = new Set(withRead?.fresh ?? []);
   const fold = { nowMs, route: fresh.has("route") || (!given.ahead && !given.view && !cachedAhead(db, nowMs)), envs: fresh.has("envs") || !given.envs, pool: !given.pool, fresh: [...fresh] };
   const withCarry = Object.fromEntries(Object.entries(withRead?.carry ?? {}).map(([name, col]) => [`with_${name}`, col]));
-  // Up to FACTS_CHUNK items, the context statement carries their rows (factsColumns): the load is one statement.
+  // Up to FACTS_CHUNK items, the context statement carries those columns; more are read by loadFactsRows, a statement per chunk.
+  // The conditional rows the items ask for come in further statements (loadFactsRound).
   const carried = oneQuery && uniq.length <= FACTS_CHUNK;
   const [many, rows0, ctx, latestMain0, live0, noCi0, links0, repoDeps0] = await db.together(() => Promise.all([
     oneQuery && !carried ? loadFactsRows(db, uniq, { taskWindow: TASK_WINDOW }) : Promise.resolve(null),

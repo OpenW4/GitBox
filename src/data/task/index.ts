@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { notifyJobsReady, wakeJobs, wakeKey, wakeUpdate } from "../jobs/index.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
@@ -275,18 +275,17 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
     return patch.state === "cancelled" ? ended : eb.and([ended, eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
       .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))]);
   };
-  if (db.dialect === "postgres" && (ends || wakes)) {
-    // One statement: the move, the older runs' records and the wake of the job parked on the task, which run only when the move matched.
+  if (db.dialect === "postgres" && ends) {
+    // One statement: the move and the older runs' records, which are dropped only when the move matched. The wake is a statement
+    // of its own after it: a park that held the task's row while the move waited is seen only by a statement that starts later.
     const k = q.k as any;
-    const at = new Date().toISOString();
     return db.write(async () => {
-      let qb = k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"));
       const moved = (eb: kx.AnyEb) => eb.exists(eb.selectFrom("t").select(eb.lit(1).as("one")));
-      if (ends) qb = qb.with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"));
-      if (wakes) qb = qb.with("w", () => wakeUpdate(db, [wakeKey.task(id)], at).where(moved).returning("dispatched_at"));
-      const row = await q.get(qb.selectFrom("t").select(wakes ? ["t.id", (eb: kx.AnyEb) => eb.exists(eb.selectFrom("w").select(eb.lit(1).as("one")).where("w.dispatched_at", "is not", null)).as("dispatched")] : ["t.id"]));
+      const row = await q.get(k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"))
+        .with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"))
+        .selectFrom("t").select(["t.id"]));
       if (!row) return false;
-      if (wakes && (row as { dispatched?: boolean }).dispatched) await notifyJobsReady(db);
+      if (wakes) await wakeJobs(db, [wakeKey.task(id)]);
       return true;
     });
   }

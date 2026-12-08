@@ -101,7 +101,7 @@ export function rowsOf(v: unknown): Record<string, any>[] {
 
 /**
  * The columns of one chunk's statement: one JSON row set per loader. Another statement may carry them as its own columns (the
- * facts context's, src/item/facts-context.ts), so a facts load of up to FACTS_CHUNK keys is one statement.
+ * facts context's, src/item/facts-context.ts), so a facts load of up to FACTS_CHUNK keys needs no statement of its own for them.
  */
 export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }): Record<string, kx.ColumnRead> {
   const q = queryDb(db);
@@ -119,7 +119,7 @@ export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: 
   const approvers = q.k.selectFrom("item_state as s").select(["s.approved_by as login", "s.repo"]).where(kx.refIn(db, "s", pairs)).where("s.approved_by", "is not", null);
   const t = triesQueries(db, want.as("k"), pairs);
   const landing = landingQueries(db, pairs);
-  const parts: Record<string, unknown> = {
+  return {
     rows: itemRowsQuery(db, pairs), live: liveTasksQuery(db, pairs), links: linksQuery(db, pairs), repins: liveRepinsQuery(db), latestMain: latestMainHeadsQuery(db, repos),
     prs: prMirrorQuery(db, refs), cards: itemsQuery(db, refs, "card"), impls: itemsQuery(db, namedKeys("item.factsImpls", { pairs }), "ref"),
     checks: checksQuery(db, refs), commits: commitsQuery(db, refs), files: filesQuery(db, refs), made: madePushesQuery(db, refs), approvals: runApprovalsQuery(db, refs),
@@ -131,14 +131,13 @@ export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: 
     refusals: landing.refusals, resolutions: landing.resolutions, ejections: ejectionsQuery(db).where(kx.refIn(db, "merge_ejections", pairs)),
     repoDeps: repoDepsQuery(db, { repos }), ...Object.fromEntries(repos.map((repo, i) => [`ciSignals${i}`, repoCiSignalsQuery(db, repo)])),
   };
-  return parts as Record<string, kx.ColumnRead>;
 }
 
 function factsQuery(db: Db, keys: readonly ItemKey[], o: { taskWindow: number }) {
   return queryDb(db).k.selectNoFrom(Object.entries(factsColumns(db, keys, o)).map(([name, part]) => kx.jsonRows(db, part as never).as(name)));
 }
 
-/** FactsRows with no rows, for factsRowsFrom to fill. */
+/** FactsRows with no rows, for addFactsRows to fill. */
 export function emptyFactsRows(): FactsRows {
   return {
     rows: new Map(), live: new Map(), links: { from: new Map(), to: new Map() }, latestMain: new Map(), prs: new Map(), cards: new Map(), impls: new Map(), checks: new Map(),

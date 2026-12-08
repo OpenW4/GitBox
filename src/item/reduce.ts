@@ -54,7 +54,7 @@ export type ReduceDeps = {
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
   /**
-   * For a run's end and the sweep's correction: the task with its runs. The newest run alone may end its try; the runs before the
+   * For a run's end and the sweep's correction: the task with its runs. The newest run alone may end its try; all runs but the
    * ended one give its progress stops (whether one went on, and one its next run goes on from).
    */
   loadTaskRuns: typeof taskData.loadTaskRuns;

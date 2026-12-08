@@ -318,11 +318,11 @@ async function claimable(db: Db, now: string, only?: number): Promise<Claimable[
  * for it with room (routeOn: its settings or its user's part in the item, its runners' readiness, models and free slots less the
  * runs bound to it), and its hold the runner wait on facts read now (a pause, an infra or pod wait or an upstream holds it).
  * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass. `known`: the
- * task as the job read it, whose item lets the whole check be one statement (claimRead).
+ * task as the job read it; while it is queued, its item lets the whole check be read with the item's facts (claimRead).
  */
 async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null): Promise<Claimable[]> {
-  // With the facts statement, the task's item known: one statement (claimRead).
-  if (known) {
+  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead).
+  if (known?.state === "queued") {
     const read = await claimRead(db, now, known, login);
     if (read) return read;
   }
@@ -342,10 +342,10 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string, k
 type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRecord[] };
 
 /**
- * claimableOn in one statement: the facts of `task`'s item (preloadFactsMany), with the task's candidate row (queuedRouteCands),
- * the routing view and the environments read afresh in the same statement; the tracked repos and the pipeline switch come from
- * the facts' context, the quiet pull requests from the facts. Null without the facts statement or when the read fails: the
- * caller reads as claimableOn does.
+ * claimableOn over one facts load of `task`'s item (preloadFactsMany), whose context statement also reads the task's candidate
+ * row (queuedRouteCands), the routing view and the environments afresh; the tracked repos and the pipeline switch come from
+ * that context, the quiet pull requests from the facts. The facts' conditional rows may take more statements. Null without the
+ * facts statement or when the read fails: the caller reads as claimableOn does.
  */
 async function claimRead(db: Db, now: string, task: Task, login: string): Promise<Claimable[] | null> {
   const loaded = await preloadFactsMany(db, [task.item], now, { deps: { with: { carry: { cand: queuedRouteCandsQuery(db, { taskId: task.id }) }, fresh: ["route", "envs"] } } })
@@ -603,7 +603,7 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endAlone(db, task, runId, end, at, opened, locks))) return false;
-    // The event reads the run's end as written (loadRun), so the parts the retried hand-over handed reach the issue's reduce.
+    // The event reads the run's end as written (loadTaskRuns), so the parts the retried hand-over handed reach the issue's reduce.
     try {
       await emit(db, event);
     } finally {
