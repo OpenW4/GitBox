@@ -62,7 +62,7 @@ function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash
 /**
  * Takes an earlier run's call for the run now: it is fresh again for claims (its caller is back), and a queued call's wait starts
  * again (the time it waited before the stop counts toward its wait limits, the restart's does not). False when the call is no
- * longer open or answered and unread. 1 statement.
+ * longer open or answered and unread. 1 statement, pipelined: on Postgres its BEGIN and lock go out with it, then its COMMIT.
  */
 async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
   const q = queryDb(db);
@@ -72,7 +72,7 @@ async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
       queued_ms: w("queued_ms", "+", w.case().when(w.and([w("state", "=", "queued"), w("queued_since", "is not", null)])).then(greatest(db, [w.lit(0), w(least(db, [w.ref("seen_at"), w.val(now)]), "-", w.ref("queued_since"))])).else(w.lit(0)).end()),
       queued_since: w.case().when(w("state", "=", "queued")).then(now).else(w.ref("queued_since")).end(), seen_at: now,
     } as any;
-  }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id")));
+  }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id")), { pipeline: true });
   if (!r) return false;
   const a = adoptions();
   adopt(db, a.adopted, id);

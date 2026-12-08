@@ -267,9 +267,12 @@ async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams
  * The session's workspace `id` as its tree is, with no reseed: a try a restart cut off goes on in the tree its model call works
  * in. Resumed when parked. Null when it is not the session's workspace, or it is lost or will not be ready in time.
  */
-export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv): Promise<WorkspaceRef | null> {
+export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv, row?: WorkspaceRow): Promise<WorkspaceRef | null> {
   if (session.workspaceId !== id || !session.head || !SHA.test(session.head)) return null;
-  const ready = await readyRow(env ?? { db, api: clusterApi(db), log: () => {} }, Number(id));
+  const e = env ?? { db, api: clusterApi(db), log: () => {} };
+  // A row read a moment ago (the run's wake, src/task/run-rows.ts) that is ready needs no second read.
+  if (row?.state === "ready" && Number(row.id) === Number(id)) return { id, repo: session.item.repo, head: session.head };
+  const ready = await readyRow(e, Number(id));
   return "lost" in ready ? null : { id, repo: session.item.repo, head: session.head };
 }
 
@@ -525,7 +528,7 @@ export type WorkspaceDeps = {
   /** `stop` throws once the task no longer runs; the ready wait calls it on every poll. */
   workspaceFor(db: Db, session: ItemSession, seed: Seed, stop?: () => Promise<void>, run?: RunWorkspace): Promise<WorkspaceRef>;
   /** The session's workspace as its tree is (`workspaceAsIs`); a fake without it has none to go on in. */
-  workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
+  workspaceAsIs?(db: Db, session: ItemSession, id: string, row?: WorkspaceRow): Promise<WorkspaceRef | null>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
   /** The commit the pod's own git holds for the workspace's tree (its `base_commit`, not the repository sha it was archived from); throws an InfraError when there is none. A fake without it uses the seed's ref. */
   podCommit?(db: Db, ws: WorkspaceRef): Promise<string>;
@@ -538,7 +541,7 @@ export type WorkspaceDeps = {
 };
 export const workspaceDeps: WorkspaceDeps = {
   workspaceFor: (db, s, seed, stop, run) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: (line) => console.log(line), ...(stop && { stop }) }, run),
-  workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
+  workspaceAsIs: (db, s, id, row) => workspaceAsIs(db, s, id, undefined, row),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
   podCommit: (db, ws) => podCommit(db, ws),
   restoreTree: (db, ws, base, changed) => restoreTree(db, ws, base, undefined, changed),
