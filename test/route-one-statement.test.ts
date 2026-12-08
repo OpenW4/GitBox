@@ -44,7 +44,7 @@ async function populated(): Promise<World> {
   for (let i = 1; i <= 3; i++) await w.pr(i, { head: `${i}`.padEnd(40, "a") });
   const tasks = [];
   for (let i = 1; i <= 3; i++) {
-    tasks.push(await insertTask(db, { item: { repo: "app", number: i }, kind: i === 3 ? "fix" : "review", scope: i === 3 ? null : "full", pushes: i === 3, instruction: null, trigger: {}, requestedBy: i === 2 ? { login: "maint", via: "github" } : null, headAtStart: `${i}`.padEnd(40, "a") } as never, T1));
+    tasks.push(await insertTask(db, { item: { repo: "app", number: i }, kind: i === 3 ? "fix" : "review", scope: i === 3 ? null : "full", pushes: i === 3, instruction: null, trigger: {}, requestedBy: i === 2 ? { login: "maint", via: "github", at: T1 } : null, headAtStart: `${i}`.padEnd(40, "a") }, T1));
   }
   await insertRun(db, { taskId: tasks[0]!.id, try: 1, runner: { login: "op", helper: null }, callId: String(queuedMain), workspaceId: null, claimedAt: T1 });
   const passRun = await insertRun(db, { taskId: tasks[1]!.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: T1 });

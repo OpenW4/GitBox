@@ -34,7 +34,7 @@ import { permissionsFrom, permissionsOfQuery } from "../access/permissions.ts";
 import type { PermEntry } from "../access/types.ts";
 import { quietFrom, quietQuery } from "../security/quiet.ts";
 import { settledFrom, settledQuery } from "../triage/classify.ts";
-import { landingQueries } from "../landing/index.ts";
+import { landingFrom, landingQueries } from "../landing/index.ts";
 import type { Settled } from "../triage/types.ts";
 
 /** Items per statement. */
@@ -80,7 +80,7 @@ export type FactsRows = {
   /** triesAtMany's rows at each key's head (a PR's mirror head, none for an issue) and tries window, with the carry rows. */
   tries: TriesRows;
   /** loadLanding's rows at any head (landingFrom narrows them to the heads). */
-  landing: { refusals: unknown[]; resolutions: unknown[] };
+  landing: { refusals: Parameters<typeof landingFrom>[0][number][]; resolutions: Parameters<typeof landingFrom>[1][number][] };
   /** The ejections at any head, by `<repo>#<n>@<head>`. */
   ejections: Map<string, Ejection & { car: number }>;
   /** The keys' repos' CI signals (loadRepoCiSignals) and pins on other repos (loadRepoDeps). */
@@ -117,7 +117,7 @@ export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: 
     .union(q.k.selectFrom("item_state as s").select((eb) => ["s.repo", "s.number", kx.jsonText(db, eb.ref("s.carried_from"), "$.author").as("author")])
       .where(kx.refIn(db, "s", pairs)).where("s.carried_from", "is not", null));
   const approvers = q.k.selectFrom("item_state as s").select(["s.approved_by as login", "s.repo"]).where(kx.refIn(db, "s", pairs)).where("s.approved_by", "is not", null);
-  const t = triesQueries(db, want.as("k") as never, pairs);
+  const t = triesQueries(db, want.as("k"), pairs);
   const landing = landingQueries(db, pairs);
   const parts: Record<string, unknown> = {
     rows: itemRowsQuery(db, pairs), live: liveTasksQuery(db, pairs), links: linksQuery(db, pairs), repins: liveRepinsQuery(db), latestMain: latestMainHeadsQuery(db, repos),
@@ -127,7 +127,7 @@ export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: 
     released: releasedHeadsQuery(db, keys), perms: permissionsOfQuery(db, approvers.as("w")), questions: openQuestionsQuery(db, pairs), tasks: tasksWindowQuery(db, pairs, o.taskWindow),
     effects: effectsQuery(db, pairs), settled: settledQuery(db, refs), comments: authorCommentStatsQuery(db, authors.as("k")),
     batches: batchViews(db).where("b.id", "in", batchMembershipQuery(db, refs).clearSelect().clearOrderBy().select("b.id")),
-    triesTasks: t.tasks, triesRuns: t.runs, own: ownChainQuery(db, pairs), carry: carryCandidatesQuery(db, want.as("k") as never, pairs),
+    triesTasks: t.tasks, triesRuns: t.runs, own: ownChainQuery(db, pairs), carry: carryCandidatesQuery(db, want.as("k"), pairs),
     refusals: landing.refusals, resolutions: landing.resolutions, ejections: ejectionsQuery(db).where(kx.refIn(db, "merge_ejections", pairs)),
     repoDeps: repoDepsQuery(db, { repos }), ...Object.fromEntries(repos.map((repo, i) => [`ciSignals${i}`, repoCiSignalsQuery(db, repo)])),
   };
@@ -193,12 +193,10 @@ export function addFactsRows(out: FactsRows, part: readonly ItemKey[], col: (nam
   add(out.settled, settledFrom(r("settled")));
   add(out.comments, authorCommentStatsFrom(r("comments")));
   for (const b of r("batches")) { const v = toBatchView(b); out.batches.set(v.id, v); }
-  (out.tries.tasks as unknown[]).push(...r("triesTasks"));
-  (out.tries.runs as unknown[]).push(...r("triesRuns"));
-  (out.tries.own as unknown[]).push(...r("own"));
-  (out.tries.carry as unknown[]).push(...r("carry"));
-  out.landing.refusals.push(...r("refusals"));
-  out.landing.resolutions.push(...r("resolutions"));
+  // One at a time: a chunk's rows can outnumber the arguments a call takes.
+  for (const [into, name] of [[out.tries.tasks, "triesTasks"], [out.tries.runs, "triesRuns"], [out.tries.own, "own"], [out.tries.carry, "carry"], [out.landing.refusals, "refusals"], [out.landing.resolutions, "resolutions"]] as const) {
+    for (const row of r(name)) (into as unknown[]).push(row);
+  }
   add(out.ejections, ejectionsFrom(r("ejections")));
   const repos = [...new Set(part.map((k) => k.repo))];
   repoCiSignalsFrom(repos.flatMap((_, i) => r(`ciSignals${i}`)), repos, out.ciSignals);

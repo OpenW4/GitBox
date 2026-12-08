@@ -9,7 +9,8 @@
 // the call's progress and in its result ("waiting for cluster room on <node>"); no limit of the job's fails it. One workspace
 // runs one build pod at a time: a heavy command waits for the workspace's other one to end. A heavy command of an agent
 // workspace (opened through the MCP Connector) first waits for a slot of the agent build share (agent-build-slots.ts), named
-// with its place in line; its pod carries the agent's label and a priority class above AutoCraft's own build pods. A command
+// with its place in line; its pod carries the agent's label and, under `workspacePriority` `craft`, a priority class above
+// AutoCraft's own build pods (under `cluster-default` it names none and waits behind them). A command
 // that starts an app or a server (`cargo run`) stays in the workspace pod, raised in place as before (workspace-cpu.ts), since
 // the session reaches what it starts from the workspace: windows on its display, ports on its localhost. So does every heavy
 // command while the setting workspace_build_pods is off, in a workspace pod whose helper predates build pods, and when the
@@ -34,7 +35,7 @@ import { WS_POD_PATH } from "./workspace.ts";
 import { heavyCpuM, isHeavyCommand } from "./workspace-cpu.ts";
 import { ciLayoutOf, workspaceImages } from "./workspace-launch.ts";
 import { haltMove, finishMoved, moveNote, moveWait, remakeWait, remakingCalls, watchBuild, watched } from "./workspace-move.ts";
-import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, WORKSPACE_CLASS, type BuildPodSize } from "./workspace-pods.ts";
+import { BUILD_CALL_LABEL, BUILD_CONTAINER, buildPodName, buildReseeds, buildSelector, MOVED_LABEL, workspaceBuildPodSpec, workspacePriorityClass, type BuildPodSize } from "./workspace-pods.ts";
 import { agentLoginOf, keepAgentBuildSlot, releaseAgentBuildSlot, slotWaitText, takeAgentBuildSlot } from "./agent-build-slots.ts";
 import { cleanOutput, execHelper, getWorkspace, splitHeader, type WorkspaceRow, type WsRaw } from "./workspaces.ts";
 
@@ -263,13 +264,14 @@ export async function onNodeBuildPod(db: Db, w: WorkspaceRow, s: KubeSettings, c
   const agent = agentLoginOf(w);
   const ci = ciLayoutOf(w);
   const spec = workspaceBuildPodSpec({ s, envId: w.env_id, id: w.id, ...images, toolchain: w.toolchain, name, pvc: w.pvc, ...(ci ? { ci } : {}), ...call, size, ...(agent !== null && { agent }) });
-  // A cluster without the agent build pods' priority class runs them at the workspace's.
+  // A cluster without the agent build pods' priority class runs them at the workspace's. A pod that names no class
+  // (`workspacePriority` cluster-default) is never given one.
   const create = async (api: KubeApi, ns: string): Promise<void> => {
     try {
       await api.createPod(ns, spec);
     } catch (e) {
-      if (agent === null || !noPriorityClass(e)) throw e;
-      await api.createPod(ns, { ...spec, spec: { ...spec.spec, priorityClassName: WORKSPACE_CLASS } });
+      if (agent === null || !spec.spec.priorityClassName || !noPriorityClass(e)) throw e;
+      await api.createPod(ns, { ...spec, spec: { ...spec.spec, ...workspacePriorityClass(s) } });
     }
   };
   return { name, spec, agent, create };

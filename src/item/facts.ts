@@ -113,7 +113,8 @@ export type FactsDeps = {
   headRead?: ReadonlyMap<string, Reading>;
   /**
    * The routing view, environments and workspace pool the step's load before its transaction read (`preloadFacts`), used in
-   * place of reading them again; `view`: a routing view the caller read just now, in place of the kept one (`ahead` unset).
+   * place of reading them again; `view`: a routing view the caller read just now, used where no kept AheadView within
+   * AHEAD_KEEP_MS (src/runner/core-route.ts cachedAhead) takes precedence (`ahead` unset).
    */
   kept?: Partial<KeptReads> & { view?: RouteView };
   /**
@@ -314,7 +315,7 @@ export type Preload = {
   /** What the load read; null when the item has no row or its repo is not tracked. */
   g: Gathered | null;
   /** The routing view, environments and pool it read, for the step's loads in its transaction (FactsDeps.kept). */
-  kept: KeptReads | null;
+  kept: Partial<KeptReads> | null;
   /** The head readings it made, by `headReadKey` (FactsDeps.headRead). */
   headRead: Map<string, Reading>;
 };
@@ -1855,6 +1856,8 @@ function repoWideRound(round: RoundRows): RoundRows {
   const copy = (v: unknown): unknown => (v instanceof Map ? new Map(v) : v instanceof Set ? new Set(v) : v);
   return {
     ...(Object.fromEntries(Object.entries(round).map(([k, v]) => [k, copy(v)])) as unknown as RoundRows),
+    // Read again into maps of their own: the readers append to the arrays they find, which are the load's.
+    questions: new Map(), history: new Map(),
     asked: new Set([...round.asked].filter((a) => !/^(prHeadFailures|ciRuns|tasks|questions|history|jobs|batches):/.test(a))),
   };
 }
@@ -2025,7 +2028,7 @@ async function gatherFirst(db: Db, items: ItemKey[], now: string, repoReads: Rep
     tries1 ?? triesAtMany(db, present.map((k) => ({ item: k, head: headOfItem(k), since: rowOf(k).triesSince })), releasedAt),
     surgeOn ? outsideItems(db, present.filter((k) => automatic(rowOf(k)))) : Promise.resolve(new Set<string>()),
     given.pool ?? keptRead(db, ctx, "pool", nowMs, () => workspacePool(db, envs, nowMs, ctx.slotUse ?? undefined)),
-    one ? landingFrom(one.landing.refusals as never, one.landing.resolutions as never, prHeads) : loadLanding(db, prHeads),
+    one ? landingFrom(one.landing.refusals, one.landing.resolutions, prHeads) : loadLanding(db, prHeads),
     Promise.resolve(prKeys.length ? identityOf(ctx.settings.get(GITHUB_IDENTITY_KEY)) : null),
     one ? pickBy(one.ejections, prHeads.map((h) => headOf(h.repo, h.number, h.head))) : loadEjectionsAt(db, prHeads),
     one ? pickHeads(one.released, prKeys) : loadReleasedHeads(db, prKeys),

@@ -417,8 +417,8 @@ export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedA
     const pairs = part.map((s): [string, number] => [s.item.repo, s.item.number]);
     const t = triesQueries(db, want, pairs);
     const [taskRows, runRows] = await Promise.all([q.all(t.tasks, { label: "task.triesAtMany.tasks" }), q.all(t.runs, { label: "task.triesAtMany.runs" })]);
-    tasks.push(...taskRows);
-    runs.push(...runRows);
+    for (const r of taskRows) tasks.push(r);
+    for (const r of runRows) runs.push(r);
   }
   const out = triesOfMany({ tasks, runs }, specs, releasedAt);
   await carryOwnChains(db, specs.flatMap((s) => (s.head === null ? [] : [{ item: s.item, head: s.head, since: s.since, out: out.get(keyOf(s.item))! }])));
@@ -471,7 +471,7 @@ export function carryCandidatesQuery(db: Db, want: AliasedExpression<{ repo: str
     .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where(kx.refIn(db, "t", pairs)).where("k.head", "is not", null).where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"])
     .where((eb) => eb.or([eb("t.head_at_start", "=", eb.ref("k.head")), eb("t.head_at_start", "in", ownChainQuery(db, pairs).clearSelect().clearOrderBy()
-      .select("t.head_at_start").whereRef("t.repo", "=", "k.repo" as never).whereRef("t.number", "=", "k.number" as never))]))
+      .select("t.head_at_start").where("t.repo", "=", kx.ref<string>("k.repo")).where("t.number", "=", kx.ref<number>("k.number")))]))
     .orderBy("t.id");
 }
 

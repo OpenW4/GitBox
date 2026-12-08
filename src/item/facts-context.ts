@@ -8,7 +8,9 @@
 // What no topic covers in full (a runner's heartbeat, an environment's last contact, workspace call times, the live item
 // sessions the workspace pool counts) is kept for a short time instead (`kept`): it is read again when its topics' counters
 // moved, when KEEP_MS passed, or when the caller's clock is KEEP_MS from the one it was read for, as the runner snapshot's cache
-// does (src/data/runners/snapshot-cache.ts). Inside any transaction, a read one too, it is read afresh. A session that ends or
+// does (src/data/runners/snapshot-cache.ts). Inside any transaction, a read one too, it is read afresh, unless the caller hands
+// in what it read before the transaction (src/item/facts.ts FactsDeps.kept: a step's reduce takes the routing view, environments
+// and pool its preload read, except where a run's end frees a slot, src/runner/core-steps.ts finish). A session that ends or
 // goes live can so be seen up to KEEP_MS late outside one; a claim of a slot checks again inside its write.
 import type { Db } from "../db/index.ts";
 import { CONTEXT_PARTS, readFactsContext, type ColumnRead, type ContextPart, type PartRead } from "../data/item/index.ts";
@@ -63,16 +65,21 @@ const ALL_TOPICS = [...new Set([...Object.values(PART_TOPICS).flat(), ...Object.
 
 type Part = { seqs: Record<string, number>; rows: Record<string, unknown>[]; since?: string };
 type Kept = { at: number; nowMs: number; seqs: Record<string, number>; value: Promise<unknown> };
-type State = { parts: Partial<Record<ContextPart, Part>>; kept: Map<KeptRead, Kept> };
+type State = { parts: Partial<Record<ContextPart, Part>>; kept: Map<KeptRead, Kept>; drops: number };
 
 const states = new WeakMap<Db, State>();
-const stateOf = (db: Db): State => states.get(db) ?? states.set(db, { parts: {}, kept: new Map() }).get(db)!;
+const stateOf = (db: Db): State => states.get(db) ?? states.set(db, { parts: {}, kept: new Map(), drops: 0 }).get(db)!;
 
 const rowsOf = <T>(part: Part | undefined): T[] => (part?.rows ?? []) as T[];
 
 // A runner status, cool-off, pick, lease or setting changed in this process, which drops the runner snapshot: the routing view,
-// built from it, is read again.
-onSnapshotDrop((db) => { states.get(db)?.kept.delete("route"); });
+// built from it, is read again. A drop is counted too: a route view read in a statement that was running then is not kept.
+onSnapshotDrop((db) => {
+  const st = states.get(db);
+  if (!st) return;
+  st.kept.delete("route");
+  st.drops++;
+});
 
 /** Repo row columns the facts read. */
 export type ContextRepo = { name: string; default_branch: string | null; visibility: string | null };
@@ -136,7 +143,7 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
     return [{ part, topics, ...(reused.has(part) ? { unless: kept!.seqs } : {}), ...(since !== undefined ? { since } : {}), ...(names ? { names } : {}) }];
   });
   // Kept reads are neither used nor kept inside any transaction (keptRead).
-  const inTx = db.inTransaction();
+  const inTx = db.inTransaction(), drops = st.drops;
   const folds = o.fold ? await foldReads(db, st, inTx, o.fold) : [];
   const { seqs, rows, extra, carried } = await readFactsContext(db, reads, ALL_TOPICS, folds.flatMap((f) => f.extra), o.carry);
   const folded: FactsContext["folded"] = {};
@@ -150,7 +157,11 @@ export async function loadFactsContext(db: Db, o: { limitDefaults: StageDefaults
     const value = inTx ? f.decode(extra) : outsideJob(() => f.decode(extra));
     if (!value) continue;
     folded[f.what] = { nowMs: o.fold!.nowMs, value };
-    if (!inTx) keep(st, f.what, o.fold!.nowMs, seqs, value);
+    // The read may never be awaited (keptRead is not reached when the load returns early or another read of its wave fails): its
+    // failure is then handled here, and keptRead's callers still see it.
+    void value.catch(() => undefined);
+    // The route view is not kept when the runner snapshot dropped while the statement ran: what it read is older than the drop.
+    if (!inTx && !(f.what === "route" && st.drops !== drops)) keep(st, f.what, o.fold!.nowMs, seqs, value);
   }
   const parts: Partial<Record<ContextPart, Part>> = {};
   for (const r of reads) {

@@ -1,9 +1,11 @@
-// The conditional rows of item facts (src/item/facts.ts gather) in one statement per round: after the per-item rows
+// The conditional rows of item facts (src/item/facts.ts gather) in one statement per round (one per COLUMNS columns when a round
+// asks for more): after the per-item rows
 // (facts-query.ts), the facts know which rarer rows their items need (a red head's stored failures, an own CI run and its build
 // task, the questions behind an answered restart, a car's lines, a dependant's files) and read them all at once. Each asked
 // set is one column, the statement of the loader that reads it alone, decoded by that loader's own decode, so the maps are the
 // ones the loaders give. A key that was asked and has no row is recorded as asked (`asked`), so the caller tells "none" from
 // "not read".
+import type { SelectQueryBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -114,8 +116,8 @@ export function roundAsks(asks: RoundAsks): boolean {
 
 /** Reads `asks` into `into` (a fresh RoundRows by default): one statement for up to COLUMNS columns, each alone (its JSON is not wrapped again by a Postgres wave). */
 export async function loadFactsRound(db: Db, asks: RoundAsks, into: RoundRows = emptyRound()): Promise<RoundRows> {
-  const cols: { name: string; query: unknown; decode: (rows: Record<string, any>[]) => void }[] = [];
-  const add = (name: string, query: unknown, decode: (rows: Record<string, any>[]) => void): void => { cols.push({ name: `c${cols.length}_${name}`, query, decode }); };
+  const cols: { name: string; query: SelectQueryBuilder<any, any, any>; decode: (rows: Record<string, any>[]) => void }[] = [];
+  const add = (name: string, query: SelectQueryBuilder<any, any, any>, decode: (rows: Record<string, any>[]) => void): void => { cols.push({ name: `c${cols.length}_${name}`, query, decode }); };
   const mark = (set: string, keys: Iterable<string>): void => { for (const k of keys) into.asked.add(`${set}:${k}`); };
   if (asks.prHeadFailures?.length) {
     add("prHeadFailures", prHeadFailuresQuery(db, asks.prHeadFailures), (r) => { for (const [k, v] of failuresFrom<PrHeadFailures>(r)) into.prHeadFailures.set(k, v); });
@@ -134,7 +136,7 @@ export async function loadFactsRound(db: Db, asks: RoundAsks, into: RoundRows = 
   if (asks.ciRuns?.length) {
     add("ciRuns", ciRunsAtQuery(db, asks.ciRuns), (r) => { ciRunsAtFrom(r, into.ciRuns); });
     // The build tasks the runs name, read in the same statement: the facts ask for a run's task once they have the run.
-    add("ciRunTasks", buildTasksQuery(db, ciRunsAtQuery(db, asks.ciRuns).clearSelect().select("c.task_id as id").where("c.task_id", "is not", null) as never), (r) => {
+    add("ciRunTasks", buildTasksQuery(db, ciRunsAtQuery(db, asks.ciRuns).clearSelect().select("c.task_id as id").where("c.task_id", "is not", null).$narrowType<{ id: number }>()), (r) => {
       buildTasksFrom(r, into.tasks);
       for (const t of r) into.asked.add(`tasks:${Number(t.id)}`);
     });
@@ -210,7 +212,7 @@ export async function loadFactsRound(db: Db, asks: RoundAsks, into: RoundRows = 
   }
   const q = queryDb(db);
   for (const part of kx.chunks(cols, COLUMNS)) {
-    const raw = ((await q.get(q.k.selectNoFrom(part.map((c) => kx.jsonRows(db, c.query as never).as(c.name))), { alone: true, label: "item.loadFactsRound" })) ?? {}) as Record<string, unknown>;
+    const raw = ((await q.get(q.k.selectNoFrom(part.map((c) => kx.jsonRows(db, c.query).as(c.name))), { alone: true, label: "item.loadFactsRound" })) ?? {}) as Record<string, unknown>;
     for (const c of part) c.decode(rowsOf(raw[c.name]));
   }
   return into;
