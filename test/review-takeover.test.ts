@@ -23,7 +23,7 @@ import { gateDeps } from "../src/task/gate.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { SessionDeps } from "../src/task/session.ts";
 import { takeoverDeps, takeoverRun, treeAt, type TakeoverDeps } from "../src/task/takeover.ts";
-import { PROOF_DIFF_CAP, takeoverProofValue, takeoverRan, type TakeoverProofInput } from "../src/task/takeover-text.ts";
+import { pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, takeoverProofValue, takeoverRan, type TakeoverProofInput } from "../src/task/takeover-text.ts";
 import { exec, Git, type Exec } from "../src/github/git.ts";
 import { InfraError } from "../src/effects/infra.ts";
 import { CancelledError, StoppedError } from "../src/agents/call.ts";
@@ -315,8 +315,35 @@ test("a proof whose diff was cut reads the head's files the review names, and ge
   await t.close();
 });
 
+test("a cut diff gets the files the points name first, and the files past the cap are named; places and paths in dot-directories count", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(PUSHED);
+  try {
+    const gone = Array.from({ length: 25 }, (_, i) => `doc/y${i}.md:${i + 1}`).join(", ");
+    const docs = Array.from({ length: 22 }, (_, i) => `doc/x${i}.md:${i + 1}`).join(", ");
+    const reply = { outcome: "pushed" as const, summary: `Touched ${gone}; fixed .github/workflows/ci.yml:5 and src/real.rs:3; also ${docs}.` };
+    const tree: TakeoverDeps["tree"] = async (_db, _task, _from, head) => {
+      const lines = async (path: string) => (/^(doc\/x\d+\.md|src\/real\.rs|\.github\/workflows\/ci\.yml|src\/table\.rs)$/.test(path) ? 100 : null);
+      return { diff: `${"x".repeat(PROOF_DIFF_CAP)}\nthe rest`, lines, text: async (path) => ((await lines(path)) === null ? null : `// ${path} at ${head}\n`) };
+    };
+    const w = world({ reply, tree });
+    await takeoverRun(db, task(), run, doKind, { session: w.session, gate: gateDeps }, w.d);
+    const proof = w.proofs[0]!;
+    assert.ok(proof.claims!.some((c) => c.path === "src/real.rs" && c.line === 3), "a place past the first 20 reported is still a claim");
+    assert.ok(proof.claims!.some((c) => c.path === ".github/workflows/ci.yml" && c.line === 5), "a place in a dot-directory is a claim");
+    assert.equal(proof.files![0]!.path, "src/table.rs", "the thread's file comes before the claimed files");
+    assert.ok(proof.files!.length <= PROOF_FILES_MAX && proof.filesLeftOut!.length > 0, "the files cut by the number of files are named");
+    assert.deepEqual(JSON.parse(takeoverProofValue(proof)).filesLeftOut, proof.filesLeftOut);
+    assert.deepEqual(pathsIn("Fix .github/workflows/ci.yml, .gitignore and src/a.rs"), [".github/workflows/ci.yml", ".gitignore", "src/a.rs"]);
+  } finally {
+    await t.close();
+  }
+});
+
 test("a review made before a large merge of the default branch is proven against the PR's own change and dismissed without a question", async () => {
   const root = mkdtempSync(join(tmpdir(), "takeover-tree-"));
+  let t: Awaited<ReturnType<typeof testDatabase>> | undefined;
   try {
     // The fetches of the default branch read the local main; the commits are already in the clone.
     const local: Exec = async (cmd, args, opts) => {
@@ -361,7 +388,7 @@ test("a review made before a large merge of the default branch is proven against
       reply: { outcome: "nothing-to-do", summary: "Both changes were there already: src/table.rs:88 returns None, and tests/table.rs line 3 tests it." },
       verdicts: [{ proven: true, evidence: [{ path: "src/table.rs", line: 88 }] }, { proven: true, evidence: [{ path: "tests/table.rs", line: 3 }] }],
     });
-    const t = await testDatabase();
+    t = await testDatabase();
     const db = await t.open({ app: true });
     await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', ?, 'lee', 'Guard empty rows')").run(F);
     const end = await takeoverRun(db, task({ headAtStart: F }), run, doKind, { session: w.session, gate: gateDeps }, w.d);
@@ -376,8 +403,8 @@ test("a review made before a large merge of the default branch is proven against
     assert.equal(it.asks.length, 0, "nothing is asked");
     const dismiss = it.effects.filter((e): e is Extract<Effect, { kind: "dismiss-review" }> => e.kind === "dismiss-review");
     assert.ok(dismiss.length === 1 && dismiss[0]!.head === F, JSON.stringify(it.effects));
-    await t.close();
   } finally {
+    await t?.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

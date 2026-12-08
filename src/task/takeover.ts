@@ -4,7 +4,7 @@
 // changes or calls them an objection to the scope or design; changes become the session's instruction, and so the push check's
 // scope, and the session runs as any `do` does. After a push, or when the changes were there already, a second reading
 // (takeover.proof) checks each change against the pull request's own change since the reviewed commit (treeAt: the commits a merge
-// of the default branch brought in are left out), with the head's files when that diff is cut and the places the session reported
+// of the pull request's base branch brought in are left out), with the head's files when that diff is cut and the places the session reported
 // as claims to check, and names where each change was made; the harness checks that every place it names exists at the head. The
 // reducer dismisses the reviews when every point is proven, and asks the maintainers otherwise (src/item/reduce.ts takeoverEnds);
 // an objection asks them and changes nothing.
@@ -13,7 +13,7 @@ import type { Db } from "../db/index.ts";
 import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
-import { exec, fixupDir, Git } from "../github/git.ts";
+import { exec, fixupDir, Git, GitKilledError } from "../github/git.ts";
 import { Client } from "../mirror.ts";
 import { ownerOf } from "../owners.ts";
 import { t } from "../i18n/index.ts";
@@ -24,13 +24,14 @@ import type { GateDeps } from "./gate.ts";
 import { runTask, type SessionDeps } from "./session.ts";
 import { askTaskRunner } from "./push-check.ts";
 import {
-  pathsIn, PROOF_DIFF_CAP, PROOF_FILES_MAX, readClassification, readProof, reportedPlaces, reviewersOf, takeoverInstruction,
+  pathsIn, PROOF_CLAIMS_MAX, PROOF_DIFF_CAP, PROOF_FILES_MAX, readClassification, readProof, reportedPlaces, reviewersOf, takeoverInstruction,
   type TakeoverClass, type TakeoverClassifyInput, type TakeoverProofInput,
 } from "./takeover-text.ts";
 
 /**
  * The head's tree as the proof reads it: the pull request's own change since the reviewed commit (treeAt), a file's line count
- * and a file's text at the head (null: no such file, or one that is binary or too large to read).
+ * and a file's text at the head (null: the file cannot be read as text there: it is missing, is not a regular file, is binary or too
+ * large, or git could not read it).
  */
 export type TakeoverTree = { diff: string; lines(path: string): Promise<number | null>; text(path: string): Promise<string | null> };
 
@@ -68,19 +69,23 @@ export const takeoverDeps: TakeoverDeps = {
   },
   async tree(db, task, from, head) {
     const { repo } = task.item;
-    const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
-    if (!branch) throw new InfraError("github", `the default branch of ${repo} is not in the mirror yet`);
-    return await treeAt(new Git(exec, fixupDir(), repo), ownerOf(repo), repo, branch, from, head);
+    // The pull request's own change is measured from the branch it targets, which is not always the default branch.
+    const base = (await loadItems(db, [task.item], "pr")).get(refKey(repo, task.item.number))?.base_ref
+      ?? (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
+    if (!base) throw new InfraError("github", `the base branch of ${repo}#${task.item.number} is not in the mirror yet`);
+    return await treeAt(new Git(exec, fixupDir(), repo), ownerOf(repo), repo, base, from, head);
   },
   session: (db, task, run, kind, deps) => runTask(db, task, run, kind, deps),
 };
 
 /**
  * The tree at `head` as the proof reads it, with the pull request's own change since the commit `reviewed` was made at. A merge of
- * the default branch into the branch since the review brings that branch's commits into reviewed..head, so the diff starts instead
- * from the reviewed commit merged with the merge base of `head` and the default branch's tip: what the default branch brought in
- * is on both sides and drops out. When that merge conflicts, or no reviewed commit is named, it is the pull request's whole change
- * (merge base to head), the diff GitHub shows. A commit or the default branch that cannot be fetched is the github layer's.
+ * the pull request's base branch into the branch since the review brings that branch's commits into reviewed..head, so the diff
+ * starts instead from the reviewed commit merged with the merge base of `head` and the base branch's tip: what the base branch
+ * brought in is on both sides and drops out. When that merge conflicts, or no reviewed commit is named, it is the pull request's
+ * whole change (merge base to head), the diff GitHub shows. When `head` and the base branch have no merge base, or git cannot
+ * merge, the diff is reviewed..head (the base branch's tip with no reviewed commit) instead of the run failing. A commit or the base
+ * branch that cannot be fetched is the github layer's.
  */
 export async function treeAt(g: Git, org: string, repo: string, branch: string, reviewed: string | null, head: string): Promise<TakeoverTree> {
   await g.init();
@@ -92,13 +97,23 @@ export async function treeAt(g: Git, org: string, repo: string, branch: string, 
     tip = await g.fetchBase(org, repo, branch);
   } catch (e) {
     if (e instanceof InfraError) throw e;
-    throw new InfraError("github", `the default branch of ${repo} could not be fetched: ${errorText(e)}`, { cause: e });
+    throw new InfraError("github", `the base branch of ${repo} could not be fetched: ${errorText(e)}`, { cause: e });
   }
-  const mb = (await g.must(["merge-base", tip, head])).trim();
-  let from = mb;
-  if (reviewed) {
-    const m = await g.mergeTreeOf(reviewed, mb);
-    if (m.clean) from = m.tree;
+  // A git that fails here (histories with no common ancestor, a merge it cannot make) does not end the proof: the diff is then the
+  // nearest range there is. A killed command is no answer about the commits and goes up.
+  const soft = async <T>(f: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await f();
+    } catch (e) {
+      if (e instanceof GitKilledError) throw e;
+      return null;
+    }
+  };
+  const mb = await soft(async () => (await g.must(["merge-base", tip, head])).trim());
+  let from = mb ?? reviewed ?? tip;
+  if (mb && reviewed) {
+    const m = await soft(() => g.mergeTreeOf(reviewed, mb));
+    if (m?.clean) from = m.tree;
   }
   const files = new Map<string, Promise<string | null>>();
   const text = (path: string): Promise<string | null> =>
@@ -183,14 +198,18 @@ async function prove(db: Db, task: Task, d: TakeoverDeps, from: string | null, h
   try {
     const tree = await d.tree(db, task, from, head);
     const reported = await Promise.all(reportedPlaces(ctx.report).map(async (p) => ({ ...p, n: await tree.lines(p.path) })));
-    const claims = reported.flatMap(({ path, line, n }) => (n !== null && line <= n ? [{ path, line }] : []));
+    const claims = reported.flatMap(({ path, line, n }) => (n !== null && line <= n ? [{ path, line }] : [])).slice(0, PROOF_CLAIMS_MAX);
+    // The files the threads and the points name come first: they are what a cut diff hides. Files past PROOF_FILES_MAX are named to the proof.
     const named = tree.diff.length > PROOF_DIFF_CAP ? [...ctx.threads, ...points.flatMap(pathsIn)] : [];
-    const paths = [...new Set([...claims.map((c) => c.path), ...named])].slice(0, PROOF_FILES_MAX);
-    const files = (await Promise.all(paths.map(async (path) => {
+    const wanted = (await Promise.all([...new Set([...named, ...claims.map((c) => c.path)])].map(async (path) => {
       const content = await tree.text(path);
       return content === null ? [] : [{ path, content }];
     }))).flat();
-    const input = { ref: `${task.item.repo}#${task.item.number}`, head, points, diff: tree.diff, ...(claims.length > 0 && { claims }), ...(files.length > 0 && { files }) };
+    const files = wanted.slice(0, PROOF_FILES_MAX), left = wanted.slice(PROOF_FILES_MAX).map((f) => f.path);
+    const input: TakeoverProofInput = {
+      ref: `${task.item.repo}#${task.item.number}`, head, points, diff: tree.diff,
+      ...(claims.length > 0 && { claims }), ...(files.length > 0 && { files }), ...(left.length > 0 && { filesLeftOut: left }),
+    };
     const verdicts = await d.prove(db, task, input);
     return verdicts ? { points: await checked(points, verdicts, tree, head) } : { points: unproven, error: t("the proof gave no answer") };
   } catch (e) {
