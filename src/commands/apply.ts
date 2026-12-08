@@ -381,13 +381,16 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
   let updates = 0;
+  // Pushing work placed beside a question these commands leave open starts once it is answered: the gate pushes nothing while a
+  // question is open (src/task/gate.ts itemLease).
+  const besideQuestion = o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;
     if (!held && !pushingPlaced && !all && !r.requests.length && (!live || (!live.claimed && live.task.requestedBy === null))) {
       if (live) replaced.push(live.task.id);
       tasks.push(spec);
-      lines.push(t("Queued: {what}.", { what }));
+      lines.push(besideQuestion ? t("Queued until question {id} is answered: {what}.", { what, id: besideQuestion.id }) : t("Queued: {what}.", { what }));
     } else {
       r.requests.push(spec);
       queuedBehind = live?.task.id ?? null;
