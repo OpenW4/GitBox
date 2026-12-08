@@ -23,7 +23,7 @@ import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
 import { steerTracker } from "../review/steer.ts";
 import { RunRows } from "../run-rows.ts";
-import { reviewPasses } from "../review/variant.ts";
+import { carriedReview, reviewPasses } from "../review/variant.ts";
 import { investigationOf, investigationRecommendation } from "../investigate.ts";
 
 export const FINDINGS_MAX = 30;
@@ -410,6 +410,7 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   strip: stripReview,
   // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
   passes: async (db, c) => await reviewPasses(db, c, reviewKind),
+  carryPasses: carriedReview,
   // A post-merge review's blocking findings without a class are classed before the reducer reads them. A review of a pull request
   // that someone else's push kept running is steered to the new head (src/task/review/steer.ts): its result says when it covers it.
   run: async (db, task, run, deps) => {

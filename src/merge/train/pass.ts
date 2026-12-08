@@ -14,10 +14,10 @@ import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ownerOf } from "../../owners.ts";
-import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES } from "../../stages/registry.ts";
+import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
-import { buildBurst, buildCar, fixesOf, type BurstCar } from "./build.ts";
+import { buildBurst, buildCar, fixesOf, type BurstCar, type LaterPr } from "./build.ts";
 import { githubCarCi, heldForTriage, MEMBER_LEFT, NOT_GRANTED, silentCar, TIP_MISSING, UNREPORTED_NOTE } from "./ci.ts";
 import { closeRule } from "./close.ts";
 import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.ts";
@@ -31,7 +31,7 @@ import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type
 import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
 import { sweep } from "./sweep.ts";
-import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, Train, TrainDeps, Waiting } from "./types.ts";
+import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, QueueWait, Train, TrainDeps, Waiting } from "./types.ts";
 
 export type PassOptions = {
   /** Applies each event as it happens and is awaited before the pass goes on; the events also come back in the result. */
@@ -175,10 +175,12 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
       for (const e of events.slice(from)) if (e.kind === "left-car" && heads.has(e.item.number)) gone.add(`${e.item.number}@${heads.get(e.item.number)}`);
     }
   }
-  // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed.
+  // 5. The close rule over the PRs in no car (anything the layers leave out stays waiting), then build and start what it closed. A PR
+  // whose head the builder could not read twice in a row stays out of it for a while (unreadableHeads).
+  forgetUnreadable(repo, queue);
   const waitingOf = (t: Train): Waiting[] => {
     const inCar = new Set(t.cars.flatMap((c) => c.members.map((m) => m.number)));
-    return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`));
+    return queue.filter((w) => !inCar.has(w.item.number) && !gone.has(`${w.item.number}@${w.head}`) && !setAside(repo, w, now));
   };
   const decision = closeOf(train, waitingOf(train), params, now);
   let wait: CloseWait | null = decision.close ? null : decision.wait;
@@ -205,6 +207,10 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
   // at least one, so the whole queue is told however late each job's passes run.
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
+  for (const w of ctx.queue) {
+    const u = unreadableWait(repo, w);
+    if (u && places.get(w.item.number)?.in !== "car") places.set(w.item.number, { in: "queue", wait: u });
+  }
   const toTell = queue.flatMap((w, at) => {
     const place = places.get(w.item.number);
     return place && !gone.has(`${w.item.number}@${w.head}`) && placeIsNew(repo, w.item.number, w.head, place) ? [{ w, at, place }] : [];
@@ -578,6 +584,43 @@ function stillRead(before: Train, after: Train, readings: ReadonlyMap<number, Ca
   return out;
 }
 
+/**
+ * PR heads the car builder could not read even after repairing the clone (build.ts LaterPr `unreadable`), by `repo#number`, in this
+ * process: `fails` in a row at `head`. The first is read again on the next pass; from the second the PR stays out of cars until
+ * `until` (registry "Unreadable PR head"), with a named wait on its row. A car that takes the PR, a new head or the PR leaving the
+ * queue ends it.
+ */
+const unreadableHeads = new Map<string, { head: string; why: string; fails: number; until: string }>();
+
+function noteUnreadable(repo: string, later: readonly LaterPr[], merged: readonly number[], now: Date): void {
+  for (const n of merged) unreadableHeads.delete(`${repo}#${n}`);
+  for (const l of later) {
+    if (!l.unreadable) continue;
+    const k = `${repo}#${l.number}`, had = unreadableHeads.get(k);
+    const fails = had?.head === l.head ? had.fails + 1 : 1;
+    const min = fails < 2 ? 0 : HEAD_UNREADABLE_RETRY_MIN[Math.min(fails - 2, HEAD_UNREADABLE_RETRY_MIN.length - 1)]!;
+    unreadableHeads.set(k, { head: l.head, why: l.why, fails, until: new Date(now.getTime() + min * 60_000).toISOString() });
+  }
+}
+
+/** Drops the entries of `repo` whose PR left the queue or has a new head. */
+function forgetUnreadable(repo: string, queue: readonly Waiting[]): void {
+  const heads = new Map(queue.map((w) => [`${repo}#${w.item.number}`, w.head]));
+  for (const [k, u] of unreadableHeads) if (k.startsWith(`${repo}#`) && heads.get(k) !== u.head) unreadableHeads.delete(k);
+}
+
+/** Whether the PR stays out of cars now: its head failed to read twice or more in a row, and its wait has not ended. */
+function setAside(repo: string, w: Waiting, now: Date): boolean {
+  const u = unreadableHeads.get(`${repo}#${w.item.number}`);
+  return !!u && u.head === w.head && u.fails >= 2 && Date.parse(u.until) > now.getTime();
+}
+
+/** The PR's own queue wait while its head failed to read twice or more in a row at this head. */
+function unreadableWait(repo: string, w: Waiting): QueueWait | null {
+  const u = unreadableHeads.get(`${repo}#${w.item.number}`);
+  return u && u.head === w.head && u.fails >= 2 ? { kind: "unreadable", until: u.until, why: u.why } : null;
+}
+
 /** Car-of-one tries per PR head and default branch head in this process: the check reads GitHub, so one try per pair. */
 const singleTried = new Map<string, string>();
 function singleDue(repo: string, first: Waiting | undefined, mainHead: string): boolean {
@@ -624,6 +667,7 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
       const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, fix, repin });
       for (const e of resolutionEvents(repo, b)) await ctx.emit(e);
       for (const l of b.later) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);
+      noteUnreadable(repo, b.later, b.cars.flatMap((c) => c.merged.map((m) => m.number)), ctx.now);
       built.push(...b.cars);
       if (b.cars.length) cur = b.cars[b.cars.length - 1]!.tip;
       if (b.cars.some((c) => c.held)) break;

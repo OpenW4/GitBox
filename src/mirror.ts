@@ -802,16 +802,21 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     noteMissed(stored, items);
     // An item the mirror holds at this update time (a read since, or AutoCraft's own write recorded with its time) with no re-read
     // queued is not written again unless a column that changes without the update time did; only its read time moves and its
-    // writer opinions are stored. The others are written with force, as a webhook drain writes: an edited comment leaves the item row
-    // as it was, so only a forced write stores it.
+    // writer opinions are stored.
     const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
-    const fresh = items.filter((w) => !held.has(w));
-    if (fresh.length) await writeEach(db, fresh, { force: true, readAt: startedAt, inside, client });
-    else if (inside) await db.write(inside);
+    // An item with a re-read queued is written with `force`: a comment edit leaves its row as it was, and the request dropped below
+    // is the only thing that would bring the edited text. Before the run started, so each such request is in this read.
+    const queued = (w: NodeWrite): boolean => stored.get(`${w.repo}#${w.n.number}`)?.queued === true;
+    const forced = items.filter((w) => !held.has(w) && queued(w));
+    const plain = items.filter((w) => !held.has(w) && !queued(w));
+    // The mark goes with the last write: a failure of the first leaves it unrecorded, and so the requests undropped.
+    if (plain.length) await writeEach(db, plain, { readAt: startedAt, inside: forced.length ? undefined : inside, client });
+    if (forced.length) await writeEach(db, forced, { force: true, readAt: startedAt, inside, client });
+    else if (!plain.length && inside) await db.write(inside);
     await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     await writeGatesOf(db, [...held], startedAt, client);
     // The page wrote these items after the deliveries queued until the run started: their re-reads would read them again.
-    await dropSyncRequestsReadBy(db, fresh.map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    await dropSyncRequestsReadBy(db, [...plain, ...forced].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }

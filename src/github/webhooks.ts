@@ -10,7 +10,7 @@ import { queueCommand } from "./commands.ts";
 import { ONE_QUERY, Transient, writeItemNodes, type Querier } from "../mirror.ts";
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
-import { ensureOwner, ownedBy, ownerOf } from "../owners.ts";
+import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadStoredUpdates, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
@@ -246,23 +246,32 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
     // Read and dropped, or dropped unread: removed after the batch, unless queued again meanwhile (removeSyncRequests).
     const gone = rows.filter((r) => now.getTime() - Date.parse(r.requested_at) > ABANDON_MS);
     const due = rows.filter((r) => !gone.includes(r));
-    const low = due.length > 0 && client.remaining !== null && client.remaining < (opts.reserve ?? 1000);
+    // Asked before every read, not once a batch: the webhook client waits out a rate limit, and a read sent below the reserve would
+    // sleep until the reset inside the webhook section. Reads in flight spend points the figure does not show yet, so the reads
+    // at once are kept clear of the reserve. A read not sent stays queued.
+    const reserve = (opts.reserve ?? 1000) + READS_AT_ONCE;
+    let low = false;
     let transient = false;
-    if (!low) {
-      const reads = await mapLimit(due, READS_AT_ONCE, async (r) => {
-        const readAt = new Date();
-        try {
-          const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
-          return { r, repo: r.repo, n: data.repository?.issueOrPullRequest, readAt };
-        } catch (e) {
-          opts.log?.(`webhook re-read ${r.repo}#${r.number}: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
-          // A read that fails for another reason would stay first in line and starve the rest; the poll covers it.
-          if (e instanceof Transient) transient = true;
-          else gone.push(r);
-          return null;
-        }
-      });
-      const read = reads.filter((x) => x !== null);
+    const readOne = async (r: SyncRequestRow) => {
+      if (low || (client.remaining !== null && client.remaining < reserve)) { low = true; return null; }
+      const readAt = new Date();
+      try {
+        const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
+        return { r, repo: r.repo, n: data.repository?.issueOrPullRequest, readAt };
+      } catch (e) {
+        opts.log?.(`webhook re-read ${r.repo}#${r.number}: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
+        // A read that fails for another reason would stay first in line and starve the rest; the poll covers it.
+        if (e instanceof Transient) transient = true;
+        else gone.push(r);
+        return null;
+      }
+    };
+    // The client keeps one set of rate figures, switched by the owner a read is for: reads of different owners do not overlap.
+    const owners = new Map<string | null, SyncRequestRow[]>();
+    for (const r of due) { const o = knownOwner(r.repo); owners.set(o, [...(owners.get(o) ?? []), r]); }
+    const read: NonNullable<Awaited<ReturnType<typeof readOne>>>[] = [];
+    for (const group of owners.values()) read.push(...(await mapLimit(group, READS_AT_ONCE, readOne)).filter((x) => x !== null));
+    if (due.length > 0) {
       gone.push(...read.map((x) => x.r));
       try {
         done += (await writeItemNodes(db, read)).length;
