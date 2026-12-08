@@ -855,6 +855,8 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
     }
     case "nothing-to-do": {
       done("nothing-to-do", result);
+      // Parts whose code is not in the PR's own diff leave the fix as follow-ups; the parts that stay planned get a fresh fix.
+      if (task.kind === "fix" && result.notInPr?.length) listNotInPr(row, task, result.notInPr);
       // A car base that takes no resolution (gone from GitHub, or its source refused): the refusal onto it ends, so the same
       // conflict does not start again, and the PR goes back to the merge queue, which asks again onto its current base.
       if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
@@ -1394,6 +1396,7 @@ function reviewEnds(row: ItemRow, task: Task, result: TaskResult, asks: boolean)
  * - `failed-twice`: asks about the other parts only. AutoCraft's own fault (`own`) is tried again under new code (Tries.own), so
  *   its recommended parts stay planned and it asks.
  * - `stalled` (no progress a second time while the parts stay planned): lists them; step() asks.
+ * A part also leaves a fix's scope with no stop when its code is not in the PR's own diff (listNotInPr): that end is no try.
  */
 function fixStops(row: ItemRow, task: Pick<Task, "kind" | "trigger">, stop: { kind: "cannot"; triesLeft: boolean } | { kind: "failed-twice"; own: boolean } | { kind: "stalled" }): boolean {
   if (stop.kind === "failed-twice" && stop.own) return true;
@@ -1415,6 +1418,26 @@ function listRecommended(row: ItemRow, task: Pick<Task, "kind" | "trigger">): { 
     return { ...rest, state: "listed" };
   });
   return { listed, others };
+}
+
+/** The sentence a part listed by listNotInPr gets after its detail. */
+export const NOT_IN_PR_NOTE = "This code is not part of the pull request's own diff: it reached the default branch another way (a base pull request that merged), so it is a follow-up, not a fix this pull request makes.";
+
+/**
+ * Lists the planned parts of a fix's scope that its end names as not in the PR's own diff (TaskResult.notInPr): code that reached
+ * the default branch another way is no defect of this PR. Each becomes a non-blocking listed part with its title, detail, file and
+ * line, the note added to its detail, and no mark of a fix (recommended, a failed check); it is filed as a follow-up after the
+ * merge and never holds it. This asks nothing and counts as no try (endsWithoutProgress).
+ */
+function listNotInPr(row: ItemRow, task: Pick<Task, "kind" | "trigger">, notInPr: readonly number[]): void {
+  const scope = new Set(task.trigger.parts ?? []);
+  const outside = new Set(notInPr.filter((n) => scope.has(n)));
+  row.parts = row.parts.map((p) => {
+    if (!outside.has(p.n) || p.state !== "planned") return p;
+    const { recommended: _r, checkFailed: _c, notMade: _m, ...rest } = p;
+    const detail = p.detail?.includes(NOT_IN_PR_NOTE) ? p.detail : [p.detail, NOT_IN_PR_NOTE].filter(Boolean).join("\n\n");
+    return { ...rest, blocking: false, detail, state: "listed" };
+  });
 }
 
 /** The state and wait the row takes for a next() result. A wait on the same kind and ref keeps its `since`. Pure. */

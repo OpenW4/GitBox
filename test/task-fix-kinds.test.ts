@@ -1,14 +1,18 @@
 // The fix and ci-fix kinds on the item session (design 3.3, 3.4): a pushed report that passes the gate ends pushed with the
 // kind's scope sentence and data; a nothing-to-do while the trigger still holds counts as a try in the reducer, so the second
-// asks failed-twice instead of the same task starting forever (a ci-fix "not the PR's" ends so too).
+// asks failed-twice instead of the same task starting forever (a ci-fix "not the PR's" ends so too). A fix's part on code that
+// is no longer in the PR's own diff (a stacked PR's base PR merged) is listed as a follow-up, as no try and with no question.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type Question } from "../src/item/contract.ts";
-import { reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { type Facts, type ItemEvent, type ItemRow, type Next, type Part, type PrFacts, type Question } from "../src/item/contract.ts";
+import { next as realNext } from "../src/item/next.ts";
+import { NOT_IN_PR_NOTE, reduceItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { followUpEffects } from "../src/effects/followups.ts";
 import type { GateInput, KindModule, RunEnd, SessionReport, Task, TaskRun, TaskSpec, TaskTrigger } from "../src/task/contract.ts";
 import { ciFixKind, mergedSeed, runCiFix } from "../src/task/kinds/ci-fix.ts";
 import { openBatch } from "../src/data/merge/index.ts";
-import { insertRun, insertSession, insertTask, loadRun, pinNoLogChecks, sessionsOf } from "../src/data/task/index.ts";
+import { endsWithoutProgress, insertRun, insertSession, insertTask, loadRun, pinNoLogChecks, sessionsOf } from "../src/data/task/index.ts";
 import type { Git } from "../src/github/git.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
@@ -263,6 +267,153 @@ test("fix: a part that changes only the description pushes the file parts, asks 
       assert.equal(w.s.effects.filter((e) => e.kind === "pr-description").length, 0);
       assert.ok(!w.s.row.parts.some((p) => p.suggested));
     }
+  } finally {
+    await t.close();
+  }
+});
+
+// A PR stacked on another: its review found a defect in src/base.rs, which the base PR brought. The base PR merged, and a
+// conflict merge of the default branch moved the stacked PR's head to HEAD, where its own diff (head against its merge base)
+// holds only src/stack.rs.
+const MIRA = { login: "mira", at: T0, via: "github" as const };
+const OWN_DIFF = [
+  "diff --git a/src/stack.rs b/src/stack.rs", "index 1111111..2222222 100644", "--- a/src/stack.rs", "+++ b/src/stack.rs",
+  "@@ -1,3 +1,8 @@", " fn a() {}", "+fn b() {}", "+fn c() {}", " fn d() {}", "+fn e() {}", "+fn f() {}", "+fn g() {}", " fn h() {}", "",
+].join("\n");
+const BASE_PART: Part = { n: 10, title: "Offset overflows on large images", detail: "offset_of multiplies before the bounds check", source: "review", blocking: true, class: "regression", file: "src/base.rs", line: 12, state: "planned" };
+const OWN_PART: Part = { n: 11, title: "Loop skips the last row", detail: "the range in stack_rows ends one short", source: "review", blocking: true, class: "regression", file: "src/stack.rs", line: 5, state: "planned" };
+const READY = { first: "mira", ready: true };
+
+/** The real next()'s facts for the world's approved PR at `head`: green CI, the final check covering it. */
+function prFacts(w: ReturnType<typeof world>, now: string, head = HEAD): PrFacts {
+  const tasks = [...w.s.tasks.values()];
+  const live = tasks.filter((t) => t.state === "queued" || t.state === "running");
+  const pushing = live.find((t) => t.pushes);
+  // As triesAt counts them: every failed run, and one for each end that left the trigger in place.
+  const work = tasks.filter((t) => t.kind === "fix" && t.headAtStart === head)
+    .reduce((n, t) => n + t.tries + (t.state === "done" && endsWithoutProgress(t, t.outcome, t.result) ? 1 : 0), 0);
+  return {
+    kind: "pr", item, row: structuredClone(w.s.row), now, question: null,
+    live: { pushing: pushing ? { task: pushing, claimed: pushing.state === "running" } : null, readOnly: [] },
+    tries: { fix: { head, since: null, work, infra: 0 } }, runner: { review: READY, fix: READY, "ci-fix": READY, conflict: READY, implement: READY }, ownRunners: {}, repins: {},
+    pods: { workspace: true, build: true }, paused: {}, infra: {},
+    github: { state: "open", draft: false, head, base: "main", defaultBranch: "main", defaultHead: null, author: "alice", authorActiveAt: null, fork: false, maintainerCanModify: true },
+    landing: { to: "branch", why: null, resolution: null },
+    redMain: null,
+    ci: { head, state: "green", total: 4, running: 0, failing: [], failingChecks: [], failingRunIds: [], transient: false, rerunsAtHead: 0, noNewFailures: true, forkRunsAwaiting: false, forkApprovalRefused: null, touchesWorkflows: false },
+    review: { headAccepted: true, fullCovered: false, finalCovered: true, reviewDone: false, lastReviewTaskId: 40, recommendation: null, recommendationTaskId: null },
+    merge: { batch: null, place: null, mergeable: "mergeable", inFlight: null, refused: null, approverCanWrite: true, humanRule: null, ejected: null },
+  } as PrFacts;
+}
+
+/** The stacked PR, approved for merge, with only `parts`; the reducer runs the real next(). */
+function stacked(parts: Part[]) {
+  const w = world("fix", { parts: parts.map((p) => p.n) });
+  w.s.row = { ...w.s.row, approved: MIRA, started: MIRA, parts: structuredClone(parts) };
+  w.deps.next = realNext;
+  w.deps.loadFacts = async (_db, _item, now) => prFacts(w, now);
+  return w;
+}
+
+/** Session seams for the stacked PR: its own diff at HEAD and the row's parts; `turns` counts the session's turns. */
+function stackedDeps(w: ReturnType<typeof world>, replies: SessionReport[], counter: { turns: number }, gate?: SessionDeps["gate"]): SessionDeps {
+  const d = sessionDeps(replies, [], []);
+  const turn = d.turn!;
+  return {
+    ...d,
+    turn: async (o) => { counter.turns++; return await turn(o); },
+    ...(gate && { gate }),
+    inputs: { ...d.inputs, isPr: async () => true, prDiff: async () => ({ ok: true, text: OWN_DIFF }), parts: async () => structuredClone(w.s.row.parts) },
+  };
+}
+
+test("fix: a part on code a merged base PR brought is listed as a follow-up with no try and no question, and the stacked PR merges on green CI", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const counter = { turns: 0 };
+    const w = stacked([BASE_PART]);
+    const first = w.add(w.spec(), T0);
+    const end = await runAndReduce(db, w, fixKind, first, 1, stackedDeps(w, [], counter));
+    assert.equal(counter.turns, 0, "no session runs for code the PR no longer carries");
+    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do", JSON.stringify(end));
+    assert.deepEqual(end.result.notInPr, [10]);
+    assert.equal(end.result.fixedParts, undefined, "nothing is marked fixed");
+
+    const part = w.s.row.parts.find((p) => p.n === 10)!;
+    assert.equal(part.state, "listed");
+    assert.equal(part.blocking, false);
+    assert.deepEqual([part.title, part.file, part.line], [BASE_PART.title, BASE_PART.file, BASE_PART.line]);
+    assert.ok(part.detail!.startsWith(BASE_PART.detail!) && part.detail!.includes(NOT_IN_PR_NOTE), String(part.detail));
+    assert.equal(w.s.asked.length, 0, "nothing asks");
+    assert.equal(w.s.tasks.get(first.id)!.tries, 0, "the end counts as no try");
+    assert.equal([...w.s.tasks.values()].filter((x) => x.state === "queued").length, 0, "no fix starts again");
+
+    // The real next() over the PR at that head with green CI and the final check covering it merges, asking nothing.
+    const n = realNext(prFacts(w, at(5)));
+    assert.equal(n.type, "merge", JSON.stringify(n));
+
+    // After the merge exactly one follow-up issue is filed, for the part, with its file and line.
+    const r = await ensureItemRow(db, item, "pr", T0);
+    assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts: w.s.row.parts }, r.version));
+    const issues = (await followUpEffects(db, item, at(10))).filter((e): e is Extract<Effect, { kind: "open-issue" }> => e.kind === "open-issue");
+    assert.equal(issues.length, 1, JSON.stringify(issues));
+    assert.equal(issues[0]!.part, 10);
+    assert.equal(issues[0]!.file, "src/base.rs");
+    assert.equal(issues[0]!.line, 12);
+
+    // Beside a part on the PR's own lines: only the base PR's part is listed, and next() starts a fix of the own part alone.
+    const both = stacked([BASE_PART, OWN_PART]);
+    const counted = { turns: 0 };
+    const mixed = await runAndReduce(db, both, fixKind, both.add(both.spec(), T0), 1, stackedDeps(both, [], counted));
+    assert.equal(counted.turns, 0);
+    assert.ok(mixed.end === "outcome" && mixed.outcome === "nothing-to-do");
+    assert.deepEqual(mixed.result.notInPr, [10]);
+    assert.equal(both.s.row.parts.find((p) => p.n === 10)!.state, "listed");
+    assert.equal(both.s.row.parts.find((p) => p.n === 11)!.state, "planned");
+    assert.equal(both.s.asked.length, 0);
+    const queued = [...both.s.tasks.values()].filter((x) => x.state === "queued");
+    assert.equal(queued.length, 1, "a fresh fix starts at once");
+    assert.equal(queued[0]!.kind, "fix");
+    assert.deepEqual(queued[0]!.trigger.parts, [11]);
+  } finally {
+    await t.close();
+  }
+});
+
+test("fix: the push check's out-of-scope refusals of a file outside the PR's own diff list the part that names it; of a file in the diff they still fail twice", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    // A part on the PR's own lines whose fix the push check holds to files the PR changes.
+    const NAMES_BASE: Part = { n: 12, title: "Rows read past the offset", detail: "stack_rows trusts the offset computed in src/base.rs", source: "review", blocking: true, file: "src/stack.rs", line: 5, state: "planned" };
+    const refusing = (path: string): SessionDeps["gate"] => async () => ({ pass: false, step: "push-check", problems: [{ step: "push-check", code: "out-of-scope", path, detail: `${path} is outside the scope` }] });
+    const pushes = (): SessionReport[] => Array.from({ length: 6 }, () => ({ outcome: "pushed" as const, summary: "Clamp the offset" }));
+
+    const w = stacked([NAMES_BASE]);
+    const counter = { turns: 0 };
+    const end = await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, stackedDeps(w, pushes(), counter, refusing("src/base.rs")));
+    assert.equal(counter.turns, 3, "the session ran until the last refusal");
+    assert.ok(end.end === "outcome" && end.outcome === "nothing-to-do", JSON.stringify(end));
+    assert.deepEqual(end.result.notInPr, [12]);
+    const part = w.s.row.parts.find((p) => p.n === 12)!;
+    assert.equal(part.state, "listed");
+    assert.equal(part.blocking, false);
+    assert.equal(w.s.asked.length, 0);
+    assert.equal([...w.s.tasks.values()].filter((x) => x.state === "queued").length, 0);
+
+    // The same refusals of a file the PR changes are the fix's own failure: the second failed try asks failed-twice.
+    const own = stacked([NAMES_BASE]);
+    const deps = stackedDeps(own, pushes(), { turns: 0 }, refusing("src/stack.rs"));
+    const task = own.add(own.spec(), T0);
+    const failed = await runAndReduce(db, own, fixKind, task, 1, deps);
+    assert.ok(failed.end === "outcome" && failed.outcome === "failed", JSON.stringify(failed));
+    assert.equal(own.s.asked.length, 0);
+    const again = [...own.s.tasks.values()].find((x) => x.state === "queued");
+    assert.ok(again, "the first failure is tried again");
+    await runAndReduce(db, own, fixKind, again, 2, deps);
+    assert.equal(own.s.asked[0]?.kind, "failed-twice");
+    assert.equal(own.s.row.parts.find((p) => p.n === 12)!.state, "planned");
   } finally {
     await t.close();
   }
