@@ -1666,8 +1666,10 @@ export type View = {
    */
   queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
   /**
-   * The waiting task's place in the queue of the resource it waits for (src/sched/wait-line.ts), read only when views() is asked
-   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line`,
+   * What the item's work waits on now (src/sched/wait-line.ts), read only when views() is asked (ViewOptions.waits), else null: the
+   * waiting task's place in the queue of the resource it waits for, a build task no environment takes and why (no place), or a
+   * running task's activity (what runs for it, or that nothing live does; no queue, so `order` is empty). `text` for every reader,
+   * `order` the dispatcher's order key for staff. Never part of `line`,
    * `headline` or `public`, which the status comment shows: it would be edited at every move of the queue.
    */
   wait: { resource: "runner" | "call" | "build" | "workspace" | "github"; text: string; order: string } | null;

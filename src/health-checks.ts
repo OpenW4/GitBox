@@ -1,5 +1,6 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
+import { queueWhy, type QueueWhy } from "./sched/build-queue-why.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath } from "../web/src/lib/links.ts";
@@ -95,8 +96,8 @@ export type Check = {
   /** Dashboard page that shows the cause. */
   to: string;
 };
-/** `probe`: the unauthenticated endpoint; it reads stored and cached state only (no GitHub App token work). `f` is what the checks read, loaded once. */
-export type CheckCtx = { db: Db; nowMs: number; f: HealthFacts; probe?: boolean };
+/** `textless`: the caller reads states and counts only, never a check's text (the unauthenticated endpoint), so a check that reads more only to word its text skips that read. `probe`: the unauthenticated endpoint and the monitor's own read; it reads stored and cached state only (no GitHub App token work). `f` is what the checks read, loaded once. */
+export type CheckCtx = { db: Db; nowMs: number; f: HealthFacts; probe?: boolean; textless?: boolean };
 
 const ok = (id: string, to: string, extra: Partial<Check> = {}): Check => ({ id, state: "ok", text: "", brief: "", since: null, to, ...extra });
 const minutes = (ms: number): string => (ms < 90 * 60_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);
@@ -270,14 +271,54 @@ async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? [out[0]!] : [ok("build-volumes", "/envs")];
 }
 
-async function queueCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+/**
+ * `build-queue`: build tasks queued longer than THRESHOLDS.taskQueuedMs. Staff read them sorted by why they wait
+ * (src/sched/build-queue-why.ts): a job that already ended, no environment that takes them (with the claim's reason), or room:
+ * build pods or workers all busy, or free while no claim came. Viewers get the count only: the reasons name repos and items.
+ * Warn while an environment reports, fail while none does. The sorting is a claim read, so a caller that reads no text (the
+ * unauthenticated endpoint) skips it; the monitor and the dashboard read it, reused for QUEUE_WHY_KEEP_MS.
+ */
+async function queueCheck({ db, nowMs, f, textless }: CheckCtx): Promise<Check[]> {
   // Private tasks that no confidential environment can take are the confidential-env check's.
-  const r = f.confidentialReadyAt === null ? f.queued.withoutPrivate : f.queued.all;
+  const excludePrivate = f.confidentialReadyAt === null;
+  const r = excludePrivate ? f.queued.withoutPrivate : f.queued.all;
   if (!r.n) return [ok("build-queue", "/envs")];
-  // Workers that are up but busy leave tasks waiting: that is slow, not broken.
   const anyUp = f.envs.some((e) => seenRecently(e, nowMs));
-  const text = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)} for a worker or build pod capacity`;
-  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text, brief: text, since: r.oldest, to: "/envs" }];
+  const head = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)}`;
+  const brief = `${head} for a worker or build pod capacity`;
+  const why = textless ? undefined : await queueWhyKept(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n });
+  const text = why === undefined ? brief : `${head}: ${why ? queueWhyText(why) : "why they wait could not be read"}`;
+  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text: clip(text, 400), brief, since: r.oldest, to: "/envs" }];
+}
+
+/** How long a sorting of the waiting build tasks is reused. */
+const QUEUE_WHY_KEEP_MS = 60_000;
+const keptQueueWhy = new WeakMap<Db, { key: string; at: number; why: Promise<QueueWhy | null> }>();
+
+/** queueWhy, null when it could not be read, reused for QUEUE_WHY_KEEP_MS while the same tasks wait. */
+function queueWhyKept(db: Db, o: { nowMs: number; olderThan: string; excludePrivate: boolean; n: number }): Promise<QueueWhy | null> {
+  const key = `${o.excludePrivate}:${o.n}`;
+  const kept = keptQueueWhy.get(db);
+  if (kept && kept.key === key && o.nowMs - kept.at >= 0 && o.nowMs - kept.at < QUEUE_WHY_KEEP_MS) return kept.why;
+  const why = queueWhy(db, o).catch((e: unknown) => {
+    console.error(`health: build queue not sorted: ${(e as Error)?.message ?? e}`);
+    return null;
+  });
+  keptQueueWhy.set(db, { key, at: o.nowMs, why });
+  return why;
+}
+
+/** The parts of a QueueWhy in words, largest first. */
+export function queueWhyText(w: QueueWhy): string {
+  const parts: { n: number; text: string }[] = [];
+  const s = (n: number): string => (n === 1 ? "s" : "");
+  if (w.orphans) parts.push({ n: w.orphans, text: `${w.orphans} belong${s(w.orphans)} to a job that already ended` });
+  for (const [reason, n] of w.refused) parts.push({ n, text: `${n} no environment takes (${reason})` });
+  if (w.claimFree) parts.push({ n: w.claimFree, text: `${w.claimFree} wait${s(w.claimFree)} for a claim although ${w.freeSlots} build slot${w.freeSlots === 1 ? " is" : "s are"} free on environments that take them` });
+  const busy = w.claimable - w.claimFree;
+  if (busy) parts.push({ n: busy, text: `${busy} wait${s(busy)} for build pod capacity (every environment that takes them is busy)` });
+  if (w.unread) parts.push({ n: w.unread, text: `${w.unread} past the tasks the claim reads` });
+  return parts.sort((a, b) => b.n - a.n).map((p) => p.text).join("; ");
 }
 
 /** Security fixes and scan tests wait, with no other sign, until a confidential build environment has reported. */
@@ -829,12 +870,12 @@ export const healthOptions = () => ({
 });
 
 /** Every check over facts already loaded; the checks that probe GitHub or the identity run here, after the load. */
-export async function checksOf(db: Db, f: HealthFacts, o: { nowMs: number; probe?: boolean }): Promise<Check[]> {
-  return (await Promise.all(SOURCES.map((c) => c({ db, nowMs: o.nowMs, probe: o.probe, f })))).flat();
+export async function checksOf(db: Db, f: HealthFacts, o: { nowMs: number; probe?: boolean; textless?: boolean }): Promise<Check[]> {
+  return (await Promise.all(SOURCES.map((c) => c({ db, nowMs: o.nowMs, probe: o.probe, textless: o.textless, f })))).flat();
 }
 
-export async function computeChecks(db: Db, nowMs: number = Date.now(), probe = false): Promise<Check[]> {
-  return await checksOf(db, await loadHealthFacts(db, nowMs, healthOptions()), { nowMs, probe });
+export async function computeChecks(db: Db, nowMs: number = Date.now(), probe = false, textless = false): Promise<Check[]> {
+  return await checksOf(db, await loadHealthFacts(db, nowMs, healthOptions()), { nowMs, probe, textless });
 }
 
 /** The answer of GET /healthz/checks for staff: states, times and counts only; no repo, environment, account or error text. */
@@ -876,7 +917,7 @@ export async function serveChecks(req: IncomingMessage, res: ServerResponse, db:
   if (!cached || cached.db !== db || Date.now() - cached.at >= ttlMs) {
     let body: ReturnType<typeof publicChecks>;
     try {
-      body = publicChecks(await computeChecks(db, nowMs, true));
+      body = publicChecks(await computeChecks(db, nowMs, true, true));
     } catch {
       body = { status: "fail", checks: [{ id: "database", state: "fail", since: null }] };
     }
