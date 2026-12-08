@@ -3,7 +3,7 @@
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, askedByPerson, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
-import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
+import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
@@ -12,7 +12,7 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, headAccepted, loadFacts, preloadFacts, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder, type Preload } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
 import { readWaitState, waitHolds } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
@@ -26,7 +26,7 @@ import { ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { steerKeptReviews } from "../task/review/steer.ts";
-import { noteStep } from "./step-stats.ts";
+import { noteStep, underEmitter } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
 import { itemDomain } from "../db/domains.ts";
 import { section } from "../loop-sections.ts";
@@ -39,7 +39,7 @@ import { section } from "../loop-sections.ts";
  */
 export type ReduceDeps = {
   lockItemRow: typeof itemData.lockItemRow;
-  /** The step's first read in its transaction: lockItemRow and whether its event was applied. */
+  /** The step's first read in its transaction: lockItemRow and which of its events were applied. */
   lockItemRowApplied: typeof itemData.lockItemRowApplied;
   ensureItemRow: typeof itemData.ensureItemRow;
   writeItemRow: typeof itemData.writeItemRow;
@@ -51,6 +51,12 @@ export type ReduceDeps = {
   waitsDue: typeof itemData.waitsDue;
   eventApplied: typeof itemData.eventApplied;
   insertEventLine: typeof itemData.insertEventLine;
+  /** The lines of a step that folded several events (reduceBatch), in one statement. */
+  insertEventLines: typeof itemData.insertEventLines;
+  /** Which of a page's event keys were applied to their items (reduceBatch), as `<repo>#<n>:<key>`. */
+  eventsApplied: typeof itemData.eventsApplied;
+  /** The rows of a page's items the mirror sees for the first time (reduceBatch), made before the page's facts load. */
+  createItemRows: typeof itemData.createItemRows;
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
   /**
@@ -109,6 +115,8 @@ export type ReduceDeps = {
   prefetchReads: typeof prefetchReads;
   /** With the facts statement, the item's facts loaded before the transaction, which the prefetches and the step's loads read (prepareStep). */
   preloadFacts: typeof preloadFacts;
+  /** The facts of a page's items, loaded once for their steps (reduceBatch; preloadFactsMany with `page`). */
+  preloadFactsMany: typeof preloadFactsMany;
   /** The tracked repos' names, which a command's autorepin target is read against. */
   trackedRepos: (db: Db) => Promise<string[]>;
 };
@@ -128,13 +136,13 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
-  insertEventLine: itemData.insertEventLine, insertTask: taskData.insertTask,
+  insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, refreshFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
-  releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts,
+  releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts, preloadFactsMany,
   trackedRepos: async (db) => [...(await loadTrackedRepos(db)).keys()],
   // Through wrappers: src/task/stop.ts sits in an import cycle with this module's importers.
   stopTasks: (db, ids, at, known) => stopTasks(db, ids, at, known),
@@ -189,7 +197,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
     const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
     const key = woken.get(id);
-    out.push(await step(db, item, event.at, null, event.kind, d, { ...(pins ? { pins } : {}), ...(key ? { woken: key } : {}) }));
+    out.push(await step(db, item, event.at, [], event.kind, d, { ...(pins ? { pins } : {}), ...(key ? { woken: key } : {}) }));
   }
   return out;
 }
@@ -200,7 +208,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
  * the commit queued (re-checks of other items, the step's late reads) runs after it (Db.settled).
  */
 export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background"; pre?: Preload | null }): Promise<Reduced> {
-  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), { ...(o?.afterCommit ? { afterCommit: o.afterCommit } : {}), ...(o?.pre ? { given: o.pre } : {}) });
+  return await step(db, event.item, event.at, [event], event.kind, depsOf(deps), { ...(o?.afterCommit ? { afterCommit: o.afterCommit } : {}), ...(o?.pre ? { given: o.pre } : {}) });
 }
 
 /**
@@ -223,7 +231,7 @@ export async function prepareStep(db: Db, item: ItemKey, at: string, o: { pre?: 
  * failed: it passes false whenever a dry run was tried).
  */
 export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps>; pre?: Preload | null; readFirst?: boolean }): Promise<Reduced> {
-  return await step(db, item, at, null, cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps), {
+  return await step(db, item, at, [], cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps), {
     ...(o?.pre ? { given: o.pre } : {}), ...(o?.readFirst === false ? { readFirst: false } : {}),
   });
 }
@@ -235,7 +243,87 @@ export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "rec
  * would read or write, or fails: the item then takes the full step (recheckItem).
  */
 export async function sweepDry(db: Db, item: ItemKey, at: string, loaded: { row: ItemRow; facts: Facts | null; pre: Preload }, deps?: Partial<ReduceDeps>): Promise<Reduced | null> {
-  return await step(db, item, at, null, "sweep", depsOf(deps), { given: loaded.pre, loaded: { row: loaded.row, facts: loaded.facts } }).catch(() => null);
+  return await step(db, item, at, [], "sweep", depsOf(deps), { given: loaded.pre, loaded: { row: loaded.row, facts: loaded.facts } }).catch(() => null);
+}
+
+/**
+ * The kinds of item event a page of events applies together (reduceBatch): those a mirror page carries. An item with an event of
+ * another kind (a person's message, a run's end, the merge train) takes a step per event (src/item/events.ts).
+ */
+export const FOLDS: readonly EventKind[] = ["opened", "reopened", "head-moved", "base-changed", "draft-changed", "mergeable-changed", "checks-changed",
+  "files-read", "review-submitted", "comment", "merged", "closed", "links-changed"];
+
+/** The key of the read a facts load leaves for a stored review without its id (FactsDeps.readLater), then the item's id. */
+const REVIEW_IDS = "review-ids:";
+
+/**
+ * Applies a committed page of events (src/item/events.ts), each item's events (of the FOLDS kinds, in order) in one step. One read
+ * finds the events applied before, of every item at once, and one facts load reads every item's facts (preloadFactsMany with
+ * `page`), outside any transaction. Each item's step then runs in memory on that load (as the sweep's sweepDry) when all its
+ * events are of the kinds that most often change nothing (READ_FIRST); only an item whose step writes, or that has no row yet,
+ * takes the locked step, which uses the page's facts while its lock finds them current (StepOptions.page). Gives each item's
+ * outcome by its id: null when applied, else what it failed with. Throws when the page's reads fail: nothing was applied then.
+ */
+export async function reduceBatch(db: Db, groups: readonly { item: ItemKey; events: readonly ItemEvent[] }[], deps?: Partial<ReduceDeps>): Promise<Map<string, unknown>> {
+  const d = depsOf(deps);
+  const out = new Map<string, unknown>();
+  const keyed = groups.flatMap((g) => g.events.flatMap((e) => { const key = eventKeyOf(e); return key ? [{ item: g.item, key }] : []; }));
+  const applied = keyed.length ? await d.eventsApplied(db, keyed) : new Set<string>();
+  // Each item's events not applied before, each key once.
+  const todo = groups.flatMap((g) => {
+    const id = itemId(g.item), seen = new Set<string>();
+    const events = g.events.filter((e) => {
+      const key = eventKeyOf(e);
+      if (key === null) return true;
+      if (applied.has(`${id}:${key}`) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (events.length) return [{ item: g.item, events }];
+    noteStep(g.events.at(-1)?.kind ?? "sweep", "applied", false);
+    out.set(id, null);
+    return [];
+  });
+  if (!todo.length) return out;
+  const now = todo.reduce((m, g) => (g.events.at(-1)!.at > m ? g.events.at(-1)!.at : m), todo[0]!.events.at(-1)!.at);
+  // The items the mirror sees for the first time get their rows first, so the page's load reads them with the others.
+  const opened = todo.flatMap((g) => g.events.flatMap((e) => (e.kind === "opened" ? [{ item: g.item, kind: e.itemKind }] : [])).slice(0, 1));
+  const made = opened.length ? await d.createItemRows(db, opened, now) : new Set<string>();
+  const later = new Map<string, () => Promise<unknown>>();
+  const load = await d.preloadFactsMany(db, todo.map((g) => g.item), now, { page: true, readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } });
+  // The items whose step ran in memory and changed nothing: the reads the load left for them run after all the steps.
+  const dry: { item: ItemKey; at: string }[] = [];
+  for (const g of todo) {
+    const id = itemId(g.item), last = g.events.at(-1)!;
+    try {
+      await underEmitter(last, async () => {
+        const row = load?.pre.g?.rows.get(id) ?? null;
+        const facts = load?.facts.get(id) ?? null;
+        if (load && row && g.events.every((e) => READ_FIRST.includes(e.kind)) && !(facts && sensitiveDue(facts, now))) {
+          const r = await step(db, g.item, last.at, g.events, last.kind, d, { given: load.pre, loaded: { row: facts?.row ?? row, facts } }).catch(() => null);
+          if (r) { dry.push({ item: g.item, at: last.at }); return; }
+        }
+        const own = [...later].filter(([k]) => k === `${REVIEW_IDS}${id}`);
+        for (const [k] of own) later.delete(k);
+        await step(db, g.item, last.at, g.events, last.kind, d, { ...(load ? { given: load.pre } : {}), page: { facts, later: own, ...(made.has(id) ? { made: true } : {}) }, readFirst: false });
+      });
+      out.set(id, null);
+    } catch (e) {
+      out.set(id, e);
+    }
+  }
+  // As in the sweep: a stored review without its id is read live, and the item reduced again on what was stored.
+  for (const { item, at } of dry) {
+    const read = later.get(`${REVIEW_IDS}${itemId(item)}`);
+    if (!read) continue;
+    try {
+      await read().catch(() => undefined);
+      await step(db, item, at, [], "checks-changed", d, { again: false });
+    } catch (e) {
+      console.error(`core: ${itemId(item)} not reduced again after its review read: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return out;
 }
 
 // ---- the pure part --------------------------------------------------------------------------------------------------------
@@ -323,6 +411,21 @@ export type ApplyCtx = {
 type PureFns = Pick<ReduceDeps, "applyCommands" | "retryRule">;
 
 const blank = (row: ItemRow): Intent => ({ row, tasks: [], cancel: [], moves: [], asks: [], effects: [], line: null, merged: null, refused: null, release: null });
+
+/**
+ * The intent of two events applied in turn (a fold, reduceBatch): `b` was applied on the row `a` left. Their writes add up (a task
+ * move once per task); of what an intent sets once, the later one's stands where it set it. Pure.
+ */
+export function foldIntents(a: Intent, b: Intent): Intent {
+  const moved = new Set(a.moves.map((m) => m.id));
+  const out: Intent = {
+    row: b.row, tasks: [...a.tasks, ...b.tasks], cancel: a.cancel === "all" || b.cancel === "all" ? "all" : [...new Set([...a.cancel, ...b.cancel])],
+    moves: [...a.moves, ...b.moves.filter((m) => !moved.has(m.id))], asks: [...a.asks, ...b.asks], effects: [...a.effects, ...b.effects],
+    line: b.line, merged: b.merged ?? a.merged, refused: b.refused, release: b.release ?? a.release,
+  };
+  const withdraws = b.withdraws ?? a.withdraws, failedTwice = b.failedTwice ?? a.failedTwice, dropWhy = b.dropWhy ?? a.dropWhy, steer = b.steer ?? a.steer;
+  return { ...out, ...(withdraws !== undefined ? { withdraws } : {}), ...(failedTwice ? { failedTwice } : {}), ...(dropWhy !== undefined ? { dropWhy } : {}), ...(steer ? { steer } : {}) };
+}
 
 /** The intent an event changes on the row (commands, answers, outcomes, pushes), before next() runs. Pure. */
 export function applyEvent(row: ItemRow, event: ItemEvent, ctx: ApplyCtx = { facts: null }): ItemRow {
@@ -1555,7 +1658,7 @@ function viaOf(event: ItemEvent | null): Via | null {
 const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
-const WRITES = ["ensureItemRow", "writeItemRow", "insertEventLine", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
+const WRITES = ["ensureItemRow", "createItemRows", "writeItemRow", "insertEventLine", "insertEventLines", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
   "onMainCi", "emit", "releaseEjection", "stopTasks", "endItemSessions", "steerReviews"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
@@ -1573,7 +1676,7 @@ const PURE = ["next", "applyCommands", "retryRule"] as const satisfies readonly 
 function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): ReduceDeps {
   const refuse = () => Promise.reject(WOULD_READ);
   const refused = Object.fromEntries(Object.keys(d).map((k) => [k, (PURE as readonly string[]).includes(k) ? d[k as keyof ReduceDeps] : refuse])) as ReduceDeps;
-  return { ...refused, lockItemRowApplied: async () => ({ row: loaded.row, applied: false }), loadFacts: async () => loaded.facts };
+  return { ...refused, lockItemRowApplied: async () => ({ row: loaded.row, applied: new Set<string>() }), loadFacts: async () => loaded.facts };
 }
 
 /** How a step runs beside its event (stepNow). */
@@ -1591,6 +1694,13 @@ type StepOptions = {
   readFirst?: boolean;
   /** The sweep's dry run (sweepDry): the row and facts its page read, run in memory with `sweepDeps`, which refuse any read or write. */
   loaded?: { row: ItemRow; facts: Facts | null };
+  /**
+   * The locked step of a page of events (reduceBatch): the item's facts the page loaded (`given` is that load; null: it has none),
+   * which serve as the step's own while the lock finds the row, its live tasks and its open question as the load read them; and the
+   * reads the load left for after the step, which run after its commit as the step's own. `made`: the page made the item's row
+   * (createItemRows): the step tells it as one it made itself, while the row is as the page read it.
+   */
+  page?: { facts: Facts | null; later: readonly (readonly [string, () => Promise<unknown>])[]; made?: boolean };
 };
 
 /**
@@ -1608,13 +1718,20 @@ function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, o: StepOptions = {}): Promise<Reduced> {
+/**
+ * `events`: the step's events, in order; none for a re-check. Several fold into one step (reduceBatch): their intents apply in
+ * order, each on the row the one before left, next() runs once, and each event keeps the history line it would have had alone,
+ * the state change on the last.
+ */
+async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemEvent[], lineKind: EventKind, d: ReduceDeps, o: StepOptions = {}): Promise<Reduced> {
   const { pins, afterCommit, woken, given, loaded } = o;
   const again = o.again ?? true;
+  // The step's event: of a fold, the last.
+  const last = events.at(-1) ?? null;
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
-  // run checks again for one applied in between.
-  const known = event && !db.inTransaction() ? eventKeyOf(event) : null;
+  // run checks again for one applied in between. A page's events were checked together (reduceBatch).
+  const known = last && events.length === 1 && !loaded && !o.page && !db.inTransaction() ? eventKeyOf(last) : null;
   if (known && (await d.eventApplied(db, item, known).catch(() => false))) {
     const seen = await db.read(() => d.lockItemRow(db, item)).catch(() => null);
     if (seen) {
@@ -1625,7 +1742,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // A re-check woken by its wait's own key reads the row and what that key names first, in one wave: while the wait holds
   // (src/item/wait-check.ts waitHolds) the step ends there, before the prefetches and the facts. Any doubt, or a failed read,
   // goes on to the full step.
-  if (woken && !event && !db.inTransaction()) {
+  if (woken && !last && !db.inTransaction()) {
     const quick = await db.read(() => db.together(() => Promise.all([d.lockItemRow(db, item), d.readWaitState(db, item, woken, at)]))).catch(() => null);
     const seen = quick?.[0];
     if (seen && waitHolds(seen, woken, quick[1], at)) {
@@ -1638,15 +1755,21 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // routing view, environments and pool (FactsDeps.kept).
   // The sweep's dry run (`loaded`) reads nothing: its page's load made these reads.
   const pre = given ?? (loaded || db.inTransaction() ? null : await d.preloadFacts(db, item, at, pins?.size ? { pins } : {}));
+  // Without a load before the transaction the two prefetches read the item's rows once, together (PrefetchShare).
+  const share: PrefetchShare = {};
   // Git and GitHub are read before the transaction: the sensitive-content check of a rule-approved head (GitHub); a step inside a
   // caller's transaction reads it unread.
-  if (!loaded && !db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at, ...(pre ? { pre } : {}) });
+  if (!loaded && !db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: events.some((e) => e.kind === "auto-eligible"), now: at, ...(pre ? { pre } : { share }) });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
-  const headRead = loaded ? (pre?.headRead ?? new Map<string, never>()) : await d.prefetchReads(db, item, pre ? { pre } : {});
+  const headRead = loaded ? (pre?.headRead ?? new Map<string, never>()) : await d.prefetchReads(db, item, pre ? { pre } : { share });
   // And, for someone else's push, which start heads of the running reviews the new head holds (git): a review goes on when it
-  // holds its own, and a failed read counts as a rewrite.
-  const kept = event?.kind === "head-moved" && !event.own ? await d.reviewStartsUnder(db, item, event.head).catch(() => new Set<string>()) : undefined;
-  const later = new Map<string, () => Promise<unknown>>();
+  // holds its own, and a failed read counts as a rewrite. One read per pushed head.
+  const keptAt = new Map<string, Set<string>>();
+  for (const e of events) {
+    if (e.kind === "head-moved" && !e.own && !keptAt.has(e.head)) keptAt.set(e.head, await d.reviewStartsUnder(db, item, e.head).catch(() => new Set<string>()));
+  }
+  // The reads the page's load left for after the step run after the step's commit, as its own loads' do.
+  const later = new Map<string, () => Promise<unknown>>(o.page?.later ?? []);
   // The routing view, environments and pool are read once per step, before its transaction (a sweep's step may be handed those of
   // its page's load, which the sweep hands over only while they are at most AHEAD_KEEP_MS old). None is under the item's lock: the
   // step's write holds the item's domain, and these rows (Task Runners, calls, environments, workspaces) belong to none it
@@ -1663,21 +1786,24 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
   const after = async () => {
     for (const read of later.values()) await read().catch(() => undefined);
-    if (later.size > 0 && again) await step(db, item, at, null, "checks-changed", d, { again: false });
+    if (later.size > 0 && again) await step(db, item, at, [], "checks-changed", d, { again: false });
   };
   let appliedBefore = false;
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
   const apply = async (d: ReduceDeps): Promise<Reduced> => {
-    const key = event ? eventKeyOf(event) : null;
+    const keyOfEvent = new Map(events.map((e) => [e, eventKeyOf(e)] as const));
+    const keys = [...new Set([...keyOfEvent.values()].filter((k): k is string => k !== null))];
     // In a pipelined write the row lock, the facts and a run's task with its runs are read in one message, the lock first
     // (WriteOptions.pipeline): the facts and the runs are read under the lock, as they would be one after another. A read the
     // step does not use (the event was applied before) is dropped, with what its facts load asked to read later; its result is
     // dropped, not its failure: a failed statement aborts the server's transaction, so the write fails as it would on any
     // other statement's error (src/db/handle.ts #transaction). Only where the
     // load before the transaction found the item's row (Preload.g): a step that creates the row reads its facts after.
-    const runEvent = event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded" ? event : null;
-    const ahead = db.defers() && !!pre?.g;
-    const lockRead = d.lockItemRowApplied(db, item, key);
+    const runEvent = last?.kind === "run-ended" || last?.kind === "run-lost" || last?.kind === "task-stranded" ? last : null;
+    // A page's step reads no facts with its lock: the lock reads what decides whether the page's facts still hold.
+    const pageFacts = loaded ? null : o.page?.facts ?? null;
+    const ahead = db.defers() && !pageFacts && !!pre?.g?.present.some((k) => itemId(k) === itemId(item));
+    const lockRead = d.lockItemRowApplied(db, item, keys, pageFacts ? { live: true } : {});
     const laterAhead = new Map<string, () => Promise<unknown>>();
     const factsAhead = ahead ? d.loadFacts(db, item, at, { ...factsDeps, readLater: (k: string, read: () => Promise<unknown>) => { if (!laterAhead.has(k)) laterAhead.set(k, read); } }) : null;
     const runsAhead = ahead && runEvent ? d.loadTaskRuns(db, runEvent.taskId) : null;
@@ -1686,23 +1812,44 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     void runsAhead?.catch(() => undefined);
     const locked = await lockRead.catch(async (e: unknown) => { await settled(); throw e; });
     let row = locked.row;
+    let applied = locked.applied;
     let created = false;
     if (!row) {
       await settled();
-      if (!event) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
-      const kind = event.kind === "opened" ? event.itemKind : await d.itemKindOf(db, item);
+      if (!last) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
+      const opened = events.find((e) => e.kind === "opened");
+      const kind = opened?.kind === "opened" ? opened.itemKind : await d.itemKindOf(db, item);
       if (!kind) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the mirror does not have the item" }, changed: false, line: null };
       await d.ensureItemRow(db, item, kind, at);
-      row = await d.lockItemRow(db, item);
+      const made = await d.lockItemRowApplied(db, item, keys);
+      row = made.row;
+      applied = made.applied;
       if (!row) throw new Error(`core: no item_state row for ${itemId(item)} after creating it`);
       created = true;
     }
     const original = row;
     const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
-    if (key && (created ? await d.eventApplied(db, item, key) : locked.applied)) { appliedBefore = true; await settled(); return unchanged("the event was applied before"); }
-    const facts0 = factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
+    // The events not applied before, each key once (a page may carry one event twice).
+    const seenKeys = new Set<string>();
+    const evs = events.filter((e) => {
+      const k = keyOfEvent.get(e) ?? null;
+      if (k === null) return true;
+      if (applied.has(k) || seenKeys.has(k)) return false;
+      seenKeys.add(k);
+      return true;
+    });
+    if (events.length && !evs.length) { appliedBefore = true; await settled(); return unchanged("the event was applied before"); }
+    // The step's event: of a fold, the last one not applied before.
+    const event = evs.at(-1) ?? null;
+    // The page's facts hold while the row, its live tasks and its open question are as the page read them; else they load again.
+    const g = pre?.g;
+    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version
+      && locked.live === itemData.liveSignature(g.live.get(itemId(item)) ?? []) && locked.question === (g.openQuestions.get(itemId(item))?.id ?? null);
+    const facts0 = pageHolds ? pageFacts : factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
     if (factsAhead && !created) for (const [k, read] of laterAhead) factsDeps.readLater(k, read);
     if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
+    // A row this step made, or the page made for it just before (StepOptions.page): the history and the assignment start from none.
+    const fresh = created || (o.page?.made === true && pageHolds);
 
     // 1. The event's intent.
     let task: Task | null = null;
@@ -1717,7 +1864,6 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       if (event.kind === "run-ended") end = read.runs.find((r) => r.id === event.runId)?.end ?? null;
       if (task && event.kind !== "task-stranded") stops = taskData.stopsOfRuns(read.runs, event.runId);
     }
-    const dropped = event?.kind === "head-moved" && !event.own && original.kind === "pr" ? await d.droppedPushes(db, original, event.head) : null;
     let startAccepted: boolean | undefined;
     if (task?.headAtStart && end?.end === "outcome" && end.outcome === "pushed" && original.kind === "pr") {
       startAccepted = task.headAtStart === original.acceptedHead || (await d.headAccepted(db, original, task.headAtStart));
@@ -1728,7 +1874,17 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const causeTask = event?.kind === "answer" && q0?.id === event.questionId && q0.cause.kind === "failed-twice" ? await d.loadTask(db, q0.cause.taskId)
       : (event?.kind === "answer" && q0?.id === event.questionId) || event?.kind === "command" ? (refusedTask !== null ? await d.loadTask(db, refusedTask) : null) : null;
     const tracked = event?.kind === "command" || event?.kind === "answer" ? await d.trackedRepos(db) : undefined;
-    let it = event ? applyIntent(original, event, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept?.size ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) }) : blank(original);
+    // Each event's intent on the row the one before it left, all on the facts before the step; the lines of all but the last.
+    let it = blank(original);
+    const earlier: { event: ItemEvent; line: string | null; refused: string | null }[] = [];
+    for (const [i, e] of evs.entries()) {
+      // For someone else's push: the heads of our own pushes it dropped, read on the row as the events before it left it.
+      const dropped = e.kind === "head-moved" && !e.own && original.kind === "pr" ? await d.droppedPushes(db, it.row, e.head) : null;
+      const kept = e.kind === "head-moved" && !e.own ? keptAt.get(e.head) : undefined;
+      const one = applyIntent(it.row, e, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept?.size ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) });
+      if (i < evs.length - 1) earlier.push({ event: e, line: one.line, refused: one.refused });
+      it = i === 0 ? one : foldIntents(it, one);
+    }
     let wrote = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
@@ -1755,7 +1911,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const endedDone: number[] = [];
     for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
     for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id); }
-    row1 = withDropped(row1, intentDrops(original, row1, it, event, liveList(facts0), task, cancelled, at));
+    // Of a fold, work is dropped for the last event that ends or moves the item's work (a push, a merge, a close, a reopening).
+    const dropCause = [...evs].reverse().find((e) => e.kind === "head-moved" || e.kind === "merged" || e.kind === "closed" || e.kind === "reopened") ?? event;
+    row1 = withDropped(row1, intentDrops(original, row1, it, dropCause, liveList(facts0), task, cancelled, at));
     // The reviews someone else's push kept are steered to its head once the step committed: git, the workspace and the calls'
     // leases are reached outside the transaction. A failure leaves them unsteered, and their delta review follows as before.
     const steer = it.steer;
@@ -1965,7 +2123,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
     if (entering("merged")) {
       effects.push(...(await d.followUpEffects(db, item, at, lows, samePlaces)));
-      const sha = it.merged ?? (event?.kind === "merged" ? event.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
+      const mergedEvent = [...evs].reverse().find((e) => e.kind === "merged");
+      const sha = it.merged ?? (mergedEvent?.kind === "merged" ? mergedEvent.sha : null) ?? (facts.kind === "pr" ? facts.github.head : null);
       // The head a pre-merge review covered, when it is the head that merged: the post-merge review then reads only what the merge
       // landed beyond it (a conflict resolution made on AutoCraft's side, a car fix), and none runs when it landed nothing more.
       const reviewed = facts.kind === "pr" && facts.review.preMerge?.covered ? facts.github.head : null;
@@ -1982,7 +2141,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (cancelled.length || endedDone.length) await d.stopTasks(db, [...cancelled, ...endedDone], at, doneTask);
     if (entering("parked") || entering("merged") || entering("closed")) await d.endItemSessions(db, item, at, `${itemId(item)} is ${state}`);
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
-    const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
+    const assign = assignmentEffect(item, fresh ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
     if (assign) effects.push(assign);
     // I4: no merge is requested while a question is open, also while a person's work runs beside it.
     const send = state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects;
@@ -1999,7 +2158,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (rowWritten) await writeRow(db, d, final, version);
 
     // 5. The history line (I9).
-    const before = created ? null : original.state;
+    const before = fresh ? null : original.state;
     const moved = before !== state || !sameWait(original.wait, wait);
     // A PR that stops waiting for its head's dependency manifests without them says so (src/deps/policy.ts).
     const gaveUp = facts.links?.depsGaveUp;
@@ -2009,17 +2168,39 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     if (lows.length) notes.push(`not filed as issues (low severity): ${lows.join(", ")}`);
     if (samePlaces.length) notes.push(`not filed as issues (same place as another follow-up): ${samePlaces.join(", ")}`);
     const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0;
-    const refused = it.refused;
     // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
-    const placeOnly = event?.kind === "merge-event" && event.event.kind === "car-place";
-    const lineDue = moved || (event !== null && LINE_KINDS.includes(event.kind) && !placeOnly) || (event !== null && key !== null && changedAny) || refused !== null;
-    let line: string | null = null;
-    if (lineDue) {
+    const placeOnly = (e: ItemEvent) => e.kind === "merge-event" && e.event.kind === "car-place";
+    // An event's line is due when the step moved the item (the last event's), for the kinds that always keep one, for a keyed event
+    // of a step that changed anything (its key records it as applied) and for a refusal. Of a fold, the earlier events' lines
+    // tell no state change: the last one's does.
+    const lineDue = (e: ItemEvent | null, isLast: boolean, refused: string | null) =>
+      (isLast && moved) || (e !== null && LINE_KINDS.includes(e.kind) && !placeOnly(e)) || (e !== null && keyOfEvent.get(e) !== null && changedAny) || refused !== null;
+    const lines: { line: Omit<EventLine, "id">; key: string | null }[] = [];
+    for (const p of earlier) {
+      if (!lineDue(p.event, false, p.refused)) continue;
+      const after = before ?? state;
+      lines.push({
+        line: { item, at: p.event.at, kind: p.event.kind, actor: actorOf(p.event), via: viaOf(p.event), data: p.event, before, after, line: p.refused ?? p.line ?? eventLine(p.event, after, after) },
+        key: p.refused ? null : keyOfEvent.get(p.event) ?? null,
+      });
+    }
+    const refused = it.refused;
+    if (lineDue(event, true, refused)) {
       const base = refused ?? it.line ?? (event ? eventLine(event, before, state) : recheckLine(lineKind, before, state, wait));
+      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after: state, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
+    }
+    let line: string | null = null;
+    const lastLine = lines.at(-1);
+    if (lastLine) {
       const extra = [...notes, ...(asked ? [`asks: ${asked.text}`] : [])];
-      line = extra.length ? `${base}; ${extra.join("; ")}` : base;
-      const id = await d.insertEventLine(db, { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after: state, line }, refused ? null : key);
-      if (id === null && key !== null && !refused) throw new Error(`core: event ${key} on ${itemId(item)} was applied by another step`);
+      if (extra.length) lastLine.line.line = `${lastLine.line.line}; ${extra.join("; ")}`;
+      line = lastLine.line.line;
+      if (lines.length === 1) {
+        const id = await d.insertEventLine(db, lastLine.line, lastLine.key);
+        if (id === null && lastLine.key !== null) throw new Error(`core: event ${lastLine.key} on ${itemId(item)} was applied by another step`);
+      } else if (!(await d.insertEventLines(db, lines))) {
+        throw new Error(`core: an event of ${lines.flatMap((l) => (l.key ? [l.key] : [])).join(", ")} on ${itemId(item)} was applied by another step`);
+      }
     }
     if (before !== state) await d.emit(db, { kind: "item-moved", other: item, state, at, keys: [{ kind: "item", ref: itemId(item) }] });
     // What waits on the items it links to, and a cycle through it, follow its goal, its parking and its ignores: when one of
@@ -2044,7 +2225,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     noteStep(lineKind, "dry", dry.changed);
     return dry;
   }
-  if (o.readFirst !== false && (event === null || READ_FIRST.includes(event.kind)) && !db.inTransaction()) {
+  if (o.readFirst !== false && events.every((e) => READ_FIRST.includes(e.kind)) && !db.inTransaction()) {
     // Any failure of the read-only run (a write seam, or a write a loader makes) leaves the answer to the locked run.
     const dry = await db.read(() => apply(dryDeps(d))).catch(() => null);
     if (dry) {

@@ -10,7 +10,7 @@ import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, 
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
 import type { Command } from "../src/commands/contract.ts";
-import { applyIntent, reduce, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
+import { applyIntent, reduce, reduceBatch, reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { applyCommands } from "../src/commands/apply.ts";
 import { afterUpdateOf, itemRoutes, liveOf, loadFacts, ownEdges, pausesOf, podsOf, preloadFacts, reviewFacts } from "../src/item/facts.ts";
 import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check.ts";
@@ -68,7 +68,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
   const liveOf = (item: ItemKey) => [...s.tasks.values()].filter((t) => itemId(t.item) === itemId(item) && (t.state === "queued" || t.state === "running"));
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async (_db, item) => structuredClone(s.rows.get(itemId(item)) ?? null),
-    lockItemRowApplied: async (_db, item, k) => ({ row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: k !== null && s.lines.some((l) => l.item === itemId(item) && l.key === k) }),
+    lockItemRowApplied: async (_db, item, keys) => ({ row: structuredClone(s.rows.get(itemId(item)) ?? null), applied: new Set(keys.filter((k) => s.lines.some((l) => l.item === itemId(item) && l.key === k))) }),
     ensureItemRow: async (_db, item, kind) => { const r = rowOf(item.number, { item, kind }); s.rows.set(itemId(item), r); return r; },
     writeItemRow: async (_db, row, version) => {
       const cur = s.rows.get(itemId(row.item));
@@ -241,6 +241,60 @@ test("someone else's push on top of a running review steers it once the step com
     await run("h3", []);
     assert.equal(s.tasks.get(review.id)!.state, "cancelled", "a force-push cancels it");
     assert.equal(steered.length, 1, "and steers nothing");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a page's events for one item fold into one step that ends as the events applied one by one, keeps each key once and leaves out what was applied", async () => {
+  const db = await testDb();
+  try {
+    // An approved PR whose fix runs at h1: someone pushes h2, then a comment and a check reading arrive in the same page.
+    const start = () => {
+      const w = world([rowOf(1, { state: "working", goal: "merge", approved: { login: "op", at: T0, via: "github" }, acceptedHead: "h1" })], decide);
+      const fix: Task = { item: key(1), kind: "fix", scope: null, pushes: true, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: "h1", id: 50, state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null };
+      w.s.tasks.set(fix.id, fix);
+      w.s.head = "h2";
+      const deps: Partial<ReduceDeps> = {
+        ...w.deps, droppedPushes: async () => null, reviewStartsUnder: async () => new Set(), stopTasks: async () => {},
+        eventsApplied: async (_db, keys) => new Set(keys.filter((k) => w.s.lines.some((l) => l.item === itemId(k.item) && l.key === k.key)).map((k) => `${itemId(k.item)}:${k.key}`)),
+        createItemRows: async () => new Set(), preloadFactsMany: async () => null,
+        insertEventLines: async (_db, lines) => {
+          if (lines.some(({ line, key: k }) => k && w.s.lines.some((l) => l.item === itemId(line.item) && l.key === k))) return false;
+          for (const { line, key: k } of lines) w.s.lines.push({ item: itemId(line.item), key: k, line: line.line });
+          return true;
+        },
+      };
+      return { ...w, deps };
+    };
+    const events: ItemEvent[] = [
+      { item: key(1), at: at(1), kind: "head-moved", head: "h2", own: false, pusher: "lee" },
+      { item: key(1), at: at(1), kind: "comment", author: "alice", commentId: "c1" },
+      { item: key(1), at: at(1), kind: "checks-changed", head: "h2" },
+    ];
+    const outcome = (s: ReturnType<typeof start>["s"]) => {
+      const { version: _v, updatedAt: _u, ...row } = s.rows.get(itemId(key(1)))!;
+      return { row, tasks: [...s.tasks.values()].map((t) => `${t.id} ${t.kind} ${t.state} ${t.headAtStart}`).sort() };
+    };
+
+    const alone = start();
+    for (const e of events) await reduceItem(db, e, alone.deps);
+    const folded = start();
+    const done = await reduceBatch(db, [{ item: key(1), events }], folded.deps);
+    assert.equal(done.get(itemId(key(1))), null, "the fold applied");
+    assert.deepEqual(outcome(folded.s), outcome(alone.s), "the same row and tasks as one by one");
+    assert.equal(folded.s.nextCalls.length, 1, "one next() for the three events");
+    assert.deepEqual(folded.s.lines.map((l) => l.key).filter((k) => k !== null).sort(), ["comment:c1", "head:h2"], "each keyed event of the fold that changed something is recorded once");
+    assert.equal(folded.s.lines.filter((l) => /now /.test(l.line)).length, 1, `the state change is told once: ${folded.s.lines.map((l) => l.line).join(" | ")}`);
+    assert.match(folded.s.lines.at(-1)!.line, /now /, "on the last line");
+
+    // The page delivered again with one new push: only the push is applied.
+    const lines = folded.s.lines.length;
+    const pushes = folded.s.tasks.size;
+    folded.s.head = "h3";
+    await reduceBatch(db, [{ item: key(1), events: [...events, { item: key(1), at: at(2), kind: "head-moved", head: "h3", own: false, pusher: "lee" }] }], folded.deps);
+    assert.deepEqual(folded.s.lines.slice(lines).map((l) => l.key), ["head:h3"], "the events applied before are left out");
+    assert.ok(folded.s.tasks.size > pushes, "the new push cancelled the fix, and a new one was queued at its head");
   } finally {
     await db.close();
   }

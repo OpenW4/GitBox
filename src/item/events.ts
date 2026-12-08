@@ -4,12 +4,12 @@
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import { addInbox, claimDueInbox, removeInbox, retryInbox } from "../data/item/index.ts";
+import { addInbox, claimDueInbox, removeInbox, removeInboxMany, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
 import { REVIEWS_READ } from "../merge/writer-reviews.ts";
-import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
+import { INBOX_LEASE_MS, itemId, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
 
 /**
  * Hands events to the reducer. Inside a write transaction they are stored with it and applied once it has committed, so an
@@ -32,9 +32,7 @@ export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
   const at = new Date().toISOString();
   if (db.inTransaction("write")) {
     const ids = await addInbox(db, events, at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString());
-    db.afterCommit(async () => {
-      for (let i = 0; i < events.length; i++) await applyOne(db, events[i]!, { id: ids[i] ?? null, tries: 0 });
-    });
+    db.afterCommit(() => applyPage(db, events, ids));
     return;
   }
   for (const e of events) await applyOne(db, e, { id: null, tries: 0 });
@@ -52,27 +50,79 @@ export async function drainInbox(db: Db, now: string, limit = 200): Promise<numb
   return applied;
 }
 
+type InboxRef = { id: number | null; tries: number };
+
+/**
+ * Applies the events a write committed with their inbox rows `ids` (in the events' order). The item events of the kinds a page
+ * carries (FOLDS) go to the reducer together, each item's in one step (reduceBatch), and their rows are deleted in one statement;
+ * an item that failed keeps its rows for a retry. An item with an event of another kind, and the re-check events, are applied one
+ * by one after them, in order. When the page's reads fail, every event is applied one by one.
+ */
+async function applyPage(db: Db, events: readonly Event[], ids: readonly number[]): Promise<void> {
+  const { FOLDS, reduceBatch } = await import("./reduce.ts");
+  const groups = new Map<string, { item: ItemEvent["item"]; events: ItemEvent[]; rows: InboxRef[] }>();
+  const rest: [Event, InboxRef][] = [];
+  for (const [i, e] of events.entries()) {
+    const row = { id: ids[i] ?? null, tries: 0 };
+    if (!isItemEvent(e)) { rest.push([e, row]); continue; }
+    const id = itemId(e.item);
+    const g = groups.get(id) ?? groups.set(id, { item: e.item, events: [], rows: [] }).get(id)!;
+    g.events.push(e);
+    g.rows.push(row);
+  }
+  const page = [...groups.values()].filter((g) => g.events.every((e) => FOLDS.includes(e.kind)));
+  const alone = [...groups.values()].filter((g) => !page.includes(g));
+  if (page.length) {
+    const done = await reduceBatch(db, page.map((g) => ({ item: g.item, events: g.events }))).catch((err: unknown) => {
+      console.error(`core: the page of ${page.length} items was not applied together; each event is applied alone: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    });
+    if (!done) {
+      for (const g of page) for (const [i, e] of g.events.entries()) await applyOne(db, e, g.rows[i]!);
+    } else {
+      const applied: number[] = [];
+      for (const g of page) {
+        const err = done.has(itemId(g.item)) ? done.get(itemId(g.item)) : new Error("not reduced");
+        if (err === null) applied.push(...g.rows.flatMap((r) => (r.id !== null ? [r.id] : [])));
+        else for (const [i, e] of g.events.entries()) await keep(db, e, g.rows[i]!, err);
+      }
+      try {
+        await removeInboxMany(db, applied);
+      } catch {
+        // Applied: rows left behind are applied again, which changes nothing (eventKeyOf).
+      }
+    }
+  }
+  for (const g of alone) for (const [i, e] of g.events.entries()) await applyOne(db, e, g.rows[i]!);
+  for (const [e, row] of rest) await applyOne(db, e, row);
+}
+
+/** Keeps an event the reducer failed on for a retry on the INFRA_BACKOFF_MS series (adds a row for one that had none). */
+async function keep(db: Db, e: Event, row: InboxRef, err: unknown): Promise<void> {
+  const error = err instanceof Error ? err.message : String(err);
+  const at = new Date().toISOString();
+  const tries = row.tries + 1;
+  const nextAt = tries <= INFRA_BACKOFF_MS.length ? new Date(Date.parse(at) + INFRA_BACKOFF_MS[tries - 1]!).toISOString() : null;
+  console.error(`core: event ${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""} not applied${nextAt ? `; tried again at ${nextAt}` : "; kept until new code"}: ${error}`);
+  try {
+    if (row.id === null) {
+      const [id] = await addInbox(db, [e], at, nextAt ?? at);
+      if (id !== undefined) await retryInbox(db, id, { tries, nextAt, at, error });
+    } else await retryInbox(db, row.id, { tries, nextAt, at, error });
+  } catch (failed) {
+    console.error(`core: event ${e.kind} could not be kept for a retry: ${failed instanceof Error ? failed.message : String(failed)}`);
+  }
+}
+
 /** Applies one event; its inbox row is deleted once applied, or kept for a retry (one is added for an event that had none). */
-async function applyOne(db: Db, e: Event, row: { id: number | null; tries: number }): Promise<boolean> {
+async function applyOne(db: Db, e: Event, row: InboxRef): Promise<boolean> {
   // Loaded when an event is applied: emitters (the mirror, runners, the GitHub writer) sit below the item core, and a static
   // import would make every module that reads them load the whole core (an import cycle).
   const { reduce } = await import("./reduce.ts");
   try {
     await underEmitter(e, () => reduce(db, e));
   } catch (err) {
-    const error = err instanceof Error ? err.message : String(err);
-    const at = new Date().toISOString();
-    const tries = row.tries + 1;
-    const nextAt = tries <= INFRA_BACKOFF_MS.length ? new Date(Date.parse(at) + INFRA_BACKOFF_MS[tries - 1]!).toISOString() : null;
-    console.error(`core: event ${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""} not applied${nextAt ? `; tried again at ${nextAt}` : "; kept until new code"}: ${error}`);
-    try {
-      if (row.id === null) {
-        const [id] = await addInbox(db, [e], at, nextAt ?? at);
-        if (id !== undefined) await retryInbox(db, id, { tries, nextAt, at, error });
-      } else await retryInbox(db, row.id, { tries, nextAt, at, error });
-    } catch (keep) {
-      console.error(`core: event ${e.kind} could not be kept for a retry: ${keep instanceof Error ? keep.message : String(keep)}`);
-    }
+    await keep(db, e, row, err);
     return false;
   }
   if (row.id !== null) {
