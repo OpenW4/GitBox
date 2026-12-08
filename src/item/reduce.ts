@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd } from "../task/contract.ts";
@@ -1813,8 +1813,23 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
     // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
     const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
+    // While a person's pushing task is live the item works or waits beside its open question (next.ts besideQuestion): the
+    // question is asked and next()'s result stands, so the item is not stored as asking until a later step corrects it.
+    const runsBeside = !!facts.live.pushing && askedByPerson(facts.live.pushing.task) && (n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"));
+    let askedBeside = false;
     if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
-      n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+      if (runsBeside) {
+        const open = facts.question && facts.question.state === "open" ? facts.question : null;
+        if (open && sameQuestion(open, it.failedTwice.ask)) {
+          notes.push(`question ${open.id} stays open: asked again unchanged`);
+        } else {
+          if (open) await d.withdraw(db, open, "a newer question replaces it", at);
+          asked = await d.ask(db, item, it.failedTwice.ask, at);
+        }
+        askedBeside = true;
+      } else {
+        n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+      }
     }
 
     // 4. The result's writes.
@@ -1906,7 +1921,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
     // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
     const beside = keptBeside(facts, n);
-    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside) {
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside && !askedBeside) {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
       // A person's push since it was asked moved the head it was asked at (ReviewFacts.personPush): a new head arrived.
       const q = facts.question;

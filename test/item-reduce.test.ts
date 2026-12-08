@@ -441,7 +441,8 @@ test("a weight keeps the tries window, and a task queued before a reset still re
     assert.equal((await triesAt(db, key(1), "h1", at(3)))[`do:${second.id}`]?.work ?? 0, 0, "the new do starts with no tries");
 
     // The first do was queued before the reset: its second failure still asks.
-    assert.equal((await fail(first.id, 4)).after, "asking");
+    // The question is asked at the run end, and mira's queued pushing do goes on beside it: the item is stored as waiting at once.
+    assert.equal((await fail(first.id, 4)).after, "waiting");
     const q = await openQuestion(db, key(1));
     assert.equal(q?.kind, "failed-twice");
     // The question's cause still holds after the task ended: it stays open, while mira's pushing do runs beside it.
