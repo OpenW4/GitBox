@@ -165,7 +165,8 @@ test("a priority label a person set on GitHub that the mirror does not show keep
       }
       if (query.includes("issueOrPullRequest")) {
         const nums = [...query.matchAll(/n(\d+): issueOrPullRequest/g)].map((m) => Number(m[1]));
-        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", labels: { nodes: n === 1 ? [{ name: theirs }] : [] } }])) };
+        // GitHub's connection nodes are nullable: a null entry is passed over.
+        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", labels: { nodes: n === 1 ? [null, { name: theirs }] : [null] } }])) };
       }
       return { repository: { id: "R", ...Object.fromEntries(ALL_LABELS.map((l, i) => [`l${i}`, { id: `L:${l.name}`, name: l.name }])) } };
     },

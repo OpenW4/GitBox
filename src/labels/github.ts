@@ -172,7 +172,7 @@ async function nodeIds(client: Querier, repo: string, numbers: number[], wait: W
     const d = await retrying(() => client.query(nodeIdsQuery(part), { owner: ownerOf(repo), name: repo }), wait);
     for (const n of part) {
       const node = d.repository?.[`n${n}`];
-      out.set(n, { id: node?.id ?? null, state: node?.state ?? null, labels: (node?.labels?.nodes ?? []).map((l: { name: string }) => l.name) });
+      out.set(n, { id: node?.id ?? null, state: node?.state ?? null, labels: (node?.labels?.nodes ?? []).flatMap((l: { name: string } | null) => l?.name ? [l.name] : []) });
     }
   }
   return out;
