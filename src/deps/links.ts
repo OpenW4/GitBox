@@ -8,7 +8,7 @@ import type { Db } from "../db/index.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import { itemDomain } from "../db/domains.ts";
 import { nextTurn } from "../loop-sections.ts";
-import { failPrDeps, findCycle, itemsAfter, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openItemsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type StoredLink } from "../data/deps/index.ts";
+import { addRelinkRequests, failPrDeps, findCycle, itemsAfter, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openItemsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, loadRelinkRequests, removeRelinkRequests, replaceLinks, savePrDeps, type RelinkRequest, type StoredLink } from "../data/deps/index.ts";
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { loadFiles, loadItems, loadLatestMainHeads } from "../data/mirror/index.ts";
@@ -196,8 +196,8 @@ export type LinkChanges = {
   relinked: ItemKey[];
   /** Items seen for the first time: the items whose text names them find their links again (namersOf). */
   firstSeen: ItemKey[];
-  /** New PR heads: the open PRs that pin one find their links again. */
-  heads: { repo: string; oid: string }[];
+  /** PRs' new heads: the open PRs that pin one find their links again. */
+  heads: { item: ItemKey; oid: string }[];
   /** PRs closed without a merge: the items with a manifest link to one find theirs again. */
   unmerged: ItemKey[];
   /** Items whose state or close reason changed, with the change for the event key: their dependants hear it (tellDependants). */
@@ -223,12 +223,76 @@ export async function relinkAfterMirror(db: Db, c: LinkChanges, at: string): Pro
   };
   await each(c.relinked, `mirror:${at}`);
   await each(await namersOf(db, c.firstSeen), `named:${at}`);
-  if (c.heads.length) await each(await prsPinning(db, [...new Set(c.heads.map((h) => h.repo))], [...new Set(c.heads.map((h) => h.oid))]), `commits:${at}`);
+  if (c.heads.length) await each(await prsPinning(db, [...new Set(c.heads.map((h) => h.item.repo))], [...new Set(c.heads.map((h) => h.oid))]), `commits:${at}`);
   if (c.unmerged.length) {
     const { to } = await loadLinks(db, c.unmerged);
     await each([...to.values()].flat().filter((l) => l.source === "manifest").map((l) => l.item), `closed:${at}`);
   }
   await tellDependants(db, c.moved, at);
+}
+
+/** The relink_requests rows of `c`, made at `at`: one per item, naming the parts of `c` it is in. */
+export function relinkRows(c: LinkChanges, at: string): Omit<RelinkRequest, "id">[] {
+  const rows = new Map<string, Omit<RelinkRequest, "id"> & { parts: Set<string> }>();
+  const add = (item: ItemKey, part: string, set: { head?: string; why?: string } = {}) => {
+    const k = keyOf(item);
+    if (!rows.has(k)) rows.set(k, { repo: item.repo, number: item.number, kinds: "", head: null, why: null, at, parts: new Set() });
+    const r = rows.get(k)!;
+    r.parts.add(part);
+    if (set.head) r.head = set.head;
+    if (set.why) r.why = set.why;
+  };
+  for (const k of c.relinked) add(k, "relinked");
+  for (const k of c.firstSeen) add(k, "first-seen");
+  for (const h of c.heads) add(h.item, "head", { head: h.oid });
+  for (const k of c.unmerged) add(k, "unmerged");
+  for (const m of c.moved) add(m.item, "moved", { why: m.why });
+  return [...rows.values()].map(({ parts, ...r }) => ({ ...r, kinds: [...parts].join(",") }));
+}
+
+/** The LinkChanges of stored requests (relinkRows' inverse). */
+function changesOf(rows: readonly RelinkRequest[]): LinkChanges {
+  const c: LinkChanges = { relinked: [], firstSeen: [], heads: [], unmerged: [], moved: [] };
+  for (const r of rows) {
+    const item = { repo: r.repo, number: r.number };
+    const kinds = new Set(r.kinds.split(","));
+    if (kinds.has("relinked")) c.relinked.push(item);
+    if (kinds.has("first-seen")) c.firstSeen.push(item);
+    if (kinds.has("head") && r.head) c.heads.push({ item, oid: r.head });
+    if (kinds.has("unmerged")) c.unmerged.push(item);
+    if (kinds.has("moved") && r.why) c.moved.push({ item, why: r.why });
+  }
+  return c;
+}
+
+/** After a mirror write committed: its links found again (relinkAfterMirror), then its requests (stored with it) deleted. */
+export async function relinkRequested(db: Db, c: LinkChanges, at: string, ids: readonly number[]): Promise<void> {
+  await relinkAfterMirror(db, c, at);
+  await removeRelinkRequests(db, ids);
+}
+
+/** Age past which a relink request counts as left by a process that stopped between a mirror write's commit and its relink. */
+export const RELINK_LEFT_MS = 2 * 60_000;
+
+/**
+ * The relink requests older than RELINK_LEFT_MS (a process stopped between a mirror write's commit and its relink): their links
+ * found again, write by write, and the requests deleted. A write whose relink fails keeps its requests for the next pass. Returns
+ * the requests done. The relinks chore runs it each sync pass.
+ */
+export async function drainRelinkRequests(db: Db, now: number = Date.now(), limit = 500): Promise<number> {
+  const rows = await loadRelinkRequests(db, new Date(now - RELINK_LEFT_MS).toISOString(), limit);
+  const byWrite = new Map<string, RelinkRequest[]>();
+  for (const r of rows) (byWrite.get(r.at) ?? byWrite.set(r.at, []).get(r.at)!).push(r);
+  let done = 0;
+  for (const [at, part] of byWrite) {
+    try {
+      await relinkRequested(db, changesOf(part), at, part.map((r) => r.id));
+      done += part.length;
+    } catch (e) {
+      console.warn(`relinks: the links of the mirror write at ${at} not found again: ${(e as Error)?.message ?? e}`);
+    }
+  }
+  return done;
 }
 
 /** Open PR texts read between two turns of the event loop. */

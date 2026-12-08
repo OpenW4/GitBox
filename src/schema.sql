@@ -4036,6 +4036,20 @@ CREATE TABLE IF NOT EXISTS item_links (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
 
+-- Dependency links a mirror write moved, to find again once it committed (src/deps/links.ts relinkAfterMirror): stored with the
+-- write, deleted once found. The relinks chore takes the rows a process that stopped in between left behind. One row per item a
+-- write changed. Bookkeeping: no live topic.
+CREATE TABLE IF NOT EXISTS relink_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kinds TEXT NOT NULL,                -- comma list of LinkChanges parts: relinked, first-seen, head, unmerged, moved
+  head TEXT,                          -- head: the PR's new head commit
+  why TEXT,                           -- moved: the state change, for the event key
+  at TEXT NOT NULL                    -- the write's time, which the links and event keys carry
+);
+CREATE INDEX IF NOT EXISTS relink_requests_at ON relink_requests(at);
+
 -- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
 -- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.
 -- n: samples; p50, p90: their percentiles, in ms for workspace, inference and build stages and in writes per task for github.

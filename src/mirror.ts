@@ -1661,6 +1661,11 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
   // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads (readsHeads).
   let activityRead = 0;
   return [
+    // The dependency links of mirror writes whose process stopped before it found them (src/deps/links.ts drainRelinkRequests).
+    { name: "relinks", run: async () => {
+      const n = await (await import("./deps/links.ts")).drainRelinkRequests(db);
+      if (n) console.log(`relinks: the links of ${n} items left by a stopped write found again`);
+    } },
     // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts). First,
     // because these reads hold up merges, while the activity reads only fill in history.
     { name: "deps", run: async () => {

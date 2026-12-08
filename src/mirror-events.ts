@@ -17,6 +17,7 @@ import { itemId, type ItemEvent, type ItemKey, type ItemRow } from "./item/contr
 import { emit, emitOn } from "./item/events.ts";
 import { freshConfig, loadMadePushes, SETTINGS } from "./data/control/index.ts";
 import { loadItemRows } from "./data/item/index.ts";
+import { addRelinkRequests } from "./data/deps/index.ts";
 import { loadComments, loadGates, loadItems, type Gate, type SavedItems } from "./data/mirror/index.ts";
 import { REVIEW_READ_FAILURES, REVIEWS_READ } from "./merge/writer-reviews.ts";
 import { namesDependency, statesDependency } from "./deps/text.ts";
@@ -108,11 +109,17 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
   await hand(db, changes(keys, { ...side("before"), withComments: new Set(saved.comments.keys()) }, side("after"), core), (events) => emitOn(db, events));
 }
 
-/** Sends the events, and once the write committed (after they were applied), finds the links they moved again. */
+/**
+ * Sends the events, and stores the links they moved as relink requests, which are found again once the write committed, after
+ * the events were applied; a request a stopped process left is found by the relinks chore (drainRelinkRequests).
+ */
 async function hand(db: Db, c: { events: ItemEvent[]; links: LinkChanges; at: string }, send: (events: ItemEvent[]) => Promise<void>): Promise<void> {
   if (c.events.length) await send(c.events);
   const links = await import("./deps/links.ts");
-  if (!links.noLinkChanges(c.links)) db.afterCommit(() => links.relinkAfterMirror(db, c.links, c.at));
+  if (links.noLinkChanges(c.links)) return;
+  const ids = await addRelinkRequests(db, links.relinkRows(c.links, c.at));
+  // In a pipelined write the ids are filled at the commit, before this runs.
+  db.afterCommit(() => links.relinkRequested(db, c.links, c.at, ids));
 }
 
 /** The item events, and the link changes, of what changed on `keys` from `before` to `after`. */
@@ -130,7 +137,7 @@ function changes(keys: ItemKey[], before: MirrorBefore, after: Seen, core: CoreV
     const was = before.items.get(id);
     const names = now.kind === "pr" ? namesDependency : statesDependency;
     if (now.state === "OPEN" && (!was || was.state !== "OPEN" || was.body !== now.body) && (names(now.body) || names(was?.body ?? null))) links.relinked.push(item);
-    if (now.kind === "pr" && now.head && was?.head !== now.head) links.heads.push({ repo: item.repo, oid: now.head });
+    if (now.kind === "pr" && now.head && was?.head !== now.head) links.heads.push({ item, oid: now.head });
     if (now.kind === "pr" && now.state === "CLOSED" && was && was.state !== "CLOSED") links.unmerged.push(item);
     if (!was) links.firstSeen.push(item);
     if (was && (was.state !== now.state || was.stateReason !== now.stateReason)) links.moved.push({ item, why: `state:${now.state}:${now.stateReason ?? ""}:${now.closedAt ?? now.updatedAt ?? at}` });
