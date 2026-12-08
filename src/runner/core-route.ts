@@ -403,6 +403,55 @@ export function ownRunner(v: RouteView, login: string, repo: string, kind: TaskK
   return { first: login, ready: false, why: busy ? "busy" : st.why, ...(busy && { shared: true as const, ...held }), ...(!busy && st.offlineSince && { offlineSince: st.offlineSince }) };
 }
 
+/** The kinds of task a person starts on an item (review, fix-up, implement): what readerRoom checks other users' settings against. */
+const STARTED_KINDS: readonly TaskKind[] = ["review", "fix", "implement"];
+
+/** A ready runner is near its plan limit when a usage window is within this many points of the reserve its user keeps free. */
+export const NEAR_QUOTA_POINTS = 10;
+
+/** Whether runner `r` reports a plan window within NEAR_QUOTA_POINTS of the reserve kept free (`reserve`, percent per window). */
+export function nearQuota(r: Pick<RunnerRow, "usage" | "reserve">, reserve: { fiveHour: number; weekly: number }): boolean {
+  const u = r.usage as { fiveHour?: { usedPercent?: unknown } | null; weekly?: { usedPercent?: unknown } | null } | null;
+  const keep = r.reserve ?? reserve;
+  const near = (w: { usedPercent?: unknown } | null | undefined, kept: number): boolean => typeof w?.usedPercent === "number" && w.usedPercent >= 100 - kept - NEAR_QUOTA_POINTS;
+  return !!u && (near(u.fiveHour, keep.fiveHour) || near(u.weekly, keep.weekly));
+}
+
+/** One user's runners as readerRoom counts them: ready runners, their call slots and those free, and those near their plan limit. */
+export type RoomCount = { runners: number; slots: number; free: number; nearQuota: number };
+
+/**
+ * The Task Runners that can take `reader`'s work now in `repos`: `shared`, per other user, the ready runners whose settings take a
+ * task a person starts (review, fix-up or implement) in at least one of the repos, as the routing tries them first (runnerRoute:
+ * takesUnasked, then the login's room for a person's task); `own`, the reader's own runners (`connected`: a fresh status), the
+ * fallback when no shared runner has room. Free slots count leases only, not runs bound without a call yet. Pure.
+ */
+export function readerRoom(v: RouteView, reader: string, repos: readonly string[]): { shared: (RoomCount & { login: string })[]; own: RoomCount & { connected: number } } {
+  const s = v.snapshot, me = lower(reader);
+  const count = (login: string, repo: string | undefined, kind: TaskKind): RoomCount => {
+    const key = lower(login);
+    const ready = s.runners.filter((r) => lower(r.login) === key && takesCalls(r) && freshReady(s, r, v.now) && isActive(r, v.now));
+    const n = repo === undefined ? null : loginRead(v, login, repo, tiersFor(kind, null), "slots", true).numbers;
+    const reserve = settingsOf(s, login).reserve;
+    return { runners: ready.length, slots: n?.slots ?? 0, free: n?.free ?? 0, nearQuota: ready.filter((r) => nearQuota(r, reserve)).length };
+  };
+  const shared: (RoomCount & { login: string })[] = [];
+  for (const login of loginsOf(s)) {
+    if (lower(login) === me) continue;
+    const st = settingsOf(s, login);
+    let found: { repo: string; kind: TaskKind } | null = null;
+    for (const repo of repos) {
+      const kind = STARTED_KINDS.find((k) => takesUnasked(st, login, { repo, kind: k, scope: null, row: null, asker: reader }));
+      if (kind) { found = { repo, kind }; break; }
+    }
+    if (!found) continue;
+    const c = count(login, found.repo, found.kind);
+    if (c.runners > 0) shared.push({ login, ...c });
+  }
+  const connected = s.runners.filter((r) => lower(r.login) === me && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= v.now - STATUS_FRESH_MS).length;
+  return { shared, own: { connected, ...count(reader, repos[0], "review") } };
+}
+
 /**
  * Whether a message a person sends on the item can be read and answered now (Talk): another user's free Interactive slot first
  * (asksElsewhere), else their own runner. The reading of free text runs on the same runners (src/commands/read.ts). `changes`:

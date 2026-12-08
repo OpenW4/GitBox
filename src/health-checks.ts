@@ -1,5 +1,6 @@
 // Health checks computed from the database: one list read by the dashboard's warnings menu and by GET /healthz/checks.
 // Every check reads rows the runner, the sync and the build workers already write; none starts work or wakes the planner.
+import { queueWhy, type QueueWhy } from "./sched/build-queue-why.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { stepTitle } from "./dash/api/step-title.ts";
 import { itemPath } from "../web/src/lib/links.ts";
@@ -270,14 +271,39 @@ async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? [out[0]!] : [ok("build-volumes", "/envs")];
 }
 
-async function queueCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+/**
+ * `build-queue`: build tasks queued longer than THRESHOLDS.taskQueuedMs, sorted by why they wait (src/sched/build-queue-why.ts): a
+ * job that already ended, no environment that takes them (with the claim's reason), or room: build pods or workers all busy, or
+ * free while no claim came. Warn while an environment reports, fail while none does.
+ */
+async function queueCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   // Private tasks that no confidential environment can take are the confidential-env check's.
-  const r = f.confidentialReadyAt === null ? f.queued.withoutPrivate : f.queued.all;
+  const excludePrivate = f.confidentialReadyAt === null;
+  const r = excludePrivate ? f.queued.withoutPrivate : f.queued.all;
   if (!r.n) return [ok("build-queue", "/envs")];
-  // Workers that are up but busy leave tasks waiting: that is slow, not broken.
   const anyUp = f.envs.some((e) => seenRecently(e, nowMs));
-  const text = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)} for a worker or build pod capacity`;
-  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text, brief: text, since: r.oldest, to: "/envs" }];
+  const why = await queueWhy(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n }).catch((e: unknown) => {
+    console.error(`health: build queue not sorted: ${(e as Error)?.message ?? e}`);
+    return null;
+  });
+  const text = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)}: ${why ? queueWhyText(why) : "why they wait could not be read"}`;
+  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text: clip(text, 400), brief: clip(text, 400), since: r.oldest, to: "/envs" }];
+}
+
+/** The parts of a QueueWhy in words, largest first. */
+export function queueWhyText(w: QueueWhy): string {
+  const parts: { n: number; text: string }[] = [];
+  if (w.orphans) parts.push({ n: w.orphans, text: `${w.orphans} belong${w.orphans === 1 ? "s" : ""} to a job that already ended` });
+  for (const [reason, n] of w.refused) parts.push({ n, text: `${n} no environment takes (${reason})` });
+  if (w.claimable) {
+    const room = w.room;
+    const free = room ? room.slots - room.running : null;
+    parts.push({ n: w.claimable, text: room === null ? `${w.claimable} wait${w.claimable === 1 ? "s" : ""} for a worker or build pod`
+      : free !== null && free > 0 ? `${w.claimable} wait${w.claimable === 1 ? "s" : ""} for a claim although ${free} of ${room.slots} build slots are free`
+      : `${w.claimable} wait${w.claimable === 1 ? "s" : ""} for build pod capacity (all ${room.slots} busy)` });
+  }
+  if (w.unread) parts.push({ n: w.unread, text: `${w.unread} past the tasks the claim reads` });
+  return parts.sort((a, b) => b.n - a.n).map((p) => p.text).join("; ");
 }
 
 /** Security fixes and scan tests wait, with no other sign, until a confidential build environment has reported. */

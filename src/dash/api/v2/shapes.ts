@@ -422,10 +422,29 @@ export type MonitorCapacity = {
 };
 /**
  * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
- * repo's train line and, for staff, the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and
- * capacity are staff only. `unread`: what could not be read for this answer, so problems may be missing.
+ * repo's train line, the reader's own work with what each item waits on now and the Task Runners that can take it, and, for staff,
+ * the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and the capacity line are staff only. `unread`: what could not be read for this answer, so problems may be missing.
  */
-export type MonitorResponse = { now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null };
+export type MonitorResponse = {
+  now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null;
+  you: MonitorYou;
+};
+/** One of the reader's open items: its state, since when it is in it, and what its work waits on now (or the state sentence). */
+export type MonitorWork = { item: string; state: string; since: string | null; now: string };
+/**
+ * The reader's own open work (`items`, the last changed of `total`: the working, waiting and asking items they started or approved
+ * and those with a live task they asked for) and the Task Runners that can take it (`room`): other users' ready runners whose settings take work a
+ * person starts in the reader's repos (`shared`, tried first), the reader's own (`own`, the fallback), the model calls waiting and
+ * the oldest. `shared.users` names each user's runners for staff only.
+ */
+export type MonitorYou = {
+  items: MonitorWork[]; total: number;
+  room: {
+    shared: { runners: number; slots: number; free: number; nearQuota: number; users?: { login: string; runners: number; slots: number; free: number; nearQuota: number }[] };
+    own: { connected: number; runners: number; slots: number; free: number; nearQuota: number };
+    waiting: number; oldestWait: string | null;
+  } | null;
+};
 
 /**
  * `GET /api/v2/overview`: whether AutoCraft is healthy or stuck, in one read over the repos the reader sees. Parts that only

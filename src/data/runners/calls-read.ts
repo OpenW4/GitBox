@@ -178,6 +178,14 @@ export async function loadLiveCallItems(db: Db): Promise<{ jobId: number | null;
   return rows.map((r) => ({ jobId: r.job_id === null ? null : Number(r.job_id), items: items(r.items) }));
 }
 
+/** Model calls queued and not leased, of the repos `repos` or of none, with the oldest one's queued time (ms). 1 statement. */
+export async function countQueuedCalls(db: Db, repos: readonly string[]): Promise<{ n: number; oldestMs: number | null }> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select((eb) => [eb.fn.countAll<number>().as("n"), eb.fn.min<number | null>("queued_since").as("oldest")])
+    .where("state", "=", "queued").where((eb) => eb.or([eb("repo", "is", null), inList(db, "repo", repos.length ? [...repos] : [""])])));
+  return { n: Number(r?.n ?? 0), oldestMs: r?.oldest == null ? null : Number(r.oldest) };
+}
+
 /** Interactive-lane calls other than Discord's (src/remote/interactive-slots.ts) queued and not leased. 1 statement. */
 export async function countQueuedInteractive(db: Db): Promise<number> {
   const q = queryDb(db);

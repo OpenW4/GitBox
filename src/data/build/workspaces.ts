@@ -229,7 +229,7 @@ export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "
     if (s !== "queued" && s !== "leased") continue;
     let l = out.get(ws);
     if (!l) out.set(ws, l = []);
-    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null });
+    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null, leasedSince: s === "leased" ? call!.leasedAt ?? call!.since : null });
   }
   return out;
 }

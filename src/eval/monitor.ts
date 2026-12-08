@@ -3,7 +3,7 @@
 // eval over all of them and the report over those its reader may see.
 import type { Db } from "../db/index.ts";
 import { loadEvalFacts, loadMonitorFacts, type EvalEvidence, type EvalFacts, type MonitorFacts } from "../data/eval/index.ts";
-import type { MonitorEvidence, MonitorFinding, MonitorTrain, MonitorUnread } from "../dash/api/v2/shapes.ts";
+import type { MonitorEvidence, MonitorFinding, MonitorTrain, MonitorUnread, MonitorYou } from "../dash/api/v2/shapes.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { DETECTOR_RULES, dur, HOUR, withDetail, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
 import { detectAll, redSince } from "./detect-monitor.ts";
@@ -242,11 +242,12 @@ const refList = (xs: readonly string[], more: number): string => `${xs.join(", "
 /**
  * The report's lines for an agent, compact: what could not be read; each finding with its key, impact, items blocked, age and how
  * often it was seen, the items it blocks, and each distinct evidence note once with its count and items; the findings folded under
- * it one line each with their key and counts and only the items not listed above, no evidence; then the train lines. The rule,
+ * it one line each with their key and counts and only the items not listed above, no evidence; then the train lines and the reader's
+ * own open items with what each waits on now. The rule,
  * summary, evidence ids, links and times stay in the JSON report. The notes are the reader's, as findProblems gives them: raw error
  * text for staff only.
  */
-export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[] }, nowMs: number): string[] {
+export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; you?: MonitorYou }, nowMs: number): string[] {
   const ago = (t: string | null): string => (t === null ? "never" : `${dur(nowMs - Date.parse(t))} ago`);
   const lines: string[] = r.unread.length ? [`Not read, so problems may be missing: ${r.unread.map((u) => UNREAD_NAME[u]).join(", ")}.`] : [];
   const head = (f: MonitorFinding): string => `${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  ${f.count} seen`;
@@ -274,5 +275,26 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
     }
   }
   for (const t of r.trains) lines.push(`landing queue ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
+  if (r.you) {
+    const y = r.you;
+    lines.push(`your work: ${y.total} open item${y.total === 1 ? "" : "s"}${y.total > y.items.length ? `, the ${y.items.length} changed last listed` : ""}${y.total ? ", each with what it waits on now:" : ""}`);
+    for (const w of y.items) lines.push(`  ${w.item} ${w.state}${w.since ? ` for ${dur(nowMs - Date.parse(w.since))}` : ""}: ${w.now}`);
+  }
+  return lines;
+}
+
+/**
+ * The Task Runner line of MonitorYou's room: how many other people's runners take the reader's work now, with their slots, those
+ * free and those near their plan limit, and whether the reader needs a runner of their own; for staff (`users`), each user's.
+ */
+export function roomLines(room: NonNullable<MonitorYou["room"]>): string[] {
+  const s = room.shared, own = room.own;
+  const near = (n: number): string => (n ? `, ${n} near ${n === 1 ? "its" : "their"} plan limit` : ", none near its plan limit");
+  const ownText = own.connected ? `your own: ${own.runners} of ${own.connected} connected ready, ${own.free} of ${own.slots} call slots free${near(own.nearQuota)}` : "your own: none connected";
+  const waiting = `${room.waiting} model call${room.waiting === 1 ? "" : "s"} waiting in your repositories${room.oldestWait ? ` (oldest since ${room.oldestWait})` : ""}`;
+  const lines = [s.runners
+    ? `Task Runners for your work: ${s.runners} shared runner${s.runners === 1 ? "" : "s"} of other people take${s.runners === 1 ? "s" : ""} it now, ${s.free} of ${s.slots} call slots free${near(s.nearQuota)}; they are tried first, so you need no runner of your own; ${ownText}; ${waiting}.`
+    : `Task Runners for your work: no shared runner of other people takes it now, so it runs on your own runners; ${ownText}${own.runners ? "" : ", so it waits until a runner is ready"}; ${waiting}.`];
+  if (s.users?.length) lines.push(`  shared by user: ${s.users.map((u) => `${u.login} ${u.runners} runner${u.runners === 1 ? "" : "s"}, ${u.free} of ${u.slots} free${u.nearQuota ? `, ${u.nearQuota} near plan limit` : ""}`).join("; ")}`);
   return lines;
 }

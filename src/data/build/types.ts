@@ -209,7 +209,8 @@ export type CallActivity = {
 /** `queuedSince`: per workspace whose bound calls are all queued, when the latest of them went into the queue (ms). */
 export type WorkspacePass = { rows: WorkspaceRow[]; calls: Map<number, CallActivity>; bound: Map<number, "queued" | "leased">; queuedSince: Map<number, number> };
 /** A call bound to a workspace while it is queued or leased; `queuedSince` (ms) while it is queued. */
-export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null };
+/** A live call bound to a workspace; `leasedSince` (ms): when a Task Runner leased it, for a leased one. */
+export type BoundCall = { id: number; state: "queued" | "leased"; alone: boolean; queuedSince: number | null; leasedSince?: number | null };
 /** `agent_login`, `progress` and `parent_id` are set only by the MCP Connector's workspace tools. */
 export type NewWorkspaceCall = Omit<WorkspaceCallRow, "id" | "agent_login" | "progress" | "parent_id" | "held_by"> & { agent_login?: string | null; progress?: string | null; parent_id?: number | null; held_by?: string | null };
 /** `parentId`: the rows a build ran (src/build/agent-workspaces.ts). */
