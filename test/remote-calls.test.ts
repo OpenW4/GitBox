@@ -22,7 +22,7 @@ import * as userSettings from "../src/dash/api/user-settings.ts";
 import * as runnersApi from "../src/dash/api/runners.ts";
 import type { Req } from "../src/dash/types.ts";
 import { listHelpers, parseStatus, storeStatus } from "../src/remote/helpers.ts";
-import { remoteRoom } from "../src/remote/room.ts";
+import { remoteRoom, SEEN_EVERY_MS } from "../src/remote/room.ts";
 import { setAcceptedModels } from "../src/remote/mode.ts";
 import { PROTOCOL_VERSION, type Claim } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -173,6 +173,15 @@ describe("user-local remote calls", async () => {
     assert.equal(out.state === "done" && out.text, "already done", "the second call is read at once, not at the first call's fallback");
     await submitCall(h, lease.secret, { ok: true, text: "ran", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
     assert.equal((await running).state, "done");
+  });
+
+  test("with wakes, a queued call nobody takes is withdrawn at its wait limit, not at the poller's fallback", { timeout: 20_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {
+    const h = withLocalNotify(db);
+    const id = await queue();
+    const began = Date.now();
+    await assert.rejects(awaitCall(h, id, { maxWaitMs: 400 }), WaitLimitError);
+    const took = Date.now() - began;
+    assert.ok(took < 5_000, `the limit falls due on its own: withdrawn after ${took} ms, the fallback is ${SEEN_EVERY_MS} ms away`);
   });
 
   test("a lost lease that cannot be expired fails its own caller; another call's reply of the same poll is delivered", async (t) => {

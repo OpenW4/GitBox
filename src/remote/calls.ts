@@ -1048,7 +1048,8 @@ const POLL_TOPICS = ["remote-calls", "remote-queue", "remote-helpers", "workspac
  * src/data/jobs/park.ts wakeJobs) and its workspace's tool calls reach its workspace server by their own wake, a call is read
  * at its first wait, on its wake, and otherwise only at its fallback, for what moves with time alone and sends no wake (a lease
  * running out, a session's helper going idle, the queue a queued call waits in): SEEN_EVERY_MS while it is queued,
- * LEASED_SEEN_MS while a Task Runner runs it (SEEN_EVERY_MS when its await parks then: Held.parks). Its waiters wait until then;
+ * LEASED_SEEN_MS while a Task Runner runs it (SEEN_EVERY_MS when its await parks then: Held.parks), or sooner at a limit its
+ * waiter names (`next`'s `by`: maxWaitMs, a follow-up's stick), so a short wait limit falls due on time. Its waiters wait until then;
  * a running session costs no read per poll interval. A call due sooner than the pending timer (a new call, a woken one) brings
  * the timer forward. Every read of a call also reads the tool calls that wait for it, so a tool call whose wake its server
  * missed (queued before it listened, a failed serve: WorkspaceServer.onMissed, which wakes the call) is served at the call's
@@ -1067,7 +1068,8 @@ class CallPoller {
   readonly #db: Db;
   /** The last full poll of each held call, with the POLL_TOPICS counters read with it ("" when none were) and when it was read. */
   #polls = new Map<number, { poll: runners.CallPoll; stamp: string; at: number }>();
-  #waiting = new Map<number, { resolve: (p: Polled) => void; reject: (e: unknown) => void }[]>();
+  /** The awaits waiting for each call's next poll, each with the time a wait alone makes something about the call due (`by`; Infinity for none). */
+  #waiting = new Map<number, { resolve: (p: Polled) => void; reject: (e: unknown) => void; by: number }[]>();
   /**
    * Calls awaited now, with how many awaits hold each, what else they wait for, the end of their wake subscription, and whether
    * the call was read on its wakes at the last tick (`on`).
@@ -1132,19 +1134,26 @@ class CallPoller {
     return poll.call?.state === "leased" && !this.#held.get(id)?.parks ? LEASED_SEEN_MS : SEEN_EVERY_MS;
   }
 
-  /** When call `id`, read on its wakes, is read next: at once when it was not read yet or was woken, else at its fallback. */
+  /**
+   * When call `id`, read on its wakes, is read next: at once when it was not read yet or was woken, else at its fallback, or sooner
+   * at the time its waiters name (`by`: a limit on its wait that falls due with time alone and sends no wake).
+   */
   #dueAt(id: number, now: number): number {
     if (this.#woken.has(id)) return now;
     const c = this.#polls.get(id);
-    return c ? c.at + this.#fallbackOf(id, c.poll) : now;
+    if (!c) return now;
+    return Math.min(c.at + this.#fallbackOf(id, c.poll), ...(this.#waiting.get(id) ?? []).map((w) => w.by));
   }
 
-  /** The next poll of call `id`: the first at once, later ones at its next read (see CallPoller). */
-  next(id: number): Promise<Polled> {
+  /**
+   * The next poll of call `id`: the first at once, later ones at its next read (see CallPoller), which comes by `by` at the latest
+   * when the caller's wait limit (maxWaitMs, a follow-up's stick) falls due then.
+   */
+  next(id: number, by: number = Infinity): Promise<Polled> {
     return new Promise((resolve, reject) => {
       const list = this.#waiting.get(id);
-      if (list) list.push({ resolve, reject });
-      else this.#waiting.set(id, [{ resolve, reject }]);
+      if (list) list.push({ resolve, reject, by });
+      else this.#waiting.set(id, [{ resolve, reject, by }]);
       this.#schedule();
     });
   }
@@ -1349,8 +1358,11 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
   let lastLog = 0, lastProgress: string | null = null;
   // The repos the call names, from its queue entry: a call withdrawn for want of a taker skips them.
   let repos: string[] | null = null;
+  // When a wait limit of the call falls due with time alone: the poller reads the call then, not only at its fallback.
+  let by = Infinity;
   for (;;) {
-    const poll = await poller.next(id);
+    const poll = await poller.next(id, by);
+    by = Infinity;
     const queued = poll.queued;
     const nowMs = Date.now();
     const r: PollRow | null = poll.call;
@@ -1419,11 +1431,12 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
           if (await withdrawCall(db, id, "no helper took the call in time", ["queued"])) throw new WaitLimitError(limit);
           continue;
         }
-        if (opts.park) {
-          const since = queued.queuedSince ?? queued.since;
-          await opts.park(Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue,
-            queued.parentId === null ? Infinity : poll.parentLive ? (opts.stickyCap !== false ? since + STICKY_CAP_MS : Infinity) : since + STICKY_MS));
-        }
+        const since = queued.queuedSince ?? queued.since;
+        const stick = queued.parentId === null ? Infinity : poll.parentLive ? (opts.stickyCap !== false ? since + STICKY_CAP_MS : Infinity) : since + STICKY_MS;
+        const due = Math.min(opts.maxWaitMs === undefined ? Infinity : nowMs + opts.maxWaitMs - inQueue, stick);
+        // Time in the queue only counts while the call is queued since a time: else the limit does not move toward the clock.
+        by = queued.queuedSince === null ? stick : due;
+        if (opts.park) await opts.park(due);
         if (nowMs - lastLog >= allocation.logEveryMs) {
           lastLog = nowMs;
           log(`waiting for a user-local helper (${queued.promptId}, ${queued.tier} tier)`);
