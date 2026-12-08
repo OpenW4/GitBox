@@ -5914,6 +5914,7 @@ export const CLI_COMMANDS = [
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved", example: `autocraft items` },
   { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words", example: `autocraft items search --repo designcraft --view waiting` },
+  { path: ["items", "export"], tool: "export_items", jsonFormat: true, usage: "--repo R [--since T] [--cursor C] [--format json]", summary: "every open issue and PR of a repository, plus those closed or merged since T (a day, or an ISO time with Z or an offset), up to 1,000 per page with the facts a dashboard shows; --json prints the JSON alone", example: `autocraft items export --repo designcraft --since 2026-12-01T00:00:00Z --json` },
   { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older", example: `autocraft items show designcraft#1557` },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you", example: `autocraft commands` },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
@@ -6521,7 +6522,7 @@ Exit codes
   (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
   code. items search exits 0 with no results.`;
 
-const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
+const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
 const COMMAND_WORDS = `Write them as you would on GitHub. A command runs only on an unambiguous instruction; otherwise
 nothing runs and the reply says what AutoCraft understood.
@@ -6669,7 +6670,7 @@ function commandHelp(words) {
   };
   const subs = docs.filter((c) => !shown.includes(c) && c.path.length > used);
   return [shown.map(block).join("\n\n"), ...(subs.length ? ["", `More under ${shown[0].path.slice(0, used).join(" ")}:`, ...subs.map((c) => `  ${usageOf(c)}`)] : []),
-    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
+    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
 }
 
 /** `help [<topic> | <command> | --all]`. @param {string[]} words */

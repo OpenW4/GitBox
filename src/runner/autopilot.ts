@@ -172,19 +172,32 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       // Only repos with an item due for labels.
       if (!ctx.tracked.length) return [];
       // loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
-      const due = new Map<string, { run: string | null; items: [number, string[], string | null][] }>();
+      const due = new Map<string, { run: string | null; items: [number, string[], string | null][]; person: boolean; auto: number }>();
       for (const { facts, actions } of await loadTriage(db)) {
         for (const a of actions) {
           if (a.kind !== "label" || triageRefusal(facts, a, "pipeline") !== null) continue;
           const add = Array.isArray(a.params?.add) ? (a.params.add as unknown[]).map(String) : [];
-          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [] }).get(facts.repo)!;
+          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [], person: false, auto: 0 }).get(facts.repo)!;
           d.items.push([facts.number, add, facts.updatedAt]);
+          if (facts.person) d.person = true;
+          else d.auto++;
         }
       }
-      const repos = ctx.tracked.filter((repo) => due.has(repo));
-      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => {
+      // Label pacing (registry LABEL_AUTO_PER_HOUR): with the hour's room used up only repos with an item a person started get a
+      // job; the rest wait for the next hour, whose start is part of the input while items wait, so a job runs again then.
+      // Only the items of repos that can get a job count against the room: tracked repos whose write budget has room.
+      const { labelRoom } = await import("../labels/github.ts");
+      const jobRepos = await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked.filter((repo) => due.has(repo)));
+      const auto = jobRepos.reduce((n, repo) => n + due.get(repo)!.auto, 0);
+      const { room, next } = auto ? await labelRoom(db) : { room: Infinity, next: 0 };
+      const capped = room < auto;
+      if (capped) {
+        ctx.wake.push(next);
+        ctx.notes["labels-apply"] ??= `Label pacing: ${auto - room} labels on items no person started wait for the hourly cap until ${hhmm(next)}`;
+      }
+      return jobRepos.filter((repo) => room > 0 || due.get(repo)!.person).map((repo) => {
         const d = due.get(repo)!;
-        const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]) });
+        const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]), ...(capped ? { hour: next } : {}) });
         return { step: "labels-apply", params: { repo }, input };
       });
     },

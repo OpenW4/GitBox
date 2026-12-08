@@ -67,7 +67,12 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
     // The queued model calls of items that left the pipeline go with them.
     await withdrawGoneItemCalls(db, ended.map(splitKey));
     if (labels.length) {
-      add(await updateItemsFrom(db, labels.map((p) => ({ repo: p.repo, number: p.number, labels: JSON.stringify(p.labels) })), { ...ONE, labels: "text" }, (eb) => ({ labels: eb.ref("v.labels") })));
+      add(await updateItemsFrom(db, labels.map((p) => ({ repo: p.repo, number: p.number, labels: JSON.stringify(p.labels), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
+        { ...ONE, labels: "text", before: "text", after: "text" }, (eb) => ({
+          labels: eb.ref("v.labels"),
+          // Our own write's update time, when the mirror held the item as it was just before the write (LocalPatch `updatedAt`).
+          updated_at: eb.case().when(eb.and([eb("it.updated_at", ">=", eb.ref("v.before")), eb("it.updated_at", "<", eb.ref("v.after"))])).then(eb.ref("v.after")).else(eb.ref("it.updated_at")).end(),
+        })));
       const stages = labels.flatMap((p) => (p.stage ? [{ repo: p.repo, number: p.number, stage: "labeled", ...p.stage }] : []));
       if (stages.length) await addStageEvents(db, stages);
     }

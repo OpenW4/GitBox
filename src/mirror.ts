@@ -29,9 +29,9 @@ import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./
 import { effect } from "./db/effects.ts";
 import { section } from "./loop-sections.ts";
 import {
-  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, queueUnmirrored,
+  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
   markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
-  type CommentInsert, type ItemEntry, type ItemRowInput, type SyncPlan, type SyncState,
+  type CommentInsert, type ItemEntry, type ItemRowInput, type StoredUpdate, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
 
@@ -244,8 +244,8 @@ export class Client {
       const typed = r.errors.find((e: Node) => e.type === "FORBIDDEN" || e.type === "NOT_FOUND") ?? r.errors[0];
       throw new GithubError(`graphql error: ${JSON.stringify(r.errors).slice(0, 500)}`, httpStatusOf(r.stderr), typeof typed?.type === "string" ? typed.type : null);
     }
-    // A deleted or transferred item is a NOT_FOUND error beside a null field, and gh exits non-zero; with the repository
-    // present the answer is that null field, which callers handle.
+    // A deleted or transferred item is a NOT_FOUND error beside a null field, and gh exits non-zero; with the repository (or the
+    // repository owner, for newItemsQuery) present the answer is that null field, which callers handle.
     const missingOnly = (r.errors.length > 0 && r.errors.every((e: Node) => e.type === "NOT_FOUND") && (!!r.data?.repository || !!r.data?.repositoryOwner)) || refused !== null;
     if (r.failed && !missingOnly) {
       if (/502|503|504|timeout|eof|connection|unexpected end of json/.test(r.text)) throw new Transient(r.stderr.trim().slice(0, 200));
@@ -349,8 +349,7 @@ function baseRow(repo: string, kind: Kind, n: Node, detail: Detail): ItemRowInpu
   });
   if (detail === "full") {
     Object.assign(r, {
-      maintainer_can_modify: Number(n.maintainerCanModify), mergeable: n.mergeable,
-      review_decision: n.reviewDecision, ci_state: n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+      maintainer_can_modify: Number(n.maintainerCanModify), ...volatileOf(n),
     });
   }
   return r;
@@ -397,6 +396,38 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
   return section("mirror", () => writeNodesNow(...args));
 }
 
+/**
+ * Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page
+ * carries keeps its stored reading until a targeted read of it (after the write) stores the complete one.
+ */
+function gatesOf(nodes: readonly NodeWrite[], readAt: string) {
+  const truncated: { repo: string; number: number }[] = [];
+  const gates = nodes.flatMap((w) => {
+    const o = w.kind === "pr" && w.detail === "full" ? w.n.latestOpinionatedReviews : null;
+    if (!o || !Array.isArray(o.nodes)) return [];
+    if ((o.totalCount ?? 0) > o.nodes.length) { truncated.push({ repo: w.repo, number: w.n.number }); return []; }
+    return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
+  });
+  return { gates, truncated };
+}
+
+/**
+ * Stores the writer opinions of items a page found as the mirror holds them: their rows stay, the opinions are compared and written
+ * like a full write's, and the item core hears a reviewer's changed verdict or the end of failed review reads in the same transaction.
+ */
+async function writeGatesOf(db: Db, nodes: readonly NodeWrite[], readAt: string, client?: Querier): Promise<void> {
+  const { gates, truncated } = gatesOf(nodes, readAt);
+  if (gates.length) {
+    const keys = gates.map((g) => ({ repo: g.repo, number: g.number }));
+    await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", async () => {
+      const before = await mirrorBefore(db, keys, keys);
+      await saveGates(db, gates);
+      await emitMirrorChanges(db, keys, before);
+    });
+  }
+  if (client) for (const t of truncated) await readTruncatedGate(db, client, t.repo, t.number);
+}
+
 async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
   const readAt = opts.readAt ?? iso(new Date());
   const live = appSlug();
@@ -408,15 +439,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?
   })));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
-  // Each open PR's writer opinions (src/merge/changes-requested.ts), when GitHub gave all of them; a PR with more than the page
-  // carries keeps its stored reading until a targeted read of it (after this write) stores the complete one.
-  const truncated: { repo: string; number: number }[] = [];
-  const gates = nodes.flatMap((w) => {
-    const o = w.kind === "pr" && w.detail === "full" ? w.n.latestOpinionatedReviews : null;
-    if (!o || !Array.isArray(o.nodes)) return [];
-    if ((o.totalCount ?? 0) > o.nodes.length) { truncated.push({ repo: w.repo, number: w.n.number }); return []; }
-    return [gateRow(w.repo, w.n.number, writerReviews(o.nodes), w.readAt ?? readAt)];
-  });
+  const { gates, truncated } = gatesOf(nodes, readAt);
   // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
   // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
   // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
@@ -476,7 +499,7 @@ async function readRepoSince(db: Db, client: Querier, name: string, cutoff: stri
       // Each page is stored with the time before its own request: a reading never passes for one made after it.
       let sentAt = iso(new Date());
       for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states, stop), cutoff)) {
-        await noteMissed(db, nodes.map((n: Node) => ({ repo: name, n })));
+        if (pollSeen) noteMissed(await loadStoredUpdates(db, nodes.map((n: Node) => ({ repo: name, number: n.number }))), nodes.map((n: Node) => ({ repo: name, n })));
         await writePage(db, name, kind, detail, nodes, false, sentAt, client);
         sentAt = iso(new Date());
         count += nodes.length;
@@ -567,14 +590,13 @@ let pollSeen: { before: string; count: number; refs: string[] } | null = null;
 /**
  * Counts the items of a page that changed before the grace time where the mirror lacks that change (it stores an older update
  * time, or not the item) and no webhook queued a re-read of it. A change a webhook brought whose re-read is still queued is not a
- * miss, nor is one an earlier read stored (a poll that started before the change and read the item after it).
+ * miss, nor is one an earlier read stored (a poll that started before the change and read the item after it), nor AutoCraft's
+ * own write recorded with its update time (applyLocal).
  */
-async function noteMissed(db: Db, nodes: { repo: string; n: Node }[]): Promise<void> {
+function noteMissed(stored: Map<string, StoredUpdate>, nodes: { repo: string; n: Node }[]): void {
   const seen = pollSeen;
   if (!seen) return;
   const old = nodes.filter((w) => typeof w.n?.updatedAt === "string" && w.n.updatedAt < seen.before);
-  if (!old.length) return;
-  const stored = await loadStoredUpdates(db, old.map((w) => ({ repo: w.repo, number: w.n.number })));
   for (const w of old) {
     const key = `${w.repo}#${w.n.number}`;
     const s = stored.get(key);
@@ -582,6 +604,25 @@ async function noteMissed(db: Db, nodes: { repo: string; n: Node }[]): Promise<v
     seen.count++;
     if (seen.refs.length < 10) seen.refs.push(key);
   }
+}
+
+/** The volatile columns (VOLATILE_COLUMNS) of an open pull request's full read, as the row writer stores them. */
+const volatileOf = (n: Node): StoredUpdate["volatile"] => ({ ci_state: n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null, mergeable: n.mergeable ?? null, review_decision: n.reviewDecision ?? null });
+
+/**
+ * Whether the mirror already holds what a read of `w` found: the item at this update time or later with no re-read queued for it
+ * (a queued one may stand for a change the item row does not show, such as an edited comment, which only a forced write stores),
+ * the same reaction count, and for an open pull request the same CI state, review decision, mergeable state and
+ * maintainer_can_modify (an UNKNOWN reading keeps a known stored one, as the writer does).
+ */
+function holds(s: StoredUpdate | undefined, w: NodeWrite): boolean {
+  if (!s?.mirrored || s.queued || s.updatedAt === null || typeof w.n?.updatedAt !== "string" || s.updatedAt < w.n.updatedAt) return false;
+  if ((w.n.reactionCount?.totalCount ?? null) !== s.reactions) return false;
+  if (w.kind !== "pr" || w.detail !== "full") return true;
+  const v = volatileOf(w.n);
+  return v.ci_state === s.volatile.ci_state && v.review_decision === s.volatile.review_decision
+    && (v.mergeable === s.volatile.mergeable || (v.mergeable === "UNKNOWN" && s.volatile.mergeable !== null))
+    && (w.n.maintainerCanModify === undefined || w.n.maintainerCanModify === null ? s.maintainerCanModify === null : Number(w.n.maintainerCanModify) === s.maintainerCanModify);
 }
 
 /** Indexes of search results GitHub refused for lack of access, when every error of the answer is one; else null. */
@@ -766,18 +807,26 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     if (!items.length) return;
     out.mark = null;
     const inside = settled && progress ? () => progress(settled) : undefined;
-    await noteMissed(db, items);
+    const refs = items.map((w) => ({ repo: w.repo, number: w.n.number }));
+    const stored = await loadStoredUpdates(db, refs);
+    noteMissed(stored, items);
+    // An item the mirror holds at this update time (a read since, or AutoCraft's own write recorded with its time) with no re-read
+    // queued is not written again unless a column that changes without the update time did; only its read time moves and its
+    // writer opinions are stored.
+    const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
     // An item with a re-read queued is written with `force`: a comment edit leaves its row as it was, and the request dropped below
     // is the only thing that would bring the edited text. Before the run started, so each such request is in this read.
-    const stored = await loadStoredUpdates(db, items.map((w) => ({ repo: w.repo, number: w.n.number })));
     const queued = (w: NodeWrite): boolean => stored.get(`${w.repo}#${w.n.number}`)?.queued === true;
-    const forced = items.filter(queued);
-    const plain = items.filter((w) => !queued(w));
+    const forced = items.filter((w) => !held.has(w) && queued(w));
+    const plain = items.filter((w) => !held.has(w) && !queued(w));
     // The mark goes with the last write: a failure of the first leaves it unrecorded, and so the requests undropped.
     if (plain.length) await writeEach(db, plain, { readAt: startedAt, inside: forced.length ? undefined : inside, client });
     if (forced.length) await writeEach(db, forced, { force: true, readAt: startedAt, inside, client });
-    // The page read these items after the deliveries queued until the run started: their re-reads would read them again.
-    await dropSyncRequestsReadBy(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    else if (!plain.length && inside) await db.write(inside);
+    await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    await writeGatesOf(db, [...held], startedAt, client);
+    // The page wrote these items after the deliveries queued until the run started: their re-reads would read them again.
+    await dropSyncRequestsReadBy(db, [...plain, ...forced].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }

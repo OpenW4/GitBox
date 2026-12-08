@@ -1312,6 +1312,8 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
  * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
  * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again.
+ * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
+ * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
@@ -1337,12 +1339,23 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
   const reasons = new Map<number, string>();
   for (const f of findings) if (f.part !== undefined) reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
-  row.parts = row.parts.map((p) => {
-    if (!reasons.has(p.n) || p.state === "dropped") return p;
-    const failed = (p.checkFailed ?? 0) + 1;
-    if (failed >= 2) twice.push(p.n);
-    return { ...p, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
-  });
+  const doHead = task.trigger.doHead;
+  if (doHead !== undefined) {
+    // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
+    // state, with what the check found: the person's instruction may have left it out on purpose, so it is not made again unasked.
+    row.parts = row.parts.map((p) => {
+      if (!targeted.has(p.n) || p.state === "dropped" || p.state === "fixed") return p;
+      const notMade = reasons.get(p.n);
+      return notMade !== undefined ? { ...p, notMade } : { ...p, state: "fixed", fixedAt: doHead };
+    });
+  } else {
+    row.parts = row.parts.map((p) => {
+      if (!reasons.has(p.n) || p.state === "dropped") return p;
+      const failed = (p.checkFailed ?? 0) + 1;
+      if (failed >= 2) twice.push(p.n);
+      return { ...p, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+    });
+  }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
 }
 

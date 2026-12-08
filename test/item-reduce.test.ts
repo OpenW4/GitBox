@@ -979,6 +979,35 @@ test("a yes on an issue review that recommends implementing starts the implement
   assert.doesNotMatch(yes.line, /Closing/);
 });
 
+test("a push do that answers a review's recommendation records the question and the open parts it names", () => {
+  const by = { login: "mira", at: at(2), via: "github" as const };
+  const live = { pushing: null, readOnly: [] };
+  const parts: ItemRow["parts"] = [
+    { n: 1, title: "Misnamed flag", source: "review", blocking: false, state: "listed" },
+    { n: 2, title: "Old helper", source: "review", blocking: false, state: "fixed" },
+    { n: 3, title: "Drops the last row", source: "review", blocking: true, state: "listed" },
+    { n: 4, title: "No test", source: "review", blocking: false, state: "planned" },
+  ];
+  const r = rowOf(1, { state: "asking", goal: "review", started: { ...by, at: T0 }, acceptedHead: "h1", parts });
+  const question = (recommendation: Command[], proposal = false): Question => ({
+    id: 6, item: key(1), kind: "recommendation", text: "Fix them, then merge.", options: [], recommendation, askedAt: T0, inbox: ["mira"], state: "open", taskId: 5,
+    cause: { kind: "recommendation", head: "h1", taskId: 5, ...(proposal && { proposal: { from: "lee" } }) },
+  });
+  const answer = (commands: Command[], q: Question) => applyCommands(r, commands, by, { question: q, head: "h1", live }).tasks.find((t) => t.kind === "do")?.trigger;
+  const named = question([{ word: "fix", parts: [1, 2, 3] }, { word: "merge", fullReview: false }]);
+  const doIt: Command[] = [{ word: "do", instructions: "rename it and keep the row", form: "push" }];
+  assert.deepEqual([answer(doIt, named)?.questionId, answer(doIt, named)?.parts], [6, [1, 3]], "the part fixed already is left out");
+  const words = answer([{ word: "answer", instructions: "rename it and keep the row" }], named);
+  assert.deepEqual([words?.questionId, words?.parts], [6, [1, 3]], "free words that become a do record the same");
+  const fixUp = answer(doIt, question([{ word: "fix", parts: null }]));
+  assert.deepEqual(fixUp?.parts, [1, 3, 4], "a fix-up's recommendation names every listed and planned part");
+  // An answer that runs a fix of its own, or a proposal of a person's own words, records none.
+  const withFix = answer([...doIt, { word: "fix", parts: [3] }], named);
+  assert.deepEqual([withFix?.questionId, withFix?.parts], [undefined, undefined]);
+  const proposal = answer(doIt, question([{ word: "fix", parts: [1] }], true));
+  assert.deepEqual([proposal?.questionId, proposal?.parts], [undefined, undefined]);
+});
+
 test("a fix-up or a review and implement on an item whose review has ended acts on it at once, with no new review", () => {
   const mira = { login: "mira", at: T0, via: "github" as const };
   const by = { ...mira, at: at(5) };

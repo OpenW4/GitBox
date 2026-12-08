@@ -404,11 +404,25 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** A command's words as a task takes them: the person's as its instruction, a chosen option's on the trigger only (TaskTrigger.chose). */
   const wordsOf = (c: { instructions: string; chosen?: true }): { instruction: string; chose?: string } =>
     c.chosen ? { instruction: choiceLine(by.login), chose: c.instructions } : { instruction: c.instructions };
-  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string): TaskSpec => ({
+  const doSpec = (instruction: string | null, form: "push" | "read-only", preset?: "autorepin", chose?: string, extra: TaskTrigger = {}): TaskSpec => ({
     item: row.item, kind: "do", scope: form, pushes: pushesOf("do", form), instruction,
-    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}) },
+    trigger: { ...(preset ? { preset, ...repinOf(instruction, o.tracked) } : {}), replyTo, ...(o.said ? { said: o.said } : {}), ...(chose !== undefined ? { chose } : {}), ...extra },
     requestedBy: by, headAtStart: o.head,
   });
+  /**
+   * A push `do` (or free words that become one) that answers a review's recommendation on a PR, in place of it: the question and the
+   * parts that recommendation names for fixing that are still open (every listed and planned part for a fix-up). Its push owes a
+   * fix-check of those parts (src/item/facts.ts owesCheck), whose end marks the ones it made fixed. Nothing when the answer runs a
+   * `fix` of its own, or the question is a proposal of a person's own words.
+   */
+  const answeredParts = (): TaskTrigger => {
+    const q = o.question;
+    if (!q || q.state !== "open" || q.kind !== "recommendation" || proposalOf(q) || r.kind !== "pr" || !answersQuestion(commands) || list.some((c) => c.word === "fix")) return {};
+    const open = r.parts.filter(isOpen).map((p) => p.n);
+    const named = new Set<number>();
+    for (const c of q.recommendation) if (c.word === "fix") for (const n of c.parts ?? open) if (open.includes(n)) named.add(n);
+    return named.size ? { questionId: q.id, parts: [...named].sort((a, b) => a - b) } : {};
+  };
   /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
@@ -632,7 +646,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       }
       case "do": {
         const words = wordsOf(c);
-        const spec = doSpec(words.instruction, c.form, undefined, words.chose);
+        const spec = doSpec(words.instruction, c.form, undefined, words.chose, c.form === "push" ? answeredParts() : {});
         if (c.form === "read-only") {
           tasks.push(spec);
           lines.push(t("Asked: {what}", { what: c.instructions }));
@@ -644,7 +658,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         const again = taskAgain(o.question, o.asker);
         const words = wordsOf(c);
         if (!again) {
-          placePushing(doSpec(words.instruction, "push", undefined, words.chose), c.instructions);
+          placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;
         }
         const instruction = c.chosen ? withLine(again.instruction, words.instruction) : answeredInstruction(again.instruction, by.login, c.instructions);
