@@ -4,8 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { notifyJobsReady, wakeJobs, wakeKey, wakeUpdate } from "../jobs/index.ts";
-import { JOBS_READY_CHANNEL } from "../jobs/workers.ts";
+import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
@@ -276,24 +275,27 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
     return patch.state === "cancelled" ? ended : eb.and([ended, eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
       .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))]);
   };
-  if (db.dialect === "postgres" && (ends || wakes || q.defers())) {
-    // One statement: the move, the older runs' records and the wake of the job parked on the task, which run only when the move matched.
+  if (db.dialect === "postgres" && (ends || q.defers())) {
+    // One statement: the move and the older runs' records, which are dropped only when the move matched. The wake is a statement
+    // of its own after it: a park that held the task's row while the move waited is seen only by a statement that starts later.
     const k = q.k as any;
-    const at = new Date().toISOString();
     return db.write(async () => {
-      let qb = k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"));
       const moved = (eb: kx.AnyEb) => eb.exists(eb.selectFrom("t").select(eb.lit(1).as("one")));
+      let qb = k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"));
       if (ends) qb = qb.with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"));
-      if (wakes) qb = qb.with("w", () => wakeUpdate(db, [wakeKey.task(id)], at).where(moved).returning("dispatched_at"));
-      // Deferred in a pipelined write (predicted: moved): a dispatched job's NOTIFY goes from the statement itself, at the commit.
+      // Deferred in a pipelined write (predicted: moved). The wake is a second deferred statement queued after the move's: the
+      // server runs a message's statements in turn, each READ COMMITTED statement with a snapshot taken when it starts, so the
+      // wake's snapshot is taken after the move's lock wait ended and sees a park that held the row meanwhile. A move that did
+      // not match fails its check, which aborts the transaction before the wake runs; the write then runs again without the
+      // pipeline, on the paths below.
       if (q.defers()) {
-        await q.defer(qb.selectNoFrom((eb: kx.AnyEb) => [kx.deferredCheck("t", 1, `task ${id} move`),
-          ...(wakes ? [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified")] : [])]));
+        await q.defer(qb.selectNoFrom([kx.deferredCheck("t", 1, `task ${id} move`)]));
+        if (wakes) await deferWakeJobs(db, [wakeKey.task(id)]);
         return true;
       }
-      const row = await q.get(qb.selectFrom("t").select(wakes ? ["t.id", (eb: kx.AnyEb) => eb.exists(eb.selectFrom("w").select(eb.lit(1).as("one")).where("w.dispatched_at", "is not", null)).as("dispatched")] : ["t.id"]));
+      const row = await q.get(qb.selectFrom("t").select(["t.id"]));
       if (!row) return false;
-      if (wakes && (row as { dispatched?: boolean }).dispatched) await notifyJobsReady(db);
+      if (wakes) await wakeJobs(db, [wakeKey.task(id)]);
       return true;
     });
   }
@@ -424,8 +426,8 @@ export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedA
     const pairs = part.map((s): [string, number] => [s.item.repo, s.item.number]);
     const t = triesQueries(db, want, pairs);
     const [taskRows, runRows] = await Promise.all([q.all(t.tasks, { label: "task.triesAtMany.tasks" }), q.all(t.runs, { label: "task.triesAtMany.runs" })]);
-    tasks.push(...taskRows);
-    runs.push(...runRows);
+    for (const r of taskRows) tasks.push(r);
+    for (const r of runRows) runs.push(r);
   }
   const out = triesOfMany({ tasks, runs }, specs, releasedAt);
   await carryOwnChains(db, specs.flatMap((s) => (s.head === null ? [] : [{ item: s.item, head: s.head, since: s.since, out: out.get(keyOf(s.item))! }])));
@@ -478,7 +480,7 @@ export function carryCandidatesQuery(db: Db, want: AliasedExpression<{ repo: str
     .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
     .where(kx.refIn(db, "t", pairs)).where("k.head", "is not", null).where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"])
     .where((eb) => eb.or([eb("t.head_at_start", "=", eb.ref("k.head")), eb("t.head_at_start", "in", ownChainQuery(db, pairs).clearSelect().clearOrderBy()
-      .select("t.head_at_start").whereRef("t.repo", "=", "k.repo" as never).whereRef("t.number", "=", "k.number" as never))]))
+      .select("t.head_at_start").where("t.repo", "=", kx.ref<string>("k.repo")).where("t.number", "=", kx.ref<number>("k.number")))]))
     .orderBy("t.id");
 }
 

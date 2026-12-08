@@ -93,11 +93,11 @@ export function authorCommentStatsQuery(db: Db, want: AliasedExpression<{ repo: 
     .groupBy(["c.repo", "c.number", "k.author"]);
 }
 
-/** The rows of authorCommentStatsQuery by ref, then by author. `authors` may arrive parsed when the rows were read as JSON. */
+/** The rows of authorCommentStatsQuery by ref, then by author. */
 export function authorCommentStatsFrom(rows: readonly unknown[]): Map<RefKey, Map<string, CommentStats>> {
   const out = new Map<RefKey, Map<string, CommentStats>>();
-  for (const r of rows as { repo: string; number: number; for_author: string; n: number; newest: string | null; length: number | null; urls: number; authors: string | { author: string }[] | null }[]) {
-    const authors = typeof r.authors === "string" || r.authors === null ? kx.parseJsonRows<{ author: string }>(r.authors) : r.authors;
+  for (const r of rows as { repo: string; number: number; for_author: string; n: number; newest: string | null; length: number | null; urls: number; authors: string | null }[]) {
+    const authors = kx.parseJsonRows<{ author: string }>(r.authors);
     const key = refKey(r.repo, Number(r.number));
     (out.get(key) ?? out.set(key, new Map()).get(key)!).set(r.for_author, {
       n: Number(r.n), newest: r.newest, length: Number(r.length ?? 0), hasUrls: Number(r.urls) > 0, authors: authors.map((a) => a.author),

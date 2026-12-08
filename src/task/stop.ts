@@ -76,7 +76,8 @@ export async function liveWorkOf(db: Db, task: Task): Promise<{ runs: TaskRun[];
  * task); a pushing task's gate build tasks are cancelled once the caller's transaction commits. A pushing session stays for the item's next task, which reseeds it; it
  * ends with the item (endItemSessions). A task that ended `done` (its last run lost with no try left, or any outcome) has only
  * its gate build tasks cancelled: a lost run leaves them for the next try (src/runner/core-steps.ts lose). Live or gone tasks
- * are left alone. `known`: tasks the caller holds as they stand now, used in place of a read.
+ * are left alone. `known`: tasks the caller holds, used in place of a read; their `state` must be current, while what a move
+ * patches beside it (outcome, result, end time) may be as read earlier.
  */
 export async function stopTasks(db: Db, ids: readonly number[], at: string, known?: ReadonlyMap<number, Task>): Promise<void> {
   for (const id of new Set(ids)) {

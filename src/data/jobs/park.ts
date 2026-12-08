@@ -113,13 +113,6 @@ export async function markSavedVersion(db: Db, id: number, version: number): Pro
     .where((eb) => eb.or([eb("saved_version", "is", null), eb("saved_version", "<", version)]))));
 }
 
-/** The update that wakes the parked jobs waiting for any of `keys` (valid ones, see wakeKey), for a statement of a caller's own (moveTask). */
-export const wakeUpdate = (db: Db, keys: readonly string[], at: string) => queryDb(db).k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
-  .where((eb) => eb.or(keys.map((key) => kx.like(db, "wake_key", eb.val(`%|${key}|%`)))));
-
-/** Sends the notify a wake of a dispatched job owes (wakeJobs), inside the write that woke it. */
-export const notifyJobsReady = jobsReady;
-
 /**
  * Wakes the parked jobs that wait for any of `keys`: back to `queued`, where the runner starts them as resumed jobs, or (dispatched
  * ones, see woken) a job worker claims them; for those a NOTIFY on JOBS_READY_CHANNEL goes out in the same transaction. Called inside
@@ -137,13 +130,31 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
   return await atomically(db, parts.length + 1, async () => {
     let n = 0, dispatched = false;
     for (const part of parts) {
-      const rows = await q.all(wakeUpdate(db, part.map((p) => p.key), at).returning("dispatched_at"));
+      const rows = await q.all(q.k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
+        .where((eb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at"));
       n += rows.length;
       dispatched ||= rows.some((r) => r.dispatched_at !== null);
     }
     if (dispatched) await jobsReady(db);
     return n;
   });
+}
+
+/**
+ * wakeJobs as writes deferred in the open pipelined write (QueryDb.defer, Postgres): each a statement of its own, sent after the
+ * statements queued before it; a dispatched job's NOTIFY goes from the statement itself (pg_notify, delivered at the commit as
+ * Db.notify's is). The woken count is not known when it returns.
+ */
+export async function deferWakeJobs(db: Db, keys: readonly string[]): Promise<void> {
+  const list = [...new Set(keys)].filter((k) => KEY.test(k));
+  const q = queryDb(db);
+  const k = q.k as any;
+  const at = new Date().toISOString();
+  for (const part of kx.batches(list.map((key) => ({ key })))) {
+    await q.defer(k.with("w", () => k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
+      .where((eb: kx.AnyEb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at"))
+      .selectNoFrom((eb: kx.AnyEb) => [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified")]));
+  }
 }
 
 /**

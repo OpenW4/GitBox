@@ -153,6 +153,14 @@ export interface QueryOpts {
   label?: string;
 }
 
+/** What `db.meter` counted at one call site (DbStats.sites). */
+export interface DbSiteStats {
+  statements: number;
+  roundTrips: number;
+  rows: number;
+  ms: number;
+}
+
 /** What `db.meter` counted. */
 export interface DbStats {
   /** Logical statements: each Kysely query, raw statement and script, and each member of a fused wave. BEGIN and COMMIT are not statements. */
@@ -165,6 +173,18 @@ export interface DbStats {
   ms: number;
   /** External effects (`effect()` in src/db/effects.ts): GitHub calls, model calls, build launches. */
   effects: number;
+  /**
+   * The statements, round trips, rows and time above per call site; over all sites they add up to the totals. A statement's
+   * site is its loader's label, or the code that first sent its text in this process (one stack is captured per new text, at
+   * most a few thousand texts; past that a text's first characters). A text is known by its first 1,000 characters, so longer
+   * texts that share them count under one site. A write transaction's BEGIN, locks and COMMIT count under the write's call
+   * site; a read snapshot's under their text; the one round trip of a batch sent as one, BEGIN and COMMIT included, under its
+   * first statement's site; a fused wave's one round trip under its members' sites, sorted and joined with " + ". A pipelined
+   * write's message (WriteOptions.pipeline) counts each statement it carries, deferred ones included, under that statement's
+   * site, and its one round trip under the site of the statement whose issue sent it (BEGIN included), or under the write's
+   * call site for the message its COMMIT ends; a lone write's one message (WriteOptions.lone) under its statement's site.
+   */
+  sites: Map<string, DbSiteStats>;
 }
 
 export interface ListenOptions {

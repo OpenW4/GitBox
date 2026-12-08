@@ -1,6 +1,8 @@
 // The repo-wide rows item facts read (src/item/facts-context.ts), in one statement: a SELECT whose columns are the rows of each part
 // as JSON, plus the change counters (src/db/live.ts) of the topics the caller names, all from one snapshot. A part given the
-// counters it was read at is read again only when one of its topics' counters moved since; otherwise its column is NULL.
+// counters it was read at is read again only when one of its topics' counters moved since; otherwise its column is NULL. A caller's
+// extra reads (the routing view, the environments and the workspace slot use of a facts load, src/item/facts-context.ts fold) are
+// columns of the same statement, each `x_<name>`, read under the same rule with the counters of the topics they name.
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";

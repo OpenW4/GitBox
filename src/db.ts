@@ -583,6 +583,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["jobs", "db_round_trips", "INTEGER"],
   ["jobs", "db_ms", "INTEGER"],
   ["jobs", "effects", "INTEGER"],
+  // The job's statements by call site, over all its runs: a JSON array of { site, statements, roundTrips, rows, ms }, the top
+  // sites by round trips and the rest as one "other" entry, adding up to db_statements (src/data/jobs/db-sites.ts).
+  ["jobs", "db_sites", "TEXT"],
   // A step's daily-limit reset (copied from limit_reset_at:<step>); limit_set 0: the row only records a reset and the step's default limit applies.
   ["stage_limits", "reset_at", "TEXT"],
   ["stage_limits", "limit_set", "INTEGER NOT NULL DEFAULT 1"],

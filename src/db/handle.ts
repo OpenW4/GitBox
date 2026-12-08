@@ -1,6 +1,7 @@
 // The Db handle over one backend engine: transaction routing through AsyncLocalStorage, the statement API and the
 // observers. Backend specifics (dialect, drivers, BEGIN forms, statement execution) live in the engine.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, QueryResult, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
@@ -8,7 +9,7 @@ import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, lockId,
 import { isConflict, isDeferredMismatch } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteRejoin, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
-import type { BatchResult, DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
+import type { BatchResult, DB, DbEvent, DbSiteStats, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
 import type { QueryDb } from "./query-db.ts";
 import { refuseEnded } from "../runner/job-scope.ts";
 
@@ -40,6 +41,8 @@ export interface Tx {
   noWriter?: boolean;
   /** The write's call site (#transaction): the key of the domains its site joined, and of the undeclared-write log. */
   site?: Error;
+  /** `site` as a meter's site key (DbStats.sites), made once per transaction at its first use. */
+  siteKey?: string;
   /**
    * Set by #declaredWrite on an outermost write: the domains beyond its declared ones to take as session locks before BEGIN,
    * should the engine run it SERIALIZABLE (src/db/write-mode.ts, joins). Called once per try, at BEGIN.
@@ -95,6 +98,12 @@ export interface EngineContext {
   emit(e: DbEvent): void;
   /** The counts of the meter running in the current async context (`db.meter`), which engines add round trips and time to. */
   meter(): DbStats | undefined;
+  /**
+   * That meter's entry (DbStats.sites) for the round trip or statement `text` now sent: under the site of the handle's statement
+   * that sends it, else of the open write transaction (its BEGIN, locks, savepoints and COMMIT), else under the text's first
+   * characters. Undefined outside a meter.
+   */
+  meterSite(text: string): DbSiteStats | undefined;
   /** The site observers see for a statement `together` sends for several callers (their labels or call sites). */
   site(): string | undefined;
 }
@@ -252,6 +261,65 @@ export function callSite(e: Error): string {
   return "";
 }
 
+/** The checkout's directory, which a site's paths are cut to start after. */
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const ROOT_URL = pathToFileURL(ROOT).href;
+
+/** A call site with its path from the checkout: `loadThing (src/data/x.ts:12:5)`. */
+const shortSite = (site: string): string => site.replaceAll(ROOT_URL, "").replaceAll(ROOT, "");
+
+/** Most statement texts textSite keeps a call site for. */
+const TEXT_SITES = 2000;
+/** The characters of a text that key it in textSites, so the cache stays within a few megabytes. */
+const TEXT_KEY_CHARS = 1000;
+const textSites = new Map<string, string>();
+
+/** A statement's first characters, as a site where no call site is known. */
+const textHead = (text: string): string => text.slice(0, 200).replace(/\s+/g, " ").trim().slice(0, 80);
+
+/**
+ * The call site a meter counts a statement text under (DbStats.sites): the code that first sent it in this process. One stack
+ * is captured per new text, never per statement; past TEXT_SITES texts a new one counts under its first characters.
+ */
+function textSite(text: string): string {
+  const key = text.length > TEXT_KEY_CHARS ? text.slice(0, TEXT_KEY_CHARS) : text;
+  let site = textSites.get(key);
+  if (site === undefined) {
+    if (textSites.size >= TEXT_SITES) return textHead(text);
+    site = shortSite(callSite(siteError())) || textHead(text);
+    // A copy of a cut key: a slice would keep the whole text alive. Copied as UTF-16, which keeps a surrogate pair the cut split.
+    textSites.set(key === text ? key : Buffer.from(key, "utf16le").toString("utf16le"), site);
+  }
+  return site;
+}
+
+/** The entry of `key` in meter `m`'s sites, made on first use. */
+function siteStats(m: DbStats, key: string): DbSiteStats {
+  let s = m.sites.get(key);
+  if (!s) m.sites.set(key, (s = { statements: 0, roundTrips: 0, rows: 0, ms: 0 }));
+  return s;
+}
+
+/** Counts `statements` and `rows` in meter `m`, in its totals and under `key`. */
+function count(m: DbStats | undefined, key: string | undefined, statements: number, rows: number): void {
+  if (!m || key === undefined) return;
+  m.statements += statements;
+  m.rows += rows;
+  const s = siteStats(m, key);
+  s.statements += statements;
+  s.rows += rows;
+}
+
+/** Most member sites the key of a fused wave's round trip names. */
+const JOINED_SITES = 4;
+
+/** The site a fused wave's one round trip counts under: its members' sites, sorted, joined with " + "; undefined outside a meter. */
+function joinedSite(keys: readonly (string | undefined)[]): string | undefined {
+  const all = [...new Set(keys.filter((k): k is string => k !== undefined))].sort();
+  if (!all.length) return undefined;
+  return all.length > JOINED_SITES ? `${all.slice(0, JOINED_SITES).join(" + ")} + ${all.length - JOINED_SITES} more` : all.join(" + ");
+}
+
 /**
  * A write result without an insert id: Postgres has no lastInsertRowid. Reading it throws, so code that relies on it fails
  * where it reads it instead of using 0 as a key; such statements add RETURNING.
@@ -330,6 +398,8 @@ interface Member {
   label?: string;
   /** What observers see as its site; only taken while an observer asks for sites. */
   site?: string;
+  /** Its meter's site key (DbStats.sites); undefined outside a meter. */
+  key?: string;
   resolve(rows: readonly unknown[]): void;
   reject(e: unknown): void;
 }
@@ -385,6 +455,8 @@ export class Handle implements QueryDb {
   readonly #meters = new AsyncLocalStorage<DbStats>();
   /** The site of the statement a wave sends for several callers, for observers. */
   readonly #site = new AsyncLocalStorage<string>();
+  /** Inside a meter: the site key (DbStats.sites) of the statement being sent, which its round trips count under. */
+  readonly #tripSite = new AsyncLocalStorage<string>();
   readonly #observers = new Set<(e: DbEvent) => void>();
   /** Observers that asked for call sites. */
   #siteObservers = 0;
@@ -399,6 +471,12 @@ export class Handle implements QueryDb {
       sites: () => this.#siteObservers > 0,
       emit: (e) => this.#emit(e),
       meter: () => this.#meters.getStore(),
+      meterSite: (text) => {
+        const m = this.#meters.getStore();
+        if (!m) return undefined;
+        const tx = this.#als.getStore();
+        return siteStats(m, this.#tripSite.getStore() ?? (tx?.site ? this.#txKey(tx) : textHead(text)));
+      },
       site: () => this.#site.getStore(),
     });
     this.dialect = this.#engine.dialect;
@@ -407,6 +485,16 @@ export class Handle implements QueryDb {
 
   #emit(e: DbEvent): void {
     for (const o of this.#observers) o(e);
+  }
+
+  /** A write transaction's site key (DbStats.sites): its call site, worked out once per transaction. */
+  #txKey(tx: Tx): string {
+    return (tx.siteKey ??= (tx.site && shortSite(callSite(tx.site))) || "a write transaction");
+  }
+
+  /** Runs `fn`, the sending of one statement, with its round trips counted under `key` (a meter's site), when given. */
+  #underSite<T>(key: string | undefined, fn: () => Promise<T>): Promise<T> {
+    return key === undefined ? fn() : this.#tripSite.run(key, fn);
   }
 
   /** The open transaction of this async context; a closed one is a call that outlived it. */
@@ -466,23 +554,24 @@ export class Handle implements QueryDb {
    */
   async #query(q: Compilable<unknown>, c: CompiledQuery<unknown>, k: Kysely<DB>, o: QueryOpts | undefined): Promise<readonly unknown[]> {
     const m = this.#meters.getStore();
-    if (m) m.statements++;
+    const key = m && (o?.label ?? textSite(c.sql));
+    count(m, key, 1, 0);
     const t = this.#together.getStore();
     let rows: readonly unknown[];
     if (t?.open && c.query.kind === "SelectQueryNode") {
       const node = (q as Partial<OperationNodeSource>).toOperationNode?.();
-      rows = node?.kind === "SelectQueryNode" ? await this.#join(t, k, node as SelectQueryNode, c, o) : await this.#direct(c, k, o);
+      rows = node?.kind === "SelectQueryNode" ? await this.#join(t, k, node as SelectQueryNode, c, o, key) : await this.#direct(c, k, o, key);
     } else {
       if (t && c.query.kind !== "SelectQueryNode") await this.#flush(k);
-      rows = await this.#direct(c, k, o);
+      rows = await this.#direct(c, k, o, key);
     }
-    if (m) m.rows += rows.length;
+    count(m, key, 0, rows.length);
     return rows;
   }
 
-  async #direct(c: CompiledQuery<unknown>, k: Kysely<DB>, o: QueryOpts | undefined): Promise<readonly unknown[]> {
+  async #direct(c: CompiledQuery<unknown>, k: Kysely<DB>, o: QueryOpts | undefined, key: string | undefined): Promise<readonly unknown[]> {
     try {
-      return await this.#execute(c, k);
+      return await this.#underSite(key, () => this.#execute(c, k));
     } catch (e) {
       throw labelled(e, o?.label);
     }
@@ -506,7 +595,7 @@ export class Handle implements QueryDb {
   }
 
   /** Queues a read in the wave of `k`, which goes out at the end of this turn (or earlier, when a write flushes it). */
-  #join(t: Together, k: Kysely<DB>, node: SelectQueryNode, c: CompiledQuery<unknown>, o: QueryOpts | undefined): Promise<readonly unknown[]> {
+  #join(t: Together, k: Kysely<DB>, node: SelectQueryNode, c: CompiledQuery<unknown>, o: QueryOpts | undefined, key: string | undefined): Promise<readonly unknown[]> {
     let wave = t.waves.get(k);
     if (!wave) {
       const w: Wave = { k, members: [] };
@@ -522,7 +611,7 @@ export class Handle implements QueryDb {
     }
     const site = this.#siteObservers ? (o?.label ?? callSite(siteError())) : undefined;
     const members = wave.members;
-    return new Promise((resolve, reject) => members.push({ node, c, alone, label: o?.label, site, resolve, reject }));
+    return new Promise((resolve, reject) => members.push({ node, c, alone, label: o?.label, site, key, resolve, reject }));
   }
 
   /** Sends `w` once; later reads in `t` on its Kysely form a new wave. Never rejects: each member gets its own outcome. */
@@ -553,7 +642,7 @@ export class Handle implements QueryDb {
   /** Runs one read, or several identical ones as one, on `k`. */
   async #lone(k: Kysely<DB>, same: readonly Member[]): Promise<void> {
     try {
-      const rows = await this.#execute(same[0]!.c, k);
+      const rows = await this.#underSite(same[0]!.key, () => this.#execute(same[0]!.c, k));
       same.forEach((m, i) => m.resolve(i ? copies(rows) : rows));
     } catch (e) {
       for (const m of same) m.reject(labelled(e, m.label));
@@ -594,7 +683,8 @@ export class Handle implements QueryDb {
   async #fuseChunk(k: Kysely<DB>, chunk: readonly Member[][]): Promise<void> {
     let row: Row | undefined;
     try {
-      row = (await this.#onTx(k, this.#engine.fuse!(k, chunk.map((same) => same[0]!.node)))).rows[0];
+      const fused = this.#engine.fuse!(k, chunk.map((same) => same[0]!.node));
+      row = (await this.#underSite(joinedSite(chunk.flatMap((same) => same.map((m) => m.key))), () => this.#onTx(k, fused))).rows[0];
     } catch (e) {
       // One statement: its error is every member's.
       for (const same of chunk) for (const m of same) m.reject(labelled(e, m.label));
@@ -718,10 +808,10 @@ export class Handle implements QueryDb {
 
   async meter<T>(fn: () => Promise<T>): Promise<{ value: T; stats: DbStats }> {
     const parent = this.#meters.getStore();
-    const stats: DbStats = { statements: 0, roundTrips: 0, rows: 0, ms: 0, effects: 0 };
+    const stats: DbStats = { statements: 0, roundTrips: 0, rows: 0, ms: 0, effects: 0, sites: new Map() };
     try {
       const value = await whileBusy(this, () => this.#meters.run(stats, fn));
-      return { value, stats: { ...stats } };
+      return { value, stats: { ...stats, sites: new Map([...stats.sites].map(([key, s]) => [key, { ...s }])) } };
     } finally {
       if (parent) {
         parent.statements += stats.statements;
@@ -729,6 +819,13 @@ export class Handle implements QueryDb {
         parent.rows += stats.rows;
         parent.ms += stats.ms;
         parent.effects += stats.effects;
+        for (const [key, s] of stats.sites) {
+          const p = siteStats(parent, key);
+          p.statements += s.statements;
+          p.roundTrips += s.roundTrips;
+          p.rows += s.rows;
+          p.ms += s.ms;
+        }
       }
     }
   }
@@ -756,8 +853,9 @@ export class Handle implements QueryDb {
     const compiled = q.compile();
     this.#refuseInRead(compiled.query.kind === "SelectQueryNode");
     const m = this.#meters.getStore();
-    if (m) m.statements++;
-    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.#onTx(this.k, compiled)));
+    const key = m && textSite(compiled.sql);
+    count(m, key, 1, 0);
+    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.#underSite(key, () => this.#onTx(this.k, compiled))));
     const changes = Number(r.numAffectedRows ?? 0n);
     return this.dialect === "postgres" ? withoutInsertId(changes) : { changes, lastInsertRowid: Number(r.insertId ?? 0n) };
   }
@@ -767,10 +865,11 @@ export class Handle implements QueryDb {
       refuseEnded();
       if (op === "run") this.#refuseInRead(SELECT_TEXT.test(text));
       const m = this.#meters.getStore();
-      if (m) m.statements++;
-      const go = () => this.#engine.exec(op, text, args, this.#current());
+      const key = m && textSite(text);
+      count(m, key, 1, 0);
+      const go = () => this.#underSite(key, () => this.#engine.exec(op, text, args, this.#current()));
       const r = op === "run" ? await this.#settingsWrite(text, () => this.#forgetting(go)) : await go();
-      if (m && op !== "run") m.rows += Array.isArray(r) ? r.length : r ? 1 : 0;
+      if (op !== "run") count(m, key, 0, Array.isArray(r) ? r.length : r ? 1 : 0);
       return r;
     };
     async function* iterate(args: Args): AsyncGenerator<Row> {
@@ -834,8 +933,9 @@ export class Handle implements QueryDb {
   async script(text: string): Promise<void> {
     this.#refuseInRead(SELECT_TEXT.test(text));
     const m = this.#meters.getStore();
-    if (m) m.statements++;
-    return await this.#forgetting(() => this.#engine.script(text, this.#current()));
+    const key = m && textSite(text);
+    count(m, key, 1, 0);
+    return await this.#forgetting(() => this.#underSite(key, () => this.#engine.script(text, this.#current())));
   }
 
   async read<T>(fn: () => Promise<T>): Promise<T> {
@@ -870,9 +970,13 @@ export class Handle implements QueryDb {
     if (!tx || !this.defers() || !this.#engine.defer) throw new Error("db.defer outside a pipelined write transaction");
     // Reads waiting in a `together` wave were issued before the write: they go first, as for any write (#all).
     if (this.#together.getStore() && tx.trx) await this.#flush(tx.trx);
+    const compiled = q.compile();
+    // Counted under its own site, as a statement sent at once is; its rows once the message that carries it is answered.
     const m = this.#meters.getStore();
-    if (m) m.statements++;
-    this.#engine.defer(q.compile(), tx, o);
+    const key = m && textSite(compiled.sql);
+    count(m, key, 1, 0);
+    const onRows = o.onRows;
+    this.#engine.defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } });
   }
 
   requireWriter(why: string, keys?: readonly string[]): void {
@@ -904,9 +1008,11 @@ export class Handle implements QueryDb {
     if (tx?.mode !== "write") throw new Error(`db.lockStreams(${keys.join(", ")}) outside a write transaction`);
     const missing = tx.shared ? locks.filter((l) => !tx.locks!.includes(l.key)) : locks;
     if (!missing.length) return;
+    // Counted under the transaction's site, as its other locks are.
     const m = this.#meters.getStore();
-    if (m) m.statements++;
-    await this.#engine.script(domainLockSql(missing).join("; "), tx);
+    const key = m && this.#txKey(tx);
+    count(m, key, 1, 0);
+    await this.#underSite(key, () => this.#engine.script(domainLockSql(missing).join("; "), tx));
   }
 
   /**
@@ -1087,8 +1193,11 @@ export class Handle implements QueryDb {
     refuseEnded();
     const compiled = qs.map((q) => q.compile());
     if (!compiled.length) return [];
+    // Each statement counts under its own site; the one round trip that sends them all under the first one's.
     const m = this.#meters.getStore();
-    if (m) m.statements += compiled.length;
+    const keys = m && compiled.map((c) => textSite(c.sql));
+    if (keys) for (const key of keys) count(m, key, 1, 0);
+    const key = keys?.[0];
     const send = this.#engine.batch?.bind(this.#engine);
     const settings = compiled.find((c) => SETTINGS_WRITE.test(c.sql))?.sql ?? "";
     return await this.#forgetting(() => this.#settingsWrite(settings, async () => {
@@ -1098,25 +1207,28 @@ export class Handle implements QueryDb {
       // is not committed here: #transaction ends it.
       if (cur) {
         const commit = !!opts.commit && cur.restart === undefined && cur.conflict === undefined && cur.rejoin === undefined;
-        return await this.#transaction("write", async () => (send ? await send(compiled, cur, { commit }) : await this.#inTurn(compiled)), opts);
+        return await this.#transaction("write", async () => (send ? await this.#underSite(key, () => send(compiled, cur, { commit })) : await this.#inTurn(compiled, keys)), opts);
       }
-      if (!send) return await this.write(() => this.#inTurn(compiled), opts);
-      return await this.#sendBatch(send, compiled, opts);
+      if (!send) return await this.write(() => this.#inTurn(compiled, keys), opts);
+      return await this.#sendBatch(send, compiled, opts, key);
     }));
   }
 
-  /** A batch's statements one after another, in the open transaction (SQLite). */
-  async #inTurn(compiled: readonly CompiledQuery[]): Promise<BatchResult[]> {
+  /** A batch's statements one after another, in the open transaction (SQLite); `keys`: their meter's sites. */
+  async #inTurn(compiled: readonly CompiledQuery[], keys: readonly string[] | undefined): Promise<BatchResult[]> {
     const out: BatchResult[] = [];
-    for (const c of compiled) {
-      const r = await this.k.executeQuery(c);
+    for (const [i, c] of compiled.entries()) {
+      const r = await this.#underSite(keys?.[i], () => this.k.executeQuery(c));
       out.push({ rows: [...r.rows] as Row[], changes: Number(r.numAffectedRows ?? 0n) });
     }
     return out;
   }
 
-  /** A batch as a write transaction of its own, sent in one round trip; under domains or serializable, run again after a conflict (as #declaredWrite). */
-  async #sendBatch(send: NonNullable<Engine["batch"]>, compiled: readonly CompiledQuery[], opts: WriteOptions): Promise<BatchResult[]> {
+  /**
+   * A batch as a write transaction of its own, sent in one round trip; under domains or serializable, run again after a conflict
+   * (as #declaredWrite). `key`: the meter's site its round trips count under.
+   */
+  async #sendBatch(send: NonNullable<Engine["batch"]>, compiled: readonly CompiledQuery[], opts: WriteOptions, key: string | undefined): Promise<BatchResult[]> {
     const locks = opts.locks?.length ? [...new Set(opts.locks)] : undefined;
     if (locks && (opts.lock || opts.rows || opts.global)) throw new Error("db.batch: `locks` goes with neither `lock`, `rows` nor `global`");
     // Refuses a key of no known class before anything is sent.
@@ -1125,7 +1237,7 @@ export class Handle implements QueryDb {
     for (let attempt = 1; ; attempt++) {
       const tx: Tx = { mode: "write", state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock, ...(locks ? { locks } : {}), ...(opts.global ? { global: true } : {}) };
       try {
-        const out = await whileBusy(this, () => this.#als.run(tx, () => send(compiled, tx, { commit: true })));
+        const out = await whileBusy(this, () => this.#als.run(tx, () => this.#underSite(key, () => send(compiled, tx, { commit: true }))));
         this.#noteLock(tx, site, tx.lockWaitMs ?? 0, tx.holdMs ?? 0);
         return out;
       } catch (e) {

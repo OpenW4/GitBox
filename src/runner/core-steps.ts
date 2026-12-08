@@ -199,8 +199,9 @@ const runnableKept = new Map<number, { at: number; yes: boolean }>();
 async function factsOf(db: Db, items: readonly ItemKey[], now: string, view?: RouteView): Promise<Map<string, Loaded>> {
   const out = new Map<string, Loaded>();
   try {
-    // With the facts statement the load is also what a claim of any of the items reads before its write (prepareStep), and it
-    // reads the routing view `view` the caller read just now.
+    // With the facts statement the load is also what a claim of any of the items reads before its write (prepareStep), and it is
+    // handed the routing view `view` the caller read just now; a view the pass kept within AHEAD_KEEP_MS (cachedAhead) takes
+    // precedence over it. Without the statement the view is not handed in: the facts read the kept one or their own.
     const loaded = await preloadFactsMany(db, [...items], now, view ? { deps: { kept: { view } } } : {});
     const got = loaded?.facts ?? await loadFactsMany(db, [...items], now);
     for (const k of items) out.set(itemId(k), { facts: got.get(itemId(k)) ?? null, pre: loaded?.pre ?? null });
@@ -242,7 +243,8 @@ async function routedTasks(db: Db, now: string): Promise<{ routes: Map<number, {
   const nowMs = Date.parse(now);
   const { cands, slots } = await poolCands(db, queued, nowMs);
   const view = await loadRouteView(db, nowMs);
-  // The facts read the view as read, not the pass's copy that counts its claims.
+  // The view the facts are handed is as read, not the pass's copy that counts its claims (they use it only where no kept view
+  // takes precedence, and only with the facts statement: factsOf).
   const asRead: RouteView = { ...view, pending: new Map(view.pending), interactivePending: new Map(view.interactivePending) };
   for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
   const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
@@ -316,11 +318,11 @@ async function claimable(db: Db, now: string, only?: number): Promise<Claimable[
  * for it with room (routeOn: its settings or its user's part in the item, its runners' readiness, models and free slots less the
  * runs bound to it), and its hold the runner wait on facts read now (a pause, an infra or pod wait or an upstream holds it).
  * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass. `known`: the
- * task as the job read it, whose item lets the whole check be one statement (claimRead).
+ * task as the job read it; while it is queued, its item lets the whole check be read with the item's facts (claimRead).
  */
 async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null): Promise<Claimable[]> {
-  // With the facts statement, the task's item known: one statement (claimRead).
-  if (known) {
+  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead).
+  if (known?.state === "queued") {
     const read = await claimRead(db, now, known, login);
     if (read) return read;
   }
@@ -329,7 +331,8 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string, k
   const view = await loadRouteView(db, Date.parse(now));
   const route = routeOn(view, cand, login);
   if (!route) return [];
-  // The facts read the routing view read here; their load is also what the claim reads before its write.
+  // With the facts statement, the facts are handed the routing view read here (a kept one within AHEAD_KEEP_MS takes precedence),
+  // and their load is what the claim's preload starts from; without it the claim loads its own.
   const f = (await factsOf(db, [cand.task.item], now, view)).get(itemId(cand.task.item));
   const hold = f?.facts ? queuedHold(cand.task, f.facts) : null;
   return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: f?.pre ?? null }] : [];
@@ -339,10 +342,10 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string, k
 type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRecord[] };
 
 /**
- * claimableOn in one statement: the facts of `task`'s item (preloadFactsMany), with the task's candidate row (queuedRouteCands),
- * the routing view and the environments read afresh in the same statement; the tracked repos and the pipeline switch come from
- * the facts' context, the quiet pull requests from the facts. Null without the facts statement or when the read fails: the
- * caller reads as claimableOn does.
+ * claimableOn over one facts load of `task`'s item (preloadFactsMany), whose context statement also reads the task's candidate
+ * row (queuedRouteCands), the routing view and the environments afresh; the tracked repos and the pipeline switch come from
+ * that context, the quiet pull requests from the facts. The facts' conditional rows may take more statements. Null without the
+ * facts statement or when the read fails: the caller reads as claimableOn does.
  */
 async function claimRead(db: Db, now: string, task: Task, login: string): Promise<Claimable[] | null> {
   const loaded = await preloadFactsMany(db, [task.item], now, { deps: { with: { carry: { cand: queuedRouteCandsQuery(db, { taskId: task.id }) }, fresh: ["route", "envs"] } } })
@@ -580,7 +583,10 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   const locks = [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])];
   // What the reduce reads outside the item's rows, and GitHub, is read before the write.
-  const pre = await prepared(db, task.item, at);
+  const loaded = await prepared(db, task.item, at);
+  // Not its workspace pool: the run's end frees a slot, which a pool read before the write still counts, and a task the step
+  // queues would wait for a pod with none to wake it. The reduce in the write reads the pool afresh.
+  const pre = loaded?.kept ? { ...loaded, kept: { ahead: loaded.kept.ahead, envs: loaded.kept.envs } } : loaded;
   try {
     const wrote = await db.write(async () => {
       if (again) {
@@ -597,7 +603,7 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endAlone(db, task, runId, end, at, opened, locks))) return false;
-    // The event reads the run's end as written (loadRun), so the parts the retried hand-over handed reach the issue's reduce.
+    // The event reads the run's end as written (loadTaskRuns), so the parts the retried hand-over handed reach the issue's reduce.
     try {
       await emit(db, event);
     } finally {
