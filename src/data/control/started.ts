@@ -2,7 +2,7 @@
 // keeps its goal for a resume (design 2.4), but nothing runs on it. An issue's implementation PR is started work too while the issue
 // is (item_state.pr_number). The query fragments the kept modules use to
 // tell started work from automatic work: started work runs whatever the repo's switch says.
-import { sql, type AliasableExpression, type SqlBool } from "kysely";
+import type { AliasableExpression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -53,7 +53,7 @@ export async function loadStartedRefs(db: Db, o: { repos?: readonly string[]; pe
     .$if(!!o.people, (b: any) => b.where((eb: any) => eb.or([eb("s.started_by", "<>", AUTO_RULE), eb.and([eb("s.approved_by", "is not", null), eb("s.approved_by", "<>", AUTO_RULE)])])));
   // A person's task as the task routing reads it (src/runner/core-route.ts switchedOn): requested by a login other than the rule's.
   const asked = () => (q.k as any).selectFrom("main.tasks as t")
-    .select(["t.repo", "t.number", sql<number | null>`null`.as("pr_number"), kx.literal("task").as("kind")])
+    .select((eb: any) => ["t.repo", "t.number", eb.lit(null).as("pr_number"), kx.literal("task").as("kind")])
     .where(kx.literalIn("t.state", ["queued", "running"])).where("t.requested_by", "is not", null).where("t.requested_by", "<>", AUTO_RULE)
     .$if(!!o.repos, inRepos("t.repo"));
   const rows = await q.all(o.asked ? started.unionAll(asked()) : started, { label: "control.loadStartedRefs" }) as { repo: string; number: number; pr_number: number | null; kind: string }[];
