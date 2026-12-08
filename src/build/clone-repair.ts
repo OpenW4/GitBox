@@ -8,8 +8,10 @@
 // (`objects/??/tmp_obj_*`) older than a fetch's time limit are removed first.
 //
 // The seed (src/build/workspace-launch.ts withArchive), the size measure and the session's workspace call it once when the tree
-// cannot be read; objects still missing after it are CloneIncompleteError, which ends the task's run on the named
-// `clone-incomplete` hold for that head (src/task/session.ts runTask, src/item/next.ts queuedHold), never another workspace.
+// cannot be read, and the push path (src/task/gate.ts pushRepairing, with `history`) calls it for each parent of the commit when
+// git could not read an object of it while pushing; objects still missing after it, or a push that still cannot read them, are
+// CloneIncompleteError, which ends the task's run on the named `clone-incomplete` hold for that head (src/task/session.ts runTask,
+// src/item/next.ts queuedHold), never another workspace.
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -44,15 +46,16 @@ export class SourceArchiveError extends LocalInputError {
 }
 
 /**
- * AutoCraft's clone of `repo` lacks `missing`, objects of the tree of `sha`, and a fresh fetch of the commit did not bring them.
+ * AutoCraft's clone of `repo` lacks `missing`, objects of the tree of `sha`, and a fresh fetch of the commit did not bring them
+ * (`ending`: what the text says instead of that, when no fetch of the commit was made).
  * Neither an infra failure nor a reason to make another workspace: the same commit fails the same way.
  */
 export class CloneIncompleteError extends Error {
   readonly repo: string;
   readonly sha: string;
   readonly missing: string[];
-  constructor(repo: string, sha: string, missing: string[]) {
-    super(cloneIncompleteText(repo, sha, missing));
+  constructor(repo: string, sha: string, missing: string[], ending?: string) {
+    super(cloneIncompleteText(repo, sha, missing, ending));
     this.repo = repo;
     this.sha = sha;
     this.missing = missing;
@@ -60,8 +63,8 @@ export class CloneIncompleteError extends Error {
 }
 
 /** What an incomplete clone says: the commit, how many objects it lacks and the first of them. */
-export const cloneIncompleteText = (repo: string, sha: string, missing: string[]): string =>
-  `AutoCraft's clone of ${repo} lacks ${missing.length} object${missing.length === 1 ? "" : "s"} of ${sha.slice(0, 8)} (${missing.slice(0, NAMED_MISSING).join(", ")}${missing.length > NAMED_MISSING ? ", …" : ""}), and fetching the commit again did not bring them`;
+export const cloneIncompleteText = (repo: string, sha: string, missing: string[], ending = "and fetching the commit again did not bring them"): string =>
+  `AutoCraft's clone of ${repo} lacks ${missing.length} object${missing.length === 1 ? "" : "s"} of ${sha.slice(0, 8)} (${missing.slice(0, NAMED_MISSING).join(", ")}${missing.length > NAMED_MISSING ? ", …" : ""}), ${ending}`;
 
 /**
  * Whether an error text (a failed workspace's) is an incomplete clone's (cloneIncompleteText). Only its start is read: a stored
@@ -70,11 +73,11 @@ export const cloneIncompleteText = (repo: string, sha: string, missing: string[]
 export const isCloneIncompleteText = (text: string): boolean => /AutoCraft's clone of \S+ lacks \d+ objects? of [0-9a-f]+ \(/.test(text);
 
 /**
- * git's words for a local object it cannot read (a missing or broken object in the clone). `could not read` leaves out git's
- * credential prompts and a remote that went away (`could not read Username`, `could not read from remote repository`), which
- * are no object's.
+ * git's words for a local object it cannot read (a missing or broken object in the clone). `unable to read` and `could not read`
+ * leave out git's credential prompts and a remote that went away (`unable to read askpass response`, `unable to read credential`,
+ * `could not read Username`, `could not read from remote repository`), which are no object's.
  */
-export const GIT_READ_ERROR = /unable to read|could not read(?! (?:username|password|from remote))|bad object|bad tree|invalid object|not a valid object|missing (?:blob|tree|commit)|could not parse (?:commit|tree|object)/i;
+export const GIT_READ_ERROR = /unable to read(?! (?:askpass|credential))|could not read(?! (?:username|password|from remote))|bad object|bad tree|invalid object|not a valid object|missing (?:blob|tree|commit)|could not parse (?:commit|tree|object)/i;
 
 /** Fetches commit `sha` of `repo` into the bare repository at `dir` (empty, made for the repair); throws when the fetch fails. */
 export type RepairFetch = (dir: string, repo: string, sha: string) => Promise<void>;

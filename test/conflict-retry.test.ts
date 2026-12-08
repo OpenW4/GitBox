@@ -6,7 +6,7 @@ import { CallNotTaken, infraOf, pushFailure, transientError } from "../src/githu
 import { KubeError } from "../src/build/kube-api.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { CloneIncompleteError } from "../src/build/clone-repair.ts";
-import { InfraError } from "../src/effects/infra.ts";
+import { InfraError, infraLayerOf } from "../src/effects/infra.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
 import type { Db } from "../src/db/index.ts";
@@ -15,7 +15,7 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { gate, pushPrHead, type GateDeps, type PushDeps } from "../src/task/gate.ts";
-import type { Exec } from "../src/github/git.ts";
+import type { Exec, ExecResult } from "../src/github/git.ts";
 import type { GateInput, Task } from "../src/task/contract.ts";
 import type { By } from "../src/item/contract.ts";
 
@@ -43,7 +43,6 @@ test("a push error is read by its cause: a workflow-file refusal, a moved branch
 });
 
 test("a cluster API call that fails for a moment and a database lock timeout are infra failures of their layer; a refusal is not", async () => {
-  const { infraLayerOf } = await import("../src/effects/infra.ts");
   const pods = "GET /api/v1/namespaces/craft-builds/pods";
   for (const e of [
     new KubeError(0, `${pods}: timed out`),
@@ -73,6 +72,11 @@ test("a push git could not read an object of in AutoCraft's clone is the clone's
   // The same words from GitHub's side, and a credential prompt git could not answer, are no object of the clone.
   assert.notEqual(pushFailure(`remote: fatal: bad tree object ${UNREADABLE}\nfatal: the remote end hung up unexpectedly`, "x").kind, "unreadable");
   assert.notEqual(pushFailure("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "x").kind, "unreadable");
+  // Nor is git's report of what the server answered, nor a credential helper that gave no answer.
+  const unpack = `error: remote unpack failed: error Missing tree ${UNREADABLE}\nTo https://github.com/a/b.git\n ! [remote rejected] abc -> main (unpacker error)\nerror: failed to push some refs`;
+  assert.notEqual(pushFailure(unpack, "x").kind, "unreadable");
+  assert.notEqual(pushFailure("fatal: unable to read askpass response from 'x'\nfatal: the remote end hung up unexpectedly", "x").kind, "unreadable");
+  assert.notEqual(pushFailure("fatal: unable to read credential from 'x'", "x").kind, "unreadable");
 });
 
 const BASE = "a".repeat(40), COMMIT = "c".repeat(40), PARENT = "d".repeat(40);
@@ -130,4 +134,42 @@ test("a push that keeps failing on an object AutoCraft's clone cannot read ends 
   const r = offline.r as Awaited<ReturnType<typeof gate>>;
   assert.ok(!(r instanceof Error) && !r.pass && r.infra?.layer === "github", r instanceof Error ? String(r) : JSON.stringify(r));
   assert.equal(offline.pushes.length, 1);
+});
+
+test("a repair of the clone that fails on AutoCraft's side is not GitHub's, and a task cancelled during the repair pushes nothing more", async () => {
+  const diff = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const run = async (opts: { listed?: ExecResult; cancel?: boolean }) => {
+    const { db, task } = await pushWorld();
+    const pushes: string[][] = [];
+    const exec: Exec = async (_cmd, args) => {
+      if (args.includes("push")) { pushes.push(args); return { code: 128, stdout: "", stderr: BAD_TREE }; }
+      if (args.includes(`${COMMIT}^@`)) return opts.listed ?? { code: 0, stdout: `${PARENT}\n`, stderr: "" };
+      if (args.includes("rev-list") && args.includes("--objects")) return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const repairFetch: PushDeps["repairFetch"] = async () => {};
+    const d: PushDeps = { exec, root: mkdtempSync(join(SCRATCH, "push-read-")), live: async () => ({ state: "OPEN" as const, head: BASE, draft: false, mergeable: "MERGEABLE" }), repairFetch };
+    // The parent lacks nothing, so the repair fetches nothing: the task is cancelled as the repair ends.
+    if (opts.cancel) {
+      const inner = exec;
+      d.exec = async (cmd, args, o) => {
+        if (args.includes(`${COMMIT}^@`)) await moveTask(db, task.id, ["running"], { state: "cancelled", at: AT });
+        return await inner(cmd, args, o);
+      };
+    }
+    const input: GateInput = { task, repo: "app", base: BASE, commit: COMMIT, diff, scopeSentence: "Fixes part 1." };
+    const r = await pushPrHead(db, input, d).then((v) => v, (e: unknown) => e);
+    return { r, pushes };
+  };
+  // A parent listing that a signal ended is the git layer's stall, not an incomplete clone.
+  const killed = await run({ listed: { code: 1, stdout: "", stderr: "", signal: "SIGTERM", ms: 300_000 } });
+  assert.equal(infraLayerOf(killed.r), "github", String(killed.r));
+  assert.ok(!(killed.r instanceof CloneIncompleteError));
+  // A listing that fails for another reason holds the clone, and does not say a fetch of the commit was made.
+  const refused = await run({ listed: { code: 128, stdout: "", stderr: "fatal: bad object" } });
+  assert.ok(refused.r instanceof CloneIncompleteError && !/fetching the commit again/.test(refused.r.message), String(refused.r));
+  // A task cancelled while the repair ran does not push again.
+  const cancelled = await run({ cancel: true });
+  assert.ok(!(cancelled.r instanceof Error) && (cancelled.r as { ok: boolean }).ok === false, JSON.stringify(cancelled.r));
+  assert.equal(cancelled.pushes.length, 1);
 });

@@ -48,14 +48,18 @@ export function pushFailure(stderr: string, denied: string): PushFailure {
 
 /**
  * git's own read error in a push's stderr (GIT_READ_ERROR), with the object id the line names when it names one; null when git
- * read everything. Lines GitHub sent (`remote: ...`) are GitHub's side, not AutoCraft's clone, and are not read.
+ * read everything. Lines GitHub sent (`remote: ...`) and the ones git prints for what the server answered (`error: remote unpack
+ * failed: ...`, ` ! [remote rejected] ... (reason)`) are GitHub's side, not AutoCraft's clone, and are not read.
  */
 export function unreadablePush(stderr: string): { object?: string } | null {
-  const line = stderr.split("\n").map((l) => l.trim()).find((l) => !/^remote:/i.test(l) && GIT_READ_ERROR.test(l));
+  const line = stderr.split("\n").map((l) => l.trim()).find((l) => !SERVER_SAID.test(l) && GIT_READ_ERROR.test(l));
   if (line === undefined) return null;
   const object = /\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b/i.exec(line)?.[0];
   return object ? { object: object.toLowerCase() } : {};
 }
+
+/** A line of a push's stderr that carries the server's words: its own `remote:` lines, git's report of its unpack status, and of a ref it refused. */
+const SERVER_SAID = /^(?:remote:|error: remote unpack failed|! \[(?:remote )?rejected\])/i;
 
 /** A refusal that stays, whatever else git says with it (a refused pack also hangs up the connection): an HTTP 4xx but 429, a missing or read-only repository, a pack over GitHub's limits. */
 const LASTING_PUSH = /\b(?:HTTP|returned error:?) ?4(?!29)\d\d\b|repository not found|not found|read-only|archived|too large|exceeds|larger than/i;

@@ -8,7 +8,7 @@ import { loadItemRow, openQuestion } from "../data/item/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { headAccepted } from "../item/facts.ts";
 import { infraLayerOf } from "../effects/infra.ts";
-import { exec, fixupDir, Git, type Exec } from "../github/git.ts";
+import { exec, failReason, fixupDir, Git, GitKilledError, type Exec } from "../github/git.ts";
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
@@ -27,7 +27,7 @@ import { forkOf } from "../github/fork.ts";
 import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { FORK_WORKFLOWS_REASON, PUSH_DENIED, pushFailure, transientError, unreadablePush } from "../github/push-error.ts";
-import { CloneIncompleteError, repairClone, type RepairFetch } from "../build/clone-repair.ts";
+import { CloneIncompleteError, githubRepairFetch, repairClone, type RepairFetch } from "../build/clone-repair.ts";
 import type { ExecResult } from "../github/exec.ts";
 import { Client } from "../mirror.ts";
 import { openImplementationPr } from "./kinds/implement.ts";
@@ -106,30 +106,58 @@ const oneLine = (s: string, max = 300): string => s.replace(/\s+/g, " ").trim().
  * fetch cut off partway left a commit without all its trees), it repairs the clone for each parent of the commit (repairClone
  * with its history) and pushes once more. The commit itself is not repaired: it was made in the clone, and GitHub does not have
  * it. Objects a parent still lacks after the repair, a second read error, or parents git cannot list throw CloneIncompleteError
- * (the run ends on the `clone-incomplete` hold); a repair that fails (its fetch) throws InfraError("github"). Any other result is
- * returned for the caller to read.
+ * (the run ends on the `clone-incomplete` hold); a parent listing that a signal ended (the time limit) throws GitKilledError, and
+ * a repair whose fetch fails throws InfraError("github"). Any other failure of the repair (git or the disk of AutoCraft's side) is
+ * thrown as it is, as on the seed path. Before the second push `still` reads the task's lease again (the repair can take long):
+ * its refusal is returned as `{ refused }` and nothing more is pushed. Any other result is returned for the caller to read.
  */
-async function pushRepairing(git: Git, repo: string, commit: string, push: () => Promise<ExecResult>, fetch?: RepairFetch): Promise<ExecResult> {
+async function pushRepairing(git: Git, repo: string, commit: string, push: () => Promise<ExecResult>, still: () => Promise<string | null>, fetch?: RepairFetch): Promise<ExecResult | { refused: string }> {
   const first = await push();
   if (first.code === 0) return first;
   const unreadable = unreadablePush(first.stderr);
   if (!unreadable) return first;
   const listed = await git.git(["rev-parse", `${commit}^@`]);
-  if (listed.code !== 0) throw new CloneIncompleteError(repo, commit, [unreadable.object ?? commit]);
+  if (listed.signal) throw new GitKilledError(`git rev-parse failed: ${failReason(listed)}`);
+  if (listed.code !== 0) throw new CloneIncompleteError(repo, commit, [unreadable.object ?? commit], `and git could not list the commit's parents to repair them (${oneLine(failReason(listed), 120)})`);
   const parents = listed.stdout.split("\n").map((l) => l.trim()).filter((l) => /^[0-9a-f]{40,64}$/.test(l));
+  // The repair's fetch is the network's; any other throw of the repair (git, the disk) is not.
+  const fetchOf = fetch ?? githubRepairFetch;
+  const fetchFailed = new WeakSet<object>();
+  const marked: RepairFetch = async (dir, r, sha) => {
+    try {
+      await fetchOf(dir, r, sha);
+    } catch (e) {
+      if (typeof e === "object" && e !== null) fetchFailed.add(e);
+      throw e;
+    }
+  };
   for (const parent of parents) {
     let missing: string[];
     try {
-      missing = (await repairClone(git, repo, parent, { history: true, ...(fetch ? { fetch } : {}) })).missing;
+      missing = (await repairClone(git, repo, parent, { history: true, fetch: marked })).missing;
     } catch (e) {
-      throw new InfraError("github", oneLine(`the repair of AutoCraft's clone of ${repo} at ${parent.slice(0, 8)} failed: ${String((e as Error)?.message ?? e)}`), { cause: e });
+      if (typeof e === "object" && e !== null && fetchFailed.has(e)) {
+        throw new InfraError("github", oneLine(`the repair of AutoCraft's clone of ${repo} at ${parent.slice(0, 8)} failed: ${String((e as Error)?.message ?? e)}`), { cause: e });
+      }
+      throw e;
     }
     if (missing.length) throw new CloneIncompleteError(repo, parent, missing);
   }
+  const refused = await still();
+  if (refused !== null) return { refused };
   const again = await push();
-  const still = again.code === 0 ? null : unreadablePush(again.stderr);
-  if (still) throw new CloneIncompleteError(repo, commit, [still.object ?? unreadable.object ?? commit]);
+  const unread = again.code === 0 ? null : unreadablePush(again.stderr);
+  if (unread) throw new CloneIncompleteError(repo, commit, [unread.object ?? unreadable.object ?? commit], "and the push could not read it after the repair of its parents");
   return again;
+}
+
+/** The lease of the task's push read again after a repair: the task still runs, the item is neither held, parked nor closed, and the head is the one it started from (the reason it is not, else null). */
+async function stillLeased(db: Db, input: GateInput, d: PushDeps): Promise<string | null> {
+  const { repo, number } = input.task.item;
+  const late = await lease(db, input);
+  if (late.length) return late.map((p) => p.detail).join("; ");
+  const g = await guardTaskPush(db, { repo, number }, input.task.id, input.base, d.live);
+  return "refused" in g ? g.refused : null;
 }
 
 /** AutoCraft's own branch for a PR's conflict resolution, beside the batch branches; each new resolution of the PR replaces it. */
@@ -177,7 +205,9 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
   const git = new Git(d.exec, d.root, repo);
   await git.init();
   const r = await pushRepairing(git, repo, input.commit,
-    () => pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base }), d.repairFetch);
+    () => pushOwnBranch(w, rg, git, "resolution-push", { repo, number, remote, branch, sha: input.commit }, { task: input.task.id, head: input.base }),
+    () => stillLeased(db, input, d), d.repairFetch);
+  if ("refused" in r) return { ok: false, detail: oneLine(`the push of ${branch} was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   return r.code === 0 ? { ok: true, head: input.commit, remote, branch } : refused(r.stderr);
 }
 
@@ -203,7 +233,9 @@ export async function pushPrHead(db: Db, input: GateInput, d: PushDeps = realPus
   const changed = input.diff.reduce((n, f) => n + f.patch.split("\n").filter((l) => /^[+-](?![+-]{2} )/.test(l)).length, 0);
   const target = { remote: row.head_repo, branch: row.head_ref, sha: input.commit };
   const r = await pushRepairing(git, repo, input.commit,
-    () => pushBranch(w, git, action, g, target, { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed }), d.repairFetch);
+    () => pushBranch(w, git, action, g, target, { task: input.task.id, from: input.base, to: input.commit, files: input.diff.map((f) => f.path), changed }),
+    () => stillLeased(db, input, d), d.repairFetch);
+  if ("refused" in r) return { ok: false, detail: oneLine(`the push was not made after the repair of AutoCraft's clone: ${r.refused}`) };
   if (r.code === 0) return { ok: true, head: input.commit };
   const f = pushFailure(r.stderr, PUSH_DENIED);
   if (f.kind === "retry" && f.infra) throw new InfraError("github", oneLine(f.reason));
