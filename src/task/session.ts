@@ -57,7 +57,7 @@ import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
 import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
-import { inPrDiff, partsNaming } from "./pr-scope.ts";
+import { inPrDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
@@ -1313,19 +1313,21 @@ export function lintMessage(problems: TextProblem[], o: { fresh?: boolean } = {}
 
 /**
  * A fix's last gate refusal that would end the try as failed, when every problem is the push check's `out-of-scope` refusal of a
- * named file outside the PR's own diff (the placed diff at the task's head): the parts of the fix that name those files point to
- * code the PR no longer carries (it reached the default branch another way). The try ends as a nothing-to-do naming them
- * (TaskResult.notInPr), which the reducer lists as follow-ups and counts as no try. Null otherwise (no placed diff, a file of the
- * diff, another problem, or no part names the files): the try fails as before.
+ * named file outside the PR's own diff (the placed diff at the task's head): the parts of the fix whose own file is outside that
+ * diff and that name those files cannot be fixed in this PR. The try ends as a nothing-to-do naming them (TaskResult.notInPr),
+ * which the reducer lists as follow-ups and counts as no try. A part placed in the diff is never listed, whatever its text names.
+ * Null otherwise (no placed diff, a file of the diff, another problem, or no such part): the try fails as before.
  */
 export function outsideRefusal(task: Task, input: Pick<SessionInput, "diff" | "parts">, problems: readonly GateProblem[]): OutcomeEnd | null {
   if (task.kind !== "fix" || input.diff === null || !problems.length) return null;
   if (!problems.every((p) => p.step === "push-check" && p.code === "out-of-scope" && p.path !== undefined && p.path.trim() !== "")) return null;
   const paths = [...new Set(problems.map((p) => p.path!))];
   if (paths.some((p) => inPrDiff(input.diff!, p))) return null;
-  const parts = partsNaming(input.parts, task.trigger.parts ?? [], paths);
+  const scope = task.trigger.parts ?? [];
+  const placed = new Set(notInPr(input.parts, scope, input.diff));
+  const parts = partsNaming(input.parts, scope, paths).filter((n) => placed.has(n));
   if (!parts.length) return null;
-  const summary = `The push check refused changes to ${listOf(paths)}, which ${paths.length > 1 ? "are" : "is"} not in the pull request's own diff: part${parts.length > 1 ? "s" : ""} ${listOf(parts)} point${parts.length > 1 ? "" : "s"} to code that reached the default branch another way, so ${parts.length > 1 ? "they are" : "it is"} listed as a follow-up instead of fixed here. Nothing was pushed.`;
+  const summary = `The push check refused changes to ${listOf(paths)}, which ${paths.length > 1 ? "are" : "is"} not in the pull request's own diff: part${parts.length > 1 ? "s" : ""} ${listOf(parts)} point${parts.length > 1 ? "" : "s"} to code outside it, so ${parts.length > 1 ? "they are" : "it is"} listed as a follow-up instead of fixed here. Nothing was pushed.`;
   return { end: "outcome", outcome: "nothing-to-do", result: { summary, notInPr: parts } };
 }
 

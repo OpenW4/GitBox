@@ -1421,22 +1421,25 @@ function listRecommended(row: ItemRow, task: Pick<Task, "kind" | "trigger">): { 
 }
 
 /** The sentence a part listed by listNotInPr gets after its detail. */
-export const NOT_IN_PR_NOTE = "This code is not part of the pull request's own diff: it reached the default branch another way (a base pull request that merged), so it is a follow-up, not a fix this pull request makes.";
+export const notInPrNote = (): string => t("This code is not part of the pull request's own diff, so it is a follow-up, not a fix this pull request makes.");
 
 /**
- * Lists the planned parts of a fix's scope that its end names as not in the PR's own diff (TaskResult.notInPr): code that reached
- * the default branch another way is no defect of this PR. Each becomes a non-blocking listed part with its title, detail, file and
- * line, the note added to its detail, and no mark of a fix (recommended, a failed check); it is filed as a follow-up after the
- * merge and never holds it. This asks nothing and counts as no try (endsWithoutProgress).
+ * Lists the planned parts of a fix's scope that its end names as not in the PR's own diff (TaskResult.notInPr): code the PR does
+ * not change is no fix this PR makes. Each becomes a non-blocking listed part with its title, detail, file and line, the note
+ * added to its detail, and no mark of a fix (recommended, a failed check); a low severity of a part that blocked is raised to
+ * medium, so the follow-up is filed. On an item approved for merge it is filed as a follow-up after the merge and never holds it
+ * (followUpEffects); on one that is not approved it stays listed and is not filed. This asks nothing and counts as no try
+ * (endsWithoutProgress).
  */
 function listNotInPr(row: ItemRow, task: Pick<Task, "kind" | "trigger">, notInPr: readonly number[]): void {
   const scope = new Set(task.trigger.parts ?? []);
   const outside = new Set(notInPr.filter((n) => scope.has(n)));
+  const note = notInPrNote();
   row.parts = row.parts.map((p) => {
     if (!outside.has(p.n) || p.state !== "planned") return p;
     const { recommended: _r, checkFailed: _c, notMade: _m, ...rest } = p;
-    const detail = p.detail?.includes(NOT_IN_PR_NOTE) ? p.detail : [p.detail, NOT_IN_PR_NOTE].filter(Boolean).join("\n\n");
-    return { ...rest, blocking: false, detail, state: "listed" };
+    const detail = p.detail?.includes(note) ? p.detail : [p.detail, note].filter(Boolean).join("\n\n");
+    return { ...rest, blocking: false, ...(p.blocking && p.severity === "low" && { severity: "medium" as const }), detail, state: "listed" };
   });
 }
 

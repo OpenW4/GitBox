@@ -460,10 +460,9 @@ export type TaskResult = {
   /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
   description?: DescriptionChange;
   /**
-   * `fix` (nothing-to-do): the targeted parts whose code is not in the pull request's own diff at the task's head (src/task/pr-scope.ts),
-   * found before the session (fixKind.beforeRun) or from the push check's out-of-scope refusals of files outside that diff. It
-   * reached the default branch another way, so the reducer lists those parts as non-blocking follow-ups (listNotInPr), and the end
-   * counts as no try.
+   * `fix` (nothing-to-do): the targeted parts whose file is not in the pull request's own diff at the task's head
+   * (src/task/pr-scope.ts), found from the push check's out-of-scope refusals of files outside that diff. The reducer lists those
+   * parts as non-blocking follow-ups (listNotInPr), and the end counts as no try.
    */
   notInPr?: number[];
 };
