@@ -235,17 +235,30 @@ export const LOST_RETRY_MS = [200, 500, 1_000];
 /** `s` as an SQL string literal (standard_conforming_strings, the default: only quotes are doubled). */
 const quoteLiteral = (s: string): string => `'${s.replaceAll("'", "''")}'`;
 
+/** The answer limit of a message in flight that replaces several round trips (boundAnswer), by the text sent. */
+const answerBounds = new Map<string, { ms: number; n: number }>();
+
+/** Gives the message `sent` the answer limit `ms` (none when 0: the client's own) until the returned function is called. */
+function boundAnswer(sent: string, ms: number): () => void {
+  if (ms <= 0) return () => {};
+  const e = answerBounds.get(sent) ?? { ms, n: 0 };
+  e.n++;
+  answerBounds.set(sent, e);
+  return () => { if (--e.n === 0) answerBounds.delete(sent); };
+}
+
 /**
  * Bounds every round trip on `client`: an answer missing after `ms` fails the statement with an AnswerTimeout and closes
  * the connection, since a late answer would be read as the answer to the next statement. The pool drops the closed client
  * once it is released. Nothing is bounded when `ms` is 0.
  */
-function answerWithin(client: Pg.PoolClient, ms: number): void {
-  if (ms <= 0) return;
+function answerWithin(client: Pg.PoolClient, base: number): void {
+  if (base <= 0) return;
   const query = client.query.bind(client) as (...a: unknown[]) => unknown;
   (client as { query: unknown }).query = (...a: unknown[]): unknown => {
     const r = query(...a);
     if (!(r instanceof Promise)) return r;
+    const ms = typeof a[0] === "string" ? answerBounds.get(a[0])?.ms ?? base : base;
     let t: NodeJS.Timeout | undefined;
     const late = new Promise<never>((_, reject) => {
       t = setTimeout(() => {
@@ -491,6 +504,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
   const lockTimeout = (tx: Tx | undefined) => Math.max(1, Math.floor(tx?.lockTimeoutMs ?? opts.busyTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS));
   const statementTimeout = opts.statementTimeoutMs ?? DEFAULT_STATEMENT_TIMEOUT_MS;
   const answerMs = statementTimeout > 0 ? statementTimeout + Math.min(ANSWER_MARGIN_MS, statementTimeout) : 0;
+  /**
+   * The answer limit of a message that replaces `trips` round trips (a BEGIN, statements, a COMMIT): the time they had, a
+   * statement timeout each, which also bounds each statement's lock waits on the server, and one margin.
+   */
+  const answerFor = (trips: number): number => (statementTimeout > 0 ? Math.max(1, trips) * statementTimeout + Math.min(ANSWER_MARGIN_MS, statementTimeout) : 0);
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
@@ -792,11 +810,13 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         if (!body.length) return;
         const text = BATCH_MARK + body.join(";\n");
         const done = showBatchAs(text, BATCH_MARK + [...head, ...parts.map((p) => p.sql), ...tail].join(";\n"));
+        const unbound = boundAnswer(text, answerFor((begin !== null ? 1 : 0) + parts.length + tail.length));
         let all: Pg.QueryResult[];
         try {
           all = (await run(raw(text))).rows as unknown as Pg.QueryResult[];
         } finally {
           done();
+          unbound();
         }
         // BEGIN's text holds several statements: the parts' results are counted from the end.
         const start = all.length - tail.length - parts.length;
@@ -860,6 +880,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       const tail = unlock ? ["COMMIT", UNLOCK] : ["COMMIT"];
       const sent = BATCH_MARK + [begin, BATCH_CLOCK, text, ...tail].join(";\n");
       const done = showBatchAs(sent, BATCH_MARK + [begin, BATCH_CLOCK, q.sql, ...tail].join(";\n"));
+      const unbound = boundAnswer(sent, answerFor(2 + tail.length));
       let all: Pg.QueryResult[];
       try {
         all = (await run(raw(sent))).rows as unknown as Pg.QueryResult[];
@@ -867,6 +888,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         throw pipeError(tx, e, neverSent(e));
       } finally {
         done();
+        unbound();
       }
       tx.lockWaitMs = clockMs(all, all.length - tail.length - 2);
       committed(all[all.length - tail.length]);
@@ -1124,6 +1146,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         // In a pipelined transaction the batch goes by itself, after what the pipe holds (drainPipe): as one gathered part its
         // several results would be read as one statement's.
         const exec = pipes.has(tx) ? rawRuns.get(conn) ?? conn.executeQuery.bind(conn) : conn.executeQuery.bind(conn);
+        const unbound = boundAnswer(text, answerFor(parts.length));
         try {
           return (await exec(raw(text))).rows as unknown as Pg.QueryResult[];
         } catch (e) {
@@ -1131,6 +1154,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
           throw e;
         } finally {
           done();
+          unbound();
         }
       };
       if (tx.state === "open") {
