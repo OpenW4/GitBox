@@ -29,9 +29,9 @@ import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./
 import { effect } from "./db/effects.ts";
 import { section } from "./loop-sections.ts";
 import {
-  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, queueUnmirrored,
+  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
   markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
-  type CommentInsert, type ItemEntry, type ItemRowInput, type SyncPlan, type SyncState,
+  type CommentInsert, type ItemEntry, type ItemRowInput, type StoredUpdate, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
 
@@ -349,8 +349,7 @@ function baseRow(repo: string, kind: Kind, n: Node, detail: Detail): ItemRowInpu
   });
   if (detail === "full") {
     Object.assign(r, {
-      maintainer_can_modify: Number(n.maintainerCanModify), mergeable: n.mergeable,
-      review_decision: n.reviewDecision, ci_state: n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
+      maintainer_can_modify: Number(n.maintainerCanModify), ...volatileOf(n),
     });
   }
   return r;
@@ -476,7 +475,7 @@ async function readRepoSince(db: Db, client: Querier, name: string, cutoff: stri
       // Each page is stored with the time before its own request: a reading never passes for one made after it.
       let sentAt = iso(new Date());
       for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states, stop), cutoff)) {
-        await noteMissed(db, nodes.map((n: Node) => ({ repo: name, n })));
+        if (pollSeen) noteMissed(await loadStoredUpdates(db, nodes.map((n: Node) => ({ repo: name, number: n.number }))), nodes.map((n: Node) => ({ repo: name, n })));
         await writePage(db, name, kind, detail, nodes, false, sentAt, client);
         sentAt = iso(new Date());
         count += nodes.length;
@@ -567,14 +566,13 @@ let pollSeen: { before: string; count: number; refs: string[] } | null = null;
 /**
  * Counts the items of a page that changed before the grace time where the mirror lacks that change (it stores an older update
  * time, or not the item) and no webhook queued a re-read of it. A change a webhook brought whose re-read is still queued is not a
- * miss, nor is one an earlier read stored (a poll that started before the change and read the item after it).
+ * miss, nor is one an earlier read stored (a poll that started before the change and read the item after it), nor AutoCraft's
+ * own write recorded with its update time (applyLocal).
  */
-async function noteMissed(db: Db, nodes: { repo: string; n: Node }[]): Promise<void> {
+function noteMissed(stored: Map<string, StoredUpdate>, nodes: { repo: string; n: Node }[]): void {
   const seen = pollSeen;
   if (!seen) return;
   const old = nodes.filter((w) => typeof w.n?.updatedAt === "string" && w.n.updatedAt < seen.before);
-  if (!old.length) return;
-  const stored = await loadStoredUpdates(db, old.map((w) => ({ repo: w.repo, number: w.n.number })));
   for (const w of old) {
     const key = `${w.repo}#${w.n.number}`;
     const s = stored.get(key);
@@ -582,6 +580,21 @@ async function noteMissed(db: Db, nodes: { repo: string; n: Node }[]): Promise<v
     seen.count++;
     if (seen.refs.length < 10) seen.refs.push(key);
   }
+}
+
+/** The volatile columns (VOLATILE_COLUMNS) of an open pull request's full read, as the row writer stores them. */
+const volatileOf = (n: Node): StoredUpdate["volatile"] => ({ ci_state: n.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null, mergeable: n.mergeable ?? null, review_decision: n.reviewDecision ?? null });
+
+/**
+ * Whether the mirror already holds what a read of `w` found: the item at this update time or later, and for an open pull request
+ * the same CI state, review decision and mergeable state (an UNKNOWN reading keeps a known stored one, as the writer does).
+ */
+function holds(s: StoredUpdate | undefined, w: NodeWrite): boolean {
+  if (!s?.mirrored || s.updatedAt === null || typeof w.n?.updatedAt !== "string" || s.updatedAt < w.n.updatedAt) return false;
+  if (w.kind !== "pr" || w.detail !== "full") return true;
+  const v = volatileOf(w.n);
+  return v.ci_state === s.volatile.ci_state && v.review_decision === s.volatile.review_decision
+    && (v.mergeable === s.volatile.mergeable || (v.mergeable === "UNKNOWN" && s.volatile.mergeable !== null));
 }
 
 /** Indexes of search results GitHub refused for lack of access, when every error of the answer is one; else null. */
@@ -766,10 +779,18 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     if (!items.length) return;
     out.mark = null;
     const inside = settled && progress ? () => progress(settled) : undefined;
-    await noteMissed(db, items);
-    await writeEach(db, items, { readAt: startedAt, inside, client });
+    const refs = items.map((w) => ({ repo: w.repo, number: w.n.number }));
+    const stored = await loadStoredUpdates(db, refs);
+    noteMissed(stored, items);
+    // An item the mirror holds at this update time (a read since, or AutoCraft's own write recorded with its time) is not
+    // written again unless a column that changes without the update time did; only its read time moves.
+    const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
+    const fresh = items.filter((w) => !held.has(w));
+    if (fresh.length) await writeEach(db, fresh, { readAt: startedAt, inside, client });
+    else if (inside) await db.write(inside);
+    await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     // The page read these items after the deliveries queued until the run started: their re-reads would read them again.
-    await dropSyncRequestsReadBy(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    await dropSyncRequestsReadBy(db, refs, startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }

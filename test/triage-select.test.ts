@@ -8,7 +8,12 @@ import { ALL_LABELS, PRIORITY_LABELS } from "../src/labels/set.ts";
 import { addStageEvents } from "../src/data/stages/index.ts";
 import { guardLabels } from "../src/github/guard.ts";
 import { applyLabels } from "../src/labels/github.ts";
-import type { Querier } from "../src/mirror.ts";
+import { syncBySearch, type Querier } from "../src/mirror.ts";
+import { addAudit } from "../src/data/control/index.ts";
+import { LABEL_AUTO_PER_HOUR } from "../src/stages/registry.ts";
+import { queueDelivery } from "../src/github/webhooks.ts";
+import { HOME_OWNER_KEY } from "../src/owners.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
 import { validating } from "./gql.ts";
 import { loadTriage, triageDue, triageRefusal } from "../src/triage/select.ts";
 import type { Db } from "./helpers/raw-db.ts";
@@ -197,4 +202,57 @@ test("a priority label a person set on GitHub that the mirror does not show keep
   const again = await applyLabels(w.db, gh, "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {}, log: (s) => logs.push(s) });
   assert.equal(written.length, before, "a second pass writes nothing more");
   assert.ok(again.planned < res.planned && again.skipped < res.skipped, "the second pass neither plans nor skips them again");
+});
+
+test("AutoCraft's own label write is not read again by its delivery or the poll, and the hourly cap holds a bulk pass but not a person's item", async () => {
+  const w = await (await world()).repo();
+  for (const n of [1, 2, 3]) await w.pr(n);
+  await w.issue(9);
+  await setRow(w.db, 9, { state: "working", goal: "review", started: { login: "bob", at: T0, via: "github" } });
+  await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
+  for (const n of [1, 2, 3]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  const before = "2026-12-08T15:00:00Z", after = "2026-12-08T15:30:00Z";
+  await w.db.prepare("UPDATE items SET updated_at = ? WHERE repo = 'app'").run(before);
+  // The hour has room for one more label on an item no person started.
+  await addAudit(w.db, Array.from({ length: LABEL_AUTO_PER_HOUR - 1 }, (_, i) => ({ login: "pipeline", action: "labels-apply", target: `other#${i}`, details: {} })));
+  const written: number[] = [];
+  const gh: Querier = validating({
+    spent: 0, remaining: 5000,
+    async query(query: string, vars: Record<string, unknown>) {
+      if (query.startsWith("mutation")) {
+        const out: Record<string, unknown> = {};
+        for (let k = 0; `i${k}` in vars; k++) {
+          written.push(Number(String(vars[`i${k}`]).slice(1)));
+          out[`m${k}`] = { labelable: { updatedAt: after, labels: { nodes: (vars[`l${k}`] as string[]).map((id) => ({ name: id.slice(2) })) } } };
+        }
+        return out;
+      }
+      if (query.includes("issueOrPullRequest")) {
+        const nums = [...query.matchAll(/n(\d+): issueOrPullRequest/g)].map((m) => Number(m[1]));
+        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", updatedAt: before, labels: { nodes: [] } }])) };
+      }
+      return { repository: { id: "R", ...Object.fromEntries(ALL_LABELS.map((l, i) => [`l${i}`, { id: `L:${l.name}`, name: l.name }])) } };
+    },
+  });
+  const res = await applyLabels(w.db, gh, "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {} });
+  assert.deepEqual(written.sort((a, b) => a - b), [1, 9], "the person's item and one more within the hour's room");
+  assert.equal(res.capped?.waiting, 2, "the rest wait for the next hour");
+
+  // GitHub's delivery of our own label change: the mirror holds it, so nothing is queued; someone else's change is.
+  const delivery = (login: string) => ({ action: "labeled", repository: { full_name: "storytold/app", name: "app" }, pull_request: { number: 1, updated_at: after }, sender: { login } });
+  assert.equal(await queueDelivery(w.db, "pull_request", delivery("autocraft-test[bot]"), new Date(), "autocraft-test"), 0);
+  assert.equal(await queueDelivery(w.db, "pull_request", delivery("alice"), new Date(), "autocraft-test"), 1);
+  await w.db.prepare("DELETE FROM sync_requests").run();
+
+  // The poll finds #1 at the update time of our write: the row is not written again (a rewrite would take the title), its read time moves.
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES (?, 'storytold') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(HOME_OWNER_KEY);
+  await reloadRepoOwners(w.db);
+  const row = (await w.db.prepare("SELECT title, ci_state, mergeable, review_decision FROM items WHERE repo = 'app' AND number = 1").get()) as Record<string, string | null>;
+  const node = { __typename: "PullRequest", repository: { name: "app", owner: { login: "storytold" } }, number: 1, title: "retitled", updatedAt: after, state: "OPEN",
+    mergeable: row.mergeable, reviewDecision: row.review_decision, commits: { nodes: [{ commit: { statusCheckRollup: row.ci_state ? { state: row.ci_state } : null } }] } };
+  const search: Querier = validating({ spent: 0, remaining: 5000, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node] } }; } });
+  await syncBySearch(w.db, search, ["app"], before, new Date().toISOString().replace(/\.\d+Z$/, "Z"), []);
+  const after1 = (await w.db.prepare("SELECT i.title, r.synced_at FROM items i JOIN item_reads r ON r.repo = i.repo AND r.number = i.number WHERE i.repo = 'app' AND i.number = 1").get()) as { title: string; synced_at: string };
+  assert.equal(after1.title, row.title, "the item is not rewritten");
+  assert.ok(after1.synced_at > after, "its read time moves");
 });

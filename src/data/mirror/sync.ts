@@ -202,12 +202,36 @@ export async function loadStoredUpdates(db: Db, refs: { repo: string; number: nu
   const rows = await q.all(q.k.selectFrom(kx.refPairs(db, refs.map((r) => [r.repo, r.number] as const), "kk"))
     .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "kk.repo").onRef("i.number", "=", "kk.number"))
     .leftJoin("main.sync_requests as s", (j) => j.onRef("s.repo", "=", "kk.repo").onRef("s.number", "=", "kk.number"))
-    .select(["kk.repo", "kk.number", "i.number as mirrored", "i.updated_at", "s.requested_at"]));
-  for (const r of rows) out.set(refKey(r.repo, Number(r.number)), { mirrored: r.mirrored != null, updatedAt: r.updated_at ?? null, queued: r.requested_at != null });
+    .select(["kk.repo", "kk.number", "i.number as mirrored", "i.updated_at", "i.ci_state", "i.mergeable", "i.review_decision", "s.requested_at"]));
+  for (const r of rows) {
+    out.set(refKey(r.repo, Number(r.number)), {
+      mirrored: r.mirrored != null, updatedAt: r.updated_at ?? null, queued: r.requested_at != null,
+      volatile: { ci_state: r.ci_state ?? null, mergeable: r.mergeable ?? null, review_decision: r.review_decision ?? null },
+    });
+  }
   return out;
 }
 
-export type StoredUpdate = { mirrored: boolean; updatedAt: string | null; queued: boolean };
+/** The item columns GitHub changes without moving the item's update time (CI results, mergeable state, review decision). */
+export const VOLATILE_COLUMNS = ["ci_state", "mergeable", "review_decision"] as const;
+export type StoredUpdate = { mirrored: boolean; updatedAt: string | null; queued: boolean; volatile: Record<(typeof VOLATILE_COLUMNS)[number], string | null> };
+
+/**
+ * Records a read of `refs` that started at `readAt` and found each item as the mirror holds it: their read time moves forward
+ * (never back). One statement per batch of refs, a row write.
+ */
+export async function noteItemsRead(db: Db, refs: { repo: string; number: number }[], readAt: string): Promise<void> {
+  if (!refs.length) return;
+  const q = queryDb(db);
+  const parts = kx.batches(refs);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) {
+      await q.run(q.k.insertInto("main.item_reads").values(part.map((r) => ({ repo: r.repo, number: r.number, synced_at: readAt })))
+        .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet((eb) => ({ synced_at: eb.ref("excluded.synced_at") }))
+          .where((eb) => eb("main.item_reads.synced_at", "<", eb.ref("excluded.synced_at")))));
+    }
+  }));
+}
 
 /**
  * Queues a re-read (`event`, at `at`) of each of `refs` the mirror does not have and that has none queued yet. Returns the refs it
