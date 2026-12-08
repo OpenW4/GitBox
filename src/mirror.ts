@@ -767,7 +767,15 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     out.mark = null;
     const inside = settled && progress ? () => progress(settled) : undefined;
     await noteMissed(db, items);
-    await writeEach(db, items, { readAt: startedAt, inside, client });
+    // An item with a re-read queued is written with `force`: a comment edit leaves its row as it was, and the request dropped below
+    // is the only thing that would bring the edited text. Before the run started, so each such request is in this read.
+    const stored = await loadStoredUpdates(db, items.map((w) => ({ repo: w.repo, number: w.n.number })));
+    const queued = (w: NodeWrite): boolean => stored.get(`${w.repo}#${w.n.number}`)?.queued === true;
+    const forced = items.filter(queued);
+    const plain = items.filter((w) => !queued(w));
+    // The mark goes with the last write: a failure of the first leaves it unrecorded, and so the requests undropped.
+    if (plain.length) await writeEach(db, plain, { readAt: startedAt, inside: forced.length ? undefined : inside, client });
+    if (forced.length) await writeEach(db, forced, { force: true, readAt: startedAt, inside, client });
     // The page read these items after the deliveries queued until the run started: their re-reads would read them again.
     await dropSyncRequestsReadBy(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
