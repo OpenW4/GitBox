@@ -1207,7 +1207,10 @@ async function cutOff(db: Db, task: Task, run: TaskRun, deps: SessionDeps, w: Wo
   const read = deps.earlierCall || run.callId === null ? undefined : rows.call(Number(run.callId));
   const call = run.callId === null ? null : read !== undefined ? earlierOfCall(read) : await (deps.earlierCall ?? earlierCallOf)(db, run.callId);
   if (call === "ended" && !record) return { session, record, go: null };
-  const ws = w.workspaceAsIs ? await w.workspaceAsIs(db, session, run.workspaceId, rows.wokenWorkspace(Number(run.workspaceId)) ?? undefined) : null;
+  const wokenWs = rows.wokenWorkspace(Number(run.workspaceId)) ?? undefined;
+  // A workspace that is not ready is waited for (readyRow, up to READY_LIMIT_MS): the wake's environments, repo and item are read again after it.
+  if (wokenWs?.state !== "ready") rows.dropSlow();
+  const ws = w.workspaceAsIs ? await w.workspaceAsIs(db, session, run.workspaceId, wokenWs) : null;
   if (!ws) {
     await withdrawRunCalls(db, call === "open" ? run.callId : null, record, "its workspace was lost while the job restarted, so the try starts again");
     return { session, record, go: null };
