@@ -418,9 +418,11 @@ async function reviewAfterInfra(turn: (o: TurnRequest, run: 1 | 2) => Promise<{ 
   let now: 1 | 2 = 1, call = 20;
   const deps: SessionDeps = {
     async turn(o) {
-      turns[now - 1]!.push(o);
       const id = String(++call);
       await o.queued?.(id);
+      // Recorded in the order the passes reach `turn`, which decides the pass that reports: the parallel passes' `queued` writes
+      // can finish in any order.
+      turns[now - 1]!.push(o);
       const r = await turn(o, now);
       return { callId: id, report: r.report as SessionReport, cost: r.cost };
     },
