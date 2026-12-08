@@ -589,6 +589,17 @@ test("pipelined item steps: one event sent on two connections at once applies on
     const row = (await loadItemRow(a, item))!;
     assert.equal(await a.write(() => writeItemRow(a, { ...row, updatedAt: T0 }, row.version - 1), { locks: [itemDomain(item)], pipeline: true }), false);
     assert.equal((await loadItemRow(a, item))?.version, row.version, "the row as it was");
+    // The same failure on a later read whose caller swallows its error: the transaction still fails and runs again, and what the
+    // failed try queued for after its commit never runs.
+    let tries = 0, hooks = 0;
+    const answer = await a.write(async () => {
+      tries++;
+      a.afterCommit(() => { hooks++; });
+      const wrote = await writeItemRow(a, { ...row, updatedAt: T0 }, row.version - 1);
+      await loadItemRow(a, item).catch(() => null);
+      return wrote;
+    }, { locks: [itemDomain(item)], pipeline: true });
+    assert.deepEqual({ answer, tries, hooks }, { answer: false, tries: 2, hooks: 1 });
 
     // Another copy took the runner's lease: the step's one message carries the fence check, and nothing of it commits.
     setFence({ role: "runner", epoch: Number((await takeLease(a, "runner", "me", 60_000))!.epoch) });

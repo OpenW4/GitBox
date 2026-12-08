@@ -64,6 +64,8 @@ export interface Tx {
   trx?: Kysely<DB>;
   /** Savepoints taken by `attempt`, for unique names. */
   savepoints?: number;
+  /** Set by the engine: the first failure of a pipelined message (WriteOptions.pipeline), which aborted the transaction on the server; it fails the transaction. */
+  pipeFailure?: unknown;
   /** `attempt` calls under way: no write is deferred inside one. */
   attempts?: number;
   /** What `afterCommit` queued, run once the transaction committed. */
@@ -1022,6 +1024,8 @@ export class Handle implements QueryDb {
             if (tx.restart !== undefined) throw new RestartUnderWriter(`db: the transaction reached ${tx.restart}: it runs again under the writer lock`);
             if (tx.rejoin) throw new RejoinDomains([...tx.rejoin]);
             if ((tx.shared || tx.serializable) && tx.conflict !== undefined) throw tx.conflict;
+            // A pipelined message failed on the statement of code that caught its error: the server rolled the transaction back.
+            if (tx.pipeFailure !== undefined) throw tx.pipeFailure;
             return v;
           } catch (e) {
             failure = e;

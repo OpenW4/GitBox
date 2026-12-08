@@ -747,8 +747,14 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     markBroken(e);
     if (isConflict(e) && tx.conflict === undefined) tx.conflict = e;
     const m = e instanceof Error ? e.message : "";
-    if ((e as { code?: unknown } | null)?.code === "22P02" && m.includes(DEFERRED_MARK)) return new DeferredMismatch(`db: a deferred write did not do what it predicted (${m})`, { cause: e });
-    return e;
+    const err = (e as { code?: unknown } | null)?.code === "22P02" && m.includes(DEFERRED_MARK) ? new DeferredMismatch(`db: a deferred write did not do what it predicted (${m})`, { cause: e }) : e;
+    // The server aborted the transaction: the error fails it even when the code whose statement got it catches it (#transaction).
+    tx.pipeFailure ??= err;
+    return err;
+  };
+  /** A COMMIT the server answered with another tag (ROLLBACK: the transaction had failed) committed nothing. */
+  const committed = (r: Pg.QueryResult | undefined): void => {
+    if (r?.command !== "COMMIT") throw new Error(`db: the transaction did not commit (the server answered ${r?.command ?? "nothing"} to its COMMIT)`);
   };
   /**
    * Sends what `pipe` holds, then `tail` (COMMIT and the session-lock release): one message, or one statement at a time when a
@@ -760,6 +766,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     pipe.begin = null;
     const deferred = pipe.deferred.splice(0);
     const gather = lockFirst(pipe.gather.splice(0));
+    // After a failed message the transaction is aborted: nothing more goes, and above all no COMMIT.
+    if (tx.pipeFailure !== undefined) {
+      for (const p of gather) p.reject?.(tx.pipeFailure);
+      throw tx.pipeFailure;
+    }
     const parts = [...deferred, ...gather];
     let texts: string[] | null = [];
     try { for (const p of parts) texts.push(inlineParams(p.sql, p.params)); } catch { texts = null; }
@@ -777,6 +788,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         }
         // BEGIN's text holds several statements: the parts' results are counted from the end.
         const start = all.length - tail.length - parts.length;
+        if (tail.length) committed(all[all.length - tail.length]);
         parts.forEach((p, i) => {
           const r = all[start + i]!;
           p.onRows?.((r.rows ?? []) as Row[]);
@@ -790,7 +802,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         p.onRows?.([...r.rows] as Row[]);
         p.resolve?.(r);
       }
-      if (tail.length) await run(raw(tail.join("; ")));
+      if (tail.length) committed(((await run(raw(BATCH_MARK + tail.join(";\n")))).rows as unknown as Pg.QueryResult[])[0]);
     } catch (e) {
       const err = pipeError(tx, e);
       for (const p of gather) p.reject?.(err);
@@ -834,6 +846,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       } finally {
         done();
       }
+      committed(all[all.length - tail.length]);
       tx.committed = true;
       if (unlock) holding.delete(tx);
       return resultOf(all[all.length - 1 - tail.length]!) as K.QueryResult<R>;
