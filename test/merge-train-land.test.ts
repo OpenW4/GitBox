@@ -1047,6 +1047,8 @@ test("a burst of outside pushes is rebuilt on once, after the default branch sto
   assert.equal(await pass("c", 2 * min + OUTSIDE_SETTLE_MS), null, "rebuilt once, on the last head");
   // A rebuild that could not run keeps the series: the next pass tries again without a new wait.
   assert.equal(await pass("c", 2 * min + OUTSIDE_SETTLE_MS + 2 * min), null, "tried again at once");
+  // Still not rebuilt past the bound, a new head is not waited on either: the series keeps its first push until the pass ends it.
+  assert.equal(await pass("d", 2 * min + OUTSIDE_SETTLE_MAX_MS + 1 * min), null, "a new head after failed rebuilds past the bound is rebuilt on at once");
   // The pass clears the series once the rebuild recorded the head; a stream of pushes every two minutes never settles, and is
   // rebuilt on at the first pass past the bound after its first push.
   await saveOutsideSeen(w.db, REPO, null, at(30 * min).toISOString());

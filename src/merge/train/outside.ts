@@ -46,13 +46,13 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
  * time it rebuilds at the latest), from the series stored so far (`seen`, merge_repo_state): a burst of pushes outside the queue,
  * such as PRs merged on GitHub in a row, is rebuilt on once, on its last head, instead of once per push. The train rebuilds once the
  * head has not moved for OUTSIDE_SETTLE_MS, or OUTSIDE_SETTLE_MAX_MS after the first push of the series. `seen` is the series to
- * store: the pass keeps it until the rebuild on `head` is done, so a rebuild that could not run is tried again with no new wait.
+ * store: the pass keeps it until the rebuild recorded the head or the branch is back at the accepted head, so a rebuild that could
+ * not run is tried again with no new wait, and the series' bound holds across failed rebuilds and new heads.
  */
 export function outsideSettle(seen: OutsideSeen | null, head: string, now: Date): { until: string | null; seen: OutsideSeen } {
   const t = now.getTime();
-  // A new head starts its quiet time; the series goes on unless its last head is older than the bound (a series long ended).
-  const cur: OutsideSeen = seen && seen.head === head ? seen
-    : { head, at: now.toISOString(), first: seen && t - Date.parse(seen.at) <= OUTSIDE_SETTLE_MAX_MS ? seen.first : now.toISOString() };
+  // A new head starts its quiet time; the series keeps its first push until the pass ends it.
+  const cur: OutsideSeen = seen && seen.head === head ? seen : { head, at: now.toISOString(), first: seen?.first ?? now.toISOString() };
   const until = Math.min(Date.parse(cur.at) + OUTSIDE_SETTLE_MS, Date.parse(cur.first) + OUTSIDE_SETTLE_MAX_MS);
   return { until: t < until ? new Date(until).toISOString() : null, seen: cur };
 }
