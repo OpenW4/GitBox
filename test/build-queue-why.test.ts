@@ -85,6 +85,24 @@ test("with no environment taking builds, the waiting tasks still split off those
   assert.match(check.text, /secret-repo/, "staff read the reason");
   assert.doesNotMatch(check.brief, /secret-repo|app#/, "a viewer's text names no repo or item");
   assert.match(check.brief, /3 build tasks have waited/);
-  const probe = (await computeChecks(w.db, now, true)).find((c) => c.id === "build-queue")!;
-  assert.doesNotMatch(probe.text, /secret-repo/, "the unauthenticated probe reads no claim");
+  const probe = (await computeChecks(w.db, now, true, true)).find((c) => c.id === "build-queue")!;
+  assert.doesNotMatch(probe.text, /secret-repo/, "the unauthenticated endpoint reads no text, so no claim");
+  const monitor = (await computeChecks(w.db, now, true)).find((c) => c.id === "build-queue")!;
+  assert.match(monitor.text, /secret-repo/, "the monitor's read, which sets probe, still gets the sorted causes");
+});
+
+test("free build slots count only environments that take the waiting tasks: a free environment that cannot take them is no lost claim", async () => {
+  const w = (current = await (await world()).repo());
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  const env = (id: string, slots: number, toolchains: string[]) =>
+    run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, last_seen_at, created_at) VALUES (?, ?, 'remote', 1, ?, 'k', ?, ?, ?)", id, id, slots, JSON.stringify({ ...caps, toolchains }), ago(0), ago(9000));
+  await env("go", 1, ["go"]);
+  await env("plain", 5, []);
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES ('smoke-test', 'app', NULL, 'h', 'b', ?, 0, '[]', 'queued', ?)", JSON.stringify({ toolchains: ["go"] }), ago(30));
+  const free = await queueWhy(w.db, { nowMs: now, olderThan: ago(10), excludePrivate: false, n: 1 });
+  assert.deepEqual([free.claimable, free.claimFree, free.freeSlots], [1, 1, 1], "only the environment with the toolchain counts, not the five free slots of the other");
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at, env_id, claimed_at, started_at) VALUES ('smoke-test', 'app', NULL, 'h', 'b', '{}', 0, '[]', 'running', ?, 'go', ?, ?)", ago(5), ago(4), ago(4));
+  const busy = await queueWhy(w.db, { nowMs: now, olderThan: ago(10), excludePrivate: false, n: 1 });
+  assert.deepEqual([busy.claimable, busy.claimFree, busy.freeSlots], [1, 0, 0], "the only environment that takes it is full: capacity, whatever the other has free");
 });

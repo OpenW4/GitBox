@@ -96,8 +96,8 @@ export type Check = {
   /** Dashboard page that shows the cause. */
   to: string;
 };
-/** `probe`: the unauthenticated endpoint; it reads stored and cached state only (no GitHub App token work). `f` is what the checks read, loaded once. */
-export type CheckCtx = { db: Db; nowMs: number; f: HealthFacts; probe?: boolean };
+/** `textless`: the caller reads states and counts only, never a check's text (the unauthenticated endpoint), so a check that reads more only to word its text skips that read. `probe`: the unauthenticated endpoint and the monitor's own read; it reads stored and cached state only (no GitHub App token work). `f` is what the checks read, loaded once. */
+export type CheckCtx = { db: Db; nowMs: number; f: HealthFacts; probe?: boolean; textless?: boolean };
 
 const ok = (id: string, to: string, extra: Partial<Check> = {}): Check => ({ id, state: "ok", text: "", brief: "", since: null, to, ...extra });
 const minutes = (ms: number): string => (ms < 90 * 60_000 ? `${Math.max(1, Math.round(ms / 60_000))} min` : `${Math.round(ms / 3_600_000)} h`);
@@ -275,10 +275,10 @@ async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
  * `build-queue`: build tasks queued longer than THRESHOLDS.taskQueuedMs. Staff read them sorted by why they wait
  * (src/sched/build-queue-why.ts): a job that already ended, no environment that takes them (with the claim's reason), or room:
  * build pods or workers all busy, or free while no claim came. Viewers get the count only: the reasons name repos and items.
- * Warn while an environment reports, fail while none does. The sorting is a claim read, so the unauthenticated probe skips it and
- * the others reuse one for QUEUE_WHY_KEEP_MS.
+ * Warn while an environment reports, fail while none does. The sorting is a claim read, so a caller that reads no text (the
+ * unauthenticated endpoint) skips it; the monitor and the dashboard read it, reused for QUEUE_WHY_KEEP_MS.
  */
-async function queueCheck({ db, nowMs, f, probe }: CheckCtx): Promise<Check[]> {
+async function queueCheck({ db, nowMs, f, textless }: CheckCtx): Promise<Check[]> {
   // Private tasks that no confidential environment can take are the confidential-env check's.
   const excludePrivate = f.confidentialReadyAt === null;
   const r = excludePrivate ? f.queued.withoutPrivate : f.queued.all;
@@ -286,7 +286,7 @@ async function queueCheck({ db, nowMs, f, probe }: CheckCtx): Promise<Check[]> {
   const anyUp = f.envs.some((e) => seenRecently(e, nowMs));
   const head = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)}`;
   const brief = `${head} for a worker or build pod capacity`;
-  const why = probe ? undefined : await queueWhyKept(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n });
+  const why = textless ? undefined : await queueWhyKept(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n });
   const text = why === undefined ? brief : `${head}: ${why ? queueWhyText(why) : "why they wait could not be read"}`;
   return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text: clip(text, 400), brief, since: r.oldest, to: "/envs" }];
 }
@@ -870,12 +870,12 @@ export const healthOptions = () => ({
 });
 
 /** Every check over facts already loaded; the checks that probe GitHub or the identity run here, after the load. */
-export async function checksOf(db: Db, f: HealthFacts, o: { nowMs: number; probe?: boolean }): Promise<Check[]> {
-  return (await Promise.all(SOURCES.map((c) => c({ db, nowMs: o.nowMs, probe: o.probe, f })))).flat();
+export async function checksOf(db: Db, f: HealthFacts, o: { nowMs: number; probe?: boolean; textless?: boolean }): Promise<Check[]> {
+  return (await Promise.all(SOURCES.map((c) => c({ db, nowMs: o.nowMs, probe: o.probe, textless: o.textless, f })))).flat();
 }
 
-export async function computeChecks(db: Db, nowMs: number = Date.now(), probe = false): Promise<Check[]> {
-  return await checksOf(db, await loadHealthFacts(db, nowMs, healthOptions()), { nowMs, probe });
+export async function computeChecks(db: Db, nowMs: number = Date.now(), probe = false, textless = false): Promise<Check[]> {
+  return await checksOf(db, await loadHealthFacts(db, nowMs, healthOptions()), { nowMs, probe, textless });
 }
 
 /** The answer of GET /healthz/checks for staff: states, times and counts only; no repo, environment, account or error text. */
@@ -917,7 +917,7 @@ export async function serveChecks(req: IncomingMessage, res: ServerResponse, db:
   if (!cached || cached.db !== db || Date.now() - cached.at >= ttlMs) {
     let body: ReturnType<typeof publicChecks>;
     try {
-      body = publicChecks(await computeChecks(db, nowMs, true));
+      body = publicChecks(await computeChecks(db, nowMs, true, true));
     } catch {
       body = { status: "fail", checks: [{ id: "database", state: "fail", since: null }] };
     }

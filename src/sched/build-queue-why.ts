@@ -11,8 +11,8 @@ import { claimableBuilds, noBuildEnv, refusedBuilds, takesBuilds } from "./wait-
 /**
  * The queued build tasks older than the cut-off, as the claim reads its candidates, sorted by why they wait. `refused`: per reason,
  * how many; `unread`: tasks past the candidates the claim reads, not sorted. `claimable`: tasks some environment would take;
- * `claimFree` of them have an environment that takes them with a build slot free, and `freeSlots` are the free build slots of the
- * environments that take builds.
+ * `claimFree` of them have an environment that takes them with a build slot free, and `freeSlots` are the free build slots of those
+ * environments (the ones that take at least one of the `claimFree` tasks).
  */
 export type QueueWhy = { orphans: number; refused: Map<string, number>; claimable: number; claimFree: number; freeSlots: number; unread: number };
 
@@ -35,10 +35,21 @@ export function sortQueued(tasks: readonly TaskRecord[], jobState: ReadonlyMap<n
   return out;
 }
 
-/** The ids of `tasks` that an environment taking builds with a free slot would take by the claim's per-task rules. Pure. */
-function roomyTasks(envs: readonly EnvRecord[], inputs: Parameters<typeof takes>[2], config: Config, tasks: readonly TaskRecord[]): Set<number> {
+/**
+ * The ids of `tasks` that an environment taking builds with a free slot would take by the claim's per-task rules, and the free
+ * slots of those environments that take at least one of them (not of an environment none of the tasks fits). Pure.
+ */
+function roomyTasks(envs: readonly EnvRecord[], inputs: Parameters<typeof takes>[2], config: Config, tasks: readonly TaskRecord[]): { ids: Set<number>; freeSlots: number } {
   const open = envs.filter((e) => takesBuilds(e) && e.running < e.slots).map((e) => ({ e, kube: kubeOf(e) }));
-  return new Set(tasks.filter((t) => open.some(({ e, kube }) => takes(e, t, inputs, config, kube))).map((t) => t.id));
+  const ids = new Set<number>();
+  let freeSlots = 0;
+  for (const { e, kube } of open) {
+    const fits = tasks.filter((t) => takes(e, t, inputs, config, kube));
+    if (!fits.length) continue;
+    freeSlots += e.slots - e.running;
+    for (const t of fits) ids.add(t.id);
+  }
+  return { ids, freeSlots };
 }
 
 /** Why the `n` queued build tasks queued before `olderThan` wait (without the private ones when `excludePrivate`). */
@@ -52,10 +63,11 @@ export async function queueWhy(db: Db, o: { nowMs: number; olderThan: string; ex
   const [config, jobs] = await db.together(() => Promise.all([readConfig(db, claimConfigKeys(inputs)), loadJobs(db, jobIds)]));
   const states = new Map([...jobs].map(([id, j]) => [id, j.state as string]));
   const unread = Math.max(0, o.n - old.length);
-  const freeSlots = envs.filter(takesBuilds).reduce((n, e) => n + Math.max(0, e.slots - e.running), 0);
-  if (!first) return { ...sortQueued(old, states, new Set(), new Map()), freeSlots, unread };
+  if (!first) return { ...sortQueued(old, states, new Set(), new Map()), freeSlots: 0, unread };
   const claimable = new Set(claimableBuilds(envs, { ...inputs, candidates: old }, config).map((t) => t.id));
   const refused = refusedBuilds(envs, inputs, config, old.filter((t) => !claimable.has(t.id)));
-  const roomy = roomyTasks(envs, inputs, config, old.filter((t) => claimable.has(t.id)));
-  return { ...sortQueued(old, states, claimable, refused, roomy), freeSlots, unread };
+  // Only the tasks that wait for a claim: those of an ended job are counted apart.
+  const waiting = old.filter((t) => claimable.has(t.id) && !ENDED.has(t.jobId === null ? "" : states.get(t.jobId) ?? ""));
+  const roomy = roomyTasks(envs, inputs, config, waiting);
+  return { ...sortQueued(old, states, claimable, refused, roomy.ids), freeSlots: roomy.freeSlots, unread };
 }
