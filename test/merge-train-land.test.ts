@@ -14,11 +14,11 @@ import { loadTrain, openBurst, recordEjections, saveMainMark, updateCars } from 
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
-import { handleOutside, isOutsidePush, stranded } from "../src/merge/train/outside.ts";
+import { forgetOutside, handleOutside, isOutsidePush, outsideSettles, stranded } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending } from "../src/merge/train/pass.ts";
 import { CAR_FIX_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
-import { CAR_PUBLISH_TRIES } from "../src/stages/registry.ts";
+import { CAR_PUBLISH_TRIES, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import type { BuildInput } from "../src/merge/train/build.ts";
 import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
@@ -1027,6 +1027,26 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   assert.deepEqual(events.filter((e) => e.kind === "joined-car").map((e) => e.item.number), [1]);
   assert.deepEqual((await loadTrain(w.db, REPO)).main, { sha: outside, by: "outside", at: T0 });
   await w.db.close();
+});
+
+test("a burst of outside pushes is rebuilt on once, after the default branch stops moving, and a steady stream at the latest after the bound", () => {
+  forgetOutside();
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  // Three PRs merged on GitHub a minute apart: the train waits while the head keeps moving.
+  assert.ok(outsideSettles(REPO, "a", at(0)), "the first push waits");
+  assert.ok(outsideSettles(REPO, "b", at(1 * min)), "a second push starts the wait again");
+  assert.ok(outsideSettles(REPO, "c", at(2 * min)));
+  assert.ok(outsideSettles(REPO, "c", at(2 * min + OUTSIDE_SETTLE_MS - 1)), "still within the settle time of the last push");
+  assert.equal(outsideSettles(REPO, "c", at(2 * min + OUTSIDE_SETTLE_MS)), null, "rebuilt once, on the last head");
+  // A push every two minutes never settles; the rebuild comes at the bound after the series' first push.
+  const start = 60 * min;
+  let rebuiltAt: number | null = null;
+  for (let t = start; t <= start + 2 * OUTSIDE_SETTLE_MAX_MS && rebuiltAt === null; t += 2 * min) {
+    if (outsideSettles(REPO, `s${t}`, at(t)) === null) rebuiltAt = t;
+  }
+  assert.ok(rebuiltAt !== null && rebuiltAt - start <= OUTSIDE_SETTLE_MAX_MS + 2 * min, "a stream of pushes is rebuilt on at the first pass past the bound");
+  forgetOutside();
 });
 
 test("a failure two cars with different PRs share, or that no PR of its car explains, points at the default branch", () => {

@@ -24,7 +24,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { handleOutside, isOutsidePush, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { forgetOutside, handleOutside, isOutsidePush, outsideSettles, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -109,10 +109,17 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
     log(`merge ${repo}: the default branch head could not be read; the train waits for the next pass`);
     return { events, cars: [] };
   }
-  // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there.
+  // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there once the
+  // default branch settled. While it settles nothing lands or starts: every car stands on the old head; their CI runs on.
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
-  if (await isOutsidePush(ctx, train, mainHead)) train = await handleOutside(ctx, train, mainHead, rebuild);
-  else {
+  if (await isOutsidePush(ctx, train, mainHead)) {
+    const until = !dryRun && stackOf(train).length ? outsideSettles(repo, mainHead, now) : null;
+    if (until) {
+      log(`merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${until.slice(11, 16)} UTC at the latest`);
+      return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+    }
+    train = await handleOutside(ctx, train, mainHead, rebuild);
+  } else {
     if (!train.main) train = { ...train, main: { sha: mainHead, by: "outside", at: now.toISOString() } };
     // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push.
     if (stranded(train, mainHead)) {
@@ -728,4 +735,5 @@ export function forgetTold(): void {
   dryTold.clear();
   singleTried.clear();
   forgetStale();
+  forgetOutside();
 }

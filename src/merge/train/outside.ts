@@ -1,5 +1,6 @@
-// A default branch head the train did not put there invalidates every car built on the old one: cancel the runs, close the
-// integration PRs and rebuild the whole train on the new head as one layered batch, started at once. `rebuildFrom` is that rebuild
+// A default branch head the train did not put there invalidates every car built on the old one: once the branch settles
+// (`outsideSettles`), cancel the runs, close the integration PRs and rebuild the whole train on the new head as one layered batch,
+// started at once. `rebuildFrom` is that rebuild
 // from any car of the stack upward (pass.ts uses it when a member left the queue, and for the ejections of a red car);
 // `rebuildUnder` is that rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
@@ -9,6 +10,7 @@ import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
+import { OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { CAR_FIX_NOTE } from "./ci.ts";
@@ -37,6 +39,31 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
   if (mainHead === train.main.sha) return false;
   return !stackOf(train).some((c) => c.tip === mainHead);
 }
+
+/** Per repo, the outside head the train waits on, since when it is the head, and when the series of outside pushes began. */
+const outsideSeen = new Map<string, { head: string; at: number; first: number }>();
+
+/**
+ * Whether the train rebuilds on the outside push `head` now (null), or waits for the default branch to settle (the time it rebuilds
+ * at the latest): a burst of pushes outside the queue, such as PRs merged on GitHub in a row, is rebuilt on once, on its last head,
+ * instead of once per push. The train rebuilds once the head has not moved for OUTSIDE_SETTLE_MS, or OUTSIDE_SETTLE_MAX_MS after the
+ * first push of the series. Kept in this process: after a restart the series starts again at the head the pass sees.
+ */
+export function outsideSettles(repo: string, head: string, now: Date): string | null {
+  const t = now.getTime();
+  const seen = outsideSeen.get(repo);
+  // A series last seen long ago (the head went back, or the train rebuilt by another way) starts again.
+  const series = seen && t - seen.at <= OUTSIDE_SETTLE_MAX_MS ? seen : null;
+  const cur = series && series.head === head ? series : { head, at: t, first: series?.first ?? t };
+  outsideSeen.set(repo, cur);
+  const until = Math.min(cur.at + OUTSIDE_SETTLE_MS, cur.first + OUTSIDE_SETTLE_MAX_MS);
+  if (t < until) return new Date(until).toISOString();
+  outsideSeen.delete(repo);
+  return null;
+}
+
+/** Forgets the outside heads waited on (tests and the simulator run several worlds in one process). */
+export const forgetOutside = (): void => outsideSeen.clear();
 
 /**
  * Whether the train's cars stand on a head that is not the default branch's: the bottom car is not built on `mainHead`, and
