@@ -213,6 +213,9 @@ test("a do's owed fix-check ends with a later full review or with its push taken
   // The branch went back under the do's push: the accepted head moved with it, and the push is not checked.
   const back = { ...goalReview, acceptedHead: "a" };
   assert.equal(reviewFacts(back, "a", [full, answer], edges).fixCheck, undefined);
+  // The author then pushed c on top of the branch's old head, and a delta review from there accepted it: the push stays taken away.
+  const fromBack = task(5, { scope: "delta", headAtStart: "c", trigger: { from: "a" }, result: { summary: "", accepted: true } });
+  assert.equal(reviewFacts({ ...goalReview, acceptedHead: "c" }, "c", [full, answer, fromBack], edges).fixCheck, undefined);
   // A delta review of the commits after the do's push judges only those commits: the do is still checked.
   const delta = task(3, { scope: "delta", headAtStart: "c", trigger: { from: "b" }, result: { summary: "", accepted: true } });
   const after = { ...goalReview, acceptedHead: "c" };

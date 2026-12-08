@@ -630,7 +630,8 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * still holds. A fix-up, on a PR approved for merge: one of its parts is still fixed at the head it pushed. Someone else's push on
  * top of it leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts
  * droppedPushes). A `do` that answered a recommendation (answerDo), on goal review or merge: its push is not taken away (the
- * accepted head is not under it: the branch went back, and the accepted head with it), and no full or final review that read code
+ * accepted head is not under it: the branch went back, and the accepted head with it; nor did a delta review start from a head under
+ * it, which only a branch gone back leaves behind once the accepted head has moved on from there), and no full or final review that read code
  * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
  * the commits after the `do`, so it does not). `doHead` is its push.
  */
@@ -639,6 +640,7 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
   const merging = row.goal === "merge" && row.approved !== null;
   const holds = (t: Task): boolean => t.kind === "do"
     ? !(row.acceptedHead !== null && row.acceptedHead !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, row.acceptedHead, t.pushedHead))
+      && !tasks.some((r) => r.id > t.id && r.scope === "delta" && readCode(r) && !!r.trigger.from && r.trigger.from !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, r.trigger.from, t.pushedHead))
       && !tasks.some((r) => r.id > t.id && readCode(r) && (r.scope === "full" || r.scope === "final"))
     : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
   const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && holds(t))
