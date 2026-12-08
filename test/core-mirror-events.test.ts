@@ -132,6 +132,37 @@ test("a page's events are applied once: a stop before its inbox rows are deleted
   }
 });
 
+test("a page that fails for a new item leaves no row of it, so its retry still tells it as new", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const rowCount = async () => (await q.all(q.k.selectFrom("main.item_state").select("number").where("number", "=", 1))).length;
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("DELETE FROM item_state WHERE number = 1");
+    const opened: ItemEvent[] = [{ item: key(1), at: at(1), kind: "opened", itemKind: "pr" }];
+
+    // The step fails: the row the page made is taken back with it.
+    raw.exec("CREATE TRIGGER fail_1 BEFORE INSERT ON item_events WHEN NEW.number = 1 BEGIN SELECT RAISE(ABORT, 'item 1 refuses its lines'); END");
+    const failed = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.ok(failed.get("app#1") instanceof Error, "the item failed");
+    assert.equal(await rowCount(), 0, "its row was taken back");
+
+    // The retry makes the row itself, and its first line starts from no state.
+    raw.exec("DROP TRIGGER fail_1");
+    raw.close();
+    const retried = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.equal(retried.get("app#1"), null);
+    const first = await q.get(q.k.selectFrom("main.item_events").select(["state_before", "kind"]).where("number", "=", 1).orderBy("id").limit(1));
+    assert.equal(first?.state_before, null, "the first line starts from no state");
+    assert.equal(first?.kind, "opened");
+  } finally {
+    await t.close();
+  }
+});
+
 test("the sweep applies the end or reopening the mirror shows, whatever the row's state", async () => {
   const t = await testDatabase("", "sqlite");
   try {

@@ -311,6 +311,31 @@ export async function createItemRows(db: Db, items: readonly { item: ItemKey; ki
   return out;
 }
 
+/**
+ * Takes back idle rows createItemRows made, when nothing wrote them since (version 0, no event line): a page whose items were not
+ * applied leaves no row, so the retry makes it and tells the item as new. Returns how many it removed.
+ */
+export async function removeItemRows(db: Db, items: readonly ItemKey[]): Promise<number> {
+  const q = queryDb(db);
+  let removed = 0;
+  await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    removed = 0;
+    for (const part of kx.chunks(items, 500)) {
+      const rows = part.map((k) => [k.repo, k.number]);
+      const told = await q.all(q.k.selectFrom("item_events").select(["repo", "number"]).distinct()
+        .where(kx.tupleIn(db, ["repo", "number"], rows, ["text", "bigint"])));
+      const withLines = new Set(told.map((r) => keyOf({ repo: r.repo, number: Number(r.number) })));
+      const free = part.filter((k) => !withLines.has(keyOf(k)));
+      if (!free.length) continue;
+      const r = await q.run(q.k.deleteFrom("main.item_state").where("version", "=", 0).where("state", "=", "idle")
+        .where(kx.tupleIn(db, ["repo", "number"], free.map((k) => [k.repo, k.number]), ["text", "bigint"])));
+      removed += r.changes;
+    }
+  });
+  return removed;
+}
+
 /** Writes the row when its version is still `version`, bumping it; false when another write came first. */
 export async function writeItemRow(db: Db, row: ItemRow, version: number): Promise<boolean> {
   const q = queryDb(db);

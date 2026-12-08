@@ -1797,7 +1797,9 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
   for (const k of g.present) {
     const key = keyOf(k), f = facts.get(key);
     if (!f) continue;
-    const refresh = async (dbNow: Db, row: ItemRow): Promise<Facts | null> => {
+    const refresh = async (dbNow: Db, row: ItemRow, readLater?: FactsDeps["readLater"]): Promise<Facts | null> => {
+      // The reads a refresh defers go to the caller's, not to the load's: a page's load has the page's, which no step runs.
+      const own: FactsDeps = readLater ? { ...deps, readLater } : deps;
       // A row change the shared reads depend on, or an ejection whose reading follows the item's tasks, needs them read again.
       if (keyOf(row.item) !== key || !sameShared(g.rows.get(key)!, row) || g.aloneOf.has(key)) return null;
       const head = row.kind === "pr" ? g.prs.get(key)?.item.head_oid ?? null : null;
@@ -1822,7 +1824,7 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
         ownTasks: new Map([...g.ownTasks, [key, tasks]]), ownEffects: new Map([...g.ownEffects, [key, effects]]), tries: new Map([...g.tries, [key, t]]), later: repoWideNeeds(g.later),
         ...(g.round ? { round: repoWideRound(g.round) } : {}),
       };
-      return (await assembleRounds(again, deps, needReader(dbNow, again, deps, repoReads))).get(key) ?? null;
+      return (await assembleRounds(again, own, needReader(dbNow, again, own, repoReads))).get(key) ?? null;
     };
     refreshers.set(f, refresh);
   }
@@ -2632,8 +2634,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   return out;
 }
 
-/** How each single-item load assembles its item again after the step's writes (refreshFacts). */
-const refreshers = new WeakMap<Facts, (db: Db, row: ItemRow) => Promise<Facts | null>>();
+/** How each load assembles each of its items again after the step's writes (refreshFacts). */
+const refreshers = new WeakMap<Facts, (db: Db, row: ItemRow, readLater?: FactsDeps["readLater"]) => Promise<Facts | null>>();
 
 /**
  * The fields of an item's row that loadFactsMany's shared reads depend on: which mirror rows, links, autorepin upstreams, author
@@ -2645,14 +2647,15 @@ function sameShared(a: ItemRow, b: ItemRow): boolean {
 }
 
 /**
- * The facts of the item `prior` (a single-item loadFacts in this step) after the step's own writes, with its new row: its live
- * tasks, open question, task window, effects and tries are read again in one wave and the item assembled again over the shared
- * reads `prior` was built from. Null when those reads must be made again (a row change they depend on, other autorepins, an
- * ejection, facts that were not loaded so): the caller loads the facts in full.
+ * The facts of the item `prior` (from a loadFacts of this step, or one item of a many-item load, a page of events) after the
+ * step's own writes, with its new row: its live tasks, open question, task window, effects and tries are read again in one wave
+ * and the item assembled again over the shared reads `prior` was built from. `readLater` takes the reads the refresh leaves for
+ * after the step (FactsDeps.readLater), in place of the load's own. Null when those reads must be made again (a row change they
+ * depend on, other autorepins, an ejection, facts that were not loaded so): the caller loads the facts in full.
  */
-export async function refreshFacts(db: Db, prior: Facts, row: ItemRow): Promise<Facts | null> {
+export async function refreshFacts(db: Db, prior: Facts, row: ItemRow, readLater?: FactsDeps["readLater"]): Promise<Facts | null> {
   const refresh = refreshers.get(prior);
-  return refresh ? await refresh(db, row) : null;
+  return refresh ? await refresh(db, row, readLater) : null;
 }
 
 /** How many of an item's newest tasks the facts read of a pull request. */

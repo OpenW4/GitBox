@@ -22,7 +22,7 @@ import { enqueue } from "../effects/outbox.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
 import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
-import { ruleTakesUp } from "../runner/core-route.ts";
+import { AHEAD_KEEP_MS, ruleTakesUp } from "../runner/core-route.ts";
 import { followUpEffects, postMergeEffects, postMergeReviewDue } from "../effects/followups.ts";
 import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { steerKeptReviews } from "../task/review/steer.ts";
@@ -57,6 +57,8 @@ export type ReduceDeps = {
   eventsApplied: typeof itemData.eventsApplied;
   /** The rows of a page's items the mirror sees for the first time (reduceBatch), made before the page's facts load. */
   createItemRows: typeof itemData.createItemRows;
+  /** Takes back rows createItemRows made that nothing wrote since, when their item's events were not applied (reduceBatch). */
+  removeItemRows: typeof itemData.removeItemRows;
   insertTask: typeof taskData.insertTask;
   loadTask: typeof taskData.loadTask;
   /**
@@ -136,7 +138,7 @@ async function mirrorKind(db: Db, item: ItemKey): Promise<ItemKind | null> {
 export const REDUCE_DEPS: ReduceDeps = {
   lockItemRow: itemData.lockItemRow, lockItemRowApplied: itemData.lockItemRowApplied, ensureItemRow: itemData.ensureItemRow, writeItemRow: itemData.writeItemRow,
   itemsWaitingOn: itemData.itemsWaitingOn, itemsInStates: itemData.itemsInStates, itemsWithOpenQuestion: itemData.itemsWithOpenQuestion, waitsDue: itemData.waitsDue, eventApplied: itemData.eventApplied,
-  insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, insertTask: taskData.insertTask,
+  insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
   loadFacts, refreshFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
@@ -260,9 +262,11 @@ const REVIEW_IDS = "review-ids:";
  * Applies a committed page of events (src/item/events.ts), each item's events (of the FOLDS kinds, in order) in one step. One read
  * finds the events applied before, of every item at once, and one facts load reads every item's facts (preloadFactsMany with
  * `page`), outside any transaction. Each item's step then runs in memory on that load (as the sweep's sweepDry) when all its
- * events are of the kinds that most often change nothing (READ_FIRST); only an item whose step writes, or that has no row yet,
- * takes the locked step, which uses the page's facts while its lock finds them current (StepOptions.page). Gives each item's
- * outcome by its id: null when applied, else what it failed with. Throws when the page's reads fail: nothing was applied then.
+ * events are of the kinds that most often change nothing (READ_FIRST) and its sensitive-content check is not due; if that step
+ * would read or write, it fails, or the item has an event of another kind or no row yet, the item takes the locked step, which
+ * uses the page's facts while its lock finds them current (StepOptions.page). Gives each item's outcome by its id: null when
+ * applied, else what it failed with. Throws when the page's reads fail: nothing was applied then (the rows made for new items
+ * are taken back, as are those of an item that failed, while nothing else wrote them).
  */
 export async function reduceBatch(db: Db, groups: readonly { item: ItemKey; events: readonly ItemEvent[] }[], deps?: Partial<ReduceDeps>): Promise<Map<string, unknown>> {
   const d = depsOf(deps);
@@ -289,8 +293,16 @@ export async function reduceBatch(db: Db, groups: readonly { item: ItemKey; even
   // The items the mirror sees for the first time get their rows first, so the page's load reads them with the others.
   const opened = todo.flatMap((g) => g.events.flatMap((e) => (e.kind === "opened" ? [{ item: g.item, kind: e.itemKind }] : [])).slice(0, 1));
   const made = opened.length ? await d.createItemRows(db, opened, now) : new Set<string>();
+  // A row made here that nothing else wrote is taken away again when its item is not applied: its retry then makes the row itself
+  // and tells it as new, as a single step does (a step that failed rolled back its own row).
+  const unmake = async (ids: Iterable<string>): Promise<void> => {
+    const items = opened.filter((o) => [...ids].includes(itemId(o.item))).map((o) => o.item);
+    if (items.length) await d.removeItemRows(db, items).catch((e: unknown) => console.error(`core: rows made for a page not removed: ${e instanceof Error ? e.message : String(e)}`));
+  };
   const later = new Map<string, () => Promise<unknown>>();
-  const load = await d.preloadFactsMany(db, todo.map((g) => g.item), now, { page: true, readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } });
+  const load = await d.preloadFactsMany(db, todo.map((g) => g.item), now, { page: true, readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } })
+    .catch(async (e: unknown) => { await unmake(made); throw e; });
+  const loadedAt = Date.now();
   // The items whose step ran in memory and changed nothing: the reads the load left for them run after all the steps.
   const dry: { item: ItemKey; at: string }[] = [];
   for (const g of todo) {
@@ -299,17 +311,20 @@ export async function reduceBatch(db: Db, groups: readonly { item: ItemKey; even
       await underEmitter(last, async () => {
         const row = load?.pre.g?.rows.get(id) ?? null;
         const facts = load?.facts.get(id) ?? null;
-        if (load && row && g.events.every((e) => READ_FIRST.includes(e.kind)) && !(facts && sensitiveDue(facts, now))) {
-          const r = await step(db, g.item, last.at, g.events, last.kind, d, { given: load.pre, loaded: { row: facts?.row ?? row, facts } }).catch(() => null);
+        // The page's routing view, environments and pool are handed on only while they are as fresh as a kept routing view may be.
+        const pre = load ? (Date.now() - loadedAt < AHEAD_KEEP_MS ? load.pre : { ...load.pre, kept: null }) : undefined;
+        if (pre && row && g.events.every((e) => READ_FIRST.includes(e.kind)) && !(facts && sensitiveDue(facts, now))) {
+          const r = await step(db, g.item, last.at, g.events, last.kind, d, { given: pre, loaded: { row: facts?.row ?? row, facts } }).catch(() => null);
           if (r) { dry.push({ item: g.item, at: last.at }); return; }
         }
         const own = [...later].filter(([k]) => k === `${REVIEW_IDS}${id}`);
         for (const [k] of own) later.delete(k);
-        await step(db, g.item, last.at, g.events, last.kind, d, { ...(load ? { given: load.pre } : {}), page: { facts, later: own, ...(made.has(id) ? { made: true } : {}) }, readFirst: false });
+        await step(db, g.item, last.at, g.events, last.kind, d, { ...(pre ? { given: pre } : {}), page: { facts, later: own, ...(made.has(id) ? { made: true } : {}) }, readFirst: false });
       });
       out.set(id, null);
     } catch (e) {
       out.set(id, e);
+      if (made.has(id)) await unmake([id]);
     }
   }
   // As in the sweep: a stored review without its id is read live, and the item reduced again on what was stored.
@@ -1658,7 +1673,7 @@ function viaOf(event: ItemEvent | null): Via | null {
 const WOULD_WRITE = new Error("core: the re-check writes");
 
 /** The seams that write. In a re-check's run on a read snapshot each throws WOULD_WRITE instead. */
-const WRITES = ["ensureItemRow", "createItemRows", "writeItemRow", "insertEventLine", "insertEventLines", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
+const WRITES = ["ensureItemRow", "createItemRows", "removeItemRows", "writeItemRow", "insertEventLine", "insertEventLines", "insertTask", "moveTask", "insertRun", "answer", "ask", "withdraw", "enqueue",
   "onMainCi", "emit", "releaseEjection", "stopTasks", "endItemSessions", "steerReviews"] as const satisfies readonly (keyof ReduceDeps)[];
 
 function dryDeps(d: ReduceDeps): ReduceDeps {
@@ -1843,7 +1858,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const event = evs.at(-1) ?? null;
     // The page's facts hold while the row, its live tasks and its open question are as the page read them; else they load again.
     const g = pre?.g;
-    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version
+    // Nor while the sensitive-content check of a rule-approved head is due: prefetchSensitive read it after the page's load, so
+    // the page's facts hold it as unread.
+    const pageHolds = pageFacts !== null && !created && g !== null && g !== undefined && pageFacts.row.version === original.version && !sensitiveDue(pageFacts, at)
       && locked.live === itemData.liveSignature(g.live.get(itemId(item)) ?? []) && locked.question === (g.openQuestions.get(itemId(item))?.id ?? null);
     const facts0 = pageHolds ? pageFacts : factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
     if (factsAhead && !created) for (const [k, read] of laterAhead) factsDeps.readLater(k, read);
@@ -1877,10 +1894,18 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     // Each event's intent on the row the one before it left, all on the facts before the step; the lines of all but the last.
     let it = blank(original);
     const earlier: { event: ItemEvent; line: string | null; refused: string | null }[] = [];
+    // Each push of a fold sees the live tasks as the facts hold them, so a review goes on only if every push of the fold keeps it:
+    // one that a later push does not hold is cancelled, and an earlier push's line must not say it goes on (one by one, the push
+    // that did not hold it would have cancelled it before the next).
+    const pushed = evs.flatMap((e) => (e.kind === "head-moved" && !e.own ? [e.head] : []));
+    const keptBy = (head: string): Set<string> | undefined => {
+      const own = keptAt.get(head);
+      return own && pushed.length > 1 ? new Set([...own].filter((start) => pushed.every((h) => keptAt.get(h)?.has(start)))) : own;
+    };
     for (const [i, e] of evs.entries()) {
       // For someone else's push: the heads of our own pushes it dropped, read on the row as the events before it left it.
       const dropped = e.kind === "head-moved" && !e.own && original.kind === "pr" ? await d.droppedPushes(db, it.row, e.head) : null;
-      const kept = e.kind === "head-moved" && !e.own ? keptAt.get(e.head) : undefined;
+      const kept = e.kind === "head-moved" && !e.own ? keptBy(e.head) : undefined;
       const one = applyIntent(it.row, e, { facts: facts0, task, end, newest, startAccepted, stops, causeTask, dropped, ...(kept?.size ? { kept } : {}), fns: d, ...(tracked ? { tracked } : {}) });
       if (i < evs.length - 1) earlier.push({ event: e, line: one.line, refused: one.refused });
       it = i === 0 ? one : foldIntents(it, one);
@@ -1958,7 +1983,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
     // The writes are read back once: the item's own rows only (refreshFacts), unless they changed what the shared reads depend
     // on; a set-aside ejection changes the merge reads, so then the facts load in full.
-    const refreshed = wrote && !it.release ? await d.refreshFacts(db, facts0, { ...stored, version }) : null;
+    const refreshed = wrote && !it.release ? await d.refreshFacts(db, facts0, { ...stored, version }, factsDeps.readLater) : null;
     const facts1 = !wrote ? facts0 : refreshed ?? (await d.loadFacts(db, item, at, factsDeps));
     // next() reads the event's row: the stored row's state and wait may be provisional.
     let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
