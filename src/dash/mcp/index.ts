@@ -95,6 +95,8 @@ export type McpEnv = {
   token?: { id: number; expiresAt: string };
   /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
+  /** Spends `n` from the login's command-item budget (command and run_skill, dry runs too; shared with the dashboard's selected rows); the number of seconds to wait when it has too few left, else 0. */
+  commandItems: (n: number) => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
   /** Set for a tools/call: the workspace tools, read_item's refresh and get_item's read of a missing item wait with it. */
@@ -236,7 +238,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
 const HEAD_HELP = "With item, on a pull request: the head get_item gave, the one your user saw. A start or merge approval accepts that head, and commits pushed after it are reviewed first. Without it, the head AutoCraft has now.";
-const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line.`;
+const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line. Each item counts against the login's limit of about 120 command items a minute.`;
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
 /** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
@@ -958,6 +960,12 @@ const spend = (env: McpEnv): void => {
   if (wait) throw new HttpError(429, `too many list calls; wait ${wait} seconds`);
 };
 
+/** Charges a command batch's items before any of them is read or applied. */
+const spendItems = (env: McpEnv, n: number): void => {
+  const wait = env.commandItems(n);
+  if (wait) throw new HttpError(429, t("Too many command items for this login; wait {wait} seconds.", { wait }));
+};
+
 /** A BuildError as the tool's error. */
 async function asHttp<T>(f: () => Promise<T>): Promise<T> {
   try { return await f(); } catch (e) {
@@ -1240,7 +1248,10 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
+  spendItems(env, items.length);
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) },
+    // Items the text lists replace the given ones; the ones beyond what was charged are charged when the request reads them.
+    { itemBudget: { charged: items.length, max: ITEMS_MAX, spend: (n) => spendItems(env, n) } });
   return { text: WRITE_REFUSAL.test(text) ? text + PERMISSION_HINT : text };
 }
 
@@ -1288,6 +1299,7 @@ async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
     if (list === null) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref: refText(r) }));
     return { text: list };
   }
+  spendItems(env, items.length);
   const res = await runSkillV2(env.db, user, {
     items, skill: a.skill as string,
     ...(a.instructions !== undefined ? { instructions: a.instructions as string } : {}),
