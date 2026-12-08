@@ -277,8 +277,8 @@ function textSite(text: string): string {
   if (site === undefined) {
     if (textSites.size >= TEXT_SITES) return textHead(text);
     site = shortSite(callSite(siteError())) || textHead(text);
-    // A copy of a cut key: a slice would keep the whole text alive.
-    textSites.set(key === text ? key : Buffer.from(key).toString(), site);
+    // A copy of a cut key: a slice would keep the whole text alive. Copied as UTF-16, which keeps a surrogate pair the cut split.
+    textSites.set(key === text ? key : Buffer.from(key, "utf16le").toString("utf16le"), site);
   }
   return site;
 }
@@ -303,9 +303,9 @@ function count(m: DbStats | undefined, key: string | undefined, statements: numb
 /** Most member sites the key of a fused wave's round trip names. */
 const JOINED_SITES = 4;
 
-/** The site a fused wave's one round trip counts under: its members' sites joined with " + "; undefined outside a meter. */
+/** The site a fused wave's one round trip counts under: its members' sites, sorted, joined with " + "; undefined outside a meter. */
 function joinedSite(keys: readonly (string | undefined)[]): string | undefined {
-  const all = [...new Set(keys.filter((k): k is string => k !== undefined))];
+  const all = [...new Set(keys.filter((k): k is string => k !== undefined))].sort();
   if (!all.length) return undefined;
   return all.length > JOINED_SITES ? `${all.slice(0, JOINED_SITES).join(" + ")} + ${all.length - JOINED_SITES} more` : all.join(" + ");
 }

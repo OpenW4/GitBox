@@ -70,7 +70,8 @@ export async function listJobs(db: Db, f: JobFilter = {}, hidden: HiddenRepos = 
 
 /** What a job cost the database over its runs: its counts and its statements by call site (jobs.db_sites). */
 export function jobDb(r: JobRow): JobDb {
-  return { statements: Number(r.db_statements ?? 0), roundTrips: Number(r.db_round_trips ?? 0), ms: Number(r.db_ms ?? 0), sites: parseDbSites(r.db_sites) };
+  const sites = parseDbSites(r.db_sites).map((s) => ({ ...s, ms: Math.round(s.ms) }));
+  return { statements: Number(r.db_statements ?? 0), roundTrips: Number(r.db_round_trips ?? 0), ms: Number(r.db_ms ?? 0), sites };
 }
 
 async function stepOf(name: unknown): Promise<StepDef> {

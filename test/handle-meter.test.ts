@@ -54,6 +54,12 @@ test("a meter counts by call site: the sites add up to its totals, a loader coun
     const k = db.k as unknown as Kysely<T>;
     await db.run(k.insertInto("t").values([{ id: 1, v: "a" }, { id: 2, v: "b" }]));
     const readOne = () => db.all(k.selectFrom("t").selectAll().where("id", "=", 1));
+    // Named, so the write's own site is told apart from the sites of the statements in it.
+    const writeOne = async () => {
+      await db.write(async () => {
+        await db.run(k.updateTable("t").set({ v: "c" }).where("id", "=", 1));
+      });
+    };
     const { value: inner, stats } = await db.meter(async () => {
       await readOne();
       await readOne();
@@ -64,9 +70,7 @@ test("a meter counts by call site: the sites add up to its totals, a loader coun
       const inner = await db.meter(async () => {
         await db.prepare("SELECT 1 AS x").get();
       });
-      await db.write(async () => {
-        await db.run(k.updateTable("t").set({ v: "c" }).where("id", "=", 1));
-      });
+      await writeOne();
       return inner.stats;
     });
     const sites = [...stats.sites.values()];
@@ -81,7 +85,8 @@ test("a meter counts by call site: the sites add up to its totals, a loader coun
     for (const [key, s] of inner.sites) assert.ok((stats.sites.get(key)?.statements ?? 0) >= s.statements, `the inner meter's site ${key} reached the outer one`);
     if (db.dialect === "postgres") {
       assert.ok([...stats.sites.keys()].some((key) => key.includes("meter-a") && key.includes(" + ")), "a fused wave's round trip counts under its members' sites");
-      assert.ok(sites.some((s) => s.roundTrips >= s.statements + 2), "a write's BEGIN and COMMIT count under its site");
+      const written = [...stats.sites].find(([key]) => key.startsWith("writeOne (test/handle-meter.test.ts:"));
+      assert.ok((written?.[1].roundTrips ?? 0) >= 2, `a write's BEGIN and COMMIT count under its site: ${[...stats.sites.keys()].join(" | ")}`);
     }
   } finally {
     await tdb.close();

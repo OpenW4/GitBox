@@ -11,6 +11,7 @@ import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { cn } from "../../ui/cn";
 import { num, eventTime } from "../../lib/format";
+import { t } from "../../../../src/i18n/index.ts";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block, ConfirmButton, ErrorLine, Page, useWrite, when } from "../admin/parts";
 import { OutsideLimits, PipelineSwitch, StageLimits } from "./controls";
@@ -244,16 +245,16 @@ function JobItems({ items }: { items: JobItem[] }) {
 function JobDbSites({ sites }: { sites: JobDbSite[] }) {
   return (
     <details className="rounded border border-line">
-      <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-ink/65 max-md:min-h-11">Database statements by call site ({num(sites.length)})</summary>
+      <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-ink/65 max-md:min-h-11">{t("Database statements by call site ({count})", { count: num(sites.length) })}</summary>
       <div className="overflow-x-auto border-t border-line">
         <table className="w-full text-xs">
           <thead className="text-ink/55">
             <tr>
-              <th scope="col" className="px-3 py-1 text-left font-normal">Site</th>
-              <th scope="col" className="px-2 py-1 text-right font-normal">Statements</th>
-              <th scope="col" className="px-2 py-1 text-right font-normal">Round trips</th>
-              <th scope="col" className="px-2 py-1 text-right font-normal">Rows</th>
-              <th scope="col" className="px-3 py-1 text-right font-normal">ms</th>
+              <th scope="col" className="px-3 py-1 text-left font-normal">{t("Site")}</th>
+              <th scope="col" className="px-2 py-1 text-right font-normal">{t("Statements")}</th>
+              <th scope="col" className="px-2 py-1 text-right font-normal">{t("Round trips")}</th>
+              <th scope="col" className="px-2 py-1 text-right font-normal">{t("Rows")}</th>
+              <th scope="col" className="px-3 py-1 text-right font-normal">{t("ms")}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line">
@@ -330,9 +331,9 @@ function JobDetailView({ id, back }: { id: number; back?: boolean }) {
             )}
             {j.db && j.db.statements > 0 && (
               <>
-                <dt className="text-ink/55">Database</dt>
+                <dt className="text-ink/55">{t("Database")}</dt>
                 <dd className="num">
-                  {num(j.db.statements)} statements · {num(j.db.roundTrips)} round trips · {num(j.db.ms)} ms
+                  {t("{statements} statements · {roundTrips} round trips · {ms} ms", { statements: num(j.db.statements), roundTrips: num(j.db.roundTrips), ms: num(j.db.ms) })}
                 </dd>
               </>
             )}

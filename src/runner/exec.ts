@@ -107,7 +107,7 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
         await recordResult(db, id, { ...result, patch, stats: {
           statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects,
           // By call site, added to the record of the job's earlier runs that its row had at the start.
-          sites: [loaded.sites, stats.sites], sitesBefore: row.db_sites,
+          sites: [loaded.sites, stats.sites], sitesBefore: row.db_sites, countsBefore: row,
         } });
         if (newer !== undefined) {
           await markSavedVersion(db, id, newer);

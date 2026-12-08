@@ -34,7 +34,8 @@ export function parseDbSites(text: string | null | undefined): JobDbSite[] {
 /**
  * The record of `before` (the stored text of the earlier runs) and this run's sites (`runs`, each meter's DbStats.sites): the sums per
  * site, the TOP_SITES with the most round trips, then statements, and the rest, with the earlier "other", as one "other" entry last.
- * Each number is the sum of the parts, so the record's statements add up to everything the runs counted; ms are rounded.
+ * Each number is the sum of the parts, so the record's statements add up to everything the runs counted; ms keep three decimals
+ * (jobDb rounds them for readers), so rounding does not add up over the runs.
  */
 export function mergeDbSites(before: string | null | undefined, ...runs: readonly ReadonlyMap<string, DbSiteStats>[]): JobDbSite[] {
   const all = new Map<string, JobDbSite>();
@@ -59,5 +60,5 @@ export function mergeDbSites(before: string | null | undefined, ...runs: readonl
   }
   const out = ranked.slice(0, TOP_SITES);
   if (other.statements || other.roundTrips || other.rows || other.ms) out.push(other);
-  return out.map((e) => ({ ...e, ms: Math.round(e.ms) }));
+  return out.map((e) => ({ ...e, ms: Math.round(e.ms * 1000) / 1000 }));
 }

@@ -24,8 +24,9 @@ export type JobResult = { usage?: string | null; summary?: string | null; error?
   /**
    * What the run cost the database, added to the row's counts. `sites`: this run's statements by call site (DbStats.sites of each of
    * its meters), added to `sitesBefore`, the record of the earlier runs as the run read it from the row (jobs.db_sites).
+   * `countsBefore`: the row's counts as the run read them, which go to "other" when the row has counts and no record.
    */
-  stats?: { statements: number; roundTrips: number; ms: number; effects: number; sites?: readonly ReadonlyMap<string, DbSiteStats>[]; sitesBefore?: string | null } };
+  stats?: { statements: number; roundTrips: number; ms: number; effects: number; sites?: readonly ReadonlyMap<string, DbSiteStats>[]; sitesBefore?: string | null; countsBefore?: Pick<JobRow, "db_statements" | "db_round_trips" | "db_ms"> } };
 
 /** Buffered progress writer of one running job (replaces `ctx.progress`, `handled`, `acted`, `cancelled`, `timeUp`). */
 export interface JobPulse {

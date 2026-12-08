@@ -6,7 +6,7 @@ import { atomically } from "../../db/rows.ts";
 import type { Expression, SqlBool } from "kysely";
 import * as kx from "../../db/kx.ts";
 import { MAX_RESUMES, MAX_TOTAL_RESUMES } from "../../runner/resuming.ts";
-import { mergeDbSites } from "./db-sites.ts";
+import { mergeDbSites, OTHER_SITE } from "./db-sites.ts";
 import { drainJobItems } from "./items.ts";
 import type { HeldRow, LeaseGuard } from "./leases.ts";
 import { nowIso, numberOf } from "./sql.ts";
@@ -237,7 +237,14 @@ export async function recordResult(db: Db, id: number, r: JobResult): Promise<vo
     set.db_ms = (eb: kx.AnyEb) => eb(eb.fn.coalesce("db_ms", eb.lit(0)), "+", Math.round(s.ms));
     set.effects = (eb: kx.AnyEb) => eb(eb.fn.coalesce("effects", eb.lit(0)), "+", s.effects);
     // Only this job's own run writes its record, so the one the run read at its start is the latest.
-    if (s.sites) set.db_sites = JSON.stringify(mergeDbSites(s.sitesBefore, ...s.sites));
+    if (s.sites) {
+      // A job that ran before sites were recorded has counts and no record: they start as "other", so the record adds up.
+      const c = s.sitesBefore == null ? s.countsBefore : undefined;
+      const unsited = c?.db_statements || c?.db_round_trips
+        ? [new Map([[OTHER_SITE, { statements: Number(c.db_statements ?? 0), roundTrips: Number(c.db_round_trips ?? 0), rows: 0, ms: Number(c.db_ms ?? 0) }]])]
+        : [];
+      set.db_sites = JSON.stringify(mergeDbSites(s.sitesBefore, ...unsited, ...s.sites));
+    }
   }
   if (!Object.keys(set).length) return;
   await atomically(db, 1, () => q.run(q.k.updateTable("jobs").set(set as never).where("id", "=", id)));

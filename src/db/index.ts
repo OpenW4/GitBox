@@ -167,9 +167,10 @@ export interface DbStats {
   /**
    * The statements, round trips, rows and time above per call site; over all sites they add up to the totals. A statement's
    * site is its loader's label, or the code that first sent its text in this process (one stack is captured per new text, at
-   * most a few thousand texts; past that a text's first characters). A write transaction's BEGIN, locks and COMMIT count under
-   * the write's call site; a read snapshot's under their text; a fused wave's one round trip under its members' sites joined
-   * with " + ".
+   * most a few thousand texts; past that a text's first characters). A text is known by its first 1,000 characters, so longer
+   * texts that share them count under one site. A write transaction's BEGIN, locks and COMMIT count under the write's call
+   * site; a read snapshot's under their text; the one round trip of a batch sent as one, BEGIN and COMMIT included, under its
+   * first statement's site; a fused wave's one round trip under its members' sites, sorted and joined with " + ".
    */
   sites: Map<string, DbSiteStats>;
 }
