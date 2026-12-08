@@ -237,6 +237,8 @@ export const STEPS: StepDef[] = [
     name: "labels-apply",
     // Reads or rewrites the whole corpus, so its synchronous work would hold up the other jobs of a worker.
     isolate: true,
+    // One job at a time across repos: each reads the hour's label room (Label pacing) when it starts, so jobs that started together would each spend all of it.
+    exclusive: "labels-apply",
     title: "Apply labels on GitHub",
     description: "Puts the settled type label and flags of the current classification run, and the priority label of rated pull requests, onto the open items of one repo on GitHub, in a repo approved for labelling.",
     stage: runStage("labels-apply"),

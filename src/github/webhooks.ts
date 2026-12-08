@@ -134,15 +134,18 @@ async function wakeMergePass(db: Db, repo: string): Promise<void> {
 }
 
 /**
- * Whether a delivery reports a change AutoCraft's app made itself that the mirror already holds: the app is the sender and the
- * mirror stores the item at the update time the payload gives, or later (our write recorded it, src/labels/github.ts). One read.
+ * Whether a delivery reports a label change AutoCraft's app made itself that the mirror already holds: a `labeled` or `unlabeled`
+ * event of an issue or pull request sent by the app, and the mirror stores the item at exactly the update time the payload gives
+ * (our write recorded it, src/labels/github.ts). Other events and actions of the app (a comment edited or deleted moves no update
+ * time, an assignment or a status comment) are read as any delivery. One read.
  */
-async function holdsOwnChange(db: Db, repo: string, number: number, p: Obj, appSlug?: string | null): Promise<boolean> {
+async function holdsOwnChange(db: Db, repo: string, number: number, event: string, p: Obj, appSlug?: string | null): Promise<boolean> {
   if (!appSlug || obj(p.sender).login !== `${appSlug}[bot]`) return false;
+  if ((event !== "issues" && event !== "pull_request") || (p.action !== "labeled" && p.action !== "unlabeled")) return false;
   const updated = obj(p.pull_request).updated_at ?? obj(p.issue).updated_at;
   if (typeof updated !== "string") return false;
   const s = (await loadStoredUpdates(db, [{ repo, number }])).get(`${repo}#${number}`);
-  return !!s?.mirrored && s.updatedAt !== null && s.updatedAt >= updated.replace(/\.\d+Z$/, "Z");
+  return !!s?.mirrored && s.updatedAt !== null && s.updatedAt === updated.replace(/\.\d+Z$/, "Z");
 }
 
 /** Queues the items one delivery names, one row per item, and a command to the app (`appSlug`) in a new comment. Returns how many items were queued. */
@@ -159,7 +162,7 @@ export async function queueDelivery(db: Db, event: string, payload: unknown, now
   if (touchesDefaultBranch(event, p)) await saveSyncState(db, { main_ci_polled_at: null });
   if (event === "push" && touchesDefaultBranch(event, p)) await wakeMergePass(db, repo);
   let numbers = await itemNumbers(db, repo, event, p);
-  if (numbers.length === 1 && await holdsOwnChange(db, repo, numbers[0]!, p, appSlug)) numbers = [];
+  if (numbers.length === 1 && await holdsOwnChange(db, repo, numbers[0]!, event, p, appSlug)) numbers = [];
   if (!numbers.length) return 0;
   const at = isoS(now);
   await queueSyncRequests(db, numbers.map((n) => ({ repo, number: n, event, requestedAt: at })), { replace: true });

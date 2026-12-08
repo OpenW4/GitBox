@@ -243,6 +243,10 @@ test("AutoCraft's own label write is not read again by its delivery or the poll,
   assert.equal(await queueDelivery(w.db, "pull_request", delivery("autocraft-test[bot]"), new Date(), "autocraft-test"), 0);
   assert.equal(await queueDelivery(w.db, "pull_request", delivery("alice"), new Date(), "autocraft-test"), 1);
   await w.db.prepare("DELETE FROM sync_requests").run();
+  // An edited comment of ours moves no update time of the item: its delivery is read like any other.
+  const edit = { action: "edited", repository: { full_name: "storytold/app", name: "app" }, issue: { number: 1, updated_at: after }, comment: { id: 5 }, sender: { login: "autocraft-test[bot]" } };
+  assert.equal(await queueDelivery(w.db, "issue_comment", edit, new Date(), "autocraft-test"), 1);
+  await w.db.prepare("DELETE FROM sync_requests").run();
 
   // The poll finds #1 at the update time of our write: the row is not written again (a rewrite would take the title), its read time moves.
   await w.db.prepare("INSERT INTO settings (key, value) VALUES (?, 'storytold') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(HOME_OWNER_KEY);
@@ -255,4 +259,10 @@ test("AutoCraft's own label write is not read again by its delivery or the poll,
   const after1 = (await w.db.prepare("SELECT i.title, r.synced_at FROM items i JOIN item_reads r ON r.repo = i.repo AND r.number = i.number WHERE i.repo = 'app' AND i.number = 1").get()) as { title: string; synced_at: string };
   assert.equal(after1.title, row.title, "the item is not rewritten");
   assert.ok(after1.synced_at > after, "its read time moves");
+
+  // With a re-read queued for the item (a comment edit leaves its row as it was), the page writes it and drops the request.
+  await w.db.prepare("INSERT INTO sync_requests (repo, number, event, requested_at) VALUES ('app', 1, 'issue_comment', '2020-01-01T00:00:00Z')").run();
+  await syncBySearch(w.db, search, ["app"], before, new Date().toISOString().replace(/\.\d+Z$/, "Z"), []);
+  assert.equal(((await w.db.prepare("SELECT title FROM items WHERE repo = 'app' AND number = 1").get()) as { title: string }).title, "retitled", "an item with a queued re-read is written");
+  assert.equal(((await w.db.prepare("SELECT count(*) AS n FROM sync_requests").get()) as { n: number }).n, 0, "and its request is dropped");
 });

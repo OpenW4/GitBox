@@ -177,8 +177,9 @@ export async function removeSyncRequests(db: Db, rows: { repo: string; number: n
 }
 
 /**
- * Deletes the requests of `refs` queued at or before `readAt`: a read that started then (a poll's page) brought what they asked for.
- * One statement per chunk of refs, a row write.
+ * Deletes the requests of `refs` queued before `readAt`: a read that started then (a poll's page) brought what they asked for.
+ * Both times are cut to whole seconds, so a request of the second the read started in stays: the read may have been sent before
+ * its delivery. One statement per chunk of refs, a row write.
  */
 export async function dropSyncRequestsReadBy(db: Db, refs: { repo: string; number: number }[], readAt: string): Promise<void> {
   if (!refs.length) return;
@@ -186,7 +187,7 @@ export async function dropSyncRequestsReadBy(db: Db, refs: { repo: string; numbe
   const parts = kx.chunks(refs);
   await retryRows(db, () => atomically(db, parts.length, async () => {
     for (const part of parts) {
-      await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number"], part.map((r) => [r.repo, r.number]), ["text", "bigint"])).where("requested_at", "<=", readAt));
+      await q.run(q.k.deleteFrom("main.sync_requests").where(kx.tupleIn(db, ["repo", "number"], part.map((r) => [r.repo, r.number]), ["text", "bigint"])).where("requested_at", "<", readAt));
     }
   }));
 }
@@ -202,11 +203,12 @@ export async function loadStoredUpdates(db: Db, refs: { repo: string; number: nu
   const rows = await q.all(q.k.selectFrom(kx.refPairs(db, refs.map((r) => [r.repo, r.number] as const), "kk"))
     .leftJoin("main.items as i", (j) => j.onRef("i.repo", "=", "kk.repo").onRef("i.number", "=", "kk.number"))
     .leftJoin("main.sync_requests as s", (j) => j.onRef("s.repo", "=", "kk.repo").onRef("s.number", "=", "kk.number"))
-    .select(["kk.repo", "kk.number", "i.number as mirrored", "i.updated_at", "i.ci_state", "i.mergeable", "i.review_decision", "s.requested_at"]));
+    .select(["kk.repo", "kk.number", "i.number as mirrored", "i.updated_at", "i.ci_state", "i.mergeable", "i.review_decision", "i.reactions_count", "i.maintainer_can_modify", "s.requested_at"]));
   for (const r of rows) {
     out.set(refKey(r.repo, Number(r.number)), {
       mirrored: r.mirrored != null, updatedAt: r.updated_at ?? null, queued: r.requested_at != null,
       volatile: { ci_state: r.ci_state ?? null, mergeable: r.mergeable ?? null, review_decision: r.review_decision ?? null },
+      reactions: r.reactions_count == null ? null : Number(r.reactions_count), maintainerCanModify: r.maintainer_can_modify == null ? null : Number(r.maintainer_can_modify),
     });
   }
   return out;
@@ -214,7 +216,11 @@ export async function loadStoredUpdates(db: Db, refs: { repo: string; number: nu
 
 /** The item columns GitHub changes without moving the item's update time (CI results, mergeable state, review decision). */
 export const VOLATILE_COLUMNS = ["ci_state", "mergeable", "review_decision"] as const;
-export type StoredUpdate = { mirrored: boolean; updatedAt: string | null; queued: boolean; volatile: Record<(typeof VOLATILE_COLUMNS)[number], string | null> };
+export type StoredUpdate = {
+  mirrored: boolean; updatedAt: string | null; queued: boolean; volatile: Record<(typeof VOLATILE_COLUMNS)[number], string | null>;
+  /** The stored `reactions_count` and, of a pull request read in full, `maintainer_can_modify`: columns GitHub may change without moving the update time. */
+  reactions: number | null; maintainerCanModify: number | null;
+};
 
 /**
  * Records a read of `refs` that started at `readAt` and found each item as the mirror holds it: their read time moves forward
