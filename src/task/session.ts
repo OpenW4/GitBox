@@ -934,6 +934,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own, (p) => p);
     }
+    // Going on from a stop can wait for the workspace too (readyRow): the wake's environments, repo and item are read again after it.
+    rows.dropSlow();
     const cont = await continuation(db, task, run, kind, w);
     if (cont) {
       session = cont.session;

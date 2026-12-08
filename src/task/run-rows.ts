@@ -8,7 +8,7 @@
 // with, the calls bound to the run's workspace, and the environments, the repo and the item. The resume path takes these instead
 // of a read of its own each (src/task/session.ts cutOff, the turn that adopts the call, the item's inputs, the turn's prompt), each
 // once, except the call's origin (fixed when the call is queued, so it is served on every read): a later read of the same thing
-// reads again. A first start that waits for its workspace drops the environments, the repo and the item (`dropSlow`), so its
+// reads again. A start that may wait for its workspace (a first start, or one going on from a stop) drops the environments, the repo and the item (`dropSlow`), so its
 // inputs read them after the wait. The environments, the repo and the item change seldom: they are kept per
 // database handle and run, so the run's next wake in the same process skips reading them again while their counters stand; they
 // are dropped when the run ends (`end`), and the oldest are dropped past KEPT_RUNS_MAX runs (a run that parked here may end in
