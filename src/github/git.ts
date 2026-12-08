@@ -132,13 +132,14 @@ export class Git {
   }
 
   /**
-   * Whether the refspec names a commit by id that the clone already has; its destination ref, if any, is then set
-   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at).
+   * Whether the refspec names a commit by id that the clone already has with its tree; its destination ref, if any, is then set
+   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at). A commit without its tree (a fetch
+   * cut off partway) is fetched: with no ref on it the fetch brings what it lacks, else src/build/clone-repair.ts repairs it.
    */
   private async haveWanted(refspec: string): Promise<boolean> {
     const m = /^(\+?)([0-9a-f]{40}|[0-9a-f]{64})(?::(refs\/\S+))?$/.exec(refspec);
     if (!m || (m[3] && !m[1])) return false;
-    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}`])).code !== 0) return false;
+    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}^{tree}`])).code !== 0) return false;
     return !m[3] || (await this.git(["update-ref", m[3], m[2]!])).code === 0;
   }
 
