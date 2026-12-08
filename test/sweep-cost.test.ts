@@ -73,7 +73,7 @@ test("a sweep where nothing changes costs no more at 60 items than at 10, and on
   console.log(`sweep of 60 items with ${stale.length} changed: ${shown(fixed.stats)}`);
   assert.deepEqual(fixed.value.corrected.map((c) => c.item.number), stale, "the stale rows, and only they, are corrected");
   assert.deepEqual(fixed.value.violations, [], "and no fault is left");
-  const rows = await large.rows("SELECT number FROM item_state WHERE wait_ref <> 'workspace' ORDER BY number");
+  const rows = await large.rows("SELECT number FROM item_state WHERE wait_ref IS DISTINCT FROM 'workspace' ORDER BY number");
   assert.deepEqual(rows, [], "every row waits for the workspace again");
   assert.ok(fixed.stats.statements <= quiet60.stats.statements + stale.length * STEP,
     `${fixed.stats.statements} statements, budget ${quiet60.stats.statements} + ${stale.length} × ${STEP}`);

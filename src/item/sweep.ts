@@ -6,7 +6,8 @@
 // `reduce` faults of applying the mirror's end or reopening, which can be on any row; the caller keeps the faults the other parts
 // found (src/runner/core-steps.ts sweepStep). The re-runs are set-based: a page of up to FACTS_CHUNK items is read once (its
 // facts, rows and live work), each item's step runs in memory on it, and only an item that step changes takes the locked step;
-// the page's invariants are checked on the same rows.
+// the page's invariants are checked on the rows it read for the items that took the dry run, and on rows read again for those that
+// took the full step or failed.
 import type { Db } from "../db/index.ts";
 import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
@@ -20,6 +21,7 @@ import { preloadFactsMany, sensitiveDue, type Preload } from "./facts.ts";
 import { recheckItem, reduceItem, stateOf, sweepDry } from "./reduce.ts";
 import { liftPostMergeTrips } from "./merge-breaker.ts";
 import { currentScope, JobEndedError } from "../runner/job-scope.ts";
+import { AHEAD_KEEP_MS } from "../runner/core-route.ts";
 
 export const SWEEP_EVERY_MS = 10 * 60_000;
 /**
@@ -84,7 +86,7 @@ export type SweepDeps = {
   liveTasksMany: typeof taskData.liveTasksMany;
   liveRuns: typeof taskData.liveRuns;
   /** The facts of a page of items, loaded once for their dry runs and handed to the full steps (null: no facts statement). */
-  preloadFactsMany: (db: Db, items: ItemKey[], now: string) => ReturnType<typeof preloadFactsMany>;
+  preloadFactsMany: (db: Db, items: ItemKey[], now: string, o?: { readLater?: (key: string, read: () => Promise<unknown>) => void }) => ReturnType<typeof preloadFactsMany>;
   /** One item's step in memory on what its page read: its result when it changes nothing, else null (src/item/reduce.ts sweepDry). */
   dryRecheck: (db: Db, item: ItemKey, at: string, loaded: { row: ItemRow; facts: Facts | null; pre: Preload }) => ReturnType<typeof sweepDry>;
   /** The full step: `pre`, the page's facts load; `readFirst` false, no run on a read snapshot first (the dry run found it writes). */
@@ -109,7 +111,7 @@ export const SWEEP_DEPS: SweepDeps = {
   itemsInStates: itemData.itemsInStates, loadItemRows: itemData.loadItemRows,
   ensureItemRows: itemData.ensureItemRows, openQuestionsOf: itemData.openQuestionsOf,
   liveTasksMany: taskData.liveTasksMany, liveRuns: taskData.liveRuns,
-  preloadFactsMany: (db, items, now) => preloadFactsMany(db, items, now),
+  preloadFactsMany: (db, items, now, o) => preloadFactsMany(db, items, now, o),
   dryRecheck: (db, item, at, loaded) => sweepDry(db, item, at, loaded),
   recheckItem: (db, item, at, o) => recheckItem(db, item, at, "sweep", o),
   mergeCallsLive, openItemsWithoutRow: itemData.openItemsWithoutRow, restingRowsWithWork: itemData.restingRowsWithWork, liftPostMergeTrips: (db) => liftPostMergeTrips(db), rowsOffMirror: itemData.rowsOffMirror,
@@ -189,7 +191,8 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   };
   // I1–I5 and I10 of rows with what is live on them, read together; the merge calls the rows started are read in one wave.
   const check = async (rows: readonly Checked[]): Promise<void> => {
-    const started = rows.filter((c) => c.row.mergeStarted);
+    // A row read with its page has its merge call read with it (`mergeInFlight`); the others are read here.
+    const started = rows.filter((c) => c.mergeInFlight === undefined && c.row.mergeStarted);
     const live = started.length ? await d.mergeCallsLive(db, started.map((c) => c.row.mergeStarted!)) : [];
     const inFlight = new Map(started.map((c, i) => [itemId(c.row.item), live[i] === true]));
     for (const c of rows) {
@@ -197,7 +200,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       if (checked.has(id)) continue;
       checked.add(id);
       const claimedRuns = c.tasks.reduce((n, t) => n + (c.runs.get(t.id) ?? 0), 0);
-      report.violations.push(...invariants(c.row, { tasks: c.tasks, claimedRuns, pendingEnd, mergeInFlight: inFlight.get(id) ?? false, questions: c.question ? [c.question] : [] }));
+      report.violations.push(...invariants(c.row, { tasks: c.tasks, claimedRuns, pendingEnd, mergeInFlight: c.mergeInFlight ?? inFlight.get(id) ?? false, questions: c.question ? [c.question] : [] }));
     }
   };
   // Reads the rows of `items` and what is live on them in one wave: those without a row are left out.
@@ -208,36 +211,55 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
     ]));
     return checkedOf(items, { rows, tasks, questions, runs: runsOf(runs) });
   };
+  // The reads of a page: a read that fails is reported once, for the page's first item, and each item then takes the full step
+  // on a row read for it alone (a failed read of its own is reported for it). `perItem`: no row was read with the page.
   const readPage = async (page: ItemKey[]): Promise<PageRead> => {
+    const later = new Map<string, () => Promise<unknown>>();
+    const empty = { rows: new Map(), tasks: new Map(), questions: new Map(), runs: new Map(), merge: new Map(), later: new Map() };
     let load: PageRead["load"] = null;
+    const loadedAt = Date.now();
     try {
-      load = await d.preloadFactsMany(db, page, now);
+      load = await d.preloadFactsMany(db, page, now, { readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } });
     } catch (e) {
       if (e instanceof JobEndedError || currentScope()?.ended) throw e;
       console.error(`sweep: the facts of ${page.length} items from ${itemId(page[0]!)} not loaded; each takes the full step: ${e instanceof Error ? e.message : String(e)}`);
     }
-    // Without the page's facts every item takes the full step, and its check reads it again: only the rows are needed here.
-    if (!load) return { load, rows: await d.loadItemRows(db, page), tasks: new Map(), questions: new Map(), runs: new Map() };
-    const [rows, tasks, questions, runs] = await db.together(() => Promise.all([
-      d.loadItemRows(db, page), d.liveTasksMany(db, page), d.openQuestionsOf(db, page), d.liveRuns(db),
-    ]));
-    return { load, rows, tasks, questions, runs: runsOf(runs) };
+    // Without the page's facts every item takes the full step, on the row read just before it, and its check reads it again.
+    if (!load) return { ...empty, load, loadedAt, perItem: true };
+    try {
+      const [rows, tasks, questions, runs] = await db.together(() => Promise.all([
+        d.loadItemRows(db, page), d.liveTasksMany(db, page), d.openQuestionsOf(db, page), d.liveRuns(db),
+      ]));
+      // The merge calls the rows started, read with the rows: the unchanged rows are checked on both.
+      const started = [...rows.values()].filter((r) => r.mergeStarted);
+      const live = started.length ? await d.mergeCallsLive(db, started.map((r) => r.mergeStarted!)) : [];
+      const merge = new Map(started.map((r, i) => [itemId(r.item), live[i] === true]));
+      return { load, loadedAt, perItem: false, rows, tasks, questions, runs: runsOf(runs), merge, later };
+    } catch (e) {
+      failed(page[0]!, `the read of ${page.length} items`, e);
+      return { ...empty, load: null, loadedAt, perItem: true };
+    }
   };
   // One item's re-run: in memory on the page's row and facts, or the full step. `full` gets the items that took the full step.
-  const rerun = async (item: ItemKey, before: ItemRow, read: PageRead, full: Set<string>) => {
+  // Gives the step's result and the row the step started from: for the full step, the row read just before it, not the page's.
+  const rerun = async (item: ItemKey, before: ItemRow, read: PageRead, full: Set<string>): Promise<{ r: Awaited<ReturnType<SweepDeps["recheckItem"]>>; before: ItemRow }> => {
     const id = itemId(item);
     const load = read.load;
-    if (!load) { full.add(id); return await d.recheckItem(db, item, now); }
+    // Without the page's load the row was read for this item just now (rerunFrom).
+    if (!load) { full.add(id); return { r: await d.recheckItem(db, item, now), before }; }
     const facts = load.facts.get(id) ?? null;
     // A row that moved between the two reads, and a head whose sensitive content the full step reads from GitHub first, take
     // the full step with its read snapshot run.
     const dry = !facts || (facts.row.version === before.version && !sensitiveDue(facts, now));
     if (dry) {
       const r = await d.dryRecheck(db, item, now, { row: before, facts, pre: load.pre });
-      if (r) return r;
+      if (r) return { r, before };
     }
     full.add(id);
-    return await d.recheckItem(db, item, now, { pre: load.pre, ...(dry ? { readFirst: false } : {}) });
+    const current = (await d.loadItemRows(db, [item])).get(id) ?? before;
+    // The page's routing view, environments and pool are handed on only while they are as fresh as a kept routing view may be.
+    const pre = Date.now() - read.loadedAt < AHEAD_KEEP_MS ? load.pre : { ...load.pre, kept: null };
+    return { r: await d.recheckItem(db, item, now, { pre, ...(dry ? { readFirst: false } : {}) }), before: current };
   };
   const rerunFrom = async (start: ItemKey | undefined): Promise<void> => {
     for await (const page of pages(db, d, SWEPT_STATES, start)) {
@@ -249,12 +271,13 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
       for (const [i, item] of page.entries()) {
         if (i > 0 && last && o.timeUp && await o.timeUp()) { report.resumeAfter = last; stopped = true; break; }
         try {
-          const before = read.rows.get(itemId(item));
-          if (before) {
+          // Without the page's rows each item's row is read for it alone, just before its step, as one by one.
+          const row = read.perItem ? (await d.loadItemRows(db, [item])).get(itemId(item)) : read.rows.get(itemId(item));
+          if (row) {
             report.checked++;
             last = item;
             reran.push(item);
-            const r = await rerun(item, before, read, full);
+            const { r, before } = await rerun(item, row, read, full);
             const wait = stateOf(r.next, before).wait;
             if (r.after !== before.state || (before.state === "waiting" && (wait?.kind !== before.wait?.kind || wait?.ref !== before.wait?.ref))) {
               report.corrected.push({ item, waitKind: before.wait?.kind ?? null });
@@ -269,11 +292,32 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
           await o.save({ after: item, start: from ?? null, checked: report.checked, corrected: report.corrected });
         }
       }
+      // What the page's load left to read after the steps (a stored review without its id, which nothing else reads for a PR
+      // nobody touches): for an item whose dry run changed nothing, the read and then a step on what it stored. An item that took
+      // the full step made its own read.
+      const ran = new Map<string, ItemKey>(reran.map((k) => [itemId(k), k]));
+      for (const [key, readOne] of read.later) {
+        const id = key.startsWith(REVIEW_IDS) ? key.slice(REVIEW_IDS.length) : "";
+        const item = ran.get(id);
+        if (!item || full.has(id)) continue;
+        full.add(id);
+        try {
+          await readOne().catch(() => undefined);
+          await d.recheckItem(db, item, now);
+        } catch (e) {
+          failed(item, "the re-run after a read", e);
+        }
+      }
       // The page's re-run rows are checked now: those a step changed (or that failed) on what is read again, the others on what
       // the page read before their steps, which they left as it was.
-      const again = await readLive(reran.filter((k) => full.has(itemId(k))));
-      const kept = checkedOf(reran.filter((k) => !full.has(itemId(k))), read);
-      await check([...kept, ...again]);
+      // A read of the page that fails is reported for its first item, as a re-run that throws is; the rows go unchecked.
+      try {
+        const again = await readLive(reran.filter((k) => full.has(itemId(k))));
+        const kept = checkedOf(reran.filter((k) => !full.has(itemId(k))), read);
+        await check([...kept, ...again]);
+      } catch (e) {
+        failed(page[0]!, "the check of the page", e);
+      }
       if (stopped) return;
     }
   };
@@ -308,6 +352,9 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   return report;
 }
 
+/** The key of the read a facts load leaves for a stored review without its id (FactsDeps.readLater), then the item's id. */
+const REVIEW_IDS = "review-ids:";
+
 /** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */
 const I1_CHUNK = 500;
 const I1_ROUNDS = 20;
@@ -324,17 +371,27 @@ async function* pages(db: Db, d: SweepDeps, states: readonly State[], start?: It
 }
 
 /** A row to check with what is live on it: its live tasks, open question and the live runs of each task. */
-type Checked = { row: ItemRow; tasks: Task[]; question: Question | undefined; runs: ReadonlyMap<number, number> };
-/** What a page of re-runs read before them: its facts load (null: none) and its rows with what is live on them. */
+type Checked = {
+  row: ItemRow; tasks: Task[]; question: Question | undefined; runs: ReadonlyMap<number, number>;
+  /** Whether the merge call the row started was live, when it was read with the row; undefined: not read. */
+  mergeInFlight?: boolean | undefined;
+};
+/**
+ * What a page of re-runs read before them: its facts load (null: none), when it began (ms), its rows with what is live on them
+ * and the merge calls those rows started. `perItem`: no row was read with the page (no load, or a read that failed); each item's
+ * row is read for it alone. `later`: the reads the load left for after the steps.
+ */
 type PageRead = {
-  load: { facts: Map<string, Facts>; pre: Preload } | null;
+  load: { facts: Map<string, Facts>; pre: Preload } | null; loadedAt: number; perItem: boolean;
   rows: Map<string, ItemRow>; tasks: Map<string, Task[]>; questions: Map<string, Question>; runs: ReadonlyMap<number, number>;
+  merge: ReadonlyMap<string, boolean>; later: ReadonlyMap<string, () => Promise<unknown>>;
 };
 /** The rows of `items` in `read`, with what is live on them; those without a row are left out. */
-function checkedOf(items: readonly ItemKey[], read: Pick<PageRead, "rows" | "tasks" | "questions" | "runs">): Checked[] {
+function checkedOf(items: readonly ItemKey[], read: Pick<PageRead, "rows" | "tasks" | "questions" | "runs"> & { merge?: ReadonlyMap<string, boolean> }): Checked[] {
   return items.flatMap((item) => {
-    const row = read.rows.get(itemId(item));
-    return row ? [{ row, tasks: read.tasks.get(itemId(item)) ?? [], question: read.questions.get(itemId(item)), runs: read.runs }] : [];
+    const id = itemId(item);
+    const row = read.rows.get(id);
+    return row ? [{ row, tasks: read.tasks.get(id) ?? [], question: read.questions.get(id), runs: read.runs, mergeInFlight: row.mergeStarted ? read.merge?.get(id) : undefined }] : [];
   });
 }
 

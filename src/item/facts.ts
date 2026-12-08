@@ -258,7 +258,8 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
 
 /**
  * Whether a step on these facts would read a rule-approved head's sensitive content from GitHub first (prefetchSensitive): the
- * head is unread, or its failed read is due again. Pure; the sweep sends such an item to the full step, which makes that read.
+ * head is unread, or its failed read is due again. Pure; the sweep sends such an item to the full step, which makes that read for
+ * an open PR (prefetchSensitive reads nothing for one that is not open, so such an item takes the full step and gets no read).
  */
 export function sensitiveDue(facts: Facts, now: string): boolean {
   if (facts.kind !== "pr" || facts.sensitive === undefined) return false;
@@ -341,14 +342,15 @@ export async function preloadFacts(db: Db, item: ItemKey, now: string, o: Preloa
   return (await preloadFactsMany(db, [item], now, o))?.pre ?? null;
 }
 
-type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">> };
+/** `readLater`: takes the reads the load leaves for after the step (FactsDeps.readLater); the caller runs them. */
+type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">>; readLater?: FactsDeps["readLater"] };
 
 /**
  * preloadFacts for many items at once (the task routing's facts): their facts, and the load as the Preload of a step of any of
  * them. Null without the facts statement, and inside a transaction.
  */
 export async function preloadFactsMany(db: Db, items: ItemKey[], now: string, o: PreloadOptions = {}): Promise<{ facts: Map<string, Facts>; pre: Preload } | null> {
-  const deps: FactsDeps = { ...realDeps(), ...o.deps, ...(o.pins?.size ? { pins: o.pins } : {}) };
+  const deps: FactsDeps = { ...realDeps(), ...o.deps, ...(o.pins?.size ? { pins: o.pins } : {}), ...(o.readLater ? { readLater: o.readLater } : {}) };
   if (!items.length || !deps.oneQuery || db.inTransaction()) return null;
   const headRead = new Map<string, Reading>();
   const readHead: HeadRead = async (d, repo, h) => {

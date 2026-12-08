@@ -219,7 +219,8 @@ export async function prepareStep(db: Db, item: ItemKey, at: string, o: { pre?: 
 /**
  * Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. `pre`:
  * a facts load of the item made just before (the sweep's page, preloadFactsMany), which serves as the step's own. `readFirst`
- * false: the step takes the write lock at once, without its run on a read snapshot (the sweep's dry run found it writes).
+ * false: the step takes the write lock at once, without its run on a read snapshot (the sweep's dry run found it writes, or
+ * failed: it passes false whenever a dry run was tried).
  */
 export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps>; pre?: Preload | null; readFirst?: boolean }): Promise<Reduced> {
   return await step(db, item, at, null, cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps), {
@@ -1633,7 +1634,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // holds its own, and a failed read counts as a rewrite.
   const kept = event?.kind === "head-moved" && !event.own ? await d.reviewStartsUnder(db, item, event.head).catch(() => new Set<string>()) : undefined;
   const later = new Map<string, () => Promise<unknown>>();
-  // The routing view, environments and pool are read once per step, before its transaction. None is under the item's lock: the
+  // The routing view, environments and pool are read once per step, before its transaction (a sweep's step may be handed those of
+  // its page's load, which the sweep hands over only while they are at most AHEAD_KEEP_MS old). None is under the item's lock: the
   // step's write holds the item's domain, and these rows (Task Runners, calls, environments, workspaces) belong to none it
   // holds. On Postgres a read of them inside it adds nothing to one just before it (src/db/write-mode.ts): under its domains'
   // locks the write runs READ COMMITTED, where the read is one more snapshot, and as a serializable write a conflict on these
