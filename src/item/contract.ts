@@ -1067,7 +1067,10 @@ export type ReviewFacts = {
   recommendation: Recommendation | null;
   /** The full review `recommendation` comes from; null with it. */
   recommendationTaskId: number | null;
-  /** A fix after that review made parts, so its words describe code that changed since. */
+  /**
+   * A fix after that review made parts, or a push `do` that answered its recommendation was checked (fixCheck), so its words
+   * describe code that changed since.
+   */
   fixedSince?: true;
   /** The newest review is a delta review after that one: others' commits followed the code it judged. */
   pushedSince?: true;
@@ -1089,8 +1092,12 @@ export type ReviewFacts = {
    * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts).
    */
   preMerge?: { due: boolean; covered: boolean };
-  /** AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks it. */
-  fixCheck?: { fixTask: number; parts: number[] };
+  /**
+   * AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks
+   * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
+   * parts it answered.
+   */
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string };
 };
 
 /**

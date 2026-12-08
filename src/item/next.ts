@@ -308,6 +308,16 @@ export function nextPr(f: PrFacts): Next {
   // 9. A red-main PR's only code is AutoCraft's own gated pushes: its first task is ci-fix (design 3.3), not a review.
   const fullDue = goal === "review" || (goal === "merge" && f.row.fullReview);
   if (fullDue && !f.review.fullCovered && !f.redMain) return start(f, "review", "full", {}, "No full review covers an accepted head");
+  // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
+  // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review). So is
+  // a `do` that answered the review's recommendation, on goal review too, before check 10 asks: its check marks the parts it made
+  // fixed, so the question asks from their state instead of the review's words.
+  const fixCheck = goal === "merge" || goal === "review" ? f.review.fixCheck : undefined;
+  if (fixCheck) {
+    const { fixTask, parts, doHead } = fixCheck;
+    const what = doHead ? `AutoCraft's change for the answer to the review (task ${fixTask})` : `AutoCraft's fix-up (task ${fixTask})`;
+    return start(f, "review", "fix-check", { fixTask, parts, ...(doHead && { doHead }) }, `${what} of parts ${parts.join(", ")} is not checked yet`);
+  }
   // 10. Asked only once no part is planned: an answer such as `fix 1` keeps goal review, and its parts are made first (12).
   const planned = f.row.parts.filter((p) => p.state === "planned").map((p) => p.n);
   // An `ask author` that others' commits followed describes the code before them: a full review judges the new head.
@@ -315,10 +325,6 @@ export function nextPr(f: PrFacts): Next {
     return start(f, "review", "full", {}, "Commits followed the review that asked the author: the pull request is reviewed again");
   }
   if (goal === "review" && f.review.reviewDone && !planned.length) return authorRoute(f) ?? { type: "ask", ask: recommendationAsk(f), why: "The review is done" };
-  // 10a. AutoCraft's own fix-up since the approval is checked before anything counts on it: a narrow review of its own diff and the
-  // parts it targeted. Until it ends, an earlier review's cover does not reach past the fix-up (check 11, the pre-merge review).
-  const fixCheck = goal === "merge" ? f.review.fixCheck : undefined;
-  if (fixCheck) return start(f, "review", "fix-check", { fixTask: fixCheck.fixTask, parts: fixCheck.parts }, `AutoCraft's fix-up (task ${fixCheck.fixTask}) of parts ${fixCheck.parts.join(", ")} is not checked yet`);
   // 11
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
@@ -1382,9 +1388,9 @@ function recommendationCause(head: string | null, taskId: number | null, pr?: nu
 }
 
 /**
- * Goal review's one recommendation. Once a fix pushed the head, the review's own text describes code that changed, so the
- * question is asked from the parts' state: the fixed parts, the listed ones, and a fix of the blocking listed parts or a merge.
- * That holds after later commits too (ReviewFacts.fixedSince).
+ * Goal review's one recommendation. Once a fix pushed the head, or the check of a `do` that answered the recommendation ended,
+ * the review's own text describes code that changed, so the question is asked from the parts' state: the fixed parts (if any),
+ * the listed ones, and a fix of the blocking listed parts or a merge. That holds after later commits too (ReviewFacts.fixedSince).
  */
 /**
  * A review that finds the PR incomplete or wrong, so that only its author can finish it, recommends `ask author`: AutoCraft
@@ -1474,11 +1480,11 @@ function ownSideConflictRoute(f: PrFacts): Next {
 function recommendationAsk(f: PrFacts): Ask {
   const cause = recommendationCause(f.github.head, f.review.lastReviewTaskId);
   const parts = f.row.parts;
-  if (parts.some((p) => p.state === "fixed" && (p.fixedAt === f.github.head || f.review.fixedSince))) {
+  if (f.review.fixedSince || parts.some((p) => p.state === "fixed" && p.fixedAt === f.github.head)) {
     const nums = (state: Part["state"], blocking?: true) => parts.filter((p) => p.state === state && (!blocking || p.blocking)).map((p) => p.n);
     const fixed = nums("fixed"), listed = nums("listed"), blocking = nums("listed", true);
     const text = [
-      `Fixed: part ${fixed.join(", ")}.`,
+      fixed.length ? `Fixed: part ${fixed.join(", ")}.` : "",
       listed.length ? `Listed and not fixed: part ${listed.join(", ")}.` : "",
       blocking.length ? `Fix the blocking part ${blocking.join(", ")}?` : "Merge?",
     ].filter(Boolean).join(" ");
