@@ -18,7 +18,7 @@ const { insertRun, insertTask, loadRun, loadTask, moveTask } = await import("../
 const { saveSettings, readSettingsSnapshot } = await import("../src/data/control/settings.ts");
 const { adoptCall, expireLeases, loadQueue, CALLER_GONE_MS } = await import("../src/data/runners/index.ts");
 const { allocation } = await import("../src/agents/call.ts");
-const { awaitCall, claimCall, submitCall } = await import("../src/remote/calls.ts");
+const { awaitCall, claimCall, leaseHeartbeat, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
 const { CALLER_STALE_MS } = await import("../src/remote/room.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
@@ -120,6 +120,28 @@ test("a task run waiting for a Task Runner parks its job; it sleeps through the 
   assert.equal(after.length, 1, "no second call");
   assert.notEqual(after[0]!.consumed_at, null, "the reply was read");
   assert.equal((await loadRun(s.db, s.run.id))!.end?.end, "outcome");
+  await s.t.close();
+});
+
+test("a progress heartbeat of a running call sends its wake to waiting processes but leaves the job parked on it waiting", async () => {
+  const s = await setup(true);
+  const thrown = await firstRun(s).then(() => null, (e: unknown) => e);
+  assert.ok(thrown instanceof ParkedError, `the run parked: ${String(thrown)}`);
+  assert.equal(await parkJob(s.db, s.jobId, thrown.req), "waiting");
+  const lease = await s.lease();
+  const h = withLocalNotify(s.db);
+  const heard: string[] = [];
+  const sub = h.listen(WAKE_CHANNEL, (p) => { if (p !== null) heard.push(...wakeKeysOf(p)); });
+  try {
+    await leaseHeartbeat(h, lease.secret, { phase: "running", progress: "reading files" });
+    await leaseHeartbeat(h, lease.secret, { phase: "running", progress: "reading files" });
+    await leaseHeartbeat(h, lease.secret, { phase: "running", progress: "editing" });
+    await sleep(50);
+  } finally {
+    sub?.off();
+  }
+  assert.deepEqual(heard, [`call:${lease.id}`, `call:${lease.id}`], "a new line sends the wake, a repeated one does not");
+  assert.equal((await s.job()).state, "waiting", "the job parked on the running call is not woken by its progress");
   await s.t.close();
 });
 

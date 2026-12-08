@@ -180,6 +180,14 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
 }
 
 /**
+ * Sends only the WAKE_CHANNEL notifications of `keys` (what wakeJobs sends besides its update): for the jobs that wait while they
+ * run, with no change to a parked job (a hint to read again, not an event a parked job's wake stands for). Inside an open write it is sent at its commit (Db.notify).
+ */
+export async function notifyWakes(db: Db, keys: readonly string[]): Promise<void> {
+  for (const p of wakePayloads([...new Set(keys)].filter((k) => KEY.test(k)))) await db.notify(WAKE_CHANNEL, p);
+}
+
+/**
  * wakeJobs as writes deferred in the open pipelined write (QueryDb.defer, Postgres): each a statement of its own, sent after the
  * statements queued before it; a dispatched job's NOTIFY goes from the statement itself (pg_notify, delivered at the commit as
  * Db.notify's is). The woken count is not known when it returns.
