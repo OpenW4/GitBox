@@ -17,6 +17,8 @@ import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
 import { visibleTo } from "../api/visible.ts";
+import { t } from "../../i18n/index.ts";
+import { ITEMS_MAX } from "../api/v2/request.ts";
 import { allowedImage, ImageProxy, imageTokenSource, registerImageRepos } from "./images.ts";
 import { TokenBucket } from "./limits.ts";
 import { dbReady, serveHealth } from "../../health.ts";
@@ -124,6 +126,7 @@ export type AppOptions = {
   live?: LiveOptions;        // GET /api/live timing; defaults suit production
   githubUserId?: (login: string) => Promise<number | null>; // numeric GitHub id of a login for new access entries; default: GitHub's API
   githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: api.github.com
+  commandItems?: TokenBucket; // the per-login command-item budget (tests give one that does not refill); default: 120 a minute, burst 200
 };
 
 type Compiled = Route & { parts: string[] };
@@ -299,6 +302,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // The Inbox MCP server (POST /mcp): calls per login and failed authentications per client address, and feedback posts per login as on the dashboard.
   const mcpLimitToken = new RateLimiter(share(240), 60_000);
   const mcpLimitIp = new RateLimiter(share(300), 60_000);
+  // Items a login applies commands to, through command and run_skill on /mcp (dry runs too) and the dashboard's selected rows:
+  // each item costs a refusal check, a facts read and a write, so the budget counts items, not calls. 120 a minute, which
+  // halves the 240 one-item calls a minute that the MCP limit above allows (the dashboard's writes were 120 a minute), and a
+  // burst of one full batch. The refill is divided between replicas but the burst is not, so a batch still fits one replica:
+  // a login that reaches every replica can spend up to 200 on each at once.
+  const commandItems = opts.commandItems ?? new TokenBucket(ITEMS_MAX, shareRate(2));
+  const tooManyItems = (wait: number): string => t("Too many command items for this login; wait {wait} seconds.", { wait });
   // Per helper token, sized for a helper with 16 slots and its fast-lane slot: each idle slot claims every CLAIM_RETRY_S
   // and again at once after a call ends, with retries on errors; status reports come on every change.
   const remoteClaimLimit = new RateLimiter(share(600), 60_000);
@@ -443,11 +453,18 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (wait) return out({ status: 429, json: { error: "too many requests; wait a moment" }, headers: { "retry-after": String(wait) } });
     }
     if (route.operator && session.role !== "operator") return out(apiError(403, "operators only"));
+    // Charged before the handler, so a selection over the budget applies none of its items.
+    if (writes && route.items) {
+      const wait = commandItems.take(session.login.toLowerCase(), route.items(json));
+      if (wait) return out({ status: 429, json: { error: tooManyItems(wait) }, headers: { "retry-after": String(wait) } });
+    }
     const run = async (): Promise<Res> => await route.handler(db, {
       method, path: url.pathname, params: params!, query: url.searchParams, form: new URLSearchParams(), json,
       user: makeUser(db, box, provider, session, writes, await githubIdentity(db) === "app", read?.permissions),
       scope: route.scoped && !writes ? scopeOf(req) : null,
       csrf: session.csrf, ip: clientIp(req), nonce,
+      // The items a request's text lists are counted when it reads them (request()), beyond the ones charged above.
+      ...(writes && route.items && { spendItems: (n: number) => { const wait = commandItems.take(session.login.toLowerCase(), n); if (wait) throw new HttpError(429, tooManyItems(wait)); } }),
     });
     // A read request takes its settings from one reading of the table, as a planner pass does, its parts share the rows
     // they read alike (the item row, the repo lists) until one of them writes, and the reads they issue side by side go out as one.
@@ -838,7 +855,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const waiting = m.method === "tools/call" ? waitingJson(res) : null;
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
-      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
+      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
+      commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),

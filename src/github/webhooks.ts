@@ -7,10 +7,12 @@
 import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
-import { ONE_QUERY, Transient, writeItemNode, type Querier } from "../mirror.ts";
-import { ensureOwner, ownedBy, ownerOf } from "../owners.ts";
+import { ONE_QUERY, Transient, writeItemNodes, type Querier } from "../mirror.ts";
+import { mapLimit } from "../async-seq.ts";
+import { isFenced } from "../db/fence.ts";
+import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
-import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState } from "../data/mirror/index.ts";
+import { listItems, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { activeBatchRepos, clearRunDenials } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
@@ -197,44 +199,74 @@ export async function permissionsChanged(db: Db, event: string, payload: unknown
 /** Requests older than this are dropped: the poll has read the item since. */
 const ABANDON_MS = 6 * 3600_000;
 
+/** Requests one drain batch takes: their reads go out together, READS_AT_ONCE at a time, and their items are written in one transaction. */
+export const DRAIN_BATCH = 20;
+const READS_AT_ONCE = 8;
+
 /**
- * Re-reads the queued items from GitHub with the writer the sync uses, one at a time: requests someone waits for (an item opened
- * or changed, a comment, a review, a read a person asked for) before CI events, oldest first within each (loadSyncRequests); a CI
- * event waits behind them only until CI_WAIT_CAP_MS after the item was first queued for CI, then is read in time order with them
- * (by that first time). The next row is picked after
- * each read, so one queued during the drain goes before CI rows still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or an empty queue;
- * with `only: "person"` every CI row is left for a later drain. A failed read leaves the request for the
- * next drain until it is old; the regular poll covers it either way. Stops at the first rate-limit or transport failure.
+ * Re-reads the queued items from GitHub with the writer the sync uses, a batch at a time: items the mirror does not have yet first,
+ * then requests someone waits for (an item opened or changed, a comment, a review, a read a person asked for) before CI events,
+ * each oldest first by when the item was first queued (loadSyncRequests); a CI event waits behind them only until CI_WAIT_CAP_MS
+ * after the item was first queued for CI, then is read in time order with them. The next batch is picked after each batch is
+ * written, so one queued during the drain goes before CI rows still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or
+ * an empty queue; with `only: "person"` every CI row is left for a later drain. A failed read or write drops its request (the
+ * regular poll covers it); a transient failure leaves the request for the next drain and ends this one after its batch. Never
+ * waits out a rate limit: below the reserve it stops.
  */
 export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
   const limit = opts.limit ?? 20;
   const until = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
   // Each request is handled once a drain: one still queued at the same time after its turn is not picked again.
   const handled = new Set<string>();
+  const key = (r: SyncRequestRow): string => `${r.repo}#${r.number}@${r.requested_at}`;
   let done = 0;
-  for (let n = 0; n < limit && Date.now() < until; n++) {
-    const [r] = await loadSyncRequests(db, 1, { ...(opts.only ? { only: opts.only } : {}), now: opts.now ?? new Date() });
-    if (!r) break;
-    const key = `${r.repo}#${r.number}@${r.requested_at}`;
-    if (handled.has(key)) break;
-    handled.add(key);
-    // Arrived after this row was read: left for the next drain.
-    const gone = async (): Promise<void> => await removeSyncRequests(db, [{ repo: r.repo, number: r.number, requestedAt: r.requested_at }]);
-    if ((opts.now ?? new Date()).getTime() - Date.parse(r.requested_at) > ABANDON_MS) { await gone(); continue; }
-    // Never wait out a rate limit here; the poll has its own handling.
-    if (client.remaining !== null && client.remaining < (opts.reserve ?? 1000)) break;
-    try {
-      const sentAt = new Date();
-      const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
-      if (!await writeItemNode(db, r.repo, data.repository?.issueOrPullRequest, sentAt)) { await gone(); continue; }
-      await gone();
-      done++;
-    } catch (e) {
-      opts.log?.(`webhook re-read ${r.repo}#${r.number}: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
-      // A read that fails for another reason would stay first in line and starve the rest; the poll covers it.
-      if (e instanceof Transient) break;
-      await gone();
+  let taken = 0;
+  while (taken < limit && Date.now() < until) {
+    const now = opts.now ?? new Date();
+    const rows = (await loadSyncRequests(db, Math.min(DRAIN_BATCH, limit - taken), { ...(opts.only ? { only: opts.only } : {}), now })).filter((r) => !handled.has(key(r)));
+    if (!rows.length) break;
+    for (const r of rows) handled.add(key(r));
+    taken += rows.length;
+    // Read and dropped, or dropped unread: removed after the batch, unless queued again meanwhile (removeSyncRequests).
+    const gone = rows.filter((r) => now.getTime() - Date.parse(r.requested_at) > ABANDON_MS);
+    const due = rows.filter((r) => !gone.includes(r));
+    // Asked before every read, not once a batch: the webhook client waits out a rate limit, and a read sent below the reserve would
+    // sleep until the reset inside the webhook section. Reads in flight spend points the figure does not show yet, so the reads
+    // at once are kept clear of the reserve. A read not sent stays queued.
+    const reserve = (opts.reserve ?? 1000) + READS_AT_ONCE;
+    let low = false;
+    let transient = false;
+    const readOne = async (r: SyncRequestRow) => {
+      if (low || (client.remaining !== null && client.remaining < reserve)) { low = true; return null; }
+      const readAt = new Date();
+      try {
+        const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
+        return { r, repo: r.repo, n: data.repository?.issueOrPullRequest, readAt };
+      } catch (e) {
+        opts.log?.(`webhook re-read ${r.repo}#${r.number}: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
+        // A read that fails for another reason would stay first in line and starve the rest; the poll covers it.
+        if (e instanceof Transient) transient = true;
+        else gone.push(r);
+        return null;
+      }
+    };
+    // The client keeps one set of rate figures, switched by the owner a read is for: reads of different owners do not overlap.
+    const owners = new Map<string | null, SyncRequestRow[]>();
+    for (const r of due) { const o = knownOwner(r.repo); owners.set(o, [...(owners.get(o) ?? []), r]); }
+    const read: NonNullable<Awaited<ReturnType<typeof readOne>>>[] = [];
+    for (const group of owners.values()) read.push(...(await mapLimit(group, READS_AT_ONCE, readOne)).filter((x) => x !== null));
+    if (due.length > 0) {
+      gone.push(...read.map((x) => x.r));
+      try {
+        done += (await writeItemNodes(db, read)).length;
+      } catch (e) {
+        if (isFenced(e)) throw e;
+        // writeEach stored every item it could; the rest are left to the poll.
+        opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
+      }
     }
+    await removeSyncRequests(db, gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at })));
+    if (low || transient) break;
   }
   return done;
 }

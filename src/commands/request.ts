@@ -142,6 +142,12 @@ export type RequestOptions = {
    * nothing. A GitHub comment passes 0: its queue holds the command until the item is read (src/github/commands.ts).
    */
   missingReadWaitMs?: number;
+  /**
+   * The surface counts the items a request acts on against a budget: `charged` of them were spent before the request, so only the
+   * items beyond that are spent now, with `spend` (it throws to refuse). More than `max` items are refused. Items listed in the
+   * text replace the selected ones, so they are counted where they are known, not by the caller.
+   */
+  itemBudget?: { charged: number; max: number; spend: (n: number) => void };
 };
 
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
@@ -642,6 +648,11 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   const written = first?.kind === "parsed" && first.items.length ? first.items : req.items.length ? req.items : req.on ? [req.on]
     : first?.kind === "ambiguous" ? refsIn(req.text).slice(0, READ_OWN_MAX) : [];
   if (!written.length) return no("not-found", t("Name the item: write the command on it, or list it after a colon (merge: repo#12)."));
+  // The items are counted before any is read or applied, as the surface counted the ones it was given.
+  if (o.itemBudget) {
+    if (written.length > o.itemBudget.max) return no("not-applicable", t("The command names {n} items; at most {max} at once.", { n: written.length, max: o.itemBudget.max }));
+    if (written.length > o.itemBudget.charged) o.itemBudget.spend(written.length - o.itemBudget.charged);
+  }
   // Each written item once, in order: refused, or the sender may act on it (`out` null) and its facts are loaded. Only those are
   // read from GitHub when the mirror lacks them, and the reads of several such items wait together.
   const seen: { key: ItemKey; out: ItemResult | null }[] = [];

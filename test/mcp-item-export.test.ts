@@ -49,7 +49,7 @@ await db.write(async () => {
 
 /** A maintainer reads every repo; a viewer reads the public ones only. */
 const as = (login: string, role: "maintainer" | "viewer"): McpEnv => ({
-  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0,
+  db, baseUrl: null, credential: "connector", canAnswer: false, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => role !== "viewer", canRead: async (repo: string) => role !== "viewer" || repo === "photocraft" }) as never,
 });
 const call = async (name: string, args: unknown, env = as("mia", "maintainer")) => {

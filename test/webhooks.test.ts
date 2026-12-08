@@ -8,10 +8,10 @@ import { test } from "node:test";
 import { redeliverWebhook } from "../src/github/write.ts";
 import { safeEqual } from "../src/dash/server/crypto.ts";
 import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } from "../src/github/deliveries.ts";
-import { drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
+import { DRAIN_BATCH, drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
 import { CI_WAIT_CAP_MS, loadSyncState, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { pollReason, writeItemNode } from "../src/mirror.ts";
+import { pollReason, queueNewItems, writeItemNode } from "../src/mirror.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -117,6 +117,24 @@ test("a request that fails for a reason other than a transient one is dropped so
   assert.deepEqual(await queued(db), []);
 });
 
+test("a batch started just above the reserve sends no read below it: the rest stay queued and the drain does not wait", async () => {
+  const db = await scratch();
+  await queueSyncRequests(db, Array.from({ length: 20 }, (_, i) => ({ repo: "a", number: i + 1, event: "issues", requestedAt: ago(100 - i) })));
+  const reserve = 1000;
+  const sentAt: number[] = [];
+  // Each read costs a point, as the real client's figure shows after the answer; a read below the reserve would sleep until the reset.
+  const c = { spent: 0, remaining: 1003 as number | null, async query() { sentAt.push(c.remaining!); await new Promise((r) => setTimeout(r, 5)); c.remaining!--; return { repository: { issueOrPullRequest: null } }; } };
+  await drainSyncRequests(db, c, { reserve });
+  assert.ok(sentAt.every((x) => x >= reserve), `reads were sent at ${sentAt.join(", ")}`);
+  assert.ok((await queued(db)).length > 0, "the unsent requests stay queued");
+});
+
+/** An open issue as GitHub's item query returns it. */
+const issue = (number: number) => ({
+  __typename: "Issue", repository: { name: "a", owner: { login: "storytold" } }, number, title: "t", body: "", url: "u", author: { login: "x" },
+  authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
+  labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
+});
 /** Seconds before now, as the queue stores times. */
 const ago = (s: number): string => new Date(Date.now() - s * 1000).toISOString().replace(/\.\d+Z$/, "Z");
 /** A querier that records the item numbers it reads; GitHub gives no copy, so each request is just dropped. */
@@ -135,13 +153,35 @@ test("a new issue and a comment are read before older CI rows", async () => {
   assert.deepEqual((await queued(db)).map((x) => x.number), [1, 2]);
 });
 
-test("a request queued while the drain runs is read in the same drain, before older CI rows", async () => {
+test("a request queued while the drain runs is read in the same drain, before older CI rows not yet taken", async () => {
   const db = await scratch();
-  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: ago(60) }, { repo: "a", number: 2, event: "check_suite", requestedAt: ago(50) }]);
-  const r = reader(async (n) => { if (n === 1) await queueSyncRequests(db, [{ repo: "a", number: 9, event: "issues", requestedAt: ago(0) }], { replace: true }); });
-  await drainSyncRequests(db, r.c);
-  assert.deepEqual(r.read, [1, 9, 2]);
+  const ci = Array.from({ length: DRAIN_BATCH + 2 }, (_, i) => i + 1);
+  await queueSyncRequests(db, ci.map((n) => ({ repo: "a", number: n, event: "check_suite", requestedAt: ago(100 - n) })));
+  const r = reader(async (n) => { if (n === 1) await queueSyncRequests(db, [{ repo: "a", number: 99, event: "issues", requestedAt: ago(0) }], { replace: true }); });
+  await drainSyncRequests(db, r.c, { limit: 100 });
+  assert.deepEqual(r.read, [...ci.slice(0, DRAIN_BATCH), 99, ...ci.slice(DRAIN_BATCH)]);
   assert.deepEqual(await queued(db), []);
+});
+
+test("a new item is read first, though its delivery was lost and older requests and later deliveries wait", async () => {
+  const db = await scratch();
+  // Mirrored items with person requests queued before it, as a burst of label changes queues them.
+  for (const n of [1, 2, 3]) await db.run(db.k.insertInto("items").values({ repo: "a", number: n, kind: "pr", state: "OPEN", updated_at: ago(600) }));
+  await queueSyncRequests(db, [1, 2, 3].map((n) => ({ repo: "a", number: n, event: "pull_request", requestedAt: ago(300 + n) })), { replace: true });
+  const read: number[] = [];
+  const c = validating({ spent: 0, remaining: 4000 as number | null, async query(q: string, v: Record<string, unknown>) {
+    // The newest items of each repo: #12 has no delivery and no request, #3 is mirrored.
+    if (/repositoryOwner/.test(q)) return { repositoryOwner: { r0: { issues: { nodes: [{ number: 12 }, { number: 3 }] }, pullRequests: { nodes: [{ number: 2 }] } } } };
+    read.push(Number(v.number));
+    return { repository: { issueOrPullRequest: Number(v.number) === 12 ? issue(12) : null } };
+  } });
+  assert.deepEqual(await queueNewItems(db, c), ["a#12"]);
+  assert.deepEqual(await queueNewItems(db, c), [], "queued once");
+  // A later delivery for a queued mirrored item keeps its place; the new item still goes first.
+  await queueSyncRequests(db, [{ repo: "a", number: 3, event: "issue_comment", requestedAt: ago(0) }], { replace: true });
+  assert.equal(await drainSyncRequests(db, c, { limit: 2 }), 1);
+  assert.deepEqual(read, [12, 3]);
+  assert.ok(await db.get(db.k.selectFrom("items").select("number").where("repo", "=", "a").where("number", "=", 12)), "the new item is in the mirror");
 });
 
 test("a CI row queued longer than the wait cap is read before newer person rows, a newer CI row still waits behind them", async () => {

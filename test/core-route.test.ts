@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, readerRoom, nearQuota, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -724,4 +724,36 @@ test("full shared runners: one at Max calls at once makes the wait say so, slots
   assert.deepEqual([held.r.sharedAtLimit, held.r.sharedHeld], [undefined, true]);
   assert.doesNotMatch(held.line, /all slots busy/);
   assert.match(lineOf(view([busy, mira])).line, /all slots busy/);
+});
+
+test("the reader's room counts only the runners the routing's own gates let take the work, and measures the reader's own over every repo they see", () => {
+  const room = (rs: RunnerRow[], repos: string[], denied: string[] = []) => {
+    const v = view(rs);
+    for (const d of denied) (v.snapshot.denied as Set<string>).add(d);
+    return readerRoom(v, "mae", repos);
+  };
+  // Another user's runner that is connected and ready but has no model of the tier, or no write permission, is no shared room.
+  assert.equal(room([runner("rowan")], ["app"]).shared[0]?.runners, 1);
+  assert.deepEqual(room([runner("rowan", { models: { mid: "claude-sonnet-4" } })], ["app"]).shared, []);
+  assert.deepEqual(room([runner("rowan")], ["app"], ["rowan\napp"]).shared, []);
+  // A full shared runner counts, with no free slot: the line says so rather than that the work runs there.
+  const full = room([runner("rowan", { slots: 2, leased: 2 })], ["app"]).shared[0]!;
+  assert.deepEqual([full.runners, full.free], [1, 0]);
+  // The reader's own runner is read where its gates pass, not on the first repo alone.
+  const own = room([runner("mae")], ["priv", "app"], ["mae\npriv"]).own;
+  assert.equal(own.connected, 1);
+  assert.ok(own.runners === 1 && own.slots > 0, "the repo the reader may write to measures it");
+  assert.equal(room([runner("mae")], ["priv"], ["mae\npriv"]).own.runners, 0, "no repo where it may run: no ready runner counted");
+  assert.equal(room([runner("mae")], []).own.slots, 0);
+});
+
+test("a runner is near its plan limit when a window is within a margin of the reserve its user keeps, and not when none is", () => {
+  const keep = { fiveHour: 20, weekly: 20 };
+  const used = (fiveHour: number, weekly = 0) => ({ usage: { fiveHour: { usedPercent: fiveHour }, weekly: { usedPercent: weekly } } as unknown as RunnerRow["usage"], reserve: null });
+  assert.equal(nearQuota(used(10), keep), false);
+  assert.equal(nearQuota(used(95), keep), true);
+  assert.equal(nearQuota(used(10, 95), keep), true, "either window");
+  assert.equal(nearQuota({ usage: null, reserve: null }, keep), false, "no usage reported");
+  assert.equal(nearQuota({ ...used(75), reserve: { fiveHour: 0, weekly: 0 } }, keep), false, "the runner's own reserve counts, not the user's default");
+  assert.equal(nearQuota({ ...used(75), reserve: { fiveHour: 40, weekly: 40 } }, keep), true);
 });

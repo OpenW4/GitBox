@@ -248,6 +248,11 @@ export type Params = {
  */
 export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
+/**
+ * What a PR in the queue waits for: the close rule's wait, or (`unreadable`) its own head, which AutoCraft's clone could not read
+ * even after a repair; the cars are built without it until `until` (registry "Unreadable PR head"), and a new head ends it.
+ */
+export type QueueWait = CloseWait | { kind: "unreadable"; until: string; why: string };
 
 /** A car in flight as the close rule sees it. */
 export type InFlight = { car: number; startedAt: string; /** Expected CI time left (C minus time run, at least 0). */ leftMs: number };

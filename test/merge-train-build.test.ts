@@ -1,11 +1,13 @@
 // The merge train's car builder (src/merge/train/build.ts) on a real bare repository: contributors' commits land unchanged, a PR that
 // conflicts goes last with AutoCraft's resolution, and a rebuild of the same base and PRs is the same commit.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { test } from "node:test";
 import { join } from "node:path";
 import { addResolution } from "../src/data/landing/index.ts";
 import { exec, Git } from "../src/github/git.ts";
+import type { RepairFetch } from "../src/build/clone-repair.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
 import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
@@ -455,4 +457,56 @@ both("a merge commit names who queued the PR as its author, with AutoCraft commi
   assert.deepEqual(await show(queued!), ["ann <7+ann@users.noreply.github.com>", "AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"]);
   assert.deepEqual(await show(ruled!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "a PR with no queuer stays AutoCraft's alone");
   assert.deepEqual(await show(stale!), ["AutoCraft <autocraft@invalid>", "AutoCraft <autocraft@invalid>"], "nor does a head the queuer did not queue");
+});
+
+test("a PR whose head commit is in the clone without its tree waits for the next car, and the clone's repair lets the next build take it", async () => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "a\n" });
+  const [a1, b1, c1] = [await commit([main], { "b.txt": "b\n" }), await commit([main], { "c.txt": "c\n" }), await commit([main], { "d.txt": "d\n" })];
+  // GitHub's copy of the commits; the clone then loses #2's tree as a fetch cut off partway leaves it, the commit kept.
+  const github = join(mkdtempSync(join(SCRATCH, "train-github-")), "app");
+  cpSync(git.dir, github, { recursive: true });
+  const tree = await git.treeOf(b1);
+  rmSync(join(git.dir, "objects", tree.slice(0, 2), tree.slice(2)));
+  assert.ok(await git.hasCommit(b1) && !await git.hasTree(b1));
+  const fromGithub: RepairFetch = async (to, _repo, sha) => {
+    execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--depth=1", "--no-tags", `file://${github}`, `+${sha}:refs/repair/head`], { env: { ...process.env, GIT_DIR: to, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  };
+  const input = { repo: "app", base: main, who: WHO, resolution: async () => null, layers: [[{ number: 1, head: a1 }, { number: 2, head: b1 }, { number: 3, head: c1 }]] };
+
+  const failed = await buildBurst(git, { ...input, repairFetch: async () => { throw new Error("GitHub is down"); } });
+  assert.deepEqual(failed.cars.map((c) => c.merged.map((m) => m.number)), [[1, 3]], "the car is built from the other PRs");
+  assert.deepEqual(failed.later.map((l) => [l.number, l.unreadable]), [[2, true]]);
+  assert.match(failed.later[0]!.why, /could not be read/);
+
+  const repaired = await buildBurst(git, { ...input, repairFetch: fromGithub });
+  assert.deepEqual(repaired.cars.map((c) => c.merged.map((m) => m.number)), [[1, 2, 3]], "the repaired head goes in");
+  assert.ok(await git.hasTree(b1), "the clone holds the tree again");
+});
+
+test("a PR whose head's parent commits are missing from the clone waits for the next car, and the clone's repair lets the next build take it", async () => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "a\n" });
+  const a1 = await commit([main], { "b.txt": "b\n" });
+  const b0 = await commit([main], { "c.txt": "c\n" });
+  const b00 = await commit([b0], { "c.txt": "c2\n" });
+  const b1 = await commit([b00], { "e.txt": "e\n" });
+  const c1 = await commit([main], { "d.txt": "d\n" });
+  // GitHub's copy of the commits; the clone then loses #2's two parent commits, its head kept.
+  const github = join(mkdtempSync(join(SCRATCH, "train-github-")), "app");
+  cpSync(git.dir, github, { recursive: true });
+  for (const id of [b00, b0]) rmSync(join(git.dir, "objects", id.slice(0, 2), id.slice(2)));
+  assert.ok(await git.hasCommit(b1) && !await git.hasCommit(b00));
+  const fromGithub: RepairFetch = async (to, _repo, sha) => {
+    execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--depth=1", "--no-tags", `file://${github}`, `+${sha}:refs/repair/head`], { env: { ...process.env, GIT_DIR: to, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  };
+  const input = { repo: "app", base: main, who: WHO, resolution: async () => null, layers: [[{ number: 1, head: a1 }, { number: 2, head: b1 }, { number: 3, head: c1 }]] };
+
+  const failed = await buildBurst(git, { ...input, repairFetch: async () => { throw new Error("GitHub is down"); } });
+  assert.deepEqual(failed.cars.map((c) => c.merged.map((m) => m.number)), [[1, 3]], "the car is built from the other PRs");
+  assert.deepEqual(failed.later.map((l) => [l.number, l.unreadable]), [[2, true]]);
+
+  const repaired = await buildBurst(git, { ...input, repairFetch: fromGithub });
+  assert.deepEqual(repaired.cars.map((c) => c.merged.map((m) => m.number)), [[1, 2, 3]], "the repaired head goes in");
+  assert.ok(await git.hasCommit(b0) && await git.hasCommit(b00), "the clone holds the parents again");
 });

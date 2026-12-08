@@ -78,6 +78,8 @@ export const WEBHOOK_DRAIN_MS = 5_000;
 /** How long one webhook drain reads items from GitHub at most, and how many rows it takes at most. */
 const WEBHOOK_BUDGET_MS = 20_000;
 const WEBHOOK_ROWS = 100;
+/** How often a webhook drain first checks GitHub for new items the mirror lacks (mirror.ts queueNewItems). */
+export const NEW_ITEMS_EVERY_MS = 60_000;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
@@ -157,6 +159,7 @@ export class Runner {
   /** Runs the jobs this runner claims and supervises them until they end. */
   private readonly host: JobHost;
   private webhookAt = 0;
+  private newItemsAt = 0;
   private webhooking: Promise<void> | null = null;
   private webhookClient: import("../mirror.ts").Client | null = null;
   private reconcileAt = 0;
@@ -509,14 +512,24 @@ export class Runner {
   }
 
   /**
-   * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
-   * own rows and stops at once when none wait), off the tick, for at most WEBHOOK_BUDGET_MS of reads. It runs beside a sync run:
-   * both write an item under its item domain (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
+   * Every NEW_ITEMS_EVERY_MS first queues the new items the mirror lacks (queueNewItems), so an item whose webhook delivery was lost
+   * is read within about that time. Then reads the items GitHub App webhooks named again from GitHub, and carries out the commands
+   * in comments (each drain reads its own rows and stops at once when none wait), off the tick, for at most WEBHOOK_BUDGET_MS of
+   * reads. It runs beside a sync run: both write an item under its item domain (writePage), so a webhook's item never waits for the
+   * poll. The poll covers any that fail.
    */
   private webhookTick(requests: boolean): void {
     this.webhooking = rootSection("webhooks", async () => {
-      const { Client, SYNC_RESERVE } = await import("../mirror.ts");
+      const { Client, SYNC_RESERVE, queueNewItems } = await import("../mirror.ts");
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
+      if (Date.now() - this.newItemsAt >= NEW_ITEMS_EVERY_MS && (c.remaining === null || c.remaining >= SYNC_RESERVE)) {
+        this.newItemsAt = Date.now();
+        const added = await section("new items", () => queueNewItems(this.db, c, new Date(), this.o.log));
+        if (added.length) {
+          this.o.log(`webhooks: queued ${added.length} new items the mirror lacked: ${added.slice(0, 10).join(" ")}`);
+          requests = true;
+        }
+      }
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
         const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log }));
