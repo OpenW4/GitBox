@@ -199,7 +199,9 @@ function what(event: ItemEvent): string {
         case "needs-resolution": return `Does not merge onto ${short(m.base)} in the landing queue: its conflict is resolved there`;
         case "car-fix-ended": return `Its merge car no longer waits for the triage of its failure: ${m.reason}`;
         case "needs-car-fix": return `Its merge car failed with no pull request named in the log: a model triages the failure on the car and fixes it where the fix is clear, kept with this pull request`;
-        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue` : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue`
+          : m.place.wait.kind === "unreadable" ? `In the landing queue: cars are built without it because ${m.place.wait.why}`
+          : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }
