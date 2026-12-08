@@ -15,7 +15,7 @@
 // A PR whose head AutoCraft's clone cannot read (a fetch cut off partway can leave the commit without objects under it, and a ref on
 // the commit keeps later fetches from bringing them) has the clone repaired for that head (src/build/clone-repair.ts); one that stays
 // unreadable waits for the next car (LaterPr `unreadable`), and the car is built from the others.
-import { cloneIncompleteText, repairClone, type RepairFetch } from "../../build/clone-repair.ts";
+import { cloneIncompleteText, GIT_READ_ERROR, repairClone, type RepairFetch } from "../../build/clone-repair.ts";
 import { ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
@@ -138,7 +138,7 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
       await step();
       return null;
     } catch (e) {
-      if (!READ_ERROR.test(errorText(e))) throw e;
+      if (!readError(errorText(e))) throw e;
       const r = await repairHead(git, input.repo, pr.head, input.repairFetch);
       if (r === "whole") throw e;
       if (r !== "restored") return aside(r.why, true);
@@ -147,7 +147,7 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
       await step();
       return null;
     } catch (e) {
-      if (!READ_ERROR.test(errorText(e))) throw e;
+      if (!readError(errorText(e))) throw e;
       return aside(`${unreadableText(pr.head)}: ${firstLine(e)}`, true);
     }
   };
@@ -267,8 +267,8 @@ async function repairHead(git: BatchGit, repo: string, head: string, fetch?: Rep
   }
 }
 
-/** git's words for an object it cannot read (a missing or broken object), as BatchGit's errors carry them. */
-const READ_ERROR = /unable to read|could not read|bad object|bad tree|invalid object|not a valid object|missing (blob|tree|commit)|could not parse (commit|tree|object)|collecting merge info failed|failure to merge/i;
+/** git's words for an object it cannot read (a missing or broken object, GIT_READ_ERROR) or a merge that could not read one, as BatchGit's errors carry them. */
+const readError = (text: string): boolean => GIT_READ_ERROR.test(text) || /collecting merge info failed|failure to merge/i.test(text);
 const unreadableText = (head: string): string => `its head ${short(head)} could not be read`;
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e);
 const firstLine = (e: unknown): string => errorText(e).split("\n")[0]!;

@@ -1,8 +1,23 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { CallNotTaken, infraOf, pushFailure, transientError } from "../src/github/push-error.ts";
 import { KubeError } from "../src/build/kube-api.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
+import { CloneIncompleteError } from "../src/build/clone-repair.ts";
+import { InfraError } from "../src/effects/infra.ts";
+import { SCRATCH } from "./scratch.ts";
+import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
+import type { Db } from "../src/db/index.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { insertTask, moveTask } from "../src/data/task/index.ts";
+import { writeSetting } from "../src/data/control/index.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
+import { gate, pushPrHead, type GateDeps, type PushDeps } from "../src/task/gate.ts";
+import type { Exec } from "../src/github/git.ts";
+import type { GateInput, Task } from "../src/task/contract.ts";
+import type { By } from "../src/item/contract.ts";
 
 test("a push error is read by its cause: a workflow-file refusal, a moved branch, a transient GitHub error, a code error, an infrastructure layer", () => {
   const workflows = pushFailure("To https://github.com/someone/repo.git\n ! [remote rejected] 027e8e0 -> fix/x (refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission)\nerror: failed to push some refs", "the branch cannot be pushed to");
@@ -45,4 +60,74 @@ test("a cluster API call that fails for a moment and a database lock timeout are
   assert.equal(infraLayerOf(new Error("loading the task failed", { cause: lost })), "database");
   assert.equal(infraLayerOf(new AnswerTimeout("db: no answer from the server within 30000 ms; the connection is closed")), "database");
   assert.equal(infraLayerOf(Object.assign(new Error("fetch failed: read ECONNRESET"), { code: "ECONNRESET" })), null);
+});
+
+/** What git said on AutoCraft's side when a push read a commit whose tree a cut-off fetch never wrote (photocraft#20253). */
+const UNREADABLE = "619f30f9" + "4".repeat(32);
+const BAD_TREE = `fatal: bad tree object ${UNREADABLE}\nfatal: the remote end hung up unexpectedly`;
+
+test("a push git could not read an object of in AutoCraft's clone is the clone's, not a GitHub failure that passes", () => {
+  const f = pushFailure(BAD_TREE, "x");
+  assert.equal(f.kind, "unreadable", JSON.stringify(f));
+  assert.equal(f.kind === "unreadable" && f.object, UNREADABLE);
+  // The same words from GitHub's side, and a credential prompt git could not answer, are no object of the clone.
+  assert.notEqual(pushFailure(`remote: fatal: bad tree object ${UNREADABLE}\nfatal: the remote end hung up unexpectedly`, "x").kind, "unreadable");
+  assert.notEqual(pushFailure("fatal: could not read Username for 'https://github.com': terminal prompts disabled", "x").kind, "unreadable");
+});
+
+const BASE = "a".repeat(40), COMMIT = "c".repeat(40), PARENT = "d".repeat(40);
+const AT = "2026-12-08T00:00:00Z";
+const MIRA: By = { login: "mira", at: AT, via: "github" };
+
+/** A PR on branch someone/app:feature at BASE with goal merge, the core on, and a running fix task. */
+async function pushWorld(): Promise<{ db: Db; task: Task }> {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "push-read-")), "t.db"));
+  const raw = db as unknown as RawDb;
+  await raw.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo, head_ref) VALUES ('app', 7, 'pr', 'OPEN', 't', 'b', ?, 'someone/app', 'feature')").run(BASE);
+  await raw.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  await reloadRepoOwners(db);
+  await writeSetting(db, "core_v2", "1");
+  const row = await ensureItemRow(db, { repo: "app", number: 7 }, "pr", AT);
+  await writeItemRow(db, { ...row, state: "working", goal: "merge", started: MIRA, approved: MIRA, acceptedHead: BASE }, row.version);
+  const t = await insertTask(db, { item: { repo: "app", number: 7 }, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: BASE }, AT);
+  await moveTask(db, t.id, ["queued"], { state: "running", at: AT });
+  return { db, task: { ...t, state: "running" } };
+}
+
+/** The gate with every step but the push passing, and the real push to the PR's branch over `push`. */
+const gateDeps = (push: PushDeps): GateDeps => ({
+  tree: async () => ({ git: async () => ({ code: 0, stdout: "src/lib.rs" }), file: async () => ({ ok: true, content: "" }) }),
+  lint: async () => [],
+  pushCheck: async () => [],
+  push: async (i, db) => await pushPrHead(db, i, push),
+  licences: async () => new Map(),
+  npmLicences: async () => new Map(),
+});
+
+test("a push that keeps failing on an object AutoCraft's clone cannot read ends on the clone-incomplete hold, not as GitHub's infra failure", async () => {
+  const diff = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const run = async (missing: string, repairFetch?: PushDeps["repairFetch"]) => {
+    const { db, task } = await pushWorld();
+    const pushes: string[][] = [];
+    const exec: Exec = async (_cmd, args) => {
+      if (args.includes("push")) { pushes.push(args); return { code: 128, stdout: "", stderr: BAD_TREE }; }
+      if (args.includes(`${COMMIT}^@`)) return { code: 0, stdout: `${PARENT}\n`, stderr: "" };
+      if (args.includes("rev-list") && args.includes("--objects")) return { code: 0, stdout: missing, stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const d: PushDeps = { exec, root: mkdtempSync(join(SCRATCH, "push-read-")), live: async () => ({ state: "OPEN" as const, head: BASE, draft: false, mergeable: "MERGEABLE" }), ...(repairFetch && { repairFetch }) };
+    const input: GateInput = { task, repo: "app", base: BASE, commit: COMMIT, diff, scopeSentence: "Fixes part 1." };
+    const r = await gate(db, input, gateDeps(d)).then((v) => v, (e: unknown) => e);
+    return { r, pushes };
+  };
+  // The parent lacks nothing, and the push still cannot read the object: the clone's, held, after one push again.
+  const held = await run("");
+  assert.ok(held.r instanceof CloneIncompleteError && !(held.r instanceof InfraError), String(held.r instanceof Error ? held.r : JSON.stringify(held.r)));
+  assert.ok(held.r.missing.includes(UNREADABLE), held.r.message);
+  assert.equal(held.pushes.length, 2, "the push runs once more after the repair, and no more");
+  // A repair whose fetch fails is GitHub's or the network's for a moment: an infra end on the github layer, no second push.
+  const offline = await run(`${PARENT}\n?${"e".repeat(40)}\n`, async () => { throw new Error("git fetch failed: fatal: unable to access 'https://github.com/acme/app.git/': Could not resolve host: github.com"); });
+  const r = offline.r as Awaited<ReturnType<typeof gate>>;
+  assert.ok(!(r instanceof Error) && !r.pass && r.infra?.layer === "github", r instanceof Error ? String(r) : JSON.stringify(r));
+  assert.equal(offline.pushes.length, 1);
 });

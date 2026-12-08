@@ -69,6 +69,13 @@ export const cloneIncompleteText = (repo: string, sha: string, missing: string[]
  */
 export const isCloneIncompleteText = (text: string): boolean => /AutoCraft's clone of \S+ lacks \d+ objects? of [0-9a-f]+ \(/.test(text);
 
+/**
+ * git's words for a local object it cannot read (a missing or broken object in the clone). `could not read` leaves out git's
+ * credential prompts and a remote that went away (`could not read Username`, `could not read from remote repository`), which
+ * are no object's.
+ */
+export const GIT_READ_ERROR = /unable to read|could not read(?! (?:username|password|from remote))|bad object|bad tree|invalid object|not a valid object|missing (?:blob|tree|commit)|could not parse (?:commit|tree|object)/i;
+
 /** Fetches commit `sha` of `repo` into the bare repository at `dir` (empty, made for the repair); throws when the fetch fails. */
 export type RepairFetch = (dir: string, repo: string, sha: string) => Promise<void>;
 
