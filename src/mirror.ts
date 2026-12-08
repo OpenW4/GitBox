@@ -605,7 +605,7 @@ const MISS_GRACE_MS = 2 * 60_000;
 export type PollInputs = { webhooks: boolean; unread: boolean; deliveries: { failed: number; covered: boolean } | "error" | null };
 
 /** Why this run polls GitHub, or null when the webhooks bring the changes and the backstop is not due. */
-export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_started_at" | "polled_at" | "poll_missed_at" | "poll_missed">, now: number, o: PollInputs): string | null {
+export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_started_at" | "polled_at" | "poll_missed_at" | "poll_missed" | "deliveries_failed_at">, now: number, o: PollInputs): string | null {
   if (!o.webhooks) return "webhooks are not set up";
   if (o.unread) return "a tracked repo was never read in full";
   if (!state.webhook_at) return "no webhook delivery yet";
@@ -614,6 +614,8 @@ export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_starte
   // Deliveries sent while the receiver was down are lost unless GitHub's list shows them failed.
   if (state.webhook_started_at && state.webhook_started_at > state.polled_at) return "the webhook receiver restarted";
   if (state.poll_missed_at && now - Date.parse(state.poll_missed_at) < MISS_HOLD_MS) return `a poll found changes no webhook brought (${(state.poll_missed ?? "").slice(0, 120)})`;
+  // The runner checks the delivery list too (src/runner/runner.ts deliveryTick): a failure it found counts until the next poll.
+  if (state.deliveries_failed_at && Date.parse(state.deliveries_failed_at) > Date.parse(state.polled_at)) return "a webhook delivery failed since the last poll";
   if (o.deliveries === "error") return "GitHub's list of webhook deliveries could not be read";
   if (o.deliveries?.failed) return `${o.deliveries.failed} webhook deliveries failed`;
   if (o.deliveries && !o.deliveries.covered) return "more webhook deliveries than one check reads";
@@ -1570,7 +1572,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
 
 /**
  * Why this run polls GitHub (pollReason), or null. Reads GitHub's list of the app's webhook deliveries first, which also asks
- * for the failed ones again.
+ * for the failed ones again. The runner checks the list on a loop of its own (src/runner/runner.ts deliveryTick); this check is
+ * the backstop while no runner runs.
  */
 async function whyPoll(db: Db, now = Date.now()): Promise<string | null> {
   const { readAppSecrets } = await import("./github/install-token.ts");

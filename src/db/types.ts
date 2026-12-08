@@ -3218,6 +3218,7 @@ export interface SyncState {
   poll_missed_at: string | null;
   poll_missed: string | null;
   deliveries_checked_at: string | null;
+  deliveries_failed_at: string | null;
 }
 
 export interface TaskRunStages {
@@ -4311,7 +4312,7 @@ export const COLUMNS = {
   sync_repo_errors: ["repo", "kind", "message", "moved_to", "since", "at"],
   sync_requests: ["repo", "number", "event", "requested_at", "first_at"],
   sync_runs: ["started_at", "ended_at", "mode", "items", "error"],
-  sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at"],
+  sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at", "deliveries_failed_at"],
   task_run_stages: ["run_id", "stage", "data", "result", "started_at", "ended_at", "version"],
   task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "steer_record", "job_ends", "requested_workspace_id", "merged_default", "no_log_checks"],
   tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],

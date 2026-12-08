@@ -294,16 +294,20 @@ test("with webhooks arriving the poll waits for the backstop; a failed delivery 
   const deps = { list: async () => ({ deliveries: [...page], next: null }), redeliver: async (d: Delivery) => { asked.push(d.guid); }, log: () => {} };
   const app = {} as AppSecrets;
   const first = await checkDeliveries(db, app, t0, deps);
-  assert.deepEqual(asked, ["down"], "only a delivery that got no good answer, settled and worth retrying, is asked for again");
+  assert.deepEqual(asked, ["down", "refused"], "every settled delivery without a 2xx answer, a 4xx too, is asked for again");
   assert.equal(first.failed, 2);
   assert.ok(pollReason(await loadSyncState(db), t0 + 1000, { ...none, deliveries: first }), "a failed delivery makes the run poll");
-  // The same list read again (a redelivery of the check) asks for nothing new; the in-flight one is looked at once it settles.
-  const again = await checkDeliveries(db, app, t0 + 20_000, deps);
-  assert.deepEqual(asked, ["down"]);
+  // The same list read again while the newest delivery may still be in flight asks for nothing new; it is looked at once it settles.
+  const again = await checkDeliveries(db, app, t0 + 5_000, deps);
+  assert.deepEqual(asked, ["down", "refused"]);
   assert.equal(again.failed, 0);
   page.push({ id: "5", guid: "down", delivered_at: at(t0 + 25_000), status_code: 202, event: "issue_comment" });
   await checkDeliveries(db, app, t0 + 60_000, deps);
-  assert.deepEqual(asked, ["down", "fresh"], "the redelivered one succeeded; the in-flight one failed once settled");
+  assert.deepEqual(asked, ["down", "refused", "fresh"], "the redelivered one succeeded; the in-flight one failed once settled");
+  // A failure another process's check found (the runner's) makes the next sync run poll without its own check seeing it, until a poll.
+  assert.ok(pollReason(await loadSyncState(db), t0 + 61_000, none), "a failed delivery found by any check makes the next run poll");
+  await saveSyncState(db, { polled_at: new Date(t0 + 62_000).toISOString() });
+  assert.equal(pollReason(await loadSyncState(db), t0 + 63_000, none), null, "a poll after it ends that");
 });
 
 test("a failed delivery a check could not have sent again is asked for on the next check, past newer ones and on a later page, and its comment command arrives", async () => {

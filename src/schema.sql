@@ -3365,7 +3365,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
   polled_at TEXT,                     -- start of the last finished org-wide poll
   poll_missed_at TEXT,                -- start of the last poll that found changes no webhook had brought
   poll_missed TEXT,                   -- that poll's count and first items: `<n> <repo#number> ...`
-  deliveries_checked_at TEXT          -- GitHub's list of the app's webhook deliveries was checked up to here
+  deliveries_checked_at TEXT,         -- GitHub's list of the app's webhook deliveries was checked up to here
+  deliveries_failed_at TEXT           -- the last time a delivery check found a failed delivery: the next sync run polls after it
 );
 
 -- Webhook deliveries the delivery check asked GitHub to send again (src/github/deliveries.ts), by delivery GUID. GitHub keeps

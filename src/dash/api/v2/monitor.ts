@@ -1,5 +1,5 @@
 // The monitor: the current problems across the repos the reader sees, ranked by impact, with each repo's train line, the reader's
-// own work with what each item waits on now and the Task Runners that can take it, and, for staff, the capacity line (src/eval/monitor.ts; no model call). No HTTP route serves it: the MCP `monitor` tool (and through it
+// own work with what each item waits on now and the Task Runners that can take it, and, for staff, the capacity line and the comment-to-command latency (src/eval/monitor.ts; no model call). No HTTP route serves it: the MCP `monitor` tool (and through it
 // `autocraft monitor`) calls `get` directly. A reader without internals gets nothing of a quiet pull request's records.
 import { loadOverviewFacts } from "../../../data/views/overview.ts";
 import { findProblems } from "../../../eval/monitor.ts";
@@ -9,7 +9,9 @@ import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
 import { capacity, service } from "./overview.ts";
-import type { MonitorCapacity, MonitorResponse, MonitorUnread, MonitorWork, MonitorYou } from "./shapes.ts";
+import type { MonitorCapacity, MonitorCommands, MonitorResponse, MonitorUnread, MonitorWork, MonitorYou } from "./shapes.ts";
+import { loadCommandLatencies } from "../../../data/github/index.ts";
+import { pct } from "../../../merge/report.ts";
 import { itemsOfLogin, loadItemRows } from "../../../data/item/index.ts";
 import { countQueuedCalls } from "../../../data/runners/index.ts";
 import { itemId, type ItemKey, type View } from "../../../item/contract.ts";
@@ -31,7 +33,7 @@ export function sinceOf(raw: string | null | undefined, nowMs: number): number |
 
 /**
  * The monitor for the reader, as the MCP `monitor` tool reads it (`repo`, `since` in the query): findings and train lines over the
- * repos they see; the capacity line and findings tied to no repo for staff only.
+ * repos they see; the capacity line, the comment-to-command latency and findings tied to no repo for staff only.
  */
 export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const [repos, readable, r] = await Promise.all([visibleRepos(db, req), allVisibleRepos(db, req), reader(db, req)]);
@@ -39,13 +41,14 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const repo = req.query.get("repo") || null;
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
-  const [found, capacity, work] = await Promise.all([
+  const [found, capacity, commands, work] = await Promise.all([
     findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff, quiet: r.quiet }, console.log),
     r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
+    r.staff ? commandLatency(db, sinceMs ?? nowMs - COMMANDS_SPAN_MS) : Promise.resolve(null),
     yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, nowMs }),
   ]);
   const { unread, ...you } = work;
-  return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread], capacity, you };
+  return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread], capacity, commands, you };
 }
 
 /** How many of the reader's open items the monitor lists with their current wait. */
@@ -105,6 +108,23 @@ async function roomFor(db: Db, login: string, o: { repos: readonly string[]; sta
     },
     own: room.own, waiting: waiting.n, oldestWait: waiting.oldestMs === null ? null : new Date(waiting.oldestMs).toISOString(),
   };
+}
+
+/** The span the comment-to-command latency covers without a `since`. */
+const COMMANDS_SPAN_MS = 86_400_000;
+
+/** The comment-to-command latency of the commands settled since `sinceMs` (MonitorCommands); null, logged, when the read failed. */
+async function commandLatency(db: Db, sinceMs: number): Promise<MonitorCommands | null> {
+  const since = new Date(sinceMs).toISOString();
+  try {
+    const rows = await loadCommandLatencies(db, since);
+    const seconds = rows.map((r) => (Date.parse(r.done_at) - Date.parse(r.created_at)) / 1000).filter((s) => Number.isFinite(s));
+    const p = pct(seconds);
+    return { since, n: p.n, p50Seconds: p.p50, p90Seconds: p.p90 };
+  } catch (e) {
+    console.error(`monitor: comment commands not read: ${(e as Error)?.message ?? e}`);
+    return null;
+  }
 }
 
 /** The Overview's capacity numbers: Task Runners and call slots, model calls waiting and the oldest, build and workspace pod room. */

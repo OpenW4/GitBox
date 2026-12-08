@@ -423,12 +423,19 @@ export type MonitorCapacity = {
   buildPods: { inUse: number; slots: number }; workspacePods: { inUse: number; slots: number };
 };
 /**
+ * Commands in GitHub comments (staff only): those settled since `since` (the monitor's `since`, else 24 hours before now), `n`
+ * of them, and the seconds from each comment's creation to its command being settled, p50 and p90 (null with none). Commands
+ * settled unanswered as ignored (no bound AutoCraft login, a deleted or changed comment) are not counted.
+ */
+export type MonitorCommands = { since: string; n: number; p50Seconds: number | null; p90Seconds: number | null };
+/**
  * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
  * repo's train line, the reader's own work with what each item waits on now and the Task Runners that can take it, and, for staff,
- * the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and the capacity line are staff only. `unread`: what could not be read for this answer, so problems may be missing.
+ * the capacity line and the comment-to-command latency. Findings tied to no repo (health), rate drops, Task Runner waits, the capacity line and `commands` are staff only (`commands` is null when its read failed). `unread`: what could not be read for this answer, so problems may be missing.
  */
 export type MonitorResponse = {
   now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null;
+  commands: MonitorCommands | null;
   you: MonitorYou;
 };
 /** One of the reader's open items: its state, since when it is in it, and what its work waits on now (or the state sentence). */

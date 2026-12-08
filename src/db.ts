@@ -579,6 +579,7 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["sync_state", "poll_missed_at", "TEXT"],
   ["sync_state", "poll_missed", "TEXT"],
   ["sync_state", "deliveries_checked_at", "TEXT"],
+  ["sync_state", "deliveries_failed_at", "TEXT"],
   // When a sync request's CI wait started: the CI wait cap counts from it, NULL meaning requested_at (src/data/mirror/sync.ts loadSyncRequests).
   ["sync_requests", "first_at", "TEXT"],
   // How a Discord link was made: code (dashboard link code) or verify (the public /verify pages).
