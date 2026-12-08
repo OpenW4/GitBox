@@ -280,8 +280,10 @@ const OWN_DIFF = [
   "diff --git a/src/stack.rs b/src/stack.rs", "index 1111111..2222222 100644", "--- a/src/stack.rs", "+++ b/src/stack.rs",
   "@@ -1,3 +1,8 @@", " fn a() {}", "+fn b() {}", "+fn c() {}", " fn d() {}", "+fn e() {}", "+fn f() {}", "+fn g() {}", " fn h() {}", "",
 ].join("\n");
-const BASE_PART: Part = { n: 10, title: "Offset overflows on large images", detail: "offset_of multiplies before the bounds check", source: "review", blocking: true, class: "regression", file: "src/base.rs", line: 12, state: "planned" };
+const BASE_PART: Part = { n: 10, title: "Offset overflows on large images", detail: "offset_of multiplies before the bounds check", source: "review", blocking: true, class: "regression", file: "src/base.rs", line: 12, taskId: 40, state: "planned" };
 const OWN_PART: Part = { n: 11, title: "Loop skips the last row", detail: "the range in stack_rows ends one short", source: "review", blocking: true, class: "regression", file: "src/stack.rs", line: 5, state: "planned" };
+// The PR's diff at the head review task 40 covered: it held the base PR's src/base.rs beside src/stack.rs.
+const REVIEWED_DIFF = `${OWN_DIFF}diff --git a/src/base.rs b/src/base.rs\n--- a/src/base.rs\n+++ b/src/base.rs\n@@ -10,3 +10,4 @@\n fn x() {}\n+fn y() {}\n`;
 const READY = { first: "mira", ready: true };
 
 /** The real next()'s facts for the world's approved PR at `head`: green CI, the final check covering it. */
@@ -323,7 +325,7 @@ function stackedDeps(w: ReturnType<typeof world>, replies: SessionReport[], coun
     ...d,
     turn: async (o) => { counter.turns++; return await turn(o); },
     ...(gate && { gate }),
-    inputs: { ...d.inputs, isPr: async () => true, prDiff: async () => ({ ok: true, text: OWN_DIFF }), parts: async () => structuredClone(w.s.row.parts) },
+    inputs: { ...d.inputs, isPr: async () => true, reviewedDiff: async (_db, id) => (id === 40 ? REVIEWED_DIFF : null), prDiff: async () => ({ ok: true, text: OWN_DIFF }), parts: async () => structuredClone(w.s.row.parts) },
   };
 }
 
@@ -377,6 +379,31 @@ test("fix: the push check's refusals of a file outside the PR's own diff list th
     assert.equal(queued.length, 1, "a fresh fix starts at once");
     assert.equal(queued[0]!.kind, "fix");
     assert.deepEqual(queued[0]!.trigger.parts, [11]);
+  } finally {
+    await t.close();
+  }
+});
+
+test("fix: a part in a file that was never in the PR's diff, or whose review's diff cannot be read, is not listed when the push check refuses it: it fails twice", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    // A caller the PR breaks without touching it: the review's diff never held it.
+    const CALLER: Part = { ...BASE_PART, n: 13, title: "Caller passes the old arguments", file: "src/caller.rs", line: 9 };
+    const NO_REVIEW: Part = { ...BASE_PART, n: 14, title: "Offset is read twice", taskId: 41 };
+    for (const part of [CALLER, NO_REVIEW, { ...BASE_PART, n: 15, title: "Offset wraps", taskId: undefined }]) {
+      const w = stacked([part]);
+      const deps = stackedDeps(w, pushes(), { turns: 0 }, refusing(part.file!));
+      const failed = await runAndReduce(db, w, fixKind, w.add(w.spec(), T0), 1, deps);
+      assert.ok(failed.end === "outcome" && failed.outcome === "failed", JSON.stringify(failed));
+      const again = [...w.s.tasks.values()].find((x) => x.state === "queued");
+      assert.ok(again, "the first failure is tried again");
+      await runAndReduce(db, w, fixKind, again, 2, deps);
+      assert.equal(w.s.asked[0]?.kind, "failed-twice");
+      const kept = w.s.row.parts.find((p) => p.n === part.n)!;
+      assert.equal(kept.state, "planned");
+      assert.equal(kept.blocking, true);
+    }
   } finally {
     await t.close();
   }

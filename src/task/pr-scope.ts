@@ -44,6 +44,11 @@ export function inPrDiff(diffText: string, path: string): boolean {
   return !files?.size || files.has(plainPath(path));
 }
 
+/** Whether `path` is a file of `diffText`, which must be readable: a diff that cannot be judged holds no path (unlike inPrDiff). */
+export function inReadDiff(diffText: string, path: string): boolean {
+  return !!prFiles(diffText)?.has(plainPath(path));
+}
+
 const escaped = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Whether `text` names `path` as a whole path: not as the end of a longer path (`src/mylib.rs` for `lib.rs`) or the start of one. */
