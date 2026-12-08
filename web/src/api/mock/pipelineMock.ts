@@ -155,7 +155,7 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       },
       job: (id) => {
         const j = find(id);
-        const d: JobDetail = { ...j, items: JOB_ITEMS[j.id] ?? [], log: j.id === 47 ? LOG : j.startedAt ? `${j.startedAt} job ${j.id}: ${j.step}\n${j.summary ?? j.error ?? ""}` : "", logTruncated: false, canCancel: me.role === "operator" || (!!j.params.repo && mayRunMock(me, String(j.params.repo))) };
+        const d: JobDetail = { ...j, items: JOB_ITEMS[j.id] ?? [], log: j.id === 47 ? LOG : j.startedAt ? `${j.startedAt} job ${j.id}: ${j.step}\n${j.summary ?? j.error ?? ""}` : "", logTruncated: false, db: null, canCancel: me.role === "operator" || (!!j.params.repo && mayRunMock(me, String(j.params.repo))) };
         return wait(d);
       },
       async cancel(id) {

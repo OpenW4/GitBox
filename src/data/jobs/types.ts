@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
+import type { DbSiteStats } from "../../db/index.ts";
 import type { HiddenRepos } from "../control/types.ts";
 import type { RefKey } from "../mirror/types.ts";
 
@@ -19,7 +20,12 @@ export type JobPatch = { progress?: string | null; items?: number; acted?: numbe
 /** What `openJobPulse` needs of the claimed row: a resumed job's counts add to those of its earlier runs. */
 export type PulseRow = Pick<JobRow, "id"> & Partial<Pick<JobRow, "items" | "acted" | "resumes" | "started_at">>;
 export type JobFlags = { cancel_requested_at: string | null; error: string | null; started_at: string | null };
-export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch; stats?: { statements: number; roundTrips: number; ms: number; effects: number } };
+export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch;
+  /**
+   * What the run cost the database, added to the row's counts. `sites`: this run's statements by call site (DbStats.sites of each of
+   * its meters), added to `sitesBefore`, the record of the earlier runs as the run read it from the row (jobs.db_sites).
+   */
+  stats?: { statements: number; roundTrips: number; ms: number; effects: number; sites?: readonly ReadonlyMap<string, DbSiteStats>[]; sitesBefore?: string | null } };
 
 /** Buffered progress writer of one running job (replaces `ctx.progress`, `handled`, `acted`, `cancelled`, `timeUp`). */
 export interface JobPulse {

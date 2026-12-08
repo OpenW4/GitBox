@@ -534,7 +534,7 @@ export const MERGE_REPORT_TOOLS = [
 export const WORK_READ_TOOLS = [
   {
     name: "list_jobs",
-    description: "Pipeline jobs as on the Pipeline page, newest first: id, step, parameters, state, who asked for it, when, why a queued job waits and whether a cancel was asked (errors: staff only).",
+    description: "Pipeline jobs as on the Pipeline page, newest first: id, step, parameters, state, who asked for it, when, why a queued job waits and whether a cancel was asked (errors: staff only). Staff also get each job's database statements, round trips and time, with the top call sites by round trips and the rest as \"other\".",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -1886,8 +1886,8 @@ const offsetOf = (cursor: unknown): number => {
 async function listJobsTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { state: "id", step: "id", limit: "limit", cursor: "cursor" });
   const limit = (a.limit as number | undefined) ?? 10, offset = offsetOf(a.cursor);
-  const r = await pipelineApi.jobs(env.db, reqOf(await env.user(false), { query: { state: a.state as string | undefined, step: a.step as string | undefined, limit: String(limit), offset: String(offset) } }));
-  const jobs = r.jobs.map((j) => ({ id: j.id, step: j.step, params: j.params, state: j.state, requestedBy: j.requestedBy, requestedAt: j.requestedAt, ...(j.waiting && { waiting: j.waiting }), ...(j.cancelRequested && { cancelRequested: true }), ...(j.error && { error: j.error }) }));
+  const r = await pipelineApi.jobs(env.db, reqOf(await env.user(false), { query: { state: a.state as string | undefined, step: a.step as string | undefined, limit: String(limit), offset: String(offset), db: "1" } }));
+  const jobs = r.jobs.map((j) => ({ id: j.id, step: j.step, params: j.params, state: j.state, requestedBy: j.requestedBy, requestedAt: j.requestedAt, ...(j.waiting && { waiting: j.waiting }), ...(j.cancelRequested && { cancelRequested: true }), ...(j.error && { error: j.error }), ...(j.db && { db: j.db }) }));
   const next = offset + jobs.length < r.total ? String(offset + jobs.length) : null;
   return show(`${r.total} job${r.total === 1 ? "" : "s"}; showing ${jobs.length}.${next ? ` More: call again with cursor "${next}".` : ""}`, "jobs", { total: r.total, jobs, next });
 }

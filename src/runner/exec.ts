@@ -104,7 +104,11 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       // the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {
         const patch = await pulse.end();
-        await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
+        await recordResult(db, id, { ...result, patch, stats: {
+          statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects,
+          // By call site, added to the record of the job's earlier runs that its row had at the start.
+          sites: [loaded.sites, stats.sites], sitesBefore: row.db_sites,
+        } });
         if (newer !== undefined) {
           await markSavedVersion(db, id, newer);
           console.log(`${new Date().toISOString()} its saved state is version ${newer}, newer than this build: handed over`);

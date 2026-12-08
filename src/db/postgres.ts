@@ -415,7 +415,10 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
   (client as { query: unknown }).query = (...a: unknown[]): unknown => {
     const text = a[0];
     const m = ctx.meter();
+    // The round trip and its time also count under the site that sent it (DbStats.sites).
+    const at = m && ctx.meterSite(typeof text === "string" ? text : "");
     if (m) m.roundTrips++;
+    if (at) at.roundTrips++;
     const observed = ctx.observed();
     if ((!m && !observed) || typeof text !== "string" || typeof a.at(-1) === "function") return query(...a);
     const site = observed && ctx.sites() ? (ctx.site() ?? callSite(siteError())) : "";
@@ -423,13 +426,16 @@ function observeClient(client: Pg.PoolClient, ctx: EngineContext): void {
     return (query(...a) as Promise<Pg.QueryResult | Pg.QueryResult[]>).then((r) => {
       const ms = performance.now() - t0;
       if (m) m.ms += ms;
+      if (at) at.ms += ms;
       if (!observed) return r;
       // A script with several statements answers with one result per statement.
       const rows = (Array.isArray(r) ? r : [r]).flatMap((x) => x.rows ?? []);
       ctx.emit({ kind: "query", sql: observedText(text), rows: rows.length, bytes: rows.length ? Buffer.byteLength(JSON.stringify(rows)) : 0, ms, site });
       return r;
     }, (e: unknown) => {
-      if (m) m.ms += performance.now() - t0;
+      const ms = performance.now() - t0;
+      if (m) m.ms += ms;
+      if (at) at.ms += ms;
       throw e;
     });
   };

@@ -103,6 +103,7 @@ const ALLOWED: Record<string, string> = {
   "db/handle.ts:busy": KEYED,
   "db/handle.ts:settingsWriteHook": SETUP,
   "db/handle.ts:undeclaredAt": PROCESS,
+  "db/handle.ts:textSites": CACHE,
   "db/ipc-listener.ts:channelHolds": PROCESS,
   "db/live.ts:registered": SETUP,
   "db/lock-stats.ts:retriesAt": PROCESS,
