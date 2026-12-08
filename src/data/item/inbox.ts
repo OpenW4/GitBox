@@ -7,11 +7,19 @@ import { atomically, retryRows } from "../../db/rows.ts";
 
 export type InboxRow = { id: number; event: Event; tries: number; nextAt: string };
 
-/** Stores events; returns their ids in order. Call inside the emitter's write transaction. */
+/**
+ * Stores events; returns their ids in order. Call inside the emitter's write transaction. Inside a pipelined write the insert is
+ * deferred: the ids are filled once it was sent, before the commit.
+ */
 export async function addInbox(db: Db, events: readonly Event[], at: string, nextAt: string): Promise<number[]> {
   if (!events.length) return [];
   const q = queryDb(db);
   const ids: number[] = [];
+  if (q.defers()) {
+    q.defer(q.k.with("ins", () => q.k.insertInto("main.item_event_inbox").values(events.map((e) => ({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }))).returning("id"))
+      .selectFrom("ins").select("ins.id").orderBy("ins.id"), { onRows: (rows) => { ids.push(...rows.map((r) => Number(r.id))); } });
+    return ids;
+  }
   await db.write(async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     ids.length = 0;

@@ -5,6 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { notifyJobsReady, wakeJobs, wakeKey, wakeUpdate } from "../jobs/index.ts";
+import { JOBS_READY_CHANNEL } from "../jobs/workers.ts";
 import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
@@ -275,7 +276,7 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
     return patch.state === "cancelled" ? ended : eb.and([ended, eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
       .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))]);
   };
-  if (db.dialect === "postgres" && (ends || wakes)) {
+  if (db.dialect === "postgres" && (ends || wakes || q.defers())) {
     // One statement: the move, the older runs' records and the wake of the job parked on the task, which run only when the move matched.
     const k = q.k as any;
     const at = new Date().toISOString();
@@ -284,6 +285,12 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
       const moved = (eb: kx.AnyEb) => eb.exists(eb.selectFrom("t").select(eb.lit(1).as("one")));
       if (ends) qb = qb.with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"));
       if (wakes) qb = qb.with("w", () => wakeUpdate(db, [wakeKey.task(id)], at).where(moved).returning("dispatched_at"));
+      // Deferred in a pipelined write (predicted: moved): a dispatched job's NOTIFY goes from the statement itself, at the commit.
+      if (q.defers()) {
+        q.defer(qb.selectNoFrom((eb: kx.AnyEb) => [kx.deferredCheck("t", 1, `task ${id} move`),
+          ...(wakes ? [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified")] : [])]));
+        return true;
+      }
       const row = await q.get(qb.selectFrom("t").select(wakes ? ["t.id", (eb: kx.AnyEb) => eb.exists(eb.selectFrom("w").select(eb.lit(1).as("one")).where("w.dispatched_at", "is not", null)).as("dispatched")] : ["t.id"]));
       if (!row) return false;
       if (wakes && (row as { dispatched?: boolean }).dispatched) await notifyJobsReady(db);
@@ -931,11 +938,16 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     // One statement: the end, then the journal's rows, which read the run the end touched.
     const k = q.k as any;
     return db.write(async () => {
-      const row = await q.get(k.with("e", () => k.updateTable("main.task_runs").set({ ...set, pass_record: keepsRecord ? (eb: kx.AnyEb) => eb.case().when(dropsRecord(eb)).then(null).else(eb.ref("pass_record")).end() : null })
+      const qb = k.with("e", () => k.updateTable("main.task_runs").set({ ...set, pass_record: keepsRecord ? (eb: kx.AnyEb) => eb.case().when(dropsRecord(eb)).then(null).else(eb.ref("pass_record")).end() : null })
         .where("id", "=", id).where("ended_at", "is", null).returning("id"))
         .with("d", () => k.deleteFrom("main.task_run_stages").where("run_id", "=", id).where((eb: kx.AnyEb) => eb.exists(eb.selectFrom("e").select(eb.lit(1).as("one"))))
-          .$if(end.end === "infra", (qb: any) => qb.where(keepsGate)).returning("run_id"))
-        .selectFrom("e").select("e.id"));
+          .$if(end.end === "infra", (qb: any) => qb.where(keepsGate)).returning("run_id"));
+      // Deferred in a pipelined write (predicted: the run was open).
+      if (q.defers()) {
+        q.defer(qb.selectNoFrom([kx.deferredCheck("e", 1, `run ${id} end`)]));
+        return true;
+      }
+      const row = await q.get(qb.selectFrom("e").select("e.id"));
       return row !== undefined;
     });
   }

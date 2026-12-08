@@ -15,7 +15,7 @@ import { installFactsDeps, loadFactsMany, sessionEnvironments, shadowFacts, work
 import { loadRouteView } from "../src/runner/core-route.ts";
 import { reduceItem } from "../src/item/reduce.ts";
 import type { DbStats } from "../src/db/index.ts";
-import { insertRun, insertTask, loadTask, moveTask } from "../src/data/task/index.ts";
+import { insertRun, insertTask, loadTask, moveTask, noteRun } from "../src/data/task/index.ts";
 import { taskStep } from "../src/runner/core-steps.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
 import type { KindModule } from "../src/task/contract.ts";
@@ -36,8 +36,11 @@ const BUDGET = {
 /** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
 const KEPT_READ = 1;
 const warmTrips = 3;
-/** Postgres round trips of a task job with the facts statement (BEGIN and COMMIT count), measured with a small margin. */
-const JOB_TRIPS = { first: 27, unbound: 33, resumed: 21 } as const;
+/**
+ * Postgres round trips of a task job with the facts statement (BEGIN and COMMIT count), measured with a small margin: the claim's
+ * and the end's writes are pipelined (WriteOptions.pipeline). A progress write of a run (noteRun) is one.
+ */
+const JOB_TRIPS = { first: 15, unbound: 21, resumed: 10, progress: 1 } as const;
 
 // The budgets count one way's statements: the shadow check (AUTOCRAFT_FACTS_SHADOW) loads the facts both ways and is left off
 // here; test/facts-single-query.test.ts compares the two ways.
@@ -137,14 +140,15 @@ for (const way of ["loaders", "one"] as const) test(`a task job's first, unbound
   // PR 2's review runs on a Task Runner; its job resumes after a restart.
   const resumed = await insertTask(w.db, { item: { repo: "app", number: 2 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "2".padEnd(40, "a") }, T1);
   await moveTask(w.db, resumed.id, ["queued"], { state: "running", at: T1 });
-  await insertRun(w.db, { taskId: resumed.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: T1 });
+  const open = await insertRun(w.db, { taskId: resumed.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: T1 });
+  const progress = await w.db.meter(() => noteRun(w.db, open.id, { addTurns: 1, addCost: 0.5 }));
   const again = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: resumed.id, job: { id: 2, resumes: 1 } }));
   assert.equal((await loadTask(w.db, resumed.id))?.state, "done", "the resumed job ran the review to its end");
-  console.log(`task job (${way}): first run ${shown(ran.stats)}; unbound ${shown(unbound.stats)}; resumed ${shown(again.stats)}`);
+  console.log(`task job (${way}): first run ${shown(ran.stats)}; unbound ${shown(unbound.stats)}; resumed ${shown(again.stats)}; progress write ${shown(progress.stats)}`);
   assert.ok(ran.stats.statements <= BUDGET[way].job.first, `task job's first run (${way}): ${ran.stats.statements} statements, budget ${BUDGET[way].job.first}`);
   assert.ok(unbound.stats.statements <= BUDGET[way].job.unbound, `task job's unbound run (${way}): ${unbound.stats.statements} statements, budget ${BUDGET[way].job.unbound}`);
   assert.ok(again.stats.statements <= BUDGET[way].job.resumed, `task job resumed (${way}): ${again.stats.statements} statements, budget ${BUDGET[way].job.resumed}`);
-  if (way === "one") for (const [name, m] of [["first", ran], ["unbound", unbound], ["resumed", again]] as const) {
+  if (way === "one") for (const [name, m] of [["first", ran], ["unbound", unbound], ["resumed", again], ["progress", progress]] as const) {
     if (m.stats.roundTrips) assert.ok(m.stats.roundTrips <= JOB_TRIPS[name], `task job's ${name} run (one): ${m.stats.roundTrips} round trips, budget ${JOB_TRIPS[name]}`);
   }
 });

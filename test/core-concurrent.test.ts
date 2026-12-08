@@ -20,7 +20,9 @@ import { defaultWriteMode } from "../src/db/write-mode.ts";
 import { tripStage, resumeTrips } from "../src/data/control/trips.ts";
 import { reduceItem, recheckItem, type ReduceDeps } from "../src/item/reduce.ts";
 import { reviewFacts, ownEdges, workspaceSlotFree } from "../src/item/facts.ts";
-import { loadItemRow, openQuestion } from "../src/data/item/index.ts";
+import { loadItemRow, openQuestion, writeItemRow } from "../src/data/item/index.ts";
+import { isFenced, setFence } from "../src/db/fence.ts";
+import { takeLease } from "../src/db/leader.ts";
 import { endRun, insertRun, insertTask, moveTask, tasksOf, triesAt, runsOf } from "../src/data/task/index.ts";
 import { claim as claimTask } from "../src/runner/core-steps.ts";
 import { createEnv } from "../src/build/envs.ts";
@@ -564,6 +566,41 @@ test("random histories on 4 connections keep the item invariants under item doma
 
 // A person's command (request(), src/commands/request.ts) sent while the pipeline writes the same item: its write declares the
 // item's domain, so it waits for the item's other writers instead of failing on conflicts with them, and is recorded.
+test("pipelined item steps: one event sent on two connections at once applies once; a deferred write that predicted wrong runs again without the pipeline; a lost fence writes nothing", { skip: needsPg, timeout: 60_000 }, async () => {
+  const t = await testDatabase();
+  try {
+    const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
+    await a.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run();
+    await setDomains(a, "item");
+    const item: ItemKey = { repo: "app", number: 1 };
+    const by = { login: "mira", at: T0, via: "github" as const };
+    const command = (key: string, text: string, words: Command[]): ItemEvent => ({ item, at: T0, key, kind: "command", by, commands: words, text });
+    await reduceItem(a, command("comment:start", "review", [{ word: "review" }]), deps);
+    const lines = async (key: string) => Number(((await a.prepare("SELECT count(*) AS n FROM item_events WHERE repo = ? AND number = ? AND event_key = ?").get(item.repo, item.number, key)) as { n: unknown }).n);
+
+    // Both steps run pipelined under the item's domain: the second reads the first's line under the lock and changes nothing.
+    const twice = command("comment:twice", "hold", [{ word: "hold" }]);
+    const [x, y] = await Promise.all([reduceItem(a, twice, deps), reduceItem(b, twice, deps)]);
+    assert.equal(await lines("comment:twice"), 1, "one history line for the event");
+    assert.equal([x, y].filter((r) => r.changed).length, 1, "one of the two steps applied it");
+    assert.equal((await loadItemRow(a, item))?.state, (await loadItemRow(b, item))?.state);
+
+    // A version that moved: the deferred compare-and-set fails the message, and the write runs again to give its own answer.
+    const row = (await loadItemRow(a, item))!;
+    assert.equal(await a.write(() => writeItemRow(a, { ...row, updatedAt: T0 }, row.version - 1), { locks: [itemDomain(item)], pipeline: true }), false);
+    assert.equal((await loadItemRow(a, item))?.version, row.version, "the row as it was");
+
+    // Another copy took the runner's lease: the step's one message carries the fence check, and nothing of it commits.
+    setFence({ role: "runner", epoch: Number((await takeLease(a, "runner", "me", 60_000))!.epoch) });
+    await a.prepare("UPDATE leader_leases SET epoch = epoch + 1").run();
+    await assert.rejects(reduceItem(a, command("comment:fenced", "resume", [{ word: "resume" }]), deps), (e) => isFenced(e));
+    assert.equal(await lines("comment:fenced"), 0, "no line of the fenced step");
+  } finally {
+    setFence(null);
+    await t.close();
+  }
+});
+
 test("serializable mode, item domain: commands sent while 3 connections write the same item are all recorded", { skip: needsPg, timeout: 120_000 }, async () => {
   const t = await testDatabase();
   try {

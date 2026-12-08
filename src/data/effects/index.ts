@@ -28,6 +28,29 @@ export async function insertEffects(db: Db, effects: Effect[], at: string): Prom
   const q = queryDb(db);
   const ids: number[] = [];
   const newest = new Map<string, { repo: string; number: number; kind: string; id: number }>();
+  // Deferred in a pipelined write: one statement, the insert and the settling of the older status comments it supersedes, which
+  // read the rows from before it. Only where that is the same as the two statements: no merge check (its row is updated after the
+  // insert), and at most one superseding effect per item and kind, so none of the inserted rows supersedes another. The ids are
+  // filled once the write is sent.
+  const group = (e: Effect) => `${e.kind}\t${e.item.repo}#${e.item.number}`;
+  const supers = effects.filter((e) => ONE_PENDING.includes(e.kind));
+  if (q.defers() && effects.length <= kx.BATCH_ROWS && !supers.some((e) => e.kind === "merge-check") && new Set(supers.map(group)).size === supers.length) {
+    const k = q.k as any;
+    let qb = k.with("ins", () => k.insertInto("main.effects").values(effects.map((e) => ({
+      repo: e.item.repo, number: e.item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: e.as,
+      state: "pending", tries: 0, next_at: at, created_at: at,
+    }))).onConflict((oc: any) => oc.doNothing()).returning(["id", "repo", "number", "kind"]));
+    if (supers.length) {
+      qb = qb.with("sup", () => k.updateTable("main.effects").from("ins as n")
+        .set((eb: any) => ({ state: "done", done_at: at, result: eb.fn("concat", [eb.cast(eb.val('{"superseded":'), "text"), eb.ref("n.id"), eb.cast(eb.val("}"), "text")]) }))
+        .where((eb: any) => eb.and([eb("n.kind", "in", ONE_PENDING), eb("effects.repo", "=", eb.ref("n.repo")), eb("effects.number", "=", eb.ref("n.number")), eb("effects.kind", "=", eb.ref("n.kind")),
+          eb("effects.state", "=", "pending"), eb("effects.id", "<", eb.ref("n.id")),
+          eb.or([eb("effects.leased_until", "is", null), eb("effects.leased_until", "<=", at)])]))
+        .returning("effects.id"));
+    }
+    q.defer(qb.selectFrom("ins").select("ins.id").orderBy("ins.id"), { onRows: (rows) => { ids.push(...rows.map((r) => Number(r.id))); } });
+    return ids;
+  }
   await db.write(async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     ids.length = 0;
