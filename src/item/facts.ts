@@ -601,8 +601,8 @@ const fixesChecked = (tasks: readonly Task[]): Set<number> =>
   new Set(tasks.flatMap((t) => (readCode(t) && t.scope === "fix-check" && t.trigger.fixTask !== undefined ? [t.trigger.fixTask] : [])));
 
 /**
- * Whether `head` is reached from `from` through AutoCraft's own pushes, each of AutoCraft's fix-ups that owes a check (owesCheck)
- * among them checked by a fix-check; other own pushes pass as they are.
+ * Whether `head` is reached from `from` through AutoCraft's own pushes, each push that owes a check (owesCheck: a fix-up after the
+ * approval, or a `do` that answered a recommendation) among them checked by a fix-check; other own pushes pass as they are.
  */
 export function checkedOwnPath(row: ItemRow, edges: readonly OwnEdge[], tasks: readonly Task[], from: string, head: string): boolean {
   const checked = fixesChecked(tasks);
@@ -629,14 +629,17 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * ReviewFacts.fixCheck: the oldest of AutoCraft's pushes that owes a check (owesCheck) that no fix-check read yet, while its push
  * still holds. A fix-up, on a PR approved for merge: one of its parts is still fixed at the head it pushed. Someone else's push on
  * top of it leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts
- * droppedPushes). A `do` that answered a recommendation (answerDo), on goal review or merge: no review that read code, other than a
- * fix-check, ended after it (such a review judged the head since, so the `do`'s parts are judged there); `doHead` is its push.
+ * droppedPushes). A `do` that answered a recommendation (answerDo), on goal review or merge: its push is not taken away (the
+ * accepted head is not under it: the branch went back, and the accepted head with it), and no full or final review that read code
+ * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
+ * the commits after the `do`, so it does not). `doHead` is its push.
  */
-function fixCheckOf(row: ItemRow, tasks: readonly Task[]): ReviewFacts["fixCheck"] {
+function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
   const checked = fixesChecked(tasks);
   const merging = row.goal === "merge" && row.approved !== null;
   const holds = (t: Task): boolean => t.kind === "do"
-    ? !tasks.some((r) => r.id > t.id && readCode(r) && r.scope !== "fix-check")
+    ? !(row.acceptedHead !== null && row.acceptedHead !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, row.acceptedHead, t.pushedHead))
+      && !tasks.some((r) => r.id > t.id && readCode(r) && (r.scope === "full" || r.scope === "final"))
     : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
   const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && holds(t))
     .sort((a, b) => a.id - b.id)[0];
@@ -671,7 +674,7 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length)
     || (t.outcome === "pushed" && answerDo(row, t) && doChecked.has(t.id));
   const preMerge = preMergeOf(row, head, tasks, edges, quiet);
-  const fixCheck = fixCheckOf(row, tasks);
+  const fixCheck = fixCheckOf(row, tasks, edges);
   return {
     ...(preMerge && { preMerge }),
     ...(fixCheck && { fixCheck }),

@@ -204,3 +204,20 @@ test("a push do that answered the review's recommendation owes a fix-check, and 
   const covered = reviewFacts(merging, "b", [full, answer, pre, check], edges);
   assert.deepEqual([covered.finalCovered, covered.preMerge?.covered], [true, true]);
 });
+
+test("a do's owed fix-check ends with a later full review or with its push taken away, not with a delta review", () => {
+  const goalReview = row({ goal: "review", fullReview: false, approved: null, acceptedHead: "b" });
+  const full = task(1, { result: { summary: "", recommendation: { text: "Fix 1 and 3, then merge.", commands: [{ word: "fix", parts: [1, 3] }, { word: "merge", fullReview: false }] } } });
+  const answer = task(2, { kind: "do", scope: "push", pushes: true, outcome: "pushed", headAtStart: "a", pushedHead: "b", trigger: { questionId: 9, parts: [1, 3] } });
+  const edges = ownEdges([], [full, answer]);
+  // The branch went back under the do's push: the accepted head moved with it, and the push is not checked.
+  const back = { ...goalReview, acceptedHead: "a" };
+  assert.equal(reviewFacts(back, "a", [full, answer], edges).fixCheck, undefined);
+  // A delta review of the commits after the do's push judges only those commits: the do is still checked.
+  const delta = task(3, { scope: "delta", headAtStart: "c", trigger: { from: "b" }, result: { summary: "", accepted: true } });
+  const after = { ...goalReview, acceptedHead: "c" };
+  assert.deepEqual(reviewFacts(after, "c", [full, answer, delta], edges).fixCheck, { fixTask: 2, parts: [1, 3], doHead: "b" });
+  // A full review after it judged the whole head.
+  const again = task(4, { scope: "full", headAtStart: "b" });
+  assert.equal(reviewFacts(goalReview, "b", [full, answer, again], edges).fixCheck, undefined);
+});

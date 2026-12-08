@@ -16,8 +16,8 @@ export type TaskKind = (typeof TASK_KINDS)[number];
  * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
  * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
  * `pre-merge`: the post-merge review's prompt and model on an approved PR's diff at its head, run before the merge beside CI
- * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, which reads only that
- * fix's diff and the parts it targeted (TaskTrigger.fixTask).
+ * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, or of a push `do` that answered a
+ * review's recommendation (TaskTrigger.doHead), which reads only that push's diff and the parts it targeted (TaskTrigger.fixTask).
  */
 export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate", "pre-merge", "fix-check"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
