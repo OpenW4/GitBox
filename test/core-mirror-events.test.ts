@@ -464,9 +464,8 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   let stopAt = 40;
   const deps: Partial<SweepDeps> = {
     liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
-    loadItemRow: async (_db, item) => row(item),
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
     recheckItem: async (_db, item) => {
@@ -496,7 +495,7 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
   const rerun: number[] = [], ended: number[] = [];
   const deps: Partial<SweepDeps> = {
     liftPostMergeTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
     reduceItem: async (_db, event) => {
       if (event.item.number === 10) throw new TypeError("Cannot read properties of undefined (reading 'length')");
@@ -504,7 +503,6 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
       return { after: "merged" } as never;
     },
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
-    loadItemRow: async (_db, item) => row(item),
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
     recheckItem: async (_db, item) => {

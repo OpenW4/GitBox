@@ -188,7 +188,8 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     seen.add(id);
     // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
     const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
-    out.push(await step(db, item, event.at, null, event.kind, d, pins, true, undefined, woken.get(id)));
+    const key = woken.get(id);
+    out.push(await step(db, item, event.at, null, event.kind, d, { ...(pins ? { pins } : {}), ...(key ? { woken: key } : {}) }));
   }
   return out;
 }
@@ -199,7 +200,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
  * the commit queued (re-checks of other items, the step's late reads) runs after it (Db.settled).
  */
 export async function reduceItem(db: Db, event: ItemEvent, deps?: Partial<ReduceDeps>, o?: { afterCommit?: "background"; pre?: Preload | null }): Promise<Reduced> {
-  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), undefined, true, o?.afterCommit, undefined, o?.pre ?? undefined);
+  return await step(db, event.item, event.at, event, event.kind, depsOf(deps), { ...(o?.afterCommit ? { afterCommit: o.afterCommit } : {}), ...(o?.pre ? { given: o.pre } : {}) });
 }
 
 /**
@@ -215,9 +216,25 @@ export async function prepareStep(db: Db, item: ItemKey, at: string, o: { pre?: 
   return pre;
 }
 
-/** Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. */
-export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps> }): Promise<Reduced> {
-  return await step(db, item, at, null, cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps));
+/**
+ * Re-runs next() for one item with no new event (re-checks and the sweep). `event` names the re-check in the history line. `pre`:
+ * a facts load of the item made just before (the sweep's page, preloadFactsMany), which serves as the step's own. `readFirst`
+ * false: the step takes the write lock at once, without its run on a read snapshot (the sweep's dry run found it writes).
+ */
+export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "recheck" | "sweep", o?: { event?: EventKind; deps?: Partial<ReduceDeps>; pre?: Preload | null; readFirst?: boolean }): Promise<Reduced> {
+  return await step(db, item, at, null, cause === "sweep" ? "sweep" : (o?.event ?? "time-due"), depsOf(o?.deps), {
+    ...(o?.pre ? { given: o.pre } : {}), ...(o?.readFirst === false ? { readFirst: false } : {}),
+  });
+}
+
+/**
+ * The sweep's re-run of one item on what its page read (src/item/sweep.ts): the row, the item's facts (null: loadFacts gives
+ * none) and the page's facts load. The step's body runs in memory, with no transaction and no statement: every seam that
+ * reads or writes refuses, the row and the facts are the ones given. The step's result when it changes nothing; null when it
+ * would read or write, or fails: the item then takes the full step (recheckItem).
+ */
+export async function sweepDry(db: Db, item: ItemKey, at: string, loaded: { row: ItemRow; facts: Facts | null; pre: Preload }, deps?: Partial<ReduceDeps>): Promise<Reduced | null> {
+  return await step(db, item, at, null, "sweep", depsOf(deps), { given: loaded.pre, loaded: { row: loaded.row, facts: loaded.facts } }).catch(() => null);
 }
 
 // ---- the pure part --------------------------------------------------------------------------------------------------------
@@ -1532,6 +1549,36 @@ function dryDeps(d: ReduceDeps): ReduceDeps {
   return { ...d, ...Object.fromEntries(WRITES.map((k) => [k, refuse])) } as ReduceDeps;
 }
 
+/** Thrown by a seam in the sweep's dry run (`sweepDeps`): the step reads or writes, so the item takes the full step. */
+const WOULD_READ = new Error("core: the sweep's dry run reads or writes");
+
+/** The seams that neither read nor write: the only ones the sweep's dry run keeps. */
+const PURE = ["next", "applyCommands", "retryRule"] as const satisfies readonly (keyof ReduceDeps)[];
+
+/** The seams of the sweep's dry run: the pure ones, the loaded row and facts; every other one throws WOULD_READ. */
+function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): ReduceDeps {
+  const refuse = () => Promise.reject(WOULD_READ);
+  const refused = Object.fromEntries(Object.keys(d).map((k) => [k, (PURE as readonly string[]).includes(k) ? d[k as keyof ReduceDeps] : refuse])) as ReduceDeps;
+  return { ...refused, lockItemRowApplied: async () => ({ row: loaded.row, applied: false }), loadFacts: async () => loaded.facts };
+}
+
+/** How a step runs beside its event (stepNow). */
+type StepOptions = {
+  /** The autorepin readings the registered poll gave (time-due). */
+  pins?: ReadonlyMap<string, string | null>;
+  /** Whether the step reduces the item again once the reads its facts missed land after the commit (default true). */
+  again?: boolean;
+  afterCommit?: "background";
+  /** The key that woke a re-check: the step may end on what it names alone. */
+  woken?: RecheckKey;
+  /** A facts load made before the step (prepareStep, the sweep's page): it serves as the step's own. */
+  given?: Preload;
+  /** False: no run on a read snapshot first; the step takes the write lock at once. */
+  readFirst?: boolean;
+  /** The sweep's dry run (sweepDry): the row and facts its page read, run in memory with `sweepDeps`, which refuse any read or write. */
+  loaded?: { row: ItemRow; facts: Facts | null };
+};
+
 /**
  * One reducer step for one item: lock the row, load its facts, apply the event (none for a re-check), call next(), and
  * write the state, the event line and the effects, all in one write transaction (I2, I9). A state change sends
@@ -1547,7 +1594,9 @@ function step(...args: Parameters<typeof stepNow>): Promise<Reduced> {
   return section(`reduce ${itemId(args[1])}`, () => stepNow(...args));
 }
 
-async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, pins?: ReadonlyMap<string, string | null>, again = true, afterCommit?: "background", woken?: RecheckKey, given?: Preload): Promise<Reduced> {
+async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | null, lineKind: EventKind, d: ReduceDeps, o: StepOptions = {}): Promise<Reduced> {
+  const { pins, afterCommit, woken, given, loaded } = o;
+  const again = o.again ?? true;
   // An event applied before changes nothing (a reading sent again, an inbox row left behind): found by one read outside a
   // transaction, it ends here, before the prefetches and the write lock; only then is the row read, for the answer. The locked
   // run checks again for one applied in between.
@@ -1573,12 +1622,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // With the facts statement, the item's facts are loaded once before the transaction (a caller's own transaction hands its
   // load in, prepareStep): the prefetches read the item's rows from it, and the step's loads in the transaction take its
   // routing view, environments and pool (FactsDeps.kept).
-  const pre = given ?? (db.inTransaction() ? null : await d.preloadFacts(db, item, at, pins?.size ? { pins } : {}));
+  // The sweep's dry run (`loaded`) reads nothing: its page's load made these reads.
+  const pre = given ?? (loaded || db.inTransaction() ? null : await d.preloadFacts(db, item, at, pins?.size ? { pins } : {}));
   // Git and GitHub are read before the transaction: the sensitive-content check of a rule-approved head (GitHub); a step inside a
   // caller's transaction reads it unread.
-  if (!db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at, ...(pre ? { pre } : {}) });
+  if (!loaded && !db.inTransaction()) await d.prefetchSensitive(db, item, { ruleMayApprove: event?.kind === "auto-eligible", now: at, ...(pre ? { pre } : {}) });
   // And a red head's failed logs and unseen workflow diffs (GitHub, git): the transaction holds only database work.
-  const headRead = await d.prefetchReads(db, item, pre ? { pre } : {});
+  const headRead = loaded ? (pre?.headRead ?? new Map<string, never>()) : await d.prefetchReads(db, item, pre ? { pre } : {});
   // And, for someone else's push, which start heads of the running reviews the new head holds (git): a review goes on when it
   // holds its own, and a failed read counts as a rewrite.
   const kept = event?.kind === "head-moved" && !event.own ? await d.reviewStartsUnder(db, item, event.head).catch(() => new Set<string>()) : undefined;
@@ -1598,7 +1648,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // After the commit, outside the transaction: what the facts missed is read, and once it lands the item is reduced again.
   const after = async () => {
     for (const read of later.values()) await read().catch(() => undefined);
-    if (later.size > 0 && again) await step(db, item, at, null, "checks-changed", d, undefined, false);
+    if (later.size > 0 && again) await step(db, item, at, null, "checks-changed", d, { again: false });
   };
   let appliedBefore = false;
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
@@ -1953,7 +2003,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
     return { item, before, after: state, next: n, changed: changedAny || line !== null, line };
   };
-  if ((event === null || READ_FIRST.includes(event.kind)) && !db.inTransaction()) {
+  if (loaded) {
+    // Outside any transaction and with no statement: a seam it reaches throws, and the caller takes the full step.
+    const dry = await apply(sweepDeps(d, loaded));
+    noteStep(lineKind, "dry", dry.changed);
+    return dry;
+  }
+  if (o.readFirst !== false && (event === null || READ_FIRST.includes(event.kind)) && !db.inTransaction()) {
     // Any failure of the read-only run (a write seam, or a write a loader makes) leaves the answer to the locked run.
     const dry = await db.read(() => apply(dryDeps(d))).catch(() => null);
     if (dry) {

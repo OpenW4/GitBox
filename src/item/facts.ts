@@ -256,6 +256,17 @@ export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayAppro
   sensitiveCache.set(key, reasons);
 }
 
+/**
+ * Whether a step on these facts would read a rule-approved head's sensitive content from GitHub first (prefetchSensitive): the
+ * head is unread, or its failed read is due again. Pure; the sweep sends such an item to the full step, which makes that read.
+ */
+export function sensitiveDue(facts: Facts, now: string): boolean {
+  if (facts.kind !== "pr" || facts.sensitive === undefined) return false;
+  const s = facts.sensitive;
+  if (s === "unread") return true;
+  return !Array.isArray(s) && s.failures < DIFF_UNREAD_MAX && now >= s.retryAt;
+}
+
 /** The sensitive-content check's state of a rule-approved head: its reasons, a diff it could not read, or unread. */
 function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): NonNullable<PrFacts["sensitive"]> {
   const key = sensitiveKey(item, head);
