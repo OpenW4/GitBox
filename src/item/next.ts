@@ -1,7 +1,7 @@
 // next(facts): the one pure, total decision for an item (design 2.7 for a PR, 2.8 for an issue). Every path returns one of
 // the five Next variants (I6); nothing here reads a clock other than `facts.now` or writes anything.
 import {
-  AUTO_RULE, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
+  AUTO_RULE, askedByPerson, autoRepinText, type AfterUpdate, type UpdateFirst, BUILD_CHECK_LOSSES, carryBranch, carryKey, ciReportBoundMs, forkApprovalKey, fruitlessRestart, INFRA_RECHECK_MS, stuckRestartKey, noCheckReported, infraRetryMs, OFF_DEFAULT_MOVES, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, proposalOf, redMainCloseKey, refs, REPIN_MANY_TARGETS, runsAs, startedByPerson, triesKey,
   type Ask, type BuildCheck, type CiWait, type CannotRule, type Cause, type LinkRule, type FailingTest, type Facts, type IssueFacts, type ItemKey, type LiveTask, type Next, type OffDefaultPin, type Part, type Pause, type RepinFacts,
   type PausedWait, type PrFacts, type RunnerFacts, type Question, type QuestionOption, type Tries, type UnbuildableBase, type Wait, type WaitKind,
 } from "./contract.ts";
@@ -41,9 +41,12 @@ function pacedHold(f: Facts, n: Next): Next {
 
 function common(f: Facts): Next | null {
   if (f.row.parked) return { type: "done", state: "parked", why: `Parked (${f.row.parked.kind}) by ${f.row.parked.by}${f.row.updateFirst?.why ? `: ${f.row.updateFirst.why}` : ""}` };
-  // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing.
-  if (f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f)) {
-    return { type: "done", state: "asking", why: `Question ${f.question.id} (${f.question.kind}) is open and its cause holds` };
+  // A proposal (the router's reading of an unclear message) is an offer beside the workflow: it holds nothing. Any other open
+  // question whose cause holds stops AutoCraft's own work; a person's pushing work goes on beside it (besideQuestion).
+  const asking = f.question && f.question.state === "open" && !proposalOf(f.question) && causeHolds(f.question, f) ? f.question : null;
+  if (asking) {
+    const beside = besideQuestion(f, asking);
+    if (beside !== "live") return beside;
   }
   // Our push the mirror has not seen yet: every later check would read the head under it (a delta review of our own push
   // read backwards, a queued task or request seeded without it, green CI at the old head merging it without our fix). Only
@@ -65,18 +68,8 @@ function common(f: Facts): Next | null {
   // has landed; one that closed without landing, or a cycle of them, asks.
   const held = f.row.goal !== null || f.row.requests.length ? holdNext(f) : null;
   if (held) return held;
-  // 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was
-  // asked at, so the session seeds that tree and the gate's head lease holds. Work asked for after an `update` starts only on a
-  // head that holds the update's merge; the step drops it with a reply when the head will not hold it (afterUpdateDropped).
   const request = f.row.requests.find((r) => afterUpdateOf(f, r)?.state !== "dropped");
-  if (request) {
-    const after = afterUpdateOf(f, request);
-    if (after && after.state !== "holds") {
-      const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
-      return githubWait(f, { what: "mirror", reason }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind} after an update: ${reason}`);
-    }
-    return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
-  }
+  if (request) return requestNext(f, request);
   const first = updateFirstHold(f);
   if (first) return first;
   const unran = droppedWorkAsk(f);
@@ -98,6 +91,71 @@ function common(f: Facts): Next | null {
     return wait({ kind: "author", ref, since: since(f, "author", ref), detail: { what: "reply", asked: asked.text, askedBy: asked.by.login } }, [], `${asked.by.login} asked the author; no push or comment since`);
   }
   return null;
+}
+
+/** Our push the mirror has not seen yet, or a head a run found past the mirror's (common): no new work starts. */
+const mirrorLags = (f: Facts): boolean => f.kind === "pr" && (aheadOfMirror(f) || (f.review.headLeft ?? null) !== null);
+
+/**
+ * 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was asked
+ * at, so the session seeds that tree and the gate's head lease holds. Work asked for after an `update` starts only on a head that
+ * holds the update's merge; the step drops it with a reply when the head will not hold it (afterUpdateDropped).
+ */
+function requestNext(f: Facts, request: TaskSpec): Next {
+  const after = afterUpdateOf(f, request);
+  if (after && after.state !== "holds") {
+    const reason = after.state === "unseen" ? `The update's push ${short(after.head)} is not in the mirror yet` : "The update this work waits for has not pushed yet";
+    return githubWait(f, { what: "mirror", reason }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind} after an update: ${reason}`);
+  }
+  return startSpec(f, { ...request, headAtStart: headOf(f) }, `${request.requestedBy?.login ?? "A person"} asked for ${request.kind}`);
+}
+
+/**
+ * What an item whose open question's cause holds does (check 3). A person's command is no blocker to wait on: their live pushing
+ * task goes on through the checks after it ("live": the mirror's lag, then liveDecision), and with no pushing task live their
+ * first request starts now when nothing holds it (the mirror's lag, the items it waits for, the update it was asked after). After
+ * a person's push the question is asked again at the new head when its cause still holds (pushedAgain); a cause keyed to the old
+ * head no longer holds (causeHolds). Anything else, AutoCraft's own work above all, stays `asking` until the answer.
+ */
+function besideQuestion(f: Facts, q: Question): Next | "live" {
+  const asking: Next = { type: "done", state: "asking", why: `Question ${q.id} (${q.kind}) is open and its cause holds` };
+  const pushing = f.live.pushing;
+  if (pushing && askedByPerson(pushing.task)) return "live";
+  if (!pushing && !mirrorLags(f)) {
+    const request = f.row.requests.find((r) => askedByPerson(r) && afterUpdateOf(f, r)?.state !== "dropped");
+    const n = request ? holdNext(f) ?? requestNext(f, request) : null;
+    if (n?.type === "start-task") return { ...n, why: `${n.why}, beside question ${q.id}` };
+  }
+  return (f.kind === "pr" ? pushedAgain(f, q) : null) ?? asking;
+}
+
+/** The opening sentence pushedAgain gives a question it asks again; an earlier one is replaced, not stacked. */
+const PUSHED_SINCE = /^Since this was asked, \S+'s \S+ task pushed [0-9a-f]+; the head is now [0-9a-f]+\. /;
+
+/**
+ * The open question asked again after a person's push (ReviewFacts.personPush) that ended after it was asked, while its cause
+ * holds at the new head: the same question, whose text first names the push and the head, so whoever answers sees the head
+ * changed. Its new askedAt is after the push, so it is asked once per push. Null when no such push happened.
+ */
+function pushedAgain(f: PrFacts, q: Question): Next | null {
+  const p = f.review.personPush;
+  if (!p || p.at <= q.askedAt) return null;
+  const said = `Since this was asked, ${p.login}'s ${p.kind} task pushed ${short(p.to)}; the head is now ${short(f.github.head)}. `;
+  const ask: Ask = { kind: q.kind, text: `${said}${q.text.replace(PUSHED_SINCE, "")}`, recommendation: q.recommendation, options: q.options, cause: q.cause, inbox: q.inbox };
+  return { type: "ask", ask, why: `${p.login}'s ${p.kind} task (task ${p.taskId}) pushed ${short(p.to)} after question ${q.id} was asked, and its cause still holds` };
+}
+
+/**
+ * Whether the open question stays beside this next() result although the item does not ask (src/item/reduce.ts, I4): its cause
+ * holds and a person's pushing work goes on beside it, live or started now (besideQuestion).
+ */
+export function keptBeside(f: Facts, n: Next): boolean {
+  const q = f.question;
+  if (!q || q.state !== "open" || proposalOf(q)) return false;
+  if (!(n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"))) return false;
+  const pushing = f.live.pushing;
+  const person = pushing ? askedByPerson(pushing.task) : n.type === "start-task" && n.task.pushes && askedByPerson(n.task);
+  return person && causeHolds(q, f);
 }
 
 /**
@@ -990,8 +1048,10 @@ export function causeHolds(question: Question, facts: Facts): boolean {
   if (question.state !== "open") return false;
   const f = facts;
   const c = question.cause;
-  // Any cause is gone once someone else pushed past the head it was asked at.
-  if (f.kind === "pr" && c.head && f.github.head !== c.head && !f.review.headAccepted) return false;
+  // Any cause is gone once someone else pushed past the head it was asked at, or work a person asked for beside the question
+  // pushed since it was asked (ReviewFacts.personPush): that push is a new head too, though AutoCraft made it.
+  const personPushed = f.kind === "pr" && f.review.personPush !== undefined && f.review.personPush.at > question.askedAt;
+  if (f.kind === "pr" && c.head && f.github.head !== c.head && (!f.review.headAccepted || personPushed)) return false;
   switch (c.kind) {
     case "recommendation": {
       // The router's reading of an unclear message holds at the head it was read at, until the item ends or is held; a newer

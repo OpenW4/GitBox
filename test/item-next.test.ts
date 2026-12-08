@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { AUTO_RULE, INFRA_RECHECK_MS, itemId, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
-import { causeHolds, next, queuedHold } from "../src/item/next.ts";
+import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
 import { pausesOf, podsOf, poolTakes, pushesBetween, reviewFacts, unseenBase } from "../src/item/facts.ts";
@@ -2033,5 +2033,73 @@ describe("next(): the pre-merge review and the check of AutoCraft's fix-up", () 
     const tries = { ...question, cause: { kind: "failed-twice" as const, head: "aaa1111", task: "fix" as const, taskId: 50 } };
     assert.equal(causeHolds(tries, pr({ row: approved({ parts }), review: covered, question: tries })), false);
     assert.equal(causeHolds(question, pr({ row: approved({ parts: [{ ...parts[0]!, state: "fixed" as const }] }), review: covered, question })), false);
+  });
+});
+
+describe("next() beside an open question", () => {
+  const ASKED = "2026-11-29T09:30:00.000Z";
+  const parts = [{ n: 1, title: "Null check", source: "review" as const, blocking: true, state: "planned" as const }];
+  const covered = { ...pr().review, finalCovered: true };
+  const question = (over: Partial<Question> = {}): Question => ({
+    id: 3, item: { repo: REPO, number: 7 }, kind: "decision", text: "Keep the second change?", recommendation: [], options: [],
+    cause: { kind: "decision", head: "aaa1111", taskId: 40 }, taskId: 40, askedAt: ASKED, inbox: ["mira"], state: "open", ...over,
+  });
+  const update = (over: Partial<Task> = {}): Task => task("conflict", { id: 60, requestedBy: MIRA, trigger: { update: "github:mira:1" }, ...over });
+  const asking = (n: Next) => n.type === "done" && n.state === "asking";
+
+  test("AutoCraft's own work waits for the answer; a person's pushing work goes on", () => {
+    const q = question();
+    const at = (over: Partial<PrFacts> = {}) => pr({ row: approved({ parts }), review: covered, question: q, ...over });
+    assert.ok(causeHolds(q, at()));
+    // Goal work (the planned part's fix) and AutoCraft's own queued pushing task wait.
+    assert.ok(asking(decide(at())));
+    assert.ok(asking(decide(at({ live: { pushing: { task: update({ requestedBy: null, trigger: {} }), claimed: false }, readOnly: [] } }))));
+    // A person's request starts now, and the reducer keeps the question beside it.
+    const { id: _id, state: _s, outcome: _o, result: _r, pushedHead: _p, tries: _t, infraFailures: _i, notBefore: _n, sessionId: _se, createdAt: _c, endedAt: _e, ...spec } = update();
+    const asked = at({ row: approved({ parts, requests: [spec] }) });
+    const started = decide(asked);
+    assert.ok(started.type === "start-task" && started.task.kind === "conflict" && started.task.requestedBy?.login === "mira", JSON.stringify(started));
+    assert.ok(keptBeside(asked, started));
+    // The automatic rule's request waits.
+    assert.ok(asking(decide(at({ row: approved({ parts, requests: [{ ...spec, requestedBy: { ...MIRA, login: AUTO_RULE } }] }) }))));
+    // A person's live task goes on as any live task: queued, it waits for its runner; claimed, the item works.
+    const queued = at({ live: { pushing: { task: update(), claimed: false }, readOnly: [] } });
+    const waits = decide(queued);
+    assert.ok(waits.type === "wait" && waits.wait.kind === "runner", JSON.stringify(waits));
+    assert.ok(keptBeside(queued, waits));
+    const claimed = at({ live: { pushing: { task: update({ state: "running" }), claimed: true }, readOnly: [] } });
+    const works = decide(claimed);
+    assert.ok(works.type === "done" && works.state === "working");
+    assert.ok(keptBeside(claimed, works));
+    // A person's request held by the update it was asked after still waits for the answer.
+    const after = at({ row: approved({ parts, requests: [{ ...spec, kind: "do", trigger: { afterUpdate: "github:mira:1" } }] }), afterUpdate: { "github:mira:1": { state: "running" } } });
+    assert.ok(asking(decide(after)));
+  });
+
+  test("a person's push since the question withdraws one asked at the old head and asks the others again at the new head", () => {
+    const moved = { ...pr().github, head: "bbb2222" };
+    const pushed = (at: string) => ({ ...covered, personPush: { taskId: 60, login: "mira", kind: "conflict" as const, from: "aaa1111", to: "bbb2222", at } });
+    // Asked at the old head: AutoCraft's own push keeps it, a person's push after it was asked ends it.
+    const q = question();
+    assert.ok(causeHolds(q, pr({ row: approved(), github: moved, review: covered, question: q })));
+    assert.ok(causeHolds(q, pr({ row: approved(), github: moved, review: pushed("2026-11-29T09:00:00.000Z"), question: q })));
+    assert.equal(causeHolds(q, pr({ row: approved(), github: moved, review: pushed("2026-11-29T09:45:00.000Z"), question: q })), false);
+    // A cause with no head that still holds is asked again, its text naming the push and the new head.
+    const free = question({ cause: { kind: "decision", head: null, taskId: 40 } });
+    const facts = (q: Question, at: string) => pr({ row: approved(), github: moved, review: pushed(at), question: q });
+    assert.ok(asking(decide(facts(free, "2026-11-29T09:00:00.000Z"))));
+    const again = decide(facts(free, "2026-11-29T09:45:00.000Z"));
+    assert.ok(again.type === "ask", JSON.stringify(again));
+    assert.match(again.ask.text, /mira's conflict task pushed bbb2222.*the head is now bbb2222/);
+    assert.ok(again.ask.text.endsWith(free.text));
+    assert.deepEqual(again.ask.cause, free.cause);
+    // Asked again after a later push, the earlier sentence is replaced, not stacked.
+    const second = question({ ...free, text: again.ask.text, askedAt: "2026-11-29T09:46:00.000Z" });
+    const third = decide(facts(second, "2026-11-29T09:55:00.000Z"));
+    assert.ok(third.type === "ask");
+    assert.equal(third.ask.text.match(/Since this was asked/g)?.length, 1);
+    assert.ok(third.ask.text.endsWith(free.text));
+    // The question asked again after the push is not asked a third time for it.
+    assert.ok(asking(decide(facts(question({ ...second, askedAt: "2026-11-29T09:56:00.000Z" }), "2026-11-29T09:55:00.000Z"))));
   });
 });

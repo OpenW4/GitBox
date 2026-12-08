@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -657,9 +657,11 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length);
   const preMerge = preMergeOf(row, head, tasks, edges, quiet);
   const fixCheck = fixCheckOf(row, tasks);
+  const personPush = personPushOf(tasks, edges, head);
   return {
     ...(preMerge && { preMerge }),
     ...(fixCheck && { fixCheck }),
+    ...(personPush && { personPush }),
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
@@ -675,6 +677,16 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
+}
+
+/**
+ * ReviewFacts.personPush: of the pushes of tasks a person asked for, the newest one the head is reached from through AutoCraft's
+ * own pushes alone; undefined when there is none, or the mirror does not show its pushed head yet.
+ */
+function personPushOf(tasks: readonly Task[], edges: readonly OwnEdge[], head: string): ReviewFacts["personPush"] {
+  const pushed = tasks.filter((t) => t.outcome === "pushed" && askedByPerson(t) && t.pushedHead !== null && t.headAtStart !== null && t.endedAt !== null && reachedByOwn(edges, t.pushedHead, head))
+    .sort((a, b) => (a.endedAt === b.endedAt ? b.id - a.id : a.endedAt! < b.endedAt! ? 1 : -1))[0];
+  return pushed ? { taskId: pushed.id, login: pushed.requestedBy!.login, kind: pushed.kind, from: pushed.headAtStart!, to: pushed.pushedHead!, at: pushed.endedAt! } : undefined;
 }
 
 /** Issue path check 3: the issue review since the goal started gave its recommendation. */

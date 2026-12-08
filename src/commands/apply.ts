@@ -381,9 +381,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /** The key of an `update` earlier in the message: the pushing work after it waits for its merge (TaskTrigger.afterUpdate). */
   let updating: string | null = null;
   let updates = 0;
-  // Pushing work placed beside a question these commands leave open starts once it is answered: the gate pushes nothing while a
-  // question is open (src/task/gate.ts itemLease).
-  const besideQuestion = o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
+  // Pushing work the automatic rule places beside a question these commands leave open starts once it is answered: the gate
+  // pushes none of AutoCraft's own work while a question is open (src/task/gate.ts itemLease). A person's runs beside it, and
+  // the question is checked against the new head after its push (src/item/next.ts besideQuestion).
+  const besideQuestion = by.login === AUTO_RULE && o.question && !proposalOf(o.question) && !answersQuestion(commands) ? o.question : null;
   const placePushing = (given: TaskSpec, what: string): void => {
     const spec = updating === null ? given : { ...given, trigger: { ...given.trigger, afterUpdate: updating } };
     const live = o.live.pushing;

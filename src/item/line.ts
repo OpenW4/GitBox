@@ -1,6 +1,6 @@
 // The one state line (design 5.1, 8.3), for every state, wait kind and question kind, through i18n. Each names what ends it. T1.9.
 import type { ItemRow, Question, Wait } from "./contract.ts";
-import { AUTO_RULE, CI_READ_PER_REPO, delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
+import { CI_READ_PER_REPO, delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
 import type { QueueWait } from "../merge/train/types.ts";
@@ -159,16 +159,6 @@ function taskPhrase(task: Task, runner: string | null, held: string | null): Sai
   return { line: t("{what} ({who}); ends when the run finishes.", { what, who }), head: what, pub: task.kind !== "update" && !runner ? t("Queued to start") : what };
 }
 
-/**
- * The queued pushing work a person asked for beside the open question (an `update` leaves the question open), which waits for
- * the answer: the gate pushes nothing while a question is open (src/task/gate.ts itemLease). Null for any other task.
- */
-function askedPush(task: Task | null): string | null {
-  if (!task || task.state !== "queued" || !task.pushes || !task.requestedBy || task.requestedBy.login === AUTO_RULE) return null;
-  const what = task.trigger.update !== undefined ? t("the update") : t("the {task} task", { task: task.kind });
-  return t("{login} asked for {what}; it starts once the question is answered, as AutoCraft pushes nothing while a question is open.", { login: task.requestedBy.login, what });
-}
-
 /** The state sentence of an item, its headline and its public form. */
 export function stateSaid(row: ItemRow, o: { question: Question | null; task: Task | null; runner: string | null; held?: string | null; locale?: string }): Said {
   return inLocale(o.locale, () => {
@@ -193,11 +183,8 @@ function stateDraft(row: ItemRow, o: { question: Question | null; task: Task | n
       return said(t("Working; ends when the current step finishes."), t("Working"));
     case "waiting":
       return row.wait ? waitSaid(row.wait) : said(t("Waiting; ends when its condition clears."), t("Waiting"));
-    case "asking": {
-      const d = o.question ? questionSaid(o.question) : said(t("Needs an answer; ends when a maintainer answers."), t("Needs an answer"));
-      const held = askedPush(o.task);
-      return held ? { ...d, line: `${d.line} ${held}` } : d;
-    }
+    case "asking":
+      return o.question ? questionSaid(o.question) : said(t("Needs an answer; ends when a maintainer answers."), t("Needs an answer"));
     case "parked":
       if (row.parked?.kind === "hold" && row.updateFirst?.why) return said(t("On hold: the work asked for after the update needs its merge, and {why}; ends with the next command.", { why: row.updateFirst.why }), t("On hold"));
       return row.parked?.kind === "backlog"

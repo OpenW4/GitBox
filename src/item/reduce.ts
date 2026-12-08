@@ -14,7 +14,7 @@ import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder, type Preload } from "./facts.ts";
 import { readWaitState, waitHolds } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -1903,11 +1903,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // A proposal stays open beside the workflow while its cause holds.
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
-    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered) {
+    // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
+    const beside = keptBeside(facts, n);
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside) {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
+      // A person's push since it was asked moved the head it was asked at (ReviewFacts.personPush): a new head arrived.
       const q = facts.question;
+      const pushed = facts.kind === "pr" && facts.review.personPush !== undefined && facts.review.personPush.at > q.askedAt;
       const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})`
-        : proposalOf(q) ? goneWhy(q, facts) : n.why;
+        : proposalOf(q) || pushed ? goneWhy(q, facts) : n.why;
       await d.withdraw(db, facts.question, why, at);
       notes.push(`question withdrawn: ${why}`);
     }
@@ -1951,8 +1955,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
     if (assign) effects.push(assign);
-    // I4: no merge is requested while a question is open.
-    const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
+    // I4: no merge is requested while a question is open, also while a person's work runs beside it.
+    const send = state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects;
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.
     const unnamed = send.find((e) => e.key !== null && !e.key.includes(itemId(e.item)));
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);

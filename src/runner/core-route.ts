@@ -869,13 +869,25 @@ export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, t
 const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteCand[] =>
   queued.filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
 
-/** Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, heaviest item first, then the oldest task. */
+/**
+ * Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for
+ * the task (besideAsk), heaviest item first, then the oldest task.
+ */
 function switchedOn(queued: readonly QueuedRouteCand[], tracked: ReadonlyMap<string, { on: boolean }>, pipelineEnabled: boolean): QueuedRouteCand[] {
   const switchedOff = (task: Task, row: RouteRow): boolean =>
     automatic(row) && !(task.requestedBy && task.requestedBy.login !== AUTO_RULE) && (!pipelineEnabled || !(tracked.get(task.item.repo)?.on ?? false));
-  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner")));
+  const cands = queued.filter(({ task, row }) => !switchedOff(task, row) && (!task.pushes || routesNow(row) || besideAsk(task, row)));
   return cands.sort((a, b) => b.row.weight - a.row.weight || a.task.id - b.task.id);
 }
+
+/** The item works or waits for a runner as last reduced: its queued pushing task routes. */
+const routesNow = (row: RouteRow): boolean => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner");
+
+/**
+ * A pushing task a person asked for on an item that asks: their command is no blocker to wait on, so it pushes beside the open
+ * question (src/item/next.ts besideQuestion, src/task/gate.ts itemLease) and routes. AutoCraft's own pushing work there waits for the answer.
+ */
+const besideAsk = (task: Task, row: RouteRow): boolean => task.pushes && row.state === "asking" && person(task.requestedBy?.login);
 
 /** The items whose quiet state their candidates' routes read: a read-only `do` on a pull request. */
 const quietAsks = (cands: readonly QueuedRouteCand[]): string[] =>
@@ -900,9 +912,12 @@ function aheadFrom(v: RouteView, cands: readonly RouteCand[], routes: ReadonlyMa
   return { view: { ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, order };
 }
 
-/** One routing pass over the queued tasks (queuedCands) whose item works or waits for a runner as last reduced. Pure. */
+/**
+ * One routing pass over the queued tasks (queuedCands) whose item works or waits for a runner as last reduced, and a person's
+ * pushing tasks on an item that asks (besideAsk). Pure.
+ */
 export function aheadOf(v: RouteView, cands: readonly RouteCand[]): AheadView {
-  const waiting = cands.filter(({ row }) => row.state === "working" || (row.state === "waiting" && row.wait?.kind === "runner"));
+  const waiting = cands.filter(({ task, row }) => routesNow(row) || besideAsk(task, row));
   return aheadFrom(v, waiting, routeTasks({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, waiting));
 }
 

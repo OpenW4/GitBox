@@ -1091,6 +1091,12 @@ export type ReviewFacts = {
   preMerge?: { due: boolean; covered: boolean };
   /** AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks it. */
   fixCheck?: { fixTask: number; parts: number[] };
+  /**
+   * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
+   * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
+   * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
+   */
+  personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
 };
 
 /**
@@ -1224,6 +1230,12 @@ export function personOf(row: Pick<ItemRow, "approved" | "started">): string | n
 
 /** Whether a person (not the automatic merge rule) started or approved the item. */
 export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boolean => personOf(row) !== null;
+
+/**
+ * Whether a person asked for a task or request (requestedBy other than the automatic merge rule). A person's pushing work runs
+ * beside an open question (next() common, src/task/gate.ts itemLease); AutoCraft's own waits for the answer.
+ */
+export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
 
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };

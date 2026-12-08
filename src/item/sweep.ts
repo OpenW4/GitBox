@@ -9,7 +9,7 @@
 // the page's invariants are checked on the rows it read for the items that took the dry run, and on rows read again for those that
 // took the full step or failed.
 import type { Db } from "../db/index.ts";
-import { STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
+import { askedByPerson, STATES, SWEPT_STATES, TERMINAL_STATES, WAIT_KINDS, itemId, proposalOf } from "./contract.ts";
 import type { ItemEvent, ItemKey, ItemRow, State, Wait, WaitKind } from "./contract.ts";
 import type { Task, TaskRun } from "../task/contract.ts";
 import type { Facts, Question } from "./contract.ts";
@@ -450,10 +450,12 @@ export function invariants(row: ItemRow, live: { tasks: Task[]; claimedRuns: num
   }
 
   // I4: asking exactly with one open question. A proposal (the router's reading of an unclear message) is an offer beside the
-  // workflow, open in any state but parked, merged or closed, so it counts for neither.
+  // workflow, open in any state but parked, merged or closed, so it counts for neither. While a pushing task a person asked for
+  // is live, the item works or waits beside its one open question (src/item/next.ts besideQuestion).
   const open = live.questions.filter((q) => q.state === "open" && !proposalOf(q));
+  const beside = (row.state === "working" || row.state === "waiting") && open.length === 1 && pushing.some(askedByPerson);
   if (row.state === "asking" && open.length !== 1) add("I4", `asking with ${open.length} open questions`);
-  if (row.state !== "asking" && open.length) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
+  if (row.state !== "asking" && open.length && !beside) add("I4", `question ${open.map((q) => q.id).join(", ")} open in state ${row.state}`);
 
   // I5: parked exactly with its kind, by whom and when; idle with no goal, no task and no question.
   if ((row.state === "parked") !== (row.parked !== null)) add("I5", row.state === "parked" ? "parked with no kind" : `parked data in state ${row.state}`);

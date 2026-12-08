@@ -444,7 +444,9 @@ test("a weight keeps the tries window, and a task queued before a reset still re
     assert.equal((await fail(first.id, 4)).after, "asking");
     const q = await openQuestion(db, key(1));
     assert.equal(q?.kind, "failed-twice");
-    assert.equal((await recheckItem(db, key(1), at(5), "sweep", { deps })).after, "asking", "the question's cause still holds after the task ended");
+    // The question's cause still holds after the task ended: it stays open, while mira's pushing do runs beside it.
+    assert.equal((await recheckItem(db, key(1), at(5), "sweep", { deps })).after, "waiting", "the person's do waits for its runner beside the question");
+    assert.equal((await openQuestion(db, key(1)))?.id, q?.id, "the question's cause still holds after the task ended");
   } finally {
     await db.close();
   }
@@ -1518,6 +1520,44 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
     assert.equal(tasks.length, 1, "the queued task is not queued twice");
     assert.notEqual(done.after, "idle", "next() sees the queued task");
     assert.ok(done.next.type === "wait" && "taskId" in done.next.wait.detail && done.next.wait.detail.taskId === tasks[0]!.id, `the wait names the task: ${JSON.stringify(done.next)}`);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a person's update beside an open question is queued plainly and starts with the question kept; the automatic rule's waits for the answer", async () => {
+  const mira = { login: "mira", at: T0, via: "github" as const };
+  const question: Question = { id: 3, item: key(1), kind: "decision", text: "Keep the second change?", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: 40 }, taskId: 40, askedAt: T0, inbox: ["mira"], state: "open" };
+  const asking = rowOf(1, { state: "asking", goal: "merge", approved: mira, started: mira, acceptedHead: "h1" });
+  const o = { question, head: "h1", live: { pushing: null, readOnly: [] } };
+  const person = applyCommands(asking, [{ word: "update" }], mira, o);
+  assert.equal(person.tasks[0]?.kind, "conflict");
+  assert.match(person.line, /Queued: /);
+  assert.doesNotMatch(person.line, /until question/);
+  const rule = applyCommands(asking, [{ word: "update" }], { ...mira, login: AUTO_RULE }, o);
+  assert.match(rule.line, /Queued until question 3 is answered/);
+
+  // The reducer starts the person's request beside the question, which stays open.
+  const db = await testDb();
+  try {
+    const spec = person.tasks[0]!;
+    const { s, deps } = world([{ ...asking, requests: [spec] }], next);
+    let open: Question | null = question;
+    let withdrawals = 0;
+    const load = deps.loadFacts!;
+    deps.loadFacts = async (...args) => {
+      const f = await load(...args);
+      return f && ({ ...f, question: open && structuredClone(open) } as Facts);
+    };
+    deps.withdraw = async () => { withdrawals++; open = null; };
+    await recheckItem(db, key(1), at(1), "sweep", { deps });
+    const started = [...s.tasks.values()];
+    assert.equal(started.length, 1);
+    assert.equal(started[0]!.requestedBy?.login, "mira");
+    assert.equal(withdrawals, 0, "the question stays open beside the person's work");
+    const r = s.rows.get(itemId(key(1)))!;
+    assert.notEqual(r.state, "asking");
+    assert.deepEqual(r.requests, []);
   } finally {
     await db.close();
   }

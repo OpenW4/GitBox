@@ -273,10 +273,11 @@ type ItemLeaseCode = Extract<GateProblemCode, "task-ended" | "item-parked" | "it
 
 /**
  * The item: the task is still running (a hold, a reopen or a replacing command cancels it), the item is neither parked nor
- * closed, no question is open (I4), and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access
- * request() checked) carries its own authority at the head they asked at, which the head lease holds. Any other task needs a
- * goal that a person or the automatic rule set, and a starting head that is the accepted head or reached from it by
- * AutoCraft's own pushes.
+ * closed, and the push is one I8 allows. A task a person asked for (`requestedBy`, whose write access request() checked)
+ * carries its own authority at the head they asked at, which the head lease holds, and pushes beside an open question: a
+ * person's command is no blocker to wait on, and next() checks the question against the new head after the push. Any other
+ * task waits while a question is open (I4), and needs a goal that a person or the automatic rule set, and a starting head that
+ * is the accepted head or reached from it by AutoCraft's own pushes.
  */
 export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]> {
   const { task } = input;
@@ -293,10 +294,10 @@ export async function itemLease(db: Db, input: GateInput): Promise<GateProblem[]
   if (row.state === "merged" || row.state === "closed") add("item-closed", `${ref} is ${row.state}`);
   if (row.state === "parked" || row.parked)
     add("item-parked", `${ref} is ${row.parked?.kind === "backlog" ? "in the backlog" : "on hold"}${row.parked ? ` (${row.parked.by})` : ""}`);
-  const question = await openQuestion(db, task.item);
-  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
   const person = task.requestedBy !== null && task.requestedBy.login !== AUTO_RULE;
   if (person) return out;
+  const question = await openQuestion(db, task.item);
+  if (question || row.state === "asking") add("question-open", question ? `question ${question.id} is open on ${ref}` : `${ref} is asking a question`);
   if (row.goal === null || (row.approved ?? row.started) === null) add("no-goal", `nobody set a goal on ${ref}`);
   if (row.kind === "pr" && !(await headAccepted(db, row, input.base)))
     add("head-not-accepted", `the head ${short(input.base)} is not the accepted head ${short(row.acceptedHead)} or reached from it by AutoCraft's own pushes`);

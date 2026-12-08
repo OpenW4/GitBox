@@ -10,9 +10,9 @@ import { SCRATCH } from "./scratch.ts";
 import { sqliteOnly } from "./test-db.ts";
 import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
 import type { Db } from "../src/db/index.ts";
-import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, insertQuestion, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
+import { changeContext, dependencies, gate, lease, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
@@ -509,4 +509,15 @@ test("a yes to a task question's recommended option is the maintainer's choice, 
   // The maintainer's own words asking for it pass the same check.
   const own = await answered([{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }]);
   assert.ok(!own.codes.includes("test-deleted tests/roundtrip.rs"), own.codes.join(", "));
+});
+
+test("a person's pushing task pushes beside an open question; AutoCraft's own waits for the answer", async () => {
+  for (const kind of ["fix", "conflict"] as const) {
+    for (const requestedBy of [MIRA, null]) {
+      const w = await world(BASE, kind, { requestedBy, row: { state: "asking" } });
+      await insertQuestion(w.db, { item: w.task.item, kind: "decision", text: "Keep the second change?", recommendation: [], options: [], cause: { kind: "decision", head: BASE, taskId: null }, taskId: null, askedAt: AT, inbox: ["mira"] });
+      const problems = codes(await lease(w.db, input(w.task, [])));
+      assert.equal(problems.includes("question-open"), requestedBy === null, `${kind} asked by ${requestedBy?.login ?? "AutoCraft"}: ${problems.join(", ")}`);
+    }
+  }
 });
