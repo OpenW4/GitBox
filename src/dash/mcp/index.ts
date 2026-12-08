@@ -22,6 +22,7 @@ import { allVisibleRepos, needVisible, visibleTo } from "../api/visible.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { AUTOCRAFT_STATES, isDay, MAX_TOKENS, parseItemQuery, PRESETS, STEPS, tokens, withTerm, type StepValue } from "../../core/item-query.ts";
 import * as v2Items from "../api/v2/items.ts";
+import { EXPORT_PAGE, exportPage } from "../api/v2/export.ts";
 import type { ItemsRow } from "../api/v2/shapes.ts";
 import { loadItemRows } from "../../data/item/index.ts";
 import { loadComments, loadItemReads, loadItems, loadPrMirror } from "../../data/mirror/index.ts";
@@ -93,7 +94,7 @@ export type McpEnv = {
   mayUseWorkspaces?: boolean;
   /** The calling token's id and expiry: a token it makes ends no later, and is revoked with it. */
   token?: { id: number; expiresAt: string };
-  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items); the number of seconds to wait when it has none left, else 0. */
+  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items, a page of export_items); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
@@ -112,7 +113,7 @@ export type ToolResult = { text: string; isError?: boolean; images?: readonly To
 const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft carries GitHub issues and pull requests of the tracked repos through review, fix-ups, implementation and merge. A maintainer starts or approves work with a command in plain words, the same on GitHub, Discord and the dashboard. You act as the signed-in dashboard user who made this token, with their role and permissions. An item is an issue or pull request, written repo#number.
 
 The loop:
-1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title); list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
+1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title), export_items gives a repository's open items and those closed since a time in large pages; list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (body, comments, CI), with refresh or max_age_minutes read from GitHub again first.`;
 
 /** Steps 3 and 4 of the loop, for a credential that sends commands. */
@@ -323,6 +324,20 @@ export const TOOLS = [
         since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort. For a viewer, quiet pull requests are left out after the page is cut, so a page can hold fewer rows than limit while `next` leads on." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "export_items",
+    description: `Every open issue and pull request of one repository, plus those closed or merged at or after since, from AutoCraft's own copy (no GitHub read), up to ${EXPORT_PAGE} per page by item number, for a dashboard that mirrors AutoCraft. Each row gives what search_items gives (item, kind, title, state, stateLine, step, waitsOn, updatedAt, url), the author, labels, draft, mergeable, the head's CI (green, red or pending), closingIssues and linkedIssues (a PR's), linkedPr (an issue's), discord (the mention count and lastAt, the newest mention's time, null where the dashboard cannot open the mentions), weight, recommendation (the open question's text), createdAt, closedAt and mergedAt. Items AutoCraft has no GitHub copy of are left out. A viewer sees a quiet PR as search_items shows it: key, kind and state only. One page costs one list call.`,
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["repo"],
+      properties: {
+        repo: { type: "string", description: "The repository, e.g. photocraft." },
+        since: { type: "string", description: "An ISO time, such as 2026-12-01T00:00:00Z or 2026-12-01 (UTC midnight): also the items closed or merged at or after it. Without it, open items only." },
+        cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
+        format: FORMAT,
       },
     },
     annotations: { readOnlyHint: true },
@@ -1216,7 +1231,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, export_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1691,6 +1706,53 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return show(header, "items", { q, items, notApplied: page.unknown, next: page.next });
 }
 
+/** An ISO day or time with its zone: a bare day is UTC midnight. */
+const ISO_TIME = /^(\d{4}-\d{2}-\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/;
+
+/**
+ * An export's since as GitHub writes its times (UTC, whole seconds, `Z`), which the mirror compares as text. A time within a
+ * second rounds up to the next one, so nothing closed earlier in that second slips in. Null for text that is not such a time.
+ */
+function exportSince(s: string): string | null {
+  const m = ISO_TIME.exec(s);
+  if (!m || !isDay(m[1]!)) return null;
+  const ms = Date.parse(m[0].length === 10 ? `${s}T00:00:00Z` : s);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(Math.ceil(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+/**
+ * export_items: a page of the repo's open items, and with since those closed or merged at or after it, from AutoCraft's own tables
+ * (src/dash/api/v2/export.ts), each row veiled as search_items veils it. One list call per page, none per row.
+ */
+async function exportItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const o = objectArgs(raw, ["repo", "since", "cursor", "format"]);
+  const format = formatOf(o);
+  const { format: _format, ...rest } = o;
+  const a = args(rest, { repo: "repo", since: "id", cursor: "cursor" }, ["repo"]);
+  const repo = a.repo as string;
+  const since = a.since === undefined ? null : exportSince(a.since as string);
+  if (a.since !== undefined && since === null) throw new BadArgs(`"since" must be an ISO time such as 2026-12-01T00:00:00Z, or a day such as 2026-12-01`);
+  const cursor = a.cursor as string | undefined;
+  if (cursor !== undefined && !/^\d{1,15}$/.test(cursor)) throw new BadArgs(`"cursor" must be the next value of the previous page`);
+  spend(env);
+  const user = await env.user(false);
+  const page = await exportPage(env.db, reqOf(user), { repo, since, after: cursor === undefined ? 0 : Number(cursor) });
+  const items = page.entries.map(({ row: x, hidden, extra: e }) => ({
+    item: refText(x.item), kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hidden ? null : stepOfRow(x),
+    waitsOn: hidden ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? e.wait : null, updatedAt: x.updatedAt, url: x.url,
+    author: x.author, labels: x.labels, draft: x.draft, mergeable: e.mergeable, ci: x.ci,
+    closingIssues: e.closingIssues, linkedIssues: e.linkedIssues, linkedPr: x.kind === "issue" && x.linked !== null ? `${repo}#${x.linked}` : null,
+    discord: { count: x.discord, lastAt: e.discordLastAt }, weight: x.weight, recommendation: x.question?.text ?? null,
+    createdAt: x.createdAt, closedAt: e.closedAt, mergedAt: e.mergedAt,
+  }));
+  const data = { repo, since, items, next: page.next };
+  if (format === "json") return asJson(data);
+  const which = since ? `open, or closed or merged at or after ${since}` : "open";
+  const more = page.next ? ` More: call export_items again with the same arguments and cursor from next.` : " This is the last page.";
+  return show(`${items.length} item${items.length === 1 ? "" : "s"} of ${repo} that are ${which}, by number.${more}`, "items", data);
+}
+
 // ---- item history, notes and stats ----------------------------------------------
 
 /** item_history: GET /api/v2/items/:repo/:n/events, or .../github with github. */
@@ -2083,6 +2145,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "list_repos": args(raw, {}); return await listRepos(env);
       case "read_item": return await readItem(env, raw);
       case "search_items": return await searchItems(env, raw);
+      case "export_items": return await exportItems(env, raw);
       case "get_item": return await getWorkflowItem(env, raw);
       case "my_items": return await myItems(env, raw);
       case "help": args(raw, {}); return helpText();
