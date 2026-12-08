@@ -274,9 +274,14 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
 export async function writeItemRow(db: Db, row: ItemRow, version: number): Promise<boolean> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.run(q.k.updateTable("main.item_state").set({ ...stateCols(row), version: version + 1 })
-      .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version));
-    return r.changes === 1;
+    const write = q.k.updateTable("main.item_state").set({ ...stateCols(row), version: version + 1 })
+      .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version);
+    // Deferred in a pipelined write (predicted: the version still matched).
+    if (q.defers()) {
+      await q.defer(q.k.with("w", () => write.returning("version")).selectNoFrom([kx.deferredCheck("w", 1, `item_state ${row.item.repo}#${row.item.number}`)]));
+      return true;
+    }
+    return (await q.run(write)).changes === 1;
   });
 }
 
@@ -721,14 +726,23 @@ export function questionsFrom(rows: readonly unknown[], out = new Map<string, Qu
 type EventDbRow = { id: number | string; repo: string; number: number | string; at: string; kind: string; actor: string | null; via: string | null; data: string | null; state_before: string | null; state_after: string; line: string };
 const EVENT_COLS = kx.cols("item_events");
 
-/** Appends one event line; null when a line with the same event key exists for the item (the event was applied). */
+/**
+ * Appends one event line; null when a line with the same event key exists for the item (the event was applied). Inside a pipelined
+ * write it is deferred: 0, and a line already there fails the write (WriteOptions.pipeline).
+ */
 export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, eventKey: string | null): Promise<number | null> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.get(q.k.insertInto("main.item_events").values({
+    const insert = q.k.insertInto("main.item_events").values({
       repo: line.item.repo, number: line.item.number, at: line.at, kind: line.kind, event_key: eventKey, actor: line.actor, via: line.via,
       data: jsonOrNull(line.data), state_before: line.before, state_after: line.after, line: line.line,
-    }).onConflict((oc) => oc.doNothing()).returning("id"));
+    }).onConflict((oc) => oc.doNothing()).returning("id");
+    // Deferred in a pipelined write (predicted: inserted, its key not applied before); its id is not known then: 0.
+    if (q.defers()) {
+      await q.defer(q.k.with("w", () => insert).selectNoFrom([kx.deferredCheck("w", 1, `event line ${line.item.repo}#${line.item.number}`)]));
+      return 0;
+    }
+    const r = await q.get(insert);
     return r ? Number(r.id) : null;
   });
 }

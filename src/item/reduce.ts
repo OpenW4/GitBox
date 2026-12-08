@@ -1604,10 +1604,26 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   // The step's body, in its transaction: the write transaction, or a re-check's read snapshot with `dryDeps`.
   const apply = async (d: ReduceDeps): Promise<Reduced> => {
     const key = event ? eventKeyOf(event) : null;
-    const locked = await d.lockItemRowApplied(db, item, key);
+    // In a pipelined write the row lock, the facts and a run's task with its runs are read in one message, the lock first
+    // (WriteOptions.pipeline): the facts and the runs are read under the lock, as they would be one after another. A read the
+    // step does not use (the event was applied before) is dropped, with what its facts load asked to read later; its result is
+    // dropped, not its failure: a failed statement aborts the server's transaction, so the write fails as it would on any
+    // other statement's error (src/db/handle.ts #transaction). Only where the
+    // load before the transaction found the item's row (Preload.g): a step that creates the row reads its facts after.
+    const runEvent = event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded" ? event : null;
+    const ahead = db.defers() && !!pre?.g;
+    const lockRead = d.lockItemRowApplied(db, item, key);
+    const laterAhead = new Map<string, () => Promise<unknown>>();
+    const factsAhead = ahead ? d.loadFacts(db, item, at, { ...factsDeps, readLater: (k: string, read: () => Promise<unknown>) => { if (!laterAhead.has(k)) laterAhead.set(k, read); } }) : null;
+    const runsAhead = ahead && runEvent ? d.loadTaskRuns(db, runEvent.taskId) : null;
+    const settled = async (): Promise<void> => { await Promise.allSettled([factsAhead, runsAhead]); };
+    void factsAhead?.catch(() => undefined);
+    void runsAhead?.catch(() => undefined);
+    const locked = await lockRead.catch(async (e: unknown) => { await settled(); throw e; });
     let row = locked.row;
     let created = false;
     if (!row) {
+      await settled();
       if (!event) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the item has no row" }, changed: false, line: null };
       const kind = event.kind === "opened" ? event.itemKind : await d.itemKindOf(db, item);
       if (!kind) return { item, before: null, after: "idle", next: { type: "done", state: "idle", why: "the mirror does not have the item" }, changed: false, line: null };
@@ -1618,8 +1634,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     }
     const original = row;
     const unchanged = (why: string): Reduced => ({ item, before: original.state, after: original.state, next: nextOfRow(original, why), changed: false, line: null });
-    if (key && (created ? await d.eventApplied(db, item, key) : locked.applied)) { appliedBefore = true; return unchanged("the event was applied before"); }
-    const facts0 = await d.loadFacts(db, item, at, factsDeps);
+    if (key && (created ? await d.eventApplied(db, item, key) : locked.applied)) { appliedBefore = true; await settled(); return unchanged("the event was applied before"); }
+    const facts0 = factsAhead && !created ? await factsAhead : await d.loadFacts(db, item, at, factsDeps);
+    if (factsAhead && !created) for (const [k, read] of laterAhead) factsDeps.readLater(k, read);
     if (!facts0) return unchanged("the item is not in the mirror or its repo is not tracked");
 
     // 1. The event's intent.
@@ -1628,7 +1645,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     let newest: { id: number; open: boolean } | null = null;
     let stops: taskData.TaskStops | null = null;
     if (event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded") {
-      const read = await d.loadTaskRuns(db, event.taskId);
+      const read = runsAhead && !created ? await runsAhead : await d.loadTaskRuns(db, event.taskId);
       task = read.task;
       const last = read.runs.at(-1);
       newest = last ? { id: last.id, open: last.endedAt === null } : null;
@@ -1951,7 +1968,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
   const out = await db.write(async () => {
     db.afterCommit(after);
     return await apply(d);
-  }, { locks: [itemDomain(item)], ...(afterCommit ? { afterCommit } : {}) });
+  }, { locks: [itemDomain(item)], pipeline: true, ...(afterCommit ? { afterCommit } : {}) });
   noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
   return out;
 }

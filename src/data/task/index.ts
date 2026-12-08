@@ -4,7 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { wakeJobs, wakeKey } from "../jobs/index.ts";
+import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
 import { envWorkspacesQuery, workspacesByIdQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
@@ -275,15 +275,25 @@ export async function moveTask(db: Db, id: number, from: TaskState[], patch: { s
     return patch.state === "cancelled" ? ended : eb.and([ended, eb.exists(eb.selectFrom("main.task_runs as l").select(eb.lit(1).as("one"))
       .whereRef("l.task_id", "=", "main.task_runs.task_id").whereRef("l.id", ">", "main.task_runs.id"))]);
   };
-  if (db.dialect === "postgres" && ends) {
+  if (db.dialect === "postgres" && (ends || q.defers())) {
     // One statement: the move and the older runs' records, which are dropped only when the move matched. The wake is a statement
     // of its own after it: a park that held the task's row while the move waited is seen only by a statement that starts later.
     const k = q.k as any;
     return db.write(async () => {
       const moved = (eb: kx.AnyEb) => eb.exists(eb.selectFrom("t").select(eb.lit(1).as("one")));
-      const row = await q.get(k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"))
-        .with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"))
-        .selectFrom("t").select(["t.id"]));
+      let qb = k.with("t", () => k.updateTable("main.tasks").set(set).where("id", "=", id).where("state", "in", from).returning("id"));
+      if (ends) qb = qb.with("r", () => k.updateTable("main.task_runs").set({ pass_record: null }).where("task_id", "=", id).where("pass_record", "is not", null).where(moved).where(droppable).returning("id"));
+      // Deferred in a pipelined write (predicted: moved). The wake is a second deferred statement queued after the move's: the
+      // server runs a message's statements in turn, each READ COMMITTED statement with a snapshot taken when it starts, so the
+      // wake's snapshot is taken after the move's lock wait ended and sees a park that held the row meanwhile. A move that did
+      // not match fails its check, which aborts the transaction before the wake runs; the write then runs again without the
+      // pipeline, on the paths below.
+      if (q.defers()) {
+        await q.defer(qb.selectNoFrom([kx.deferredCheck("t", 1, `task ${id} move`)]));
+        if (wakes) await deferWakeJobs(db, [wakeKey.task(id)]);
+        return true;
+      }
+      const row = await q.get(qb.selectFrom("t").select(["t.id"]));
       if (!row) return false;
       if (wakes) await wakeJobs(db, [wakeKey.task(id)]);
       return true;
@@ -930,11 +940,16 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     // One statement: the end, then the journal's rows, which read the run the end touched.
     const k = q.k as any;
     return db.write(async () => {
-      const row = await q.get(k.with("e", () => k.updateTable("main.task_runs").set({ ...set, pass_record: keepsRecord ? (eb: kx.AnyEb) => eb.case().when(dropsRecord(eb)).then(null).else(eb.ref("pass_record")).end() : null })
+      const qb = k.with("e", () => k.updateTable("main.task_runs").set({ ...set, pass_record: keepsRecord ? (eb: kx.AnyEb) => eb.case().when(dropsRecord(eb)).then(null).else(eb.ref("pass_record")).end() : null })
         .where("id", "=", id).where("ended_at", "is", null).returning("id"))
         .with("d", () => k.deleteFrom("main.task_run_stages").where("run_id", "=", id).where((eb: kx.AnyEb) => eb.exists(eb.selectFrom("e").select(eb.lit(1).as("one"))))
-          .$if(end.end === "infra", (qb: any) => qb.where(keepsGate)).returning("run_id"))
-        .selectFrom("e").select("e.id"));
+          .$if(end.end === "infra", (qb: any) => qb.where(keepsGate)).returning("run_id"));
+      // Deferred in a pipelined write (predicted: the run was open).
+      if (q.defers()) {
+        await q.defer(qb.selectNoFrom([kx.deferredCheck("e", 1, `run ${id} end`)]));
+        return true;
+      }
+      const row = await q.get(qb.selectFrom("e").select("e.id"));
       return row !== undefined;
     });
   }

@@ -180,6 +180,23 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
 }
 
 /**
+ * wakeJobs as writes deferred in the open pipelined write (QueryDb.defer, Postgres): each a statement of its own, sent after the
+ * statements queued before it; a dispatched job's NOTIFY goes from the statement itself (pg_notify, delivered at the commit as
+ * Db.notify's is). The woken count is not known when it returns.
+ */
+export async function deferWakeJobs(db: Db, keys: readonly string[]): Promise<void> {
+  const list = [...new Set(keys)].filter((k) => KEY.test(k));
+  const q = queryDb(db);
+  const k = q.k as any;
+  const at = new Date().toISOString();
+  for (const part of kx.batches(list.map((key) => ({ key })))) {
+    await q.defer(k.with("w", () => k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
+      .where((eb: kx.AnyEb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at"))
+      .selectNoFrom((eb: kx.AnyEb) => [eb.selectFrom("w").select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where("w.dispatched_at", "is not", null).limit(1).as("notified")]));
+  }
+}
+
+/**
  * Wakes the parked jobs whose `wake_at` has come (the runner tick, or a job worker's pass), or with `all` every parked job (`runner
  * unpark`); returns their ids. When it woke a dispatched job (see woken), a NOTIFY on JOBS_READY_CHANNEL follows the write.
  * `stampAt` (ms): the queued calls of the jobs it wakes get their caller stamp (`seen_at`) moved to it, in the same transaction

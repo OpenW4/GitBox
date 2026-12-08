@@ -498,7 +498,7 @@ export async function claim(db: Db, task: Task, login: string, at: string, given
     if (!r) return null;
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login }, undefined, { pre });
     return r;
-  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] });
+  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS], pipeline: true });
   if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
   return { task: { ...task, state: "running" }, run };
@@ -597,7 +597,7 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
       if (!(await endRun(db, runId, ended, { at }))) return false;
       await reduceItem(db, event, undefined, { pre });
       return true;
-    }, { locks });
+    }, { locks, pipeline: true });
     if (wrote) await readMoved(db, task, end, at);
     return wrote;
   } catch (e) {

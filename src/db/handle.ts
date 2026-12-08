@@ -2,11 +2,11 @@
 // observers. Backend specifics (dialect, drivers, BEGIN forms, statement execution) live in the engine.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
+import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, QueryResult, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
 import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, lockId, RestartUnderWriter, WORKSPACE_SLOTS } from "./domains.ts";
-import { isConflict } from "./errors.ts";
+import { isConflict, isDeferredMismatch } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteRejoin, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
 import type { BatchResult, DB, DbEvent, DbSiteStats, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
@@ -67,6 +67,10 @@ export interface Tx {
   trx?: Kysely<DB>;
   /** Savepoints taken by `attempt`, for unique names. */
   savepoints?: number;
+  /** Set by the engine: the first failure of a pipelined message (WriteOptions.pipeline), which aborted the transaction on the server; it fails the transaction. */
+  pipeFailure?: unknown;
+  /** `attempt` calls under way: no write is deferred inside one. */
+  attempts?: number;
   /** What `afterCommit` queued, run once the transaction committed. */
   afterCommit?: (() => void | Promise<void>)[];
   /** What `afterRollback` queued, run if the transaction (or the savepoint of an `attempt` it was queued in) rolls back. */
@@ -77,6 +81,10 @@ export interface Tx {
   holdMs?: number;
   /** Set by Engine.batch once it sent the transaction's COMMIT with its last statements: nothing more runs in it. */
   committed?: boolean;
+  /** The write pipelines its statements (WriteOptions.pipeline). */
+  pipeline?: boolean;
+  /** A `rows` write that sends one statement (WriteOptions.lone): a write statement goes out with its BEGIN and COMMIT. */
+  lone?: boolean;
 }
 
 /** What a handle gives its engine. */
@@ -98,6 +106,8 @@ export interface EngineContext {
   meterSite(text: string): DbSiteStats | undefined;
   /** The site observers see for a statement `together` sends for several callers (their labels or call sites). */
   site(): string | undefined;
+  /** Runs `fn` with `site` as the site observers see for the statements it sends (a message sent from a timer, where no caller's frames are left). */
+  withSite<T>(site: string | undefined, fn: () => T): T;
 }
 
 export interface Engine {
@@ -128,6 +138,8 @@ export interface Engine {
    * trip and times (Tx.lockWaitMs, Tx.holdMs). Absent where a statement costs no round trip (SQLite), which runs them in turn.
    */
   batch?(statements: readonly CompiledQuery[], tx: Tx, o: { commit: boolean }): Promise<BatchResult[]>;
+  /** Queues a deferred write in pipelined write transaction `tx` (WriteOptions.pipeline); `onRows` gets its rows once it was sent. */
+  defer?(statement: CompiledQuery, tx: Tx, o: { onRows?: (rows: Row[]) => void }): void;
   /** A new listener on a connection of its own; absent where the backend has no notifications (SQLite). */
   listener?(): Listener;
   /**
@@ -468,6 +480,7 @@ export class Handle implements QueryDb {
         return siteStats(m, this.#tripSite.getStore() ?? (tx?.site ? this.#txKey(tx) : textHead(text)));
       },
       site: () => this.#site.getStore(),
+      withSite: (site, fn) => (site === undefined ? fn() : this.#site.run(site, fn)),
     });
     this.dialect = this.#engine.dialect;
     this.sync = this.#engine.sync;
@@ -571,7 +584,17 @@ export class Handle implements QueryDb {
   async #execute(c: CompiledQuery<unknown>, k: Kysely<DB>): Promise<readonly unknown[]> {
     const read = this.#engine.read;
     if (read && k === this.#engine.kysely && c.query.kind === "SelectQueryNode") return await read(c.sql, c.parameters);
-    return (await k.executeQuery(c)).rows;
+    return (await this.#onTx(k, c)).rows;
+  }
+
+  /**
+   * Runs `c` on `k`. A pipelined transaction's statements go to its connection at once, past Kysely's one-at-a-time queue, so
+   * the engine can send those issued together in one message (WriteOptions.pipeline).
+   */
+  #onTx<R>(k: Kysely<DB>, c: CompiledQuery<R>): Promise<QueryResult<R>> {
+    const tx = this.#current();
+    if (tx?.pipeline && tx.conn && tx.state === "open" && tx.trx === k) return tx.conn.executeQuery(c);
+    return k.executeQuery(c);
   }
 
   /** Queues a read in the wave of `k`, which goes out at the end of this turn (or earlier, when a write flushes it). */
@@ -664,7 +687,7 @@ export class Handle implements QueryDb {
     let row: Row | undefined;
     try {
       const fused = this.#engine.fuse!(k, chunk.map((same) => same[0]!.node));
-      row = (await this.#underSite(joinedSite(chunk.flatMap((same) => same.map((m) => m.key))), () => k.executeQuery(fused))).rows[0];
+      row = (await this.#underSite(joinedSite(chunk.flatMap((same) => same.map((m) => m.key))), () => this.#onTx(k, fused))).rows[0];
     } catch (e) {
       // One statement: its error is every member's.
       for (const same of chunk) for (const m of same) m.reject(labelled(e, m.label));
@@ -835,7 +858,7 @@ export class Handle implements QueryDb {
     const m = this.#meters.getStore();
     const key = m && textSite(compiled.sql);
     count(m, key, 1, 0);
-    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.#underSite(key, () => this.k.executeQuery(compiled))));
+    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.#underSite(key, () => this.#onTx(this.k, compiled))));
     const changes = Number(r.numAffectedRows ?? 0n);
     return this.dialect === "postgres" ? withoutInsertId(changes) : { changes, lastInsertRowid: Number(r.insertId ?? 0n) };
   }
@@ -870,16 +893,23 @@ export class Handle implements QueryDb {
     const name = `attempt_${tx.savepoints}`;
     await this.#engine.script(`SAVEPOINT ${name}`, tx);
     const undos = tx.afterRollback?.length ?? 0;
+    // A failure inside the savepoint aborts only what follows it: once rolled back to it, the transaction goes on as before.
+    const failedBefore = tx.pipeFailure;
     let r: T;
+    // A deferred write would fail at the RELEASE, past the savepoint that is to catch it: inside an attempt every write goes at once.
+    tx.attempts = (tx.attempts ?? 0) + 1;
     try {
       r = await fn();
     } catch (e) {
+      tx.attempts--;
       await this.#engine.script(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`, tx);
+      tx.pipeFailure = failedBefore;
       // What the rolled-back part queued is undone now; the transaction goes on without it.
       if (tx.afterRollback && tx.afterRollback.length > undos) runAfterRollback(tx.afterRollback.splice(undos));
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
       throw e;
     }
+    tx.attempts--;
     await this.#engine.script(`RELEASE SAVEPOINT ${name}`, tx);
     return r;
   }
@@ -919,7 +949,37 @@ export class Handle implements QueryDb {
   }
 
   write<T>(fn: () => Promise<T>, opts: WriteOptions = {}): Promise<T> {
-    return this.#forgetting(() => this.#declaredWrite(fn, opts));
+    if (!opts.pipeline || this.#current() || !this.#engine.defer) return this.#forgetting(() => this.#declaredWrite(fn, { ...opts, pipeline: false }));
+    // A deferred write that did not do what it predicted aborted the transaction: it runs again with every statement sent in
+    // turn, which gives the answer the code would have had without the pipeline.
+    return this.#forgetting(async () => {
+      try {
+        return await this.#declaredWrite(fn, opts);
+      } catch (e) {
+        if (!isDeferredMismatch(e)) throw e;
+        console.warn(`db: a pipelined write ran again without its pipeline: ${e instanceof Error ? e.message : String(e)}`);
+        return await this.#declaredWrite(fn, { ...opts, pipeline: false });
+      }
+    });
+  }
+
+  defers(): boolean {
+    const tx = this.#current();
+    return tx?.mode === "write" && tx.state === "open" && !!tx.pipeline && !tx.committed && !tx.attempts;
+  }
+
+  async defer(q: Compilable<unknown>, o: { onRows?: (rows: Row[]) => void } = {}): Promise<void> {
+    const tx = this.#current();
+    if (!tx || !this.defers() || !this.#engine.defer) throw new Error("db.defer outside a pipelined write transaction");
+    // Reads waiting in a `together` wave were issued before the write: they go first, as for any write (#all).
+    if (this.#together.getStore() && tx.trx) await this.#flush(tx.trx);
+    const compiled = q.compile();
+    // Counted under its own site, as a statement sent at once is; its rows once the message that carries it is answered.
+    const m = this.#meters.getStore();
+    const key = m && textSite(compiled.sql);
+    count(m, key, 1, 0);
+    const onRows = o.onRows;
+    this.#engine.defer(compiled, tx, key === undefined ? o : { onRows: (rows) => { count(m, key, 0, rows.length); onRows?.(rows); } });
   }
 
   requireWriter(why: string, keys?: readonly string[]): void {
@@ -1057,6 +1117,8 @@ export class Handle implements QueryDb {
       mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock,
       ...(mode === "write" && opts.locks?.length ? { locks: opts.locks } : {}), ...(mode === "write" && opts.global ? { global: true } : {}),
       ...(site ? { site } : {}),
+      ...(mode === "write" && opts.pipeline && this.#engine.defer ? { pipeline: true } : {}),
+      ...(mode === "write" && opts.rows && opts.lone ? { lone: true } : {}),
     };
     opened?.(tx);
     const openedAt = performance.now();
@@ -1068,6 +1130,15 @@ export class Handle implements QueryDb {
         this.#engine.configure(this.#engine.kysely.transaction(), mode).execute(async (trx) => {
           tx.trx = trx as unknown as Kysely<DB>;
           tx.state = "open";
+          // A try run again on a fresh connection (a lost first message, src/db/postgres.ts retryLost) starts from nothing: what
+          // the lost try queued to undo runs now, and none of its marks carry over.
+          if (tx.afterRollback?.length) runAfterRollback(tx.afterRollback.splice(0));
+          tx.afterCommit = [];
+          tx.conflict = tx.restart = tx.pipeFailure = undefined;
+          tx.rejoin = undefined;
+          tx.savepoints = tx.attempts = 0;
+          tx.committed = false;
+          failure = undefined;
           lockedAt = performance.now();
           try {
             const v = await fn();
@@ -1076,10 +1147,14 @@ export class Handle implements QueryDb {
             if (tx.restart !== undefined) throw new RestartUnderWriter(`db: the transaction reached ${tx.restart}: it runs again under the writer lock`);
             if (tx.rejoin) throw new RejoinDomains([...tx.rejoin]);
             if ((tx.shared || tx.serializable) && tx.conflict !== undefined) throw tx.conflict;
+            // A pipelined message failed on the statement of code that caught its error: the server rolled the transaction back.
+            if (tx.pipeFailure !== undefined) throw tx.pipeFailure;
             return v;
           } catch (e) {
-            failure = e;
-            throw e;
+            // A deferred write's mismatch the body caught and then failed on its own error: the write still runs again (Db.write).
+            const err = tx.pipeFailure !== undefined && isDeferredMismatch(tx.pipeFailure) && !isDeferredMismatch(e) ? tx.pipeFailure : e;
+            failure = err;
+            throw err;
           } finally {
             tx.state = "closed";
           }
@@ -1095,7 +1170,12 @@ export class Handle implements QueryDb {
       tx.state = "closed";
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
       // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
-      if (site && lockedAt !== undefined) this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, performance.now() - lockedAt);
+      if (site && lockedAt !== undefined) {
+        // A pipelined or lone write's BEGIN and its lock waits go out after the callback started (src/db/postgres.ts beginTransaction):
+        // the wait the server measured lies inside the time since lockedAt, and is not hold time.
+        const late = tx.pipeline || tx.lone ? tx.lockWaitMs ?? 0 : 0;
+        this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, Math.max(0, performance.now() - lockedAt - late));
+      }
     }
     // Committed: outside the transaction and its lock now. Only the outermost write gets here, so its mode is the transaction's.
     const hooks = tx.afterCommit ?? [];
