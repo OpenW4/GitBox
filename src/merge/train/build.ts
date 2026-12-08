@@ -259,7 +259,7 @@ async function headMissing(git: BatchGit, repo: string, head: string, fetch?: Re
  */
 async function repairHead(git: BatchGit, repo: string, head: string, fetch?: RepairFetch): Promise<"restored" | "whole" | { why: string }> {
   try {
-    const r = await repairClone(git, repo, head, fetch ? { fetch } : {});
+    const r = await repairClone(git, repo, head, { history: true, ...(fetch ? { fetch } : {}) });
     if (r.missing.length) return { why: `${unreadableText(head)}: ${cloneIncompleteText(repo, head, r.missing)}` };
     return r.restored ? "restored" : "whole";
   } catch (e) {
@@ -268,7 +268,7 @@ async function repairHead(git: BatchGit, repo: string, head: string, fetch?: Rep
 }
 
 /** git's words for an object it cannot read (a missing or broken object), as BatchGit's errors carry them. */
-const READ_ERROR = /unable to read|could not read|bad object|bad tree|invalid object|not a valid object|missing (blob|tree|commit)|collecting merge info failed|failure to merge/i;
+const READ_ERROR = /unable to read|could not read|bad object|bad tree|invalid object|not a valid object|missing (blob|tree|commit)|could not parse (commit|tree|object)|collecting merge info failed|failure to merge/i;
 const unreadableText = (head: string): string => `its head ${short(head)} could not be read`;
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e);
 const firstLine = (e: unknown): string => errorText(e).split("\n")[0]!;

@@ -483,3 +483,30 @@ test("a PR whose head commit is in the clone without its tree waits for the next
   assert.deepEqual(repaired.cars.map((c) => c.merged.map((m) => m.number)), [[1, 2, 3]], "the repaired head goes in");
   assert.ok(await git.hasTree(b1), "the clone holds the tree again");
 });
+
+test("a PR whose head's parent commits are missing from the clone waits for the next car, and the clone's repair lets the next build take it", async () => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "a\n" });
+  const a1 = await commit([main], { "b.txt": "b\n" });
+  const b0 = await commit([main], { "c.txt": "c\n" });
+  const b00 = await commit([b0], { "c.txt": "c2\n" });
+  const b1 = await commit([b00], { "e.txt": "e\n" });
+  const c1 = await commit([main], { "d.txt": "d\n" });
+  // GitHub's copy of the commits; the clone then loses #2's two parent commits, its head kept.
+  const github = join(mkdtempSync(join(SCRATCH, "train-github-")), "app");
+  cpSync(git.dir, github, { recursive: true });
+  for (const id of [b00, b0]) rmSync(join(git.dir, "objects", id.slice(0, 2), id.slice(2)));
+  assert.ok(await git.hasCommit(b1) && !await git.hasCommit(b00));
+  const fromGithub: RepairFetch = async (to, _repo, sha) => {
+    execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--depth=1", "--no-tags", `file://${github}`, `+${sha}:refs/repair/head`], { env: { ...process.env, GIT_DIR: to, GIT_CONFIG_GLOBAL: "/dev/null" } });
+  };
+  const input = { repo: "app", base: main, who: WHO, resolution: async () => null, layers: [[{ number: 1, head: a1 }, { number: 2, head: b1 }, { number: 3, head: c1 }]] };
+
+  const failed = await buildBurst(git, { ...input, repairFetch: async () => { throw new Error("GitHub is down"); } });
+  assert.deepEqual(failed.cars.map((c) => c.merged.map((m) => m.number)), [[1, 3]], "the car is built from the other PRs");
+  assert.deepEqual(failed.later.map((l) => [l.number, l.unreadable]), [[2, true]]);
+
+  const repaired = await buildBurst(git, { ...input, repairFetch: fromGithub });
+  assert.deepEqual(repaired.cars.map((c) => c.merged.map((m) => m.number)), [[1, 2, 3]], "the repaired head goes in");
+  assert.ok(await git.hasCommit(b0) && await git.hasCommit(b00), "the clone holds the parents again");
+});
