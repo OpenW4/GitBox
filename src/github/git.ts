@@ -48,6 +48,9 @@ export const HARDENING = [
   "-c", "core.symlinks=false",
   "-c", "submodule.recurse=false",
   "-c", "fetch.recurseSubmodules=false",
+  // A fetch keeps what it receives as one pack, installed whole: a fetch killed mid-write leaves nothing, where loose objects
+  // (git's default for small fetches) can leave a commit without the trees and blobs under it.
+  "-c", "fetch.unpackLimit=1",
   "-c", "diff.external=",
   "-c", "credential.helper=",
   "-c", "credential.helper=!gh auth git-credential",
