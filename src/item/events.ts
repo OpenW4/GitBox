@@ -19,6 +19,15 @@ import { INBOX_LEASE_MS, type Event, type EventKind, type ItemEvent, type Rechec
  */
 export async function emit(db: Db, ...events: Event[]): Promise<void> {
   if (!events.length || !(await coreOn(db))) return;
+  await emitOn(db, events);
+}
+
+/**
+ * emit() for a caller that read the core's switch itself and found it on: one that reads it before its write, so the setting's
+ * row stays out of what the write reads.
+ */
+export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
+  if (!events.length) return;
   noteEmit(events);
   const at = new Date().toISOString();
   if (db.inTransaction("write")) {

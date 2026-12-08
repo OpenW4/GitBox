@@ -57,6 +57,7 @@ import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";
+import { isFenced } from "../db/fence.ts";
 import { parsePoolSteps, pooledStep } from "./pool-steps.ts";
 import { JobHost } from "./job-host.ts";
 
@@ -524,7 +525,12 @@ export class Runner {
       const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
       if (Date.now() - this.newItemsAt >= NEW_ITEMS_EVERY_MS && (c.remaining === null || c.remaining >= SYNC_RESERVE)) {
         this.newItemsAt = Date.now();
-        const added = await section("new items", () => queueNewItems(this.db, c, new Date(), this.o.log));
+        // A failed check never keeps this tick's re-reads and commands back; the next one is a minute on.
+        const added = await section("new items", () => queueNewItems(this.db, c, new Date(), this.o.log)).catch((e: unknown): string[] => {
+          if (isFenced(e)) throw e;
+          this.o.log(`webhooks: new items not checked: ${(e as Error).message}`);
+          return [];
+        });
         if (added.length) {
           this.o.log(`webhooks: queued ${added.length} new items the mirror lacked: ${added.slice(0, 10).join(" ")}`);
           requests = true;

@@ -7,7 +7,7 @@
 import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
-import { ONE_QUERY, Transient, writeItemNodes, type Querier } from "../mirror.ts";
+import { ONE_QUERY, Transient, backgroundWritesApplied, writeItemNodes, type Querier } from "../mirror.ts";
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
 import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
@@ -224,10 +224,11 @@ const READS_AT_ONCE = 8;
  * then requests someone waits for (an item opened or changed, a comment, a review, a read a person asked for) before CI events,
  * each oldest first by when the item was first queued (loadSyncRequests); a CI event waits behind them only until CI_WAIT_CAP_MS
  * after the item was first queued for CI, then is read in time order with them. The next batch is picked after each batch is
- * written, so one queued during the drain goes before CI rows still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or
- * an empty queue; with `only: "person"` every CI row is left for a later drain. A failed read or write drops its request (the
- * regular poll covers it); a transient failure leaves the request for the next drain and ends this one after its batch. Never
- * waits out a rate limit: below the reserve it stops.
+ * written, so one queued during the drain waits for the batch in progress, then goes before the CI rows not yet taken that are
+ * still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or an empty queue; with `only: "person"` every CI row is left
+ * for a later drain. A failed read or write drops its request (the regular poll covers it); a transient failure leaves the request
+ * for the next drain and ends this one after its batch. Never waits out a rate limit: the reserve is checked before every read,
+ * and below it the drain stops, leaving the reads not sent queued.
  */
 export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
   const limit = opts.limit ?? 20;
@@ -246,15 +247,16 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
     // Read and dropped, or dropped unread: removed after the batch, unless queued again meanwhile (removeSyncRequests).
     const gone = rows.filter((r) => now.getTime() - Date.parse(r.requested_at) > ABANDON_MS);
     const due = rows.filter((r) => !gone.includes(r));
-    // Asked before every read, not once a batch: the webhook client waits out a rate limit, and a read sent below the reserve would
-    // sleep until the reset inside the webhook section. Reads in flight spend points the figure does not show yet, so the reads
-    // at once are kept clear of the reserve. A read not sent stays queued.
-    const reserve = (opts.reserve ?? 1000) + READS_AT_ONCE;
     let low = false;
     let transient = false;
+    // Reads sent and not answered yet: each may still take a point off what `remaining` shows.
+    let unanswered = 0;
     const readOne = async (r: SyncRequestRow) => {
-      if (low || (client.remaining !== null && client.remaining < reserve)) { low = true; return null; }
+      // Before every read: a client asked below its reserve sleeps until the limit resets. A read not sent stays queued.
+      low ||= client.remaining !== null && client.remaining - unanswered < (opts.reserve ?? 1000);
+      if (low) return null;
       const readAt = new Date();
+      unanswered++;
       try {
         const data = await client.query(ONE_QUERY, { owner: ownerOf(r.repo), name: r.repo, number: r.number });
         return { r, repo: r.repo, n: data.repository?.issueOrPullRequest, readAt };
@@ -264,6 +266,8 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
         if (e instanceof Transient) transient = true;
         else gone.push(r);
         return null;
+      } finally {
+        unanswered--;
       }
     };
     // The client keeps one set of rate figures, switched by the owner a read is for: reads of different owners do not overlap.
@@ -271,18 +275,19 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
     for (const r of due) { const o = knownOwner(r.repo); owners.set(o, [...(owners.get(o) ?? []), r]); }
     const read: NonNullable<Awaited<ReturnType<typeof readOne>>>[] = [];
     for (const group of owners.values()) read.push(...(await mapLimit(group, READS_AT_ONCE, readOne)).filter((x) => x !== null));
-    if (due.length > 0) {
-      gone.push(...read.map((x) => x.r));
-      try {
-        done += (await writeItemNodes(db, read)).length;
-      } catch (e) {
-        if (isFenced(e)) throw e;
-        // writeEach stored every item it could; the rest are left to the poll.
-        opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
-      }
+    gone.push(...read.map((x) => x.r));
+    try {
+      done += (await writeItemNodes(db, read, { background: true })).length;
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      // writeEach stored every item it could; the rest are left to the poll.
+      opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
     }
     await removeSyncRequests(db, gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at })));
     if (low || transient) break;
   }
+  // The last batch's events (an `opened` creates the item's core row) are applied in the background: wait, so the commands the
+  // runner takes next find the rows of the items just read.
+  await backgroundWritesApplied(db);
   return done;
 }

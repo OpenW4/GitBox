@@ -270,3 +270,38 @@ test("AutoCraft's own label write is not read again by its delivery or the poll,
   assert.equal(((await w.db.prepare("SELECT title FROM items WHERE repo = 'app' AND number = 1").get()) as { title: string }).title, "retitled", "an item with a queued re-read is written");
   assert.equal(((await w.db.prepare("SELECT count(*) AS n FROM sync_requests").get()) as { n: number }).n, 0, "and its request is dropped");
 });
+
+test("a label write whose answer shows a label change by someone else keeps the item's update time, so the poll reads it again", async () => {
+  const w = await (await world()).repo();
+  await w.pr(1);
+  await w.pr(2);
+  await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
+  for (const n of [1, 2]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  const before = "2026-12-08T15:00:00Z", after = "2026-12-08T15:30:00Z";
+  await w.db.prepare("UPDATE items SET updated_at = ? WHERE repo = 'app'").run(before);
+  const gh: Querier = validating({
+    spent: 0, remaining: 5000,
+    async query(query: string, vars: Record<string, unknown>) {
+      if (query.startsWith("mutation")) {
+        const out: Record<string, unknown> = {};
+        for (let k = 0; `i${k}` in vars; k++) {
+          // Someone else added a label to #2 between the live read and the write.
+          const extra = String(vars[`i${k}`]) === "P2" ? [{ name: "theirs" }] : [];
+          out[`m${k}`] = { labelable: { updatedAt: after, labels: { nodes: [...(vars[`l${k}`] as string[]).map((id) => ({ name: id.slice(2) })), ...extra] } } };
+        }
+        return out;
+      }
+      if (query.includes("issueOrPullRequest")) {
+        const nums = [...query.matchAll(/n(\d+): issueOrPullRequest/g)].map((m) => Number(m[1]));
+        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", updatedAt: before, labels: { nodes: [] } }])) };
+      }
+      return { repository: { id: "R", ...Object.fromEntries(ALL_LABELS.map((l, i) => [`l${i}`, { id: `L:${l.name}`, name: l.name }])) } };
+    },
+  });
+  const res = await applyLabels(w.db, gh, "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {} });
+  assert.equal(res.labeled, 2);
+  const row = async (n: number) => (await w.db.prepare("SELECT updated_at, labels FROM items WHERE repo = 'app' AND number = ?").get(n)) as { updated_at: string; labels: string };
+  assert.equal((await row(1)).updated_at, after, "only our labels: the write's update time is stored");
+  assert.equal((await row(2)).updated_at, before, "another label in the answer: the update time stays, the poll reads the item");
+  assert.ok((JSON.parse((await row(2)).labels) as string[]).includes("theirs"), "the labels are the answer's");
+});

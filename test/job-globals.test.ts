@@ -189,6 +189,7 @@ const ALLOWED: Record<string, string> = {
   "merge/train/pass.ts:dryTold": PROCESS,
   "merge/train/repin.ts:repinEnvs": KEYED,
   "merge/train/risk.ts:staleMemo": CACHE,
+  "mirror.ts:applying": PROCESS,
   "mirror.ts:pollSeen": PROCESS,
   "mirror.ts:syncFailures": PROCESS,
   "owners.ts:cache": CACHE,

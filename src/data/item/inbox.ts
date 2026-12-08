@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Event } from "../../item/contract.ts";
+import { batches } from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 export type InboxRow = { id: number; event: Event; tries: number; nextAt: string };
@@ -23,9 +24,10 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
   await db.write(async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     ids.length = 0;
-    for (const e of events) {
-      const r = await q.get(q.k.insertInto("main.item_event_inbox").values({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }).returning("id"));
-      if (r) ids.push(Number(r.id));
+    // The ids follow the order of the rows, as in the deferred insert.
+    for (const part of batches(events)) {
+      const rows = await q.all(q.k.insertInto("main.item_event_inbox").values(part.map((e) => ({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }))).returning("id"));
+      ids.push(...rows.map((r) => Number(r.id)).sort((a, b) => a - b));
     }
   });
   return ids;

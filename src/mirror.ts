@@ -18,7 +18,7 @@ import { homeOwner, knownOwner, ownerOf, UnknownOwnerError } from "./owners.ts";
 import { classifyFailure, clearRepoFailure, recordRepoFailure } from "./sync-errors.ts";
 import { exclusive } from "./async-seq.ts";
 import { isFenced } from "./db/fence.ts";
-import { emitMirrorChanges, mirrorBefore } from "./mirror-events.ts";
+import { coreView, emitMirrorChanges, emitSaved, mirrorBefore } from "./mirror-events.ts";
 import { itemDomain } from "./db/domains.ts";
 import { domainWrite } from "./db/domain-write.ts";
 import { formalReviews, gateRow, writerReviews } from "./merge/writer-reviews.ts";
@@ -30,7 +30,7 @@ import { effect } from "./db/effects.ts";
 import { section } from "./loop-sections.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
-  markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
+  bindAuthors, markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
   type CommentInsert, type ItemEntry, type ItemRowInput, type StoredUpdate, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
@@ -377,7 +377,7 @@ function commentRows(repo: string, kind: Kind, n: Node, own: string[]): CommentI
 }
 
 /** One item read: its repo, kind and detail level, and the node GitHub returned. */
-type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When this node's own read started, if not the call's. */ readAt?: string };
+type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When this node's own read started, if not the call's. */ readAt?: string; /** The call's `force`, for this item alone. */ force?: boolean };
 
 /** `force` rewrites an item and its comments even when the row is unchanged (a comment edit leaves the item row as it was). */
 /**
@@ -385,8 +385,18 @@ type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When t
  * read that began before a change never passes for one made after it (src/github/commands.ts compares it with a comment's time).
  */
 async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes: Node[], force = false, readAt: string = iso(new Date()), client?: Querier): Promise<void> {
-  await writeNodes(db, nodes.map((n) => ({ repo, kind, detail, n })), { force, readAt, client });
+  await writeNodes(db, nodes.map((n) => ({ repo, kind, detail, n })), { force, readAt, client, background: true });
 }
+
+/** Options of a mirror write (writeNodes). */
+type WriteOpts = {
+  force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier;
+  /**
+   * The item core applies the write's events after the call returns, and the next such write on the handle waits for that first,
+   * so a sync reads its next page while the core works through the last one, and is never more than one page ahead of it.
+   */
+  background?: boolean;
+};
 
 /**
  * Writes items of any repos, kinds and detail levels in one write transaction. `inside` runs last in that transaction, also
@@ -394,6 +404,14 @@ async function writePage(db: Db, repo: string, kind: Kind, detail: Detail, nodes
  */
 function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
   return section("mirror", () => writeNodesNow(...args));
+}
+
+/** Per handle: the application of the background writes' events so far, which the next one waits for (WriteOpts.background). */
+const applying = new WeakMap<Db, Promise<void>>();
+
+/** Resolves once the item core has applied the events of every background write made so far on this handle. */
+export async function backgroundWritesApplied(db: Db): Promise<void> {
+  await applying.get(db);
 }
 
 /**
@@ -428,31 +446,49 @@ async function writeGatesOf(db: Db, nodes: readonly NodeWrite[], readAt: string,
   if (client) for (const t of truncated) await readTruncatedGate(db, client, t.repo, t.number);
 }
 
-async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
+async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpts = {}): Promise<void> {
   const readAt = opts.readAt ?? iso(new Date());
   const live = appSlug();
   if (live) { try { await rememberSlug(db, live); } catch { /* read-only connection */ } }
-  const own = await mentionNames(db, live);
+  const background = !!opts.background && !db.inTransaction("write");
+  if (background) await applying.get(db);
+  // With the names a comment addresses the pipeline by, the core's rows of these items, read before the write: read in it, every
+  // item-core step on them would conflict with it. So a step that commits between this read and the write is not seen by the
+  // events it hands over (whether the core holds an item, has it closed, or pushed a head itself: mirror-events.ts `changes`);
+  // that is the cost of a write that never conflicts with the item core's steps, taken on purpose.
+  const items = [...new Map(nodes.map((w) => [`${w.repo}#${w.n.number}`, w])).values()];
+  const [own, core] = await db.together(() => Promise.all([mentionNames(db, live),
+    coreView(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), items.filter((w) => w.kind === "pr").map((w) => ({ repo: w.repo, number: w.n.number })))]));
   // Rows are built before the write lock. An item read twice keeps its last read (the writer also keeps one entry per item).
   const entries: ItemEntry[] = section("rows", () => nodes.map((w) => ({
-    repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }),
+    repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }), ...(w.force && { force: true }),
   })));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
   const { gates, truncated } = gatesOf(nodes, readAt);
-  // What the write changed, compared and handed to the item core in its own transaction: the events commit with the items.
+  // What the write changed is handed to the item core in its own transaction, as inserts: the events commit with the items.
   // Under the page's item domains, which hold its mirror rows, so pages of other items and the item core's steps for them run
-  // alongside. A new author binding or another item's links run it again under the writer lock; the queued calls of items it
-  // ends are withdrawn in it, by compare-and-sets on their state, as the item core's steps withdraw theirs.
+  // alongside: the write reads only the page's mirror rows. The new author bindings and the links of other items follow once it
+  // committed, and the queued calls of items it ends are withdrawn in it, by compare-and-sets on their state, as the item core's
+  // steps withdraw theirs.
+  let applied: () => void = () => {};
+  const done = background ? new Promise<void>((r) => { applied = r; }) : null;
   const write = async (): Promise<void> => {
-    const before = await mirrorBefore(db, keys, entries.filter((e) => e.detail === "full").map((e) => ({ repo: e.repo, number: e.row.number })));
-    if (entries.length) await saveItems(db, entries, { readAt, force: opts.force });
-    if (gates.length) await saveGates(db, gates);
-    if (opts.inside) await opts.inside();
-    await emitMirrorChanges(db, keys, before);
+    if (entries.length) {
+      const saved = await saveItems(db, entries, { readAt, force: opts.force, gates });
+      // Before the events are applied: a binding decides whether an author is allowed.
+      if (saved.authors.size) db.afterCommit(() => bindAuthors(db, saved.authors));
+      if (opts.inside) await opts.inside();
+      if (core) await emitSaved(db, keys, saved, core);
+    } else if (opts.inside) await opts.inside();
+    if (done) db.afterCommit(applied);
   };
-  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write);
-  else await db.write(write);
+  // Pipelined: the writes whose results nothing reads go with the COMMIT.
+  const o = { pipeline: true, ...(background ? { afterCommit: "background" as const } : {}) };
+  if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write, o);
+  else await db.write(write, o);
+  // With the ones stored since this write waited: background writers on a handle overlap (the reconcile and the webhook drain).
+  if (done) applying.set(db, Promise.all([applying.get(db), done]).then(() => undefined));
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -710,7 +746,7 @@ export type SearchResult = { count: number; newest: string | null; slices: numbe
  * Writes the items in one transaction. When it fails for another reason than the fence, they are written one by one, so every item that
  * can be stored is, and the first error is thrown after.
  */
-async function writeEach(db: Db, items: NodeWrite[], o: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
+async function writeEach(db: Db, items: NodeWrite[], o: WriteOpts = {}): Promise<void> {
   try {
     await writeNodes(db, items, o);
   } catch (e) {
@@ -718,7 +754,7 @@ async function writeEach(db: Db, items: NodeWrite[], o: { force?: boolean; readA
     console.warn(`  ${items.length} items failed to write in one transaction (${(e as Error).message}): writing them one by one`);
     let first: unknown = null;
     for (const w of items) {
-      try { await writeNodes(db, [w], { force: o.force, readAt: o.readAt, client: o.client }); } catch (e1) {
+      try { await writeNodes(db, [w], { force: o.force, readAt: o.readAt, client: o.client, background: o.background }); } catch (e1) {
         if (isFenced(e1)) throw e1;
         first ??= e1;
         console.warn(`  ${w.repo}#${w.n.number}: not stored: ${(e1 as Error).message}`);
@@ -812,21 +848,19 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     noteMissed(stored, items);
     // An item the mirror holds at this update time (a read since, or AutoCraft's own write recorded with its time) with no re-read
     // queued is not written again unless a column that changes without the update time did; only its read time moves and its
-    // writer opinions are stored.
-    const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
-    // An item with a re-read queued is written with `force`: a comment edit leaves its row as it was, and the request dropped below
-    // is the only thing that would bring the edited text. Before the run started, so each such request is in this read.
+    // writer opinions are stored. One with a queued re-read is written with its comments compared, as that re-read would (a
+    // comment edit leaves the item row as it was).
     const queued = (w: NodeWrite): boolean => stored.get(`${w.repo}#${w.n.number}`)?.queued === true;
-    const forced = items.filter((w) => !held.has(w) && queued(w));
-    const plain = items.filter((w) => !held.has(w) && !queued(w));
-    // The mark goes with the last write: a failure of the first leaves it unrecorded, and so the requests undropped.
-    if (plain.length) await writeEach(db, plain, { readAt: startedAt, inside: forced.length ? undefined : inside, client });
-    if (forced.length) await writeEach(db, forced, { force: true, readAt: startedAt, inside, client });
-    else if (!plain.length && inside) await db.write(inside);
+    const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
+    const fresh = items.filter((w) => !held.has(w)).map((w) => (queued(w) ? { ...w, force: true } : w));
+    // The held items' read times first: the progress mark commits with the fresh items' write, and a stop after it must not leave
+    // these items' reads unrecorded behind a mark that moved past them.
     await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    if (fresh.length) await writeEach(db, fresh, { readAt: startedAt, inside, client, background: true });
+    else if (inside) await db.write(inside);
     await writeGatesOf(db, [...held], startedAt, client);
-    // The page wrote these items after the deliveries queued until the run started: their re-reads would read them again.
-    await dropSyncRequestsReadBy(db, [...plain, ...forced].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
+    // The page read these items after the deliveries queued before the run started: their re-reads would read them again.
+    await dropSyncRequestsReadBy(db, items.filter(queued).map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }
@@ -1303,12 +1337,13 @@ export async function writeItemNode(db: Db, repo: string, n: Node | null | undef
 /**
  * Writes items read by number (webhook re-reads) in one transaction, each with the time its request was sent; an item that cannot
  * be stored is written on its own after a failed batch, and the first such error is thrown after the others are stored
- * (writeEach). Skips a null, deleted or transferred item (writeItemNode). Returns the reads it wrote.
+ * (writeEach). Skips a null, deleted or transferred item (writeItemNode). Returns the reads it wrote. `background`: the item core
+ * applies the changes after the call returns (WriteOpts.background).
  */
-export async function writeItemNodes<R extends { repo: string; n: Node | null | undefined; readAt: Date }>(db: Db, reads: readonly R[]): Promise<R[]> {
+export async function writeItemNodes<R extends { repo: string; n: Node | null | undefined; readAt: Date }>(db: Db, reads: readonly R[], o: { background?: boolean } = {}): Promise<R[]> {
   const ok = reads.filter((r) => r.n && r.n.repository?.name === r.repo && ownedBy(r.n, r.repo));
   if (!ok.length) return [];
-  await writeEach(db, ok.map((r) => ({ repo: r.repo, kind: r.n.__typename === "PullRequest" ? "pr" : "issue", detail: r.n.state === "OPEN" ? "full" : "light", n: r.n, readAt: iso(r.readAt) })), { force: true });
+  await writeEach(db, ok.map((r) => ({ repo: r.repo, kind: r.n.__typename === "PullRequest" ? "pr" : "issue", detail: r.n.state === "OPEN" ? "full" : "light", n: r.n, readAt: iso(r.readAt) })), { force: true, background: o.background });
   return ok;
 }
 
@@ -1668,6 +1703,11 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
   // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads (readsHeads).
   let activityRead = 0;
   return [
+    // The dependency links of mirror writes whose process stopped before it found them (src/deps/links.ts drainRelinkRequests).
+    { name: "relinks", run: async () => {
+      const n = await (await import("./deps/links.ts")).drainRelinkRequests(db);
+      if (n) console.log(`relinks: the links of ${n} items left by a stopped write found again`);
+    } },
     // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts). First,
     // because these reads hold up merges, while the activity reads only fill in history.
     { name: "deps", run: async () => {

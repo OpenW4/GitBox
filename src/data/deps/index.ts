@@ -6,6 +6,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemDomain } from "../../db/domains.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import type { DepPin } from "../../deps/reader.ts";
 import { pinsInherited } from "../../deps/policy.ts";
 import { mainHeadsOf } from "../mirror/fragments.ts";
@@ -485,4 +486,40 @@ export async function prsTouching(db: Db, keys: readonly Key[], names: readonly 
     .where(kx.refIn(db, "f", keys.map((k) => [k.repo, k.number] as const)))
     .where((eb) => eb.or(names.flatMap((n) => [eb("f.path", "=", n), eb("f.path", "like", `%/${n}`)]))), { label: "deps.prsTouching" });
   return new Set(rows.map((r) => refOf(r.repo, Number(r.number))));
+}
+
+/** A stored request to find an item's links again after a mirror write (relink_requests). */
+export type RelinkRequest = { id: number; repo: string; number: number; kinds: string; head: string | null; why: string | null; at: string };
+
+/**
+ * Stores relink requests; returns their ids in order. Call inside the mirror write. Inside a pipelined write the insert is deferred
+ * and the ids are filled once it was sent (read them in afterCommit).
+ */
+export async function addRelinkRequests(db: Db, rows: readonly Omit<RelinkRequest, "id">[]): Promise<number[]> {
+  if (!rows.length) return [];
+  const q = queryDb(db);
+  const ids: number[] = [];
+  const insert = (part: readonly Omit<RelinkRequest, "id">[]) => q.k.insertInto("main.relink_requests").values(part.map((r) => ({ ...r }))).returning("id");
+  for (const part of kx.batches(rows)) {
+    if (q.defers()) await q.defer(q.k.with("ins", () => insert(part)).selectFrom("ins").select("ins.id"), { onRows: (got) => { ids.push(...got.map((r) => Number(r.id)).sort((a, b) => a - b)); } });
+    else ids.push(...(await q.all(insert(part))).map((r) => Number(r.id)).sort((a, b) => a - b));
+  }
+  return ids;
+}
+
+/** The requests stored before `before`, oldest first, at most `limit`. */
+export async function loadRelinkRequests(db: Db, before: string, limit: number): Promise<RelinkRequest[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.relink_requests").selectAll().where("at", "<", before).orderBy("id").limit(limit), { label: "deps.loadRelinkRequests" });
+  return rows.map((r) => ({ ...r, id: Number(r.id), number: Number(r.number) }));
+}
+
+/** Deletes requests whose links were found: bookkeeping rows named by id, a row write. */
+export async function removeRelinkRequests(db: Db, ids: readonly number[]): Promise<void> {
+  if (!ids.length) return;
+  const q = queryDb(db);
+  const parts = kx.batches(ids);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) await q.run(q.k.deleteFrom("main.relink_requests").where(kx.inList(db, "id", [...part], "bigint")));
+  }));
 }

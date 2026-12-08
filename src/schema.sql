@@ -639,7 +639,7 @@ CREATE TABLE IF NOT EXISTS sync_requests (
   number INTEGER NOT NULL,
   event TEXT NOT NULL,
   requested_at TEXT NOT NULL,
-  first_at TEXT,                      -- when the CI wait cap starts counting: the request time, kept by a CI delivery over a CI row; NULL (a row from requestReadsAfter or before the column): requested_at
+  first_at TEXT,                      -- the item's place in line and the start of its CI wait cap: the request time, kept by every later delivery until a read of the item; NULL (a row from requestReadsAfter or before the column): requested_at
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- Commands a person wrote to the GitHub App in a comment (`@<app> merge queue`, `@<app> autorepin <pr>`, src/github/commands.ts), for the runner to
@@ -4035,6 +4035,20 @@ CREATE TABLE IF NOT EXISTS item_links (
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
+
+-- Dependency links a mirror write moved, to find again once it committed (src/deps/links.ts relinkAfterMirror): stored with the
+-- write, deleted once found. The relinks chore takes the rows a process that stopped in between left behind. One row per item a
+-- write changed. Bookkeeping: no live topic.
+CREATE TABLE IF NOT EXISTS relink_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kinds TEXT NOT NULL,                -- comma list of LinkChanges parts: relinked, first-seen, head, unmerged, moved
+  head TEXT,                          -- head: the PR's new head commit
+  why TEXT,                           -- moved: the state change, for the event key
+  at TEXT NOT NULL                    -- the write's time, which the links and event keys carry
+);
+CREATE INDEX IF NOT EXISTS relink_requests_at ON relink_requests(at);
 
 -- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
 -- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.

@@ -2618,6 +2618,16 @@ export interface ReleaseAssets {
   gone_at: string | null;
 }
 
+export interface RelinkRequests {
+  id: Generated<number>;
+  repo: string;
+  number: number;
+  kinds: string;
+  head: string | null;
+  why: string | null;
+  at: string;
+}
+
 export interface RemoteCallItems {
   call_id: number;
   pos: number;
@@ -3715,6 +3725,7 @@ export interface DB {
   questions: Questions;
   release_apps: ReleaseApps;
   release_assets: ReleaseAssets;
+  relink_requests: RelinkRequests;
   remote_call_items: RemoteCallItems;
   remote_calls: RemoteCalls;
   remote_checks: RemoteChecks;
@@ -3982,6 +3993,7 @@ export interface DB {
   "main.questions": Questions;
   "main.release_apps": ReleaseApps;
   "main.release_assets": ReleaseAssets;
+  "main.relink_requests": RelinkRequests;
   "main.remote_call_items": RemoteCallItems;
   "main.remote_calls": RemoteCalls;
   "main.remote_checks": RemoteChecks;
@@ -4253,6 +4265,7 @@ export const COLUMNS = {
   questions: ["id", "repo", "number", "kind", "text", "recommendation", "options", "cause", "task_id", "asked_at", "inbox", "state", "answered_by", "answered_at", "answered_via", "answer_text", "answer_commands", "withdrawn_at", "withdrawn_why"],
   release_apps: ["repo", "name", "stars", "updated_at"],
   release_assets: ["asset_id", "repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "first_seen", "updated_at", "gone_at"],
+  relink_requests: ["id", "repo", "number", "kinds", "head", "why", "at"],
   remote_call_items: ["call_id", "pos", "repo", "number"],
   remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "repos", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "lane", "fallback_login", "released_by", "released_at", "released_token", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "sched_score", "steer", "lease_timeout_ms", "stop", "workspace_id", "room_seen_at", "item_session"],
   remote_checks: ["id", "call_id", "run_id", "input", "state", "result", "requested_at", "ended_at"],

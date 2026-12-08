@@ -713,7 +713,7 @@ export function addLabelsMutation(count: number): string {
   const ks = Array.from({ length: count }, (_, k) => k);
   const decl = ks.flatMap((k) => [`$i${k}: ID!`, `$l${k}: [ID!]!`]);
   // The item as the write left it, so the mirror can take the change without reading the item again (src/labels/github.ts).
-  const after = "updatedAt labels(first: 10) { nodes { name } }";
+  const after = "updatedAt labels(first: 100) { nodes { name } }";
   const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { labelable { ... on Issue { ${after} } ... on PullRequest { ${after} } } }`);
   return `mutation(${decl.join(", ")}) { ${body.join("\n")} }`;
 }
