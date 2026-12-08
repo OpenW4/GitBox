@@ -4,6 +4,7 @@
 import { prIssueRefs } from "../../../core/open-prs.ts";
 import { loadMentionsOfItems } from "../../../data/discord/index.ts";
 import { loadItemRows } from "../../../data/item/index.ts";
+import { loadItems } from "../../../data/mirror/index.ts";
 import { loadCards, loadExportPage, type ExportPageRow } from "../../../data/views/core-items.ts";
 import { loadRowFacts, type RowFactsData } from "../../../data/views/core-query.ts";
 import type { ItemKey, WaitKind } from "../../../item/contract.ts";
@@ -26,7 +27,7 @@ export type ExportExtra = {
   wait: WaitKind | null;
   /** A pull request's mergeability as GitHub last reported it (MERGEABLE, CONFLICTING, UNKNOWN); null for an issue. */
   mergeable: string | null;
-  /** The issues a pull request closes (closing links and closing keywords), and the other issues its text mentions, as repo#n. */
+  /** The issues a pull request closes (closing links and closing keywords), and the other issues its text mentions, as repo#n. A number from the text counts only when the mirror has it as an issue. */
   closingIssues: string[]; linkedIssues: string[];
   /** When the newest Discord mention was posted; null without one, or when this process cannot open the mentions. */
   discordLastAt: string | null;
@@ -41,18 +42,24 @@ const BLANK: ExportExtra = { wait: null, mergeable: null, closingIssues: [], lin
 export async function exportPage(db: Db, req: Req, o: { repo: string; since: string | null; after: number }): Promise<{ entries: ExportEntry[]; next: string | null }> {
   await needVisible(db, req, o.repo);
   const r = await reader(db, req);
-  const page = await loadExportPage(db, { repo: o.repo, since: o.since, after: o.after, limit: EXPORT_PAGE });
+  const quiet = [...r.quiet].flatMap((ref) => (ref.startsWith(`${o.repo}#`) ? [Number(ref.slice(o.repo.length + 1))] : []));
+  const page = await loadExportPage(db, { repo: o.repo, since: o.since, quiet, after: o.after, limit: EXPORT_PAGE });
   const keys: ItemKey[] = page.rows.map((x) => ({ repo: o.repo, number: x.number }));
   const open = keys.filter((k) => !veiled(r, k));
   const who = { login: req.user.login ?? null, staff: r.staff };
   const sealed = discordKeys();
+  const prRefs = new Map(page.rows.filter((x) => x.kind === "pr" && !veiled(r, { repo: o.repo, number: x.number }))
+    .map((x) => [x.number, prIssueRefs({ closing_issues: x.closingIssues, text_refs: x.textRefs, title: x.title, body: x.body })]));
+  // "#n" in a text may be a pull request or no reference at all: one read gives the kinds of every number the page names.
+  const named = [...new Set([...prRefs.values()].flatMap((x) => [...x.closes, ...x.mentions]))].filter((n) => Number.isSafeInteger(n));
   const chunks: ItemKey[][] = [];
   for (let i = 0; i < keys.length; i += FACTS_CHUNK) chunks.push(keys.slice(i, i + FACTS_CHUNK));
-  const [states, cards, factParts, mentions] = await Promise.all([
+  const [states, cards, factParts, mentions, kinds] = await Promise.all([
     loadItemRows(db, keys), loadCards(db, keys), Promise.all(chunks.map((c) => loadRowFacts(db, c, who))),
     sealed && open.length ? loadMentionsOfItems(db, open.map(refOf)) : Promise.resolve(null),
+    loadItems(db, named.map((number) => ({ repo: o.repo, number })), "ref"),
   ]);
-  const vs = await views(db, keys, {}, states);
+  const vs = await views(db, keys, { history: false }, states);
   const facts = new Map<string, RowFactsData>(factParts.flatMap((m) => [...m]));
   const byNumber = new Map<number, ExportPageRow>(page.rows.map((x) => [x.number, x]));
   const entries: ExportEntry[] = [];
@@ -66,8 +73,11 @@ export async function exportPage(db: Db, req: Req, o: { repo: string; since: str
       continue;
     }
     const m = byNumber.get(item.number)!;
-    const refs = m.kind === "pr" ? prIssueRefs({ closing_issues: m.closingIssues, text_refs: m.textRefs, title: m.title, body: m.body }) : null;
-    const closes = refs ? [...refs.closes] : [];
+    const refs = prRefs.get(item.number);
+    // GitHub's closing links are issues of this repo, mirrored or not.
+    const links = prIssueRefs({ closing_issues: m.closingIssues, text_refs: "[[],[]]", title: null, body: null }).closes;
+    const isIssue = (n: number) => links.has(n) || kinds.get(`${o.repo}#${n}`)?.kind === "issue";
+    const closes = [...(refs?.closes ?? [])].filter(isIssue);
     let last: string | null = null;
     for (const s of mentions?.get(ref) ?? []) {
       const at = sealed?.open(s.sealed, s.msgHash)?.at ?? null;
@@ -79,7 +89,7 @@ export async function exportPage(db: Db, req: Req, o: { repo: string; since: str
         wait: states.get(ref)?.wait?.kind ?? null,
         mergeable: m.kind === "pr" ? m.mergeable : null,
         closingIssues: closes.map((n) => `${o.repo}#${n}`),
-        linkedIssues: (refs?.mentions ?? []).filter((n) => !refs?.closes.has(n) && n !== item.number).map((n) => `${o.repo}#${n}`),
+        linkedIssues: (refs?.mentions ?? []).filter((n) => !refs?.closes.has(n) && n !== item.number && isIssue(n)).map((n) => `${o.repo}#${n}`),
         discordLastAt: last, closedAt: m.closedAt, mergedAt: m.mergedAt,
       },
     });

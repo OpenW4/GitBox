@@ -126,18 +126,24 @@ export type ExportPageRow = {
 
 /**
  * One page of `repo`'s items for an export, by number after `after`: every item whose mirror state is OPEN, and with `since`
- * also those closed or merged at or after it (ISO text, compared as GitHub writes its times). Items without a mirror row are left
- * out: their state is unknown. One statement; `next` is the number to page after, or null on the last page. A pull request's
- * mergeability is the checks row's known value at the mirror head, else the mirror's.
+ * also those closed or merged at or after it (ISO text), but none of `quiet` (PRs veiled for the reader: being picked by `since`
+ * would tell when they closed). Items without a mirror row are left out: their state is unknown. One statement; `next` is the
+ * number to page after, or null on the last page. A pull request's mergeability is the checks row's known value at the mirror
+ * head, else the mirror's.
  */
-export async function loadExportPage(db: Db, f: { repo: string; since: string | null; after: number; limit: number }): Promise<{ rows: ExportPageRow[]; next: string | null }> {
+export async function loadExportPage(db: Db, f: { repo: string; since: string | null; quiet: readonly number[]; after: number; limit: number }): Promise<{ rows: ExportPageRow[]; next: string | null }> {
   const q = queryDb(db);
-  const since = f.since;
+  // Compared without the `Z`: AutoCraft's own stamps carry milliseconds, and "…:00.400Z" sorts before "…:00Z".
+  const since = f.since?.replace(/Z$/, "") ?? null;
   const st = q.k.selectFrom("main.item_state as s")
     .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "s.repo").onRef("i.number", "=", "s.number"))
     .leftJoin("main.pr_checks as pc", (j) => j.onRef("pc.repo", "=", "s.repo").onRef("pc.number", "=", "s.number"))
     .where("s.repo", "=", f.repo).where("s.number", ">", f.after)
-    .where((eb) => eb.or([eb("i.state", "=", "OPEN"), ...(since === null ? [] : [eb("i.closed_at", ">=", since), eb("i.merged_at", ">=", since)])]))
+    .where((eb) => eb.or([eb("i.state", "=", "OPEN"), ...(since === null ? [] : [eb.and([
+      // A local close may have no time yet, as in mirror.listMentioning.
+      eb(eb.fn.coalesce("i.closed_at", "i.merged_at", "i.updated_at"), ">=", since),
+      kx.inList(db, "s.number", f.quiet, "bigint", true),
+    ])])]))
     .select((eb) => {
       const needsText = eb.and([eb("s.kind", "=", "pr"), eb("i.text_refs", "is", null)]);
       return [

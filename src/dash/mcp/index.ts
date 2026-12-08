@@ -330,12 +330,12 @@ export const TOOLS = [
   },
   {
     name: "export_items",
-    description: `Every open issue and pull request of one repository, plus those closed or merged at or after since, from AutoCraft's own copy (no GitHub read), up to ${EXPORT_PAGE} per page by item number, for a dashboard that mirrors AutoCraft. Each row gives what search_items gives (item, kind, title, state, stateLine, step, waitsOn, updatedAt, url), the author, labels, draft, mergeable, the head's CI (green, red or pending), closingIssues and linkedIssues (a PR's), linkedPr (an issue's), discord (the mention count and lastAt, the newest mention's time, null where the dashboard cannot open the mentions), weight, recommendation (the open question's text), createdAt, closedAt and mergedAt. Items AutoCraft has no GitHub copy of are left out. A viewer sees a quiet PR as search_items shows it: key, kind and state only. One page costs one list call.`,
+    description: `Every open issue and pull request of one repository, plus those closed or merged at or after since, from AutoCraft's own copy (no GitHub read), up to ${EXPORT_PAGE} per page by item number, for a dashboard that mirrors AutoCraft. Each row gives what search_items gives (item, kind, title, state, stateLine, step, waitsOn, updatedAt, url), the author, labels, draft, mergeable, the head's CI (green, red or pending), closingIssues and linkedIssues (a PR's), linkedPr (an issue's), discord (the mention count and lastAt, the newest mention's time, null where the dashboard cannot open the mentions), weight, recommendation (the open question's text), createdAt, closedAt and mergedAt. Items AutoCraft has no GitHub copy of are left out. A viewer sees a quiet PR as search_items shows it: key, kind and state only, and a closed or merged one not at all. One page costs one list call.`,
     inputSchema: {
       type: "object", additionalProperties: false, required: ["repo"],
       properties: {
         repo: { type: "string", description: "The repository, e.g. photocraft." },
-        since: { type: "string", description: "An ISO time, such as 2026-12-01T00:00:00Z or 2026-12-01 (UTC midnight): also the items closed or merged at or after it. Without it, open items only." },
+        since: { type: "string", description: "An ISO time with Z or an offset, such as 2026-12-01T00:00:00Z, or a day, such as 2026-12-01 (UTC midnight): also the items closed or merged at or after it. Without it, open items only." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
         format: FORMAT,
       },
@@ -1231,7 +1231,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, export_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. export_items, which no page does, gives a repository's items in large pages to a dashboard that mirrors AutoCraft. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1718,7 +1718,10 @@ function exportSince(s: string): string | null {
   if (!m || !isDay(m[1]!)) return null;
   const ms = Date.parse(m[0].length === 10 ? `${s}T00:00:00Z` : s);
   if (!Number.isFinite(ms)) return null;
-  return new Date(Math.ceil(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  // Date.parse drops the digits past milliseconds, so whether the time is within a second is read from the text.
+  const at = new Date((Math.floor(ms / 1000) + (/\.\d*[1-9]/.test(s) ? 1 : 0)) * 1000).toISOString();
+  // The year after 9999 is written `+010000`, which sorts before every digit: a text that sorts after all of 9999 stands for it.
+  return at.startsWith("+") ? "9999-12-32T00:00:00Z" : at.replace(/\.\d{3}Z$/, "Z");
 }
 
 /**
@@ -1732,7 +1735,7 @@ async function exportItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(rest, { repo: "repo", since: "id", cursor: "cursor" }, ["repo"]);
   const repo = a.repo as string;
   const since = a.since === undefined ? null : exportSince(a.since as string);
-  if (a.since !== undefined && since === null) throw new BadArgs(`"since" must be an ISO time such as 2026-12-01T00:00:00Z, or a day such as 2026-12-01`);
+  if (a.since !== undefined && since === null) throw new BadArgs(`"since" must be an ISO time with Z or an offset, such as 2026-12-01T00:00:00Z, or a day such as 2026-12-01`);
   const cursor = a.cursor as string | undefined;
   if (cursor !== undefined && !/^\d{1,15}$/.test(cursor)) throw new BadArgs(`"cursor" must be the next value of the previous page`);
   spend(env);
@@ -1741,9 +1744,9 @@ async function exportItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const items = page.entries.map(({ row: x, hidden, extra: e }) => ({
     item: refText(x.item), kind: x.kind, title: x.title, state: x.label, stateLine: x.line, step: hidden ? null : stepOfRow(x),
     waitsOn: hidden ? null : x.state === "asking" ? "answer" : x.state === "waiting" ? e.wait : null, updatedAt: x.updatedAt, url: x.url,
-    author: x.author, labels: x.labels, draft: x.draft, mergeable: e.mergeable, ci: x.ci,
+    author: x.author, labels: x.labels, draft: hidden ? null : x.draft, mergeable: e.mergeable, ci: x.ci,
     closingIssues: e.closingIssues, linkedIssues: e.linkedIssues, linkedPr: x.kind === "issue" && x.linked !== null ? `${repo}#${x.linked}` : null,
-    discord: { count: x.discord, lastAt: e.discordLastAt }, weight: x.weight, recommendation: x.question?.text ?? null,
+    discord: hidden ? null : { count: x.discord, lastAt: e.discordLastAt }, weight: hidden ? null : x.weight, recommendation: x.question?.text ?? null,
     createdAt: x.createdAt, closedAt: e.closedAt, mergedAt: e.mergedAt,
   }));
   const data = { repo, since, items, next: page.next };
