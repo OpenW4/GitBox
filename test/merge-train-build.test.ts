@@ -300,6 +300,29 @@ both("a pin conflict in a member crate's manifest, with no lockfile, is repinned
   assert.match(await file((done as { tip: string }).tip, "crates/x/Cargo.toml"), new RegExp(`rev = "${u3}"`), "#2's pin is not lost to #1's");
 });
 
+both("a repin's lock command names the moved dependencies but not the crates a [patch] on the upstream replaces", async ({ db }) => {
+  const { git, commit } = await repo();
+  const { up, ups: [u1, u2, u3] } = await upstream();
+  const manifest = (rev: string) => `[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\nlibs = { git = "https://github.com/acme/libs", rev = "${rev}" }\n\n[patch.crates-io]\npdf = { git = "https://github.com/acme/libs", rev = "${rev}" }\n`;
+  const pkg = (name: string, rev: string) => `[[package]]\nname = "${name}"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/libs?rev=${rev}#${rev}"\n`;
+  const lock = (rev: string) => `version = 4\n\n[[package]]\nname = "app"\nversion = "0.1.0"\n\n${pkg("libs", rev)}\n${pkg("pdf", rev)}`;
+  const main = await commit([], { "Cargo.toml": manifest(u1), "Cargo.lock": lock(u1), "src/main.rs": "fn main() {}\n" });
+  const a = await commit([main], { "Cargo.toml": manifest(u2), "Cargo.lock": lock(u2) });
+  const b = await commit([main], { "Cargo.toml": manifest(u3), "Cargo.lock": lock(u3) });
+  const queued: string[] = [];
+  const env: RepinEnv = {
+    db, repo: "app", git, now: new Date(AT), dryRun: false, root: main, toolchain: "rust-stable", who: WHO,
+    upstreams: { tracked: new Map([["acme/libs", "libs"]]), history: async () => ({ git: up, head: u3 }) },
+    jobs: { queue: async (i) => { queued.push(JSON.stringify(i.steps)); return 41; }, read: async () => ({ state: "passed", locks: new Map([["Cargo.lock", lock(u3)]]) }), cancel: async () => {} },
+  };
+  const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: async () => null, repin: repinHook(env), layers: [[{ number: 1, head: a }, { number: 2, head: b }]] });
+  assert.ok(built.cars[0]!.held, "the car waits for its repin");
+  assert.equal(queued.length, 1);
+  // cargo refuses `-p pdf` once the patch's rev moved ("did not match any packages"); the update re-resolves it anyway.
+  assert.match(queued[0]!, /'-p' 'libs'/, "the moved dependency is updated");
+  assert.doesNotMatch(queued[0]!, /'pdf'/, "the patched crate is not named");
+});
+
 both("a conflicting `rev` outside the dependency tables is not taken from the car's side: the PR goes to conflict resolution", async ({ db }) => {
   const { git, commit, file } = await repo();
   const { up, ups: [, , u3] } = await upstream();
