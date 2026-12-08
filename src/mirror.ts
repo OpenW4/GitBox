@@ -29,7 +29,7 @@ import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./
 import { effect } from "./db/effects.ts";
 import { section } from "./loop-sections.ts";
 import {
-  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, finishSyncRun, listItems, loadItemReads, loadRepos, loadSyncPlan,
+  advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, queueUnmirrored,
   markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
   type CommentInsert, type ItemEntry, type ItemRowInput, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
@@ -246,7 +246,7 @@ export class Client {
     }
     // A deleted or transferred item is a NOT_FOUND error beside a null field, and gh exits non-zero; with the repository
     // present the answer is that null field, which callers handle.
-    const missingOnly = (r.errors.length > 0 && r.errors.every((e: Node) => e.type === "NOT_FOUND") && !!r.data?.repository) || refused !== null;
+    const missingOnly = (r.errors.length > 0 && r.errors.every((e: Node) => e.type === "NOT_FOUND") && (!!r.data?.repository || !!r.data?.repositoryOwner)) || refused !== null;
     if (r.failed && !missingOnly) {
       if (/502|503|504|timeout|eof|connection|unexpected end of json/.test(r.text)) throw new Transient(r.stderr.trim().slice(0, 200));
       throw new GithubError(`gh failed: ${r.stderr.trim().slice(0, 500)}`, httpStatusOf(r.stderr), null);
@@ -564,17 +564,21 @@ export function pollReason(state: Pick<SyncState, "webhook_at" | "webhook_starte
 /** The poll in progress counts the changes its reads find that no read since them had brought (noteMissed). */
 let pollSeen: { before: string; count: number; refs: string[] } | null = null;
 
-/** Counts the items of a page that changed before the grace time and were last read before that change. */
+/**
+ * Counts the items of a page that changed before the grace time where the mirror lacks that change (it stores an older update
+ * time, or not the item) and no webhook queued a re-read of it. A change a webhook brought whose re-read is still queued is not a
+ * miss, nor is one an earlier read stored (a poll that started before the change and read the item after it).
+ */
 async function noteMissed(db: Db, nodes: { repo: string; n: Node }[]): Promise<void> {
   const seen = pollSeen;
   if (!seen) return;
   const old = nodes.filter((w) => typeof w.n?.updatedAt === "string" && w.n.updatedAt < seen.before);
   if (!old.length) return;
-  const reads = await loadItemReads(db, old.map((w) => ({ repo: w.repo, number: w.n.number })));
+  const stored = await loadStoredUpdates(db, old.map((w) => ({ repo: w.repo, number: w.n.number })));
   for (const w of old) {
     const key = `${w.repo}#${w.n.number}`;
-    const at = reads.get(key);
-    if (at && at >= w.n.updatedAt) continue;
+    const s = stored.get(key);
+    if (s && (s.queued || (s.mirrored && s.updatedAt !== null && s.updatedAt >= w.n.updatedAt))) continue;
     seen.count++;
     if (seen.refs.length < 10) seen.refs.push(key);
   }
@@ -665,7 +669,7 @@ export type SearchResult = { count: number; newest: string | null; slices: numbe
  * Writes the items in one transaction. When it fails for another reason than the fence, they are written one by one, so every item that
  * can be stored is, and the first error is thrown after.
  */
-async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
+async function writeEach(db: Db, items: NodeWrite[], o: { force?: boolean; readAt?: string; inside?: () => Promise<void>; client?: Querier } = {}): Promise<void> {
   try {
     await writeNodes(db, items, o);
   } catch (e) {
@@ -673,7 +677,7 @@ async function writeEach(db: Db, items: NodeWrite[], o: { readAt?: string; insid
     console.warn(`  ${items.length} items failed to write in one transaction (${(e as Error).message}): writing them one by one`);
     let first: unknown = null;
     for (const w of items) {
-      try { await writeNodes(db, [w], { readAt: o.readAt, client: o.client }); } catch (e1) {
+      try { await writeNodes(db, [w], { force: o.force, readAt: o.readAt, client: o.client }); } catch (e1) {
         if (isFenced(e1)) throw e1;
         first ??= e1;
         console.warn(`  ${w.repo}#${w.n.number}: not stored: ${(e1 as Error).message}`);
@@ -763,7 +767,17 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     out.mark = null;
     const inside = settled && progress ? () => progress(settled) : undefined;
     await noteMissed(db, items);
-    await writeEach(db, items, { readAt: startedAt, inside, client });
+    // An item with a re-read queued is written with `force`: a comment edit leaves its row as it was, and the request dropped below
+    // is the only thing that would bring the edited text. Before the run started, so each such request is in this read.
+    const stored = await loadStoredUpdates(db, items.map((w) => ({ repo: w.repo, number: w.n.number })));
+    const queued = (w: NodeWrite): boolean => stored.get(`${w.repo}#${w.n.number}`)?.queued === true;
+    const forced = items.filter(queued);
+    const plain = items.filter((w) => !queued(w));
+    // The mark goes with the last write: a failure of the first leaves it unrecorded, and so the requests undropped.
+    if (plain.length) await writeEach(db, plain, { readAt: startedAt, inside: forced.length ? undefined : inside, client });
+    if (forced.length) await writeEach(db, forced, { force: true, readAt: startedAt, inside, client });
+    // The page read these items after the deliveries queued until the run started: their re-reads would read them again.
+    await dropSyncRequestsReadBy(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }
@@ -1192,12 +1206,61 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }`;
 
+/** The newest issues and pull requests of each repo the new-items check looks at, per kind. */
+const NEW_ITEMS_PER_KIND = 10;
+
+/** The numbers of the newest issues and pull requests of `count` repos of one owner (`$owner`, `$r0` …): one aliased field per repo. */
+export function newItemsQuery(count: number): string {
+  const newest = `(first: ${NEW_ITEMS_PER_KIND}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number } }`;
+  const vars = Array.from({ length: count }, (_, i) => `, $r${i}: String!`).join("");
+  const repos = Array.from({ length: count }, (_, i) => `    r${i}: repository(name: $r${i}) { issues${newest} pullRequests${newest} }`).join("\n");
+  return `query($owner: String!${vars}) {\n  rateLimit { cost remaining resetAt }\n  repositoryOwner(login: $owner) {\n${repos}\n  }\n}`;
+}
+
+/**
+ * Queues a re-read of each recent issue and pull request of the tracked repos that the mirror lacks, so a new item is read even
+ * when its webhook delivery was lost and the org search does not list it yet (its index lags). Per owner one query for the newest
+ * NEW_ITEMS_PER_KIND of each kind in every repo, then one read of the mirror and one insert; the webhook drain reads items the
+ * mirror lacks first (loadSyncRequests). An owner whose query fails is logged and left for the next check. Returns the refs queued.
+ */
+export async function queueNewItems(db: Db, client: Querier, now: Date = new Date(), log: (line: string) => void = console.log): Promise<string[]> {
+  const byOwner = new Map<string, string[]>();
+  for (const name of await trackedNames(db)) {
+    const owner = knownOwner(name);
+    if (owner) byOwner.set(owner, [...(byOwner.get(owner) ?? []), name]);
+  }
+  const seen: { repo: string; number: number }[] = [];
+  for (const [owner, names] of byOwner) {
+    try {
+      const data = await client.query(newItemsQuery(names.length), { owner, ...Object.fromEntries(names.map((n, i) => [`r${i}`, n])) });
+      names.forEach((repo, i) => {
+        const r = data.repositoryOwner?.[`r${i}`];
+        for (const n of [...(r?.issues?.nodes ?? []), ...(r?.pullRequests?.nodes ?? [])]) if (typeof n?.number === "number") seen.push({ repo, number: n.number });
+      });
+    } catch (e) {
+      if (isFenced(e)) throw e;
+      log(`new items: ${owner} not checked: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
+  }
+  return await queueUnmirrored(db, seen, "new-item", iso(now));
+}
+
 /** Writes one item read by number (a webhook re-read) like the sync does. False for a null, deleted or transferred item: the daily reconcile handles those. */
 /** `readAt`: when the request for `n` was sent (see writePage); default now. */
 export async function writeItemNode(db: Db, repo: string, n: Node | null | undefined, readAt?: Date): Promise<boolean> {
-  if (!n || n.repository?.name !== repo || !ownedBy(n, repo)) return false;
-  await writePage(db, repo, n.__typename === "PullRequest" ? "pr" : "issue", n.state === "OPEN" ? "full" : "light", [n], true, iso(readAt ?? new Date()));
-  return true;
+  return (await writeItemNodes(db, [{ repo, n, readAt: readAt ?? new Date() }])).length === 1;
+}
+
+/**
+ * Writes items read by number (webhook re-reads) in one transaction, each with the time its request was sent; an item that cannot
+ * be stored is written on its own after a failed batch, and the first such error is thrown after the others are stored
+ * (writeEach). Skips a null, deleted or transferred item (writeItemNode). Returns the reads it wrote.
+ */
+export async function writeItemNodes<R extends { repo: string; n: Node | null | undefined; readAt: Date }>(db: Db, reads: readonly R[]): Promise<R[]> {
+  const ok = reads.filter((r) => r.n && r.n.repository?.name === r.repo && ownedBy(r.n, r.repo));
+  if (!ok.length) return [];
+  await writeEach(db, ok.map((r) => ({ repo: r.repo, kind: r.n.__typename === "PullRequest" ? "pr" : "issue", detail: r.n.state === "OPEN" ? "full" : "light", n: r.n, readAt: iso(r.readAt) })), { force: true });
+  return ok;
 }
 
 // Lists a repo's open issues and PRs and reconciles the mirror with them. Mirror rows that are
