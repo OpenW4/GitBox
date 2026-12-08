@@ -224,11 +224,28 @@ export async function recordCarLanded(db: Db, r: {
 /** merge_repo_state.batch_size stays NOT NULL until the column is dropped; the train does not read it. */
 const BATCH_SIZE_COLUMN = 20;
 
-/** Sets the default branch head the train accepted. 1 statement. */
+/** Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen). 1 statement. */
 export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])))), { locks: [mergeDomain(repo)] });
+}
+
+/** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
+export type OutsideSeen = { head: string; at: string; first: string };
+
+/** The repo's outside push waited on, or null. 1 statement. */
+export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first"]).where("repo", "=", repo));
+  return r?.outside_sha && r.outside_at && r.outside_first ? { head: r.outside_sha, at: r.outside_at, first: r.outside_first } : null;
+}
+
+/** Sets or clears (null) the repo's outside push waited on. 1 statement. */
+export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string): Promise<void> {
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
 /** Records the runs of car `car` (a run read again replaces its row). */
