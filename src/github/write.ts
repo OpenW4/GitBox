@@ -712,7 +712,9 @@ const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullReque
 export function addLabelsMutation(count: number): string {
   const ks = Array.from({ length: count }, (_, k) => k);
   const decl = ks.flatMap((k) => [`$i${k}: ID!`, `$l${k}: [ID!]!`]);
-  const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { clientMutationId }`);
+  // The item as the write left it, so the mirror can take the change without reading the item again (src/labels/github.ts).
+  const after = "updatedAt labels(first: 10) { nodes { name } }";
+  const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { labelable { ... on Issue { ${after} } ... on PullRequest { ${after} } } }`);
   return `mutation(${decl.join(", ")}) { ${body.join("\n")} }`;
 }
 
@@ -803,8 +805,11 @@ export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: s
 
 export type LabelWrite = { number: number; id: string; labelIds: string[]; names: string[]; /** The guard that let this item's labels through (an item grant, or the repo grant of a conversation card). */ g: GuardedItem | GuardedRepo };
 
-/** Adds labels to several items in one request. One row per item: labelled with the names, or the failure. Returns the numbers that succeeded. */
-export async function addLabels(w: Writer, q: Querier, repo: string, items: LabelWrite[], retry: Retry = direct, details: Details = {}): Promise<number[]> {
+/** An item whose labels were added, with its labels and update time as GitHub answered the write (null when it gave none). */
+export type LabelApplied = { number: number; labels: string[] | null; updatedAt: string | null };
+
+/** Adds labels to several items in one request. One row per item: labelled with the names, or the failure. Returns the items that succeeded. */
+export async function addLabels(w: Writer, q: Querier, repo: string, items: LabelWrite[], retry: Retry = direct, details: Details = {}): Promise<LabelApplied[]> {
   for (const it of items) covers(it.g, repo, it.number);
   // Items of different lanes go out in separate requests, each with its own token.
   const app = await filterSeq(items, async (it) => await inAppLane(w, it.g));
@@ -837,10 +842,12 @@ export async function addLabels(w: Writer, q: Querier, repo: string, items: Labe
     await forEachSeq(items, async (it, k) => await finish(w, ids[k]!, await det(it), msg, k === items.length - 1));
     throw e;
   }
-  const done: number[] = [];
+  const done: LabelApplied[] = [];
   await forEachSeq(items, async (it, k) => {
-    if (d && d[`m${k}`] !== null && d[`m${k}`] !== undefined) {
-      done.push(it.number);
+    const m = d?.[`m${k}`] as { labelable?: { updatedAt?: unknown; labels?: { nodes?: ({ name?: unknown } | null)[] } } | null } | null | undefined;
+    if (m !== null && m !== undefined) {
+      const l = m.labelable;
+      done.push({ number: it.number, labels: Array.isArray(l?.labels?.nodes) ? l.labels.nodes.flatMap((x) => (typeof x?.name === "string" ? [x.name] : [])) : null, updatedAt: typeof l?.updatedAt === "string" ? l.updatedAt : null });
       await finish(w, ids[k]!, await det(it), undefined, k === items.length - 1);
     } else await finish(w, ids[k]!, await det(it), "GitHub did not apply the labels", k === items.length - 1);
   });

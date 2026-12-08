@@ -93,7 +93,13 @@ export type LocalPatch =
   | { kind: "merged"; repo: string; number: number; at: string }
   | { kind: "state"; repo: string; number: number; state: "CLOSED" | "MERGED"; at?: string }
   /** `stage` is the log row of the label write (`planner.addStageEvents`), written in the same transaction. */
-  | { kind: "labels"; repo: string; number: number; labels: string[]; stage?: { at: string; actor: string | null; note: string | null } }
+  /**
+   * `updatedAt`: GitHub's update time of the item before (`before`, read live just before the write) and after (`after`, from the
+   * write's answer) AutoCraft's own label write. The mirror takes `after` only when it already held the item at `before`, so a
+   * change by someone else between the mirror's read and that live read is not marked as stored. A change between the live read and
+   * the write is inside `after`: it is marked as stored without being read, a short window the poll and the item's next change close.
+   */
+  | { kind: "labels"; repo: string; number: number; labels: string[]; stage?: { at: string; actor: string | null; note: string | null }; updatedAt?: { before: string; after: string } }
   | { kind: "base"; repo: string; number: number; baseRef: string; by?: string; head: string; keepDiff?: boolean }
   | { kind: "live"; repo: string; number: number; pr: LivePr; at: string };
 
