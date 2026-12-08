@@ -106,7 +106,7 @@ test("a later wake of the run in the same process skips the kept environments, r
   assert.equal(fourth.repo("app"), undefined, "no wake, nothing kept");
 });
 
-test("the steer record a stop check read is served to the turn's steering once, and a write to it is seen at the next look", async () => {
+test("the steer record is read at each read of the steering, so a write after a stop check is seen", async () => {
   const s = await setup();
   const rows = new RunRows(s.db, s.task.id, s.run.id);
   await s.wake(rows);
@@ -115,10 +115,8 @@ test("the steer record a stop check read is served to the turn's steering once, 
   assert.ok(await saveSteerRecord(s.db, s.run.id, record));
   // The steering's next read looks again: the record written since the last look.
   assert.deepEqual(await rows.steerRecord(), record);
-  // A stop check before a turn reads it; the turn's steering gets that read without a statement of its own.
-  assert.ok(await saveSteerRecord(s.db, s.run.id, { ...record, at: 2 }));
+  // A stop check (a look) then a write: the steering's read is not answered from that look.
   await rows.taskState();
-  const served = await s.db.meter(() => rows.steerRecord());
-  assert.equal(served.stats.statements, 0);
-  assert.equal(served.value?.at, 2);
+  assert.ok(await saveSteerRecord(s.db, s.run.id, { ...record, at: 2 }));
+  assert.equal((await rows.steerRecord())?.at, 2);
 });

@@ -961,6 +961,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
     const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
+    // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.
+    rows.dropSlow();
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
       ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),

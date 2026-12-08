@@ -1065,7 +1065,7 @@ export const RUN_ROW_TOPICS = { task: "core", steer: "core", workspace: "workspa
 export type RunRowPart = keyof typeof RUN_ROW_TOPICS;
 
 /**
- * What a wake of a task run (its job resumed or woken from a park) reads beside the kept parts: the item's sessions, the run's
+ * What a wake of a task run (each start of its job: the first, a resume after a restart, or a wake from a park) reads beside the kept parts: the item's sessions, the run's
  * passes record, the calls `callIds` with the session each continues and the prompt it was queued with, the calls bound to the
  * workspace, the environments, the repo and the item (its `ref` row).
  */

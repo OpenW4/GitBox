@@ -153,7 +153,7 @@ export function steerTracker(db: Db, task: Task, runId: number, read: () => Prom
   // The record (its `at`) each call of this executor took the note of, for a follow-up that continues one of them.
   const informed = new Map<number, number>();
   let unsure = false;
-  // `read`: the record as it is now; the run's kept rows (src/task/run-rows.ts) serve the one their stop check read just before a turn.
+  // `read`: the record as it is now (the run's kept rows, src/task/run-rows.ts, look again for each read).
   const active = async (): Promise<ReviewSteer | null> => {
     const r = await read().catch(() => { unsure = true; return undefined; });
     return r && !r.unchanged ? r : null;

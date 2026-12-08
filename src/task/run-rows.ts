@@ -3,11 +3,13 @@
 // (src/data/task RUN_ROW_TOPICS) and, in the same statement, only the rows whose topic's counter moved since they were read
 // (readRunRows), so a look costs one statement and reads a row again only after a write to its table committed.
 //
-// A wake of the run (its job resumed after a restart or woken from a park) looks once more widely (`wake`): in the same statement
+// A wake of the run (every start of its job: its first, one resumed after a restart, or one woken from a park) looks once more widely (`wake`): in the same statement
 // it also reads the item's sessions, the run's passes record, its call with the session it continues and the prompt it was queued
 // with, the calls bound to the run's workspace, and the environments, the repo and the item. The resume path takes these instead
 // of a read of its own each (src/task/session.ts cutOff, the turn that adopts the call, the item's inputs, the turn's prompt), each
-// once: a later read of the same thing reads again. The environments, the repo and the item change seldom: they are kept per
+// once, except the call's origin (fixed when the call is queued, so it is served on every read): a later read of the same thing
+// reads again. A first start that waits for its workspace drops the environments, the repo and the item (`dropSlow`), so its
+// inputs read them after the wait. The environments, the repo and the item change seldom: they are kept per
 // database handle and run, so the run's next wake in the same process skips reading them again while their counters stand; they
 // are dropped when the run ends (`end`), and the oldest are dropped past KEPT_RUNS_MAX runs (a run that parked here may end in
 // another process).
@@ -40,7 +42,7 @@ const keptOf = (db: Db, runId: number): Kept => {
   return k;
 };
 
-/** What a wake read that is served once (its first reader takes it). */
+/** What a wake read that is served once (its first reader takes it), except the calls' origins (`origin`). */
 type Once = {
   sessions?: ItemSession[]; calls: Map<number, CallSummary | null>; origins: Map<number, CallOrigin | null>; bound: Map<number, BoundCall[]>; pass?: PassRecord | null;
   envs?: EnvRecord[]; repos: Map<string, RepoRow | null>; items: Map<string, ItemOf<"ref"> | null>; workspaces: Map<number, WorkspaceRow | null>;
@@ -55,8 +57,6 @@ export class RunRows {
   #workspaceId: number | null = null;
   #workspace: WorkspaceRow | null | undefined;
   #steer: ReviewSteer | null | undefined;
-  /** The steer record of the last look, not yet served: the stop check before a turn reads it for the turn's steering. */
-  #steerFresh = false;
   #seqs: Partial<Record<RunRowPart, number>> = {};
   #once: Once = { calls: new Map(), origins: new Map(), bound: new Map(), repos: new Map(), items: new Map(), workspaces: new Map() };
 
@@ -91,7 +91,6 @@ export class RunRows {
       this.#steer = r.steer;
       this.#seqs.steer = r.seqs.steer;
     }
-    this.#steerFresh = this.#steer !== undefined;
     if (!wake) return;
     const envs = r.envs ?? kept?.envs?.value, repo = r.repo !== undefined ? r.repo : kept?.repo?.value, itemRow = r.item !== undefined ? r.item : kept?.item?.value;
     if (kept) {
@@ -135,13 +134,13 @@ export class RunRows {
   }
 
   /**
-   * The run's steer record: the one the last look read, when no reader took it yet (the stop check just before a turn looked), else
-   * as it is now (one look).
+   * The run's steer record as it is now (one look). Never the record of an earlier look: sibling passes share these rows, and the
+   * stop check of a turn is followed by placing inputs and routing, so a look made for one reader may be older than a write the
+   * next reader must see.
    */
   async steerRecord(): Promise<ReviewSteer | null> {
     if (this.runId === null) throw new Error(`task ${this.taskId}: the run's rows are kept without its run`);
-    if (!this.#steerFresh) await this.#look(null);
-    this.#steerFresh = false;
+    await this.#look(null);
     return this.#steer ?? null;
   }
 
@@ -197,6 +196,13 @@ export class RunRows {
   /** Item `key`'s `ref` row as the wake read or kept it (null: not mirrored); undefined as for `envs`, or for another item. */
   item(key: ItemKey): ItemOf<"ref"> | null | undefined {
     return take(this.#once.items, keyOf(key));
+  }
+
+  /** Drops the environments, repo and item the wake read: a run that waits for its workspace reads them again after the wait. */
+  dropSlow(): void {
+    delete this.#once.envs;
+    this.#once.repos.clear();
+    this.#once.items.clear();
   }
 
   /** The run ended: what its wakes kept is dropped. */

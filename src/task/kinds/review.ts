@@ -414,7 +414,7 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   // that someone else's push kept running is steered to the new head (src/task/review/steer.ts): its result says when it covers it.
   run: async (db, task, run, deps) => {
     if (task.scope === "post-merge" || isIssueReview(task)) return await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session));
-    // The steering reads the run's steer record from the rows the run keeps, which its stop check before each turn reads.
+    // The steering reads the run's steer record through the rows the run keeps: one look for each read.
     const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
     const steer = steerTracker(db, task, run.id, () => rows.steerRecord());
     return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
