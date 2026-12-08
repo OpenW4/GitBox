@@ -121,8 +121,10 @@ export type ItemResponse = ItemFacts & StateFields & {
   /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
   heldOutside: boolean;
   /**
-   * The waiting task's place in its resource's queue (View.wait): `text` the line, `order` the dispatcher's order key for staff (null
-   * for other readers). Null when nothing it waits for has a queue, or the item is veiled.
+   * What the item's work waits on now (View.wait): the waiting task's place in its resource's queue, a build task no environment takes
+   * and why (no place), or, for a running task, what runs for it (a model call, a build task) or that nothing live does. `text` the
+   * line, `order` the dispatcher's order key for staff (null for other readers, and empty when the line has no order). Null when
+   * nothing it waits for has a queue and no run's activity is known, or the item is veiled.
    */
   wait: { text: string; order: string | null } | null;
   /** Staff only, for an item with a queued model task: for each Task Runner login its route considers, whether it takes the task now and why not. */
@@ -411,8 +413,8 @@ export type MonitorFinding = {
   firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
   outside?: { items: ItemKey[]; count: number };
 };
-/** A read of the monitor that failed: the stall, rate, question and train records, the health checks or the Task Runner waits. */
-export type MonitorUnread = "records" | "health" | "runner-waits";
+/** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items or the Task Runners that can take their work. */
+export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners";
 /** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
 export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };
 /** Capacity (staff only): Task Runners and call slots, model calls waiting and the oldest wait, build and workspace pod room. */
@@ -432,13 +434,14 @@ export type MonitorResponse = {
 /** One of the reader's open items: its state, since when it is in it, and what its work waits on now (or the state sentence). */
 export type MonitorWork = { item: string; state: string; since: string | null; now: string };
 /**
- * The reader's own open work (`items`, the last changed of `total`: the working, waiting and asking items they started or approved
- * and those with a live task they asked for) and the Task Runners that can take it (`room`): other users' ready runners whose settings take work a
- * person starts in the reader's repos (`shared`, tried first), the reader's own (`own`, the fallback), the model calls waiting and
- * the oldest. `shared.users` names each user's runners for staff only.
+ * The reader's own open work (`items`, the last changed of `total`: the working, waiting and asking items they started, approved or
+ * hold and those with a live task they asked for; with `capped`, `total` is at least that, as only the newest 200 are read) and the
+ * Task Runners that can take it (`room`): other users' ready runners whose settings take work a person starts in the reader's repos
+ * (only the one repo asked for, when the monitor has one; `shared`, tried first), the reader's own (`own`, the fallback), the model calls
+ * waiting in those repos and the oldest. `shared.users` names each user's runners for staff only.
  */
 export type MonitorYou = {
-  items: MonitorWork[]; total: number;
+  items: MonitorWork[]; total: number; capped: boolean;
   room: {
     shared: { runners: number; slots: number; free: number; nearQuota: number; users?: { login: string; runners: number; slots: number; free: number; nearQuota: number }[] };
     own: { connected: number; runners: number; slots: number; free: number; nearQuota: number };

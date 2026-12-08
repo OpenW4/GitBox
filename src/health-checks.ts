@@ -272,36 +272,51 @@ async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
 }
 
 /**
- * `build-queue`: build tasks queued longer than THRESHOLDS.taskQueuedMs, sorted by why they wait (src/sched/build-queue-why.ts): a
- * job that already ended, no environment that takes them (with the claim's reason), or room: build pods or workers all busy, or
- * free while no claim came. Warn while an environment reports, fail while none does.
+ * `build-queue`: build tasks queued longer than THRESHOLDS.taskQueuedMs. Staff read them sorted by why they wait
+ * (src/sched/build-queue-why.ts): a job that already ended, no environment that takes them (with the claim's reason), or room:
+ * build pods or workers all busy, or free while no claim came. Viewers get the count only: the reasons name repos and items.
+ * Warn while an environment reports, fail while none does. The sorting is a claim read, so the unauthenticated probe skips it and
+ * the others reuse one for QUEUE_WHY_KEEP_MS.
  */
-async function queueCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
+async function queueCheck({ db, nowMs, f, probe }: CheckCtx): Promise<Check[]> {
   // Private tasks that no confidential environment can take are the confidential-env check's.
   const excludePrivate = f.confidentialReadyAt === null;
   const r = excludePrivate ? f.queued.withoutPrivate : f.queued.all;
   if (!r.n) return [ok("build-queue", "/envs")];
   const anyUp = f.envs.some((e) => seenRecently(e, nowMs));
-  const why = await queueWhy(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n }).catch((e: unknown) => {
+  const head = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)}`;
+  const brief = `${head} for a worker or build pod capacity`;
+  const why = probe ? undefined : await queueWhyKept(db, { nowMs, olderThan: new Date(nowMs - THRESHOLDS.taskQueuedMs).toISOString(), excludePrivate, n: r.n });
+  const text = why === undefined ? brief : `${head}: ${why ? queueWhyText(why) : "why they wait could not be read"}`;
+  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text: clip(text, 400), brief, since: r.oldest, to: "/envs" }];
+}
+
+/** How long a sorting of the waiting build tasks is reused. */
+const QUEUE_WHY_KEEP_MS = 60_000;
+const keptQueueWhy = new WeakMap<Db, { key: string; at: number; why: Promise<QueueWhy | null> }>();
+
+/** queueWhy, null when it could not be read, reused for QUEUE_WHY_KEEP_MS while the same tasks wait. */
+function queueWhyKept(db: Db, o: { nowMs: number; olderThan: string; excludePrivate: boolean; n: number }): Promise<QueueWhy | null> {
+  const key = `${o.excludePrivate}:${o.n}`;
+  const kept = keptQueueWhy.get(db);
+  if (kept && kept.key === key && o.nowMs - kept.at >= 0 && o.nowMs - kept.at < QUEUE_WHY_KEEP_MS) return kept.why;
+  const why = queueWhy(db, o).catch((e: unknown) => {
     console.error(`health: build queue not sorted: ${(e as Error)?.message ?? e}`);
     return null;
   });
-  const text = `${r.n} build task${r.n === 1 ? " has" : "s have"} waited over ${minutes(THRESHOLDS.taskQueuedMs)}: ${why ? queueWhyText(why) : "why they wait could not be read"}`;
-  return [{ id: "build-queue", state: anyUp ? "warn" : "fail", text: clip(text, 400), brief: clip(text, 400), since: r.oldest, to: "/envs" }];
+  keptQueueWhy.set(db, { key, at: o.nowMs, why });
+  return why;
 }
 
 /** The parts of a QueueWhy in words, largest first. */
 export function queueWhyText(w: QueueWhy): string {
   const parts: { n: number; text: string }[] = [];
-  if (w.orphans) parts.push({ n: w.orphans, text: `${w.orphans} belong${w.orphans === 1 ? "s" : ""} to a job that already ended` });
+  const s = (n: number): string => (n === 1 ? "s" : "");
+  if (w.orphans) parts.push({ n: w.orphans, text: `${w.orphans} belong${s(w.orphans)} to a job that already ended` });
   for (const [reason, n] of w.refused) parts.push({ n, text: `${n} no environment takes (${reason})` });
-  if (w.claimable) {
-    const room = w.room;
-    const free = room ? room.slots - room.running : null;
-    parts.push({ n: w.claimable, text: room === null ? `${w.claimable} wait${w.claimable === 1 ? "s" : ""} for a worker or build pod`
-      : free !== null && free > 0 ? `${w.claimable} wait${w.claimable === 1 ? "s" : ""} for a claim although ${free} of ${room.slots} build slots are free`
-      : `${w.claimable} wait${w.claimable === 1 ? "s" : ""} for build pod capacity (all ${room.slots} busy)` });
-  }
+  if (w.claimFree) parts.push({ n: w.claimFree, text: `${w.claimFree} wait${s(w.claimFree)} for a claim although ${w.freeSlots} build slot${w.freeSlots === 1 ? " is" : "s are"} free on environments that take them` });
+  const busy = w.claimable - w.claimFree;
+  if (busy) parts.push({ n: busy, text: `${busy} wait${s(busy)} for build pod capacity (every environment that takes them is busy)` });
   if (w.unread) parts.push({ n: w.unread, text: `${w.unread} past the tasks the claim reads` });
   return parts.sort((a, b) => b.n - a.n).map((p) => p.text).join("; ");
 }

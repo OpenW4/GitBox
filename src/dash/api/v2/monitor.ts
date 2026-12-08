@@ -9,10 +9,10 @@ import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
 import { capacity, service } from "./overview.ts";
-import type { MonitorCapacity, MonitorResponse, MonitorWork, MonitorYou } from "./shapes.ts";
+import type { MonitorCapacity, MonitorResponse, MonitorUnread, MonitorWork, MonitorYou } from "./shapes.ts";
 import { itemsOfLogin, loadItemRows } from "../../../data/item/index.ts";
 import { countQueuedCalls } from "../../../data/runners/index.ts";
-import { itemId, type View } from "../../../item/contract.ts";
+import { itemId, type ItemKey, type View } from "../../../item/contract.ts";
 import { views } from "../../../item/view.ts";
 import { loadView } from "../../../remote/view.ts";
 import { readerRoom, type RoomCount } from "../../../runner/core-route.ts";
@@ -39,45 +39,61 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const repo = req.query.get("repo") || null;
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
-  const [found, capacity, you] = await Promise.all([
+  const [found, capacity, work] = await Promise.all([
     findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff, quiet: r.quiet }, console.log),
     r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
-    yourWork(db, req.user.login, { repos: readable, quiet: r.quiet, staff: r.staff, nowMs }),
+    yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, nowMs }),
   ]);
-  return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, capacity, you };
+  const { unread, ...you } = work;
+  return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread], capacity, you };
 }
 
 /** How many of the reader's open items the monitor lists with their current wait. */
 export const YOUR_ITEMS = 15;
 
+/** How many of the reader's newest items the monitor reads before it leaves out those in repos or quiet PRs they may not see; more is `capped`. */
+const YOUR_READ = 200;
+
 /**
  * The reader's own open work and the Task Runners that can take it (MonitorYou). The items are the working, waiting and asking ones
- * they started or approved and those with a live task they asked for, in the repos they see (quiet PRs left out for a reader without internals), newest
- * change first; each with what its work waits on now as the item page reads it (views with waits: the queue place, a build task no
- * environment takes and why, what runs for a running task) or else its state sentence (the public one for a reader without internals).
- * A failed read of the Task Runners leaves `room` null.
+ * they started, approved or hold and those with a live task they asked for, in the repos they see (only `repo` when it is given;
+ * quiet PRs left out for a reader without internals), newest change first; each with what its work waits on now as the item page
+ * reads it (views with waits: the queue place, a build task no environment takes and why, what runs for a running task) or else
+ * its state sentence (the public one for a reader without internals). A read that fails is named in `unread` and leaves its part
+ * empty (the items) or `room` null; the other parts are kept.
  */
-export async function yourWork(db: Db, login: string, o: { repos: readonly string[]; quiet: ReadonlySet<string>; staff: boolean; nowMs: number }): Promise<MonitorYou> {
+export async function yourWork(db: Db, login: string, o: { repos: readonly string[]; repo?: string | null; quiet: ReadonlySet<string>; staff: boolean; nowMs: number }): Promise<MonitorYou & { unread: MonitorUnread[] }> {
+  const unread = new Set<MonitorUnread>();
+  const left = <T,>(what: MonitorUnread, name: string, instead: T) => (e: unknown): T => {
+    unread.add(what);
+    console.error(`monitor: ${name} not read: ${(e as Error)?.message ?? e}`);
+    return instead;
+  };
+  const repos = o.repo ? o.repos.filter((r) => r === o.repo) : o.repos;
   const [keys, room] = await Promise.all([
-    itemsOfLogin(db, login, ["working", "waiting", "asking"], 200, { requested: true }),
-    roomFor(db, login, o).catch((e: unknown) => { console.error(`monitor: Task Runners not read: ${(e as Error)?.message ?? e}`); return null; }),
+    itemsOfLogin(db, login, ["working", "waiting", "asking"], YOUR_READ, { requested: true }).catch(left("your-work", "your items", [] as ItemKey[])),
+    roomFor(db, login, { ...o, repos }).catch(left("task-runners", "Task Runners", null)),
   ]);
-  const seen = new Set(o.repos);
+  const seen = new Set(repos);
   const mine = keys.filter((k) => seen.has(k.repo) && !o.quiet.has(itemId(k)));
   const shown = mine.slice(0, YOUR_ITEMS);
-  const rows = await loadItemRows(db, shown);
-  const got = rows.size ? await views(db, shown, { waits: true, history: false }, rows) : new Map<string, View>();
+  const got = await (async () => {
+    const rows = await loadItemRows(db, shown);
+    return { rows, views: rows.size ? await views(db, shown, { waits: true, history: false }, rows) : new Map<string, View>() };
+  })().catch(left("your-work", "your items' waits", null));
   const items = shown.flatMap((k): MonitorWork[] => {
-    const v = got.get(itemId(k)), row = rows.get(itemId(k));
+    const v = got?.views.get(itemId(k)), row = got?.rows.get(itemId(k));
     if (!v || !row) return [];
     const since = row.state === "waiting" ? row.wait?.since ?? null : row.state === "asking" ? v.question?.askedAt ?? null
       : row.state === "working" ? v.task?.since ?? null : null;
     return [{ item: itemId(k), state: v.label, since, now: v.wait?.text ?? (o.staff ? v.line : v.public) }];
   });
-  return { items, total: mine.length, room };
+  // Items with no view or row are not counted: they are not open items to show.
+  const total = got ? mine.length - (shown.length - items.length) : mine.length;
+  return { items, total, capped: keys.length >= YOUR_READ, room, unread: [...unread] };
 }
 
-/** The Task Runners that can take `login`'s work in `repos` now (readerRoom), and the model calls waiting in those repos. 2 waves. */
+/** The Task Runners that can take `login`'s work in `o.repos` now (readerRoom), and the model calls waiting in those repos. 2 waves. */
 async function roomFor(db: Db, login: string, o: { repos: readonly string[]; staff: boolean; nowMs: number }): Promise<MonitorYou["room"]> {
   const [v, waiting] = await db.together(() => Promise.all([loadView(db, o.nowMs), countQueuedCalls(db, o.repos)]));
   const room = readerRoom({ ...v, pending: new Map(), interactivePending: new Map() }, login, o.repos);

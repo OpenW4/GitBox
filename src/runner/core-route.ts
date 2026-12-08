@@ -424,32 +424,39 @@ export type RoomCount = { runners: number; slots: number; free: number; nearQuot
  * The Task Runners that can take `reader`'s work now in `repos`: `shared`, per other user, the ready runners whose settings take a
  * task a person starts (review, fix-up or implement) in at least one of the repos, as the routing tries them first (runnerRoute:
  * takesUnasked, then the login's room for a person's task); `own`, the reader's own runners (`connected`: a fresh status), the
- * fallback when no shared runner has room. Free slots count leases only, not runs bound without a call yet. Pure.
+ * fallback when no shared runner has room. A login's runners count (`runners`) only where the routing's own reading of its room
+ * gets to numbers: on the first of `repos` where it has write permission, a login not renewing, a helper new enough and a model of
+ * the tier; else it counts none. Free slots count leases only, not runs bound without a call yet. Pure.
  */
 export function readerRoom(v: RouteView, reader: string, repos: readonly string[]): { shared: (RoomCount & { login: string })[]; own: RoomCount & { connected: number } } {
   const s = v.snapshot, me = lower(reader);
-  const count = (login: string, repo: string | undefined, kind: TaskKind): RoomCount => {
+  type Where = { repo: string; kind: TaskKind };
+  // The login's room in the first of `where` its runners get to count in (loginRead has numbers: write permission on the repo, a login
+  // not renewing, a helper new enough, a model of the tier): the runners the gates refuse are no room, and count for none.
+  const count = (login: string, where: readonly Where[]): RoomCount => {
     const key = lower(login);
-    const ready = s.runners.filter((r) => lower(r.login) === key && takesCalls(r) && freshReady(s, r, v.now) && isActive(r, v.now));
-    const n = repo === undefined ? null : loginRead(v, login, repo, tiersFor(kind, null), "slots", true).numbers;
-    const reserve = settingsOf(s, login).reserve;
-    return { runners: ready.length, slots: n?.slots ?? 0, free: n?.free ?? 0, nearQuota: ready.filter((r) => nearQuota(r, reserve)).length };
+    for (const { repo, kind } of where) {
+      const n = loginRead(v, login, repo, tiersFor(kind, null), "slots", true).numbers;
+      if (!n) continue;
+      const ready = s.runners.filter((r) => lower(r.login) === key && takesCalls(r) && freshReady(s, r, v.now) && isActive(r, v.now));
+      const reserve = settingsOf(s, login).reserve;
+      return { runners: ready.length, slots: n.slots, free: n.free, nearQuota: ready.filter((r) => nearQuota(r, reserve)).length };
+    }
+    return { runners: 0, slots: 0, free: 0, nearQuota: 0 };
   };
   const shared: (RoomCount & { login: string })[] = [];
   for (const login of loginsOf(s)) {
     if (lower(login) === me) continue;
     const st = settingsOf(s, login);
-    let found: { repo: string; kind: TaskKind } | null = null;
-    for (const repo of repos) {
+    const where = repos.flatMap((repo): Where[] => {
       const kind = STARTED_KINDS.find((k) => takesUnasked(st, login, { repo, kind: k, scope: null, row: null, asker: reader }));
-      if (kind) { found = { repo, kind }; break; }
-    }
-    if (!found) continue;
-    const c = count(login, found.repo, found.kind);
+      return kind ? [{ repo, kind }] : [];
+    });
+    const c = count(login, where);
     if (c.runners > 0) shared.push({ login, ...c });
   }
   const connected = s.runners.filter((r) => lower(r.login) === me && takesCalls(r) && r.reportedAt !== null && r.reportedAt >= v.now - STATUS_FRESH_MS).length;
-  return { shared, own: { connected, ...count(reader, repos[0], "review") } };
+  return { shared, own: { connected, ...count(reader, repos.map((repo): Where => ({ repo, kind: "review" }))) } };
 }
 
 /**

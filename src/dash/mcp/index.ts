@@ -281,7 +281,7 @@ export const TOOLS = [
   },
   {
     name: "monitor",
-    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours); your work: each open item you started or approved or that has a live task you asked for, with what it waits on now (a model call queued or running, a build task queued with its place or why no environment takes it, a question, CI, or nothing live) and since when; the Task Runner line for every reader: how many other people's runners take your work now, their free call slots, whether one is near its plan limit, and your own runners, which you need only when no shared runner takes your work; and, for staff, the capacity of all of AutoCraft (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Use it to answer whether your work is moving and why not. One stuck item is not AutoCraft stalled: a stall of AutoCraft as a whole shows as its own problem. Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
+    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours); your work: up to 15 of your open items (working, waiting or asking) that you started, approved or hold or that have a live task you asked for, with what it waits on now (a model call queued or running, a build task queued with its place or why no environment takes it, a question, CI, or nothing live) and since when; the Task Runner line for every reader: how many other people's runners take your work now, their free call slots, whether one is near its plan limit, and your own runners, which you need only when no shared runner takes your work; and, for staff, the capacity of all of AutoCraft (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Use it to answer whether your work is moving and why not. One stuck item is not AutoCraft stalled: a stall of AutoCraft as a whole shows as its own problem. Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -339,7 +339,7 @@ export const WORKFLOW_READ_TOOLS = [
   },
   {
     name: "my_items",
-    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight. monitor says what each of them waits on now.",
+    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight. monitor says what up to 15 of the working, waiting and asking ones wait on now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -567,7 +567,7 @@ export const WORK_READ_TOOLS = [
 export const RUNNER_TOOLS = [
   {
     name: "list_runners",
-    description: "Your user's own Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry. Work you start runs on other people's shared runners first, so none of your own is needed while they take it: monitor's Task Runner line says which can take your work now.",
+    description: "Your user's own Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry. Work you start runs on other people's shared runners first, so none of your own is needed while one of them takes it and has a free slot: monitor's Task Runner line says which can take your work now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -1770,7 +1770,7 @@ async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
 /** How to read the monitor's text, ahead of it. */
 const MONITOR_LEGEND = [
   "How to read it: each problem line gives its key, impact (items blocked times hours), how many items it blocks, how long since its oldest evidence and how many pieces of evidence were seen; problems it causes are folded under it.",
-  "A problem on some items is not a stall of AutoCraft: a stall of AutoCraft as a whole shows as its own problem (a health: key, a stalled job, a rate drop). \"your work\" says what each of your items waits on now; the Task Runner line says who can take your work.",
+  "A problem on some items is not a stall of AutoCraft: a stall of AutoCraft as a whole shows as its own problem (a stalled job; staff also see a health: key and a rate drop). \"your work\" says what each of your items waits on now; the Task Runner line says who can take your work.",
 ].join("\n");
 
 // ---- repository settings ------------------------------------------------------------

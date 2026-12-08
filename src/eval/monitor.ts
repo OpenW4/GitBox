@@ -234,7 +234,7 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
   });
 }
 
-const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits" };
+const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits", "your-work": "your work", "task-runners": "the Task Runners for your work" };
 
 /** Item references as `repo#n, …`, with how many more there are beyond those listed. */
 const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
@@ -249,7 +249,7 @@ const refList = (xs: readonly string[], more: number): string => `${xs.join(", "
  */
 export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; you?: MonitorYou }, nowMs: number): string[] {
   const ago = (t: string | null): string => (t === null ? "never" : `${dur(nowMs - Date.parse(t))} ago`);
-  const lines: string[] = r.unread.length ? [`Not read, so problems may be missing: ${r.unread.map((u) => UNREAD_NAME[u]).join(", ")}.`] : [];
+  const lines: string[] = r.unread.length ? [`Not read, so this may be incomplete: ${r.unread.map((u) => UNREAD_NAME[u]).join(", ")}.`] : [];
   const head = (f: MonitorFinding): string => `${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  ${f.count} seen`;
   const folded = (f: MonitorFinding): MonitorFinding[] => f.folded.flatMap((x) => [x, ...folded(x)]);
   for (const f of r.findings) {
@@ -277,7 +277,7 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
   for (const t of r.trains) lines.push(`landing queue ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
   if (r.you) {
     const y = r.you;
-    lines.push(`your work: ${y.total} open item${y.total === 1 ? "" : "s"}${y.total > y.items.length ? `, the ${y.items.length} changed last listed` : ""}${y.total ? ", each with what it waits on now:" : ""}`);
+    lines.push(`your work: ${y.capped ? "at least " : ""}${y.total} open item${y.total === 1 && !y.capped ? "" : "s"}${y.total > y.items.length ? `, the ${y.items.length} changed last listed` : ""}${y.total ? ", each with what it waits on now:" : ""}`);
     for (const w of y.items) lines.push(`  ${w.item} ${w.state}${w.since ? ` for ${dur(nowMs - Date.parse(w.since))}` : ""}: ${w.now}`);
   }
   return lines;
@@ -292,9 +292,12 @@ export function roomLines(room: NonNullable<MonitorYou["room"]>): string[] {
   const near = (n: number): string => (n ? `, ${n} near ${n === 1 ? "its" : "their"} plan limit` : ", none near its plan limit");
   const ownText = own.connected ? `your own: ${own.runners} of ${own.connected} connected ready, ${own.free} of ${own.slots} call slots free${near(own.nearQuota)}` : "your own: none connected";
   const waiting = `${room.waiting} model call${room.waiting === 1 ? "" : "s"} waiting in your repositories${room.oldestWait ? ` (oldest since ${room.oldestWait})` : ""}`;
-  const lines = [s.runners
-    ? `Task Runners for your work: ${s.runners} shared runner${s.runners === 1 ? "" : "s"} of other people take${s.runners === 1 ? "s" : ""} it now, ${s.free} of ${s.slots} call slots free${near(s.nearQuota)}; they are tried first, so you need no runner of your own; ${ownText}; ${waiting}.`
-    : `Task Runners for your work: no shared runner of other people takes it now, so it runs on your own runners; ${ownText}${own.runners ? "" : ", so it waits until a runner is ready"}; ${waiting}.`];
+  const shared = `${s.runners} shared runner${s.runners === 1 ? "" : "s"} of other people take${s.runners === 1 ? "s" : ""} it now, ${s.free} of ${s.slots} call slots free${near(s.nearQuota)}`;
+  // Shared runners are tried first, but only one with a free slot takes the work: with every one full it goes to the reader's own runner, or waits.
+  const lines = [!s.runners
+    ? `Task Runners for your work: no shared runner of other people takes it now, so it runs on your own runners; ${ownText}${own.runners ? "" : ", so it waits until a runner is ready"}; ${waiting}.`
+    : s.free > 0 ? `Task Runners for your work: ${shared}; they are tried first, so you need no runner of your own; ${ownText}; ${waiting}.`
+    : `Task Runners for your work: ${shared}; none has a free slot now, so your work ${own.free > 0 ? "runs on your own runner" : "waits for a free slot"}; ${ownText}; ${waiting}.`];
   if (s.users?.length) lines.push(`  shared by user: ${s.users.map((u) => `${u.login} ${u.runners} runner${u.runners === 1 ? "" : "s"}, ${u.free} of ${u.slots} free${u.nearQuota ? `, ${u.nearQuota} near plan limit` : ""}`).join("; ")}`);
   return lines;
 }

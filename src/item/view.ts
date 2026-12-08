@@ -113,7 +113,7 @@ async function heldWhy(db: Db, held: ReadonlyMap<string, { item: ItemKey; call: 
 /**
  * Options of a views() read. `history: false`: the views leave out the item's event history (and who answered last), which its readers
  * do not show. `waits`: the views read each waiting task's place in its resource's queue (View.wait); only the surfaces that show one
- * item (the item page, get_item) ask, so lists and the status comment pay nothing.
+ * item (the item page, get_item) or a few (the monitor's list of the reader's own work, at most YOUR_ITEMS) ask, so lists and the status comment pay nothing.
  */
 export type ViewOptions = { ciMedianMs?: number | null; now?: string; history?: boolean; waits?: boolean };
 
@@ -220,9 +220,11 @@ function gather(row: ItemRow, o: ViewOptions, c: ChunkInputs, queues: ReadonlyMa
 function nowOf(row: ItemRow, hold: RunHold, o: { held: boolean; runner: string | null }, nowMs: number): View["wait"] {
   if (row.state !== "working" || o.held || !hold.claimedAt || hold.workspace) return null;
   // A run no Task Runner claimed (an update) does its work in its job: no live call or build is no sign of a stop there.
-  if (!hold.now && o.runner === null) return null;
-  const a: RunNow = hold.now ?? { kind: "none", since: Date.parse(hold.claimedAt) };
-  return { resource: a.kind === "build" ? "build" : "runner", ...runNowText(a, nowMs) };
+  if (!hold.now && !hold.build && o.runner === null) return null;
+  // The gate's task is queued but no queue reading placed it (past the claim's candidates, or a failed read): it is not "nothing".
+  const queued: RunNow | null = hold.build ? { kind: "build-queued", id: hold.build.id, step: hold.build.step, since: Date.parse(hold.build.queuedAt) } : null;
+  const a: RunNow = hold.now ?? queued ?? { kind: "none", since: Date.parse(hold.claimedAt) };
+  return { resource: a.kind === "build" || a.kind === "build-queued" ? "build" : "runner", ...runNowText(a, nowMs) };
 }
 
 export async function view(db: Db, item: ItemKey, o: ViewOptions = {}): Promise<View | null> {

@@ -147,6 +147,7 @@ const ALLOWED: Record<string, string> = {
   "github/write.ts:sending": ALS,
   "github/write.ts:bookedAt": PROCESS,
   "health-checks.ts:cached": CACHE,
+  "health-checks.ts:keptQueueWhy": CACHE,
   "i18n/index.ts:tables": CACHE,
   "i18n/index.ts:active": SYNC,
   "item/facts-context.ts:states": CACHE,

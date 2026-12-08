@@ -136,8 +136,8 @@ async function routingPass(db: Db, nowMs: number): Promise<AheadView> {
   return ahead;
 }
 
-/** The environments that take builds: enabled, not paused, with reported capabilities, and not the warm producer. */
-export const takesBuilds = (e: EnvRecord): boolean => e.enabled && !e.pausedReason && !!e.capabilities && !(e.kind === "kubernetes" && envSettings(e).warmWriter);
+/** The environments that take builds: enabled, online (called recently), not paused, with reported capabilities, and not the warm producer. */
+export const takesBuilds = (e: EnvRecord): boolean => e.enabled && e.online && !e.pausedReason && !!e.capabilities && !(e.kind === "kubernetes" && envSettings(e).warmWriter);
 
 /**
  * The claim's candidates (`inputs.candidates`, the queued tasks in claim order) that at least one environment taking builds would

@@ -245,7 +245,8 @@ function orderParts(o: WaitOrder): string[] {
 export function waitLineText(r: WaitRecord, nowMs: number): { text: string; order: string } {
   if (r.refused !== undefined) {
     const queued = r.since !== null ? t(", queued {d}", { d: waitedText(nowMs - r.since) }) : "";
-    return { text: t("{what}{queued}: no build environment takes it: {reason}.", { what: whatOf(r), queued, reason: r.refused }), order: t("Order: {parts}.", { parts: orderParts(r.order).join(", ") }) };
+    const parts = orderParts(r.order);
+    return { text: t("{what}{queued}: no build environment takes it: {reason}.", { what: whatOf(r), queued, reason: r.refused }), order: parts.length ? t("Order: {parts}.", { parts: parts.join(", ") }) : "" };
   }
   const details = [placeText(r), roomText(r.room), r.freesAt !== null ? t("the next frees in about {n} min", { n: Math.max(1, Math.round((r.freesAt - nowMs) / 60_000)) }) : null]
     .filter((x): x is string => x !== null);
@@ -254,12 +255,14 @@ export function waitLineText(r: WaitRecord, nowMs: number): { text: string; orde
 }
 
 /**
- * What a running task's open run does when no queue holds it: its gate's build task runs (`build`), a Task Runner runs its model call
+ * What a running task's open run does when no queue holds it: its gate's build task runs (`build`), its gate's build task is queued
+ * but the build queue's reading gave no place for it (`build-queued`), a Task Runner runs its model call
  * (`call`, `since` when it was leased), its own model call bound to no workspace waits to be leased (`call-queued`), or nothing live (`none`, `since` when the run was claimed): no model call, build task or
  * workspace start, which is a run that does not move unless its job is busy outside them.
  */
 export type RunNow =
   | { kind: "build"; id: number; step: string; since: number }
+  | { kind: "build-queued"; id: number; step: string; since: number }
   | { kind: "call"; since: number | null }
   | { kind: "call-queued"; since: number }
   | { kind: "none"; since: number };
@@ -268,6 +271,7 @@ export type RunNow =
 export function runNowText(a: RunNow, nowMs: number): { text: string; order: string } {
   switch (a.kind) {
     case "build": return { text: t("Its build task {id} ({step}) runs, for {d}.", { id: a.id, step: a.step, d: waitedText(nowMs - a.since) }), order: "" };
+    case "build-queued": return { text: t("Its build task {id} ({step}) is queued for a build environment, for {d}; its place in the queue could not be read.", { id: a.id, step: a.step, d: waitedText(nowMs - a.since) }), order: "" };
     case "call": return { text: a.since === null ? t("A Task Runner runs its model call.") : t("A Task Runner runs its model call, for {d}.", { d: waitedText(nowMs - a.since) }), order: "" };
     case "call-queued": return { text: t("Its model call waits for a Task Runner to take it, for {d}.", { d: waitedText(nowMs - a.since) }), order: "" };
     case "none": return { text: t("Nothing runs for it now: no model call, build task or workspace start is live; the run was claimed {d} ago.", { d: waitedText(nowMs - a.since) }), order: "" };

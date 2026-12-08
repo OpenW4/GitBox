@@ -387,7 +387,7 @@ test("your work names the build task a running task waits on and why no environm
   await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, call_id, turns, cost) VALUES (?, 1, 'rowan', ?, ?, 0, 0)", Number(task.id), ago(550), String(call));
   await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES ('gate-lint', 'app', 1, 'h1', 'b', ?, 0, '[]', 'queued', ?)", JSON.stringify({ toolchains: ["rust"] }), ago(519));
   const caps = JSON.stringify({ os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 100, display: false, gpu: false, toolchains: [] });
-  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, created_at) VALUES ('pods', 'Pods', 'remote', 1, 4, 'k', ?, ?)", caps, ago(9000));
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, last_seen_at, created_at) VALUES ('pods', 'Pods', 'remote', 1, 4, 'k', ?, ?, ?)", caps, ago(0), ago(9000));
   // The other maintainer's ready Task Runner, which takes anyone's work.
   await run("INSERT INTO access (login, role) VALUES ('rowan', 'maintainer')");
   await run("INSERT INTO mcp_tokens (id, login, token_hash, created_at, expires_at, kind, can_run) VALUES (1, 'rowan', 'h1', ?, ?, 'runner', 1)", ago(9000), new Date(now + 86_400_000).toISOString());
@@ -405,4 +405,22 @@ test("your work names the build task a running task waits on and why no environm
   assert.doesNotMatch(text, /rowan/);
   const staff = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: true, nowMs: now });
   assert.deepEqual(staff.room?.shared.users?.map((u) => u.login), ["rowan"]);
+});
+
+test("your work lists an item the reader asked a live task for although another person started it, only in the repo asked for, and its total says when it is a lower bound", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  await w.pr(2);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  for (const n of [1, 2]) await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', ?, 'pr', 'working', 'rowan', ?, 'github', 5, ?)", n, ago(600), ago(520));
+  // Only the second has a live task mae asked for: the first is no work of mae's.
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const o = { repos: ["app"], quiet: new Set<string>(), staff: false, nowMs: now };
+  const mine = await yourWork(w.db, "mae", o);
+  assert.deepEqual(mine.items.map((i) => i.item), ["app#2"]);
+  assert.equal(mine.total, 1);
+  assert.equal(mine.capped, false);
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "other" })).items, [], "the repo argument filters the reader's work too");
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "app" })).items.map((i) => i.item), ["app#2"]);
 });
