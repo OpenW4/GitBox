@@ -215,6 +215,8 @@ test("AutoCraft's own label write is not read again by its delivery or the poll,
   await w.db.prepare("UPDATE items SET updated_at = ? WHERE repo = 'app'").run(before);
   // The hour has room for one more label on an item no person started.
   await addAudit(w.db, Array.from({ length: LABEL_AUTO_PER_HOUR - 1 }, (_, i) => ({ login: "pipeline", action: "labels-apply", target: `other#${i}`, details: {} })));
+  // Writes that failed do not use the room up.
+  await addAudit(w.db, Array.from({ length: 5 }, (_, i) => ({ login: "pipeline", action: "labels-apply", target: `failed#${i}`, details: { state: "failed" } })));
   const written: number[] = [];
   const gh: Querier = validating({
     spent: 0, remaining: 5000,

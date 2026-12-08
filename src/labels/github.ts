@@ -71,11 +71,11 @@ export async function ensureLabels(client: Querier, repo: string, apply: boolean
 
 /**
  * The labels that may still be written this clock hour on items no person started (registry LABEL_AUTO_PER_HOUR, "Label pacing"),
- * and when the next hour starts (ms). One count of the hour's label writes.
+ * and when the next hour starts (ms). One count of the hour's label writes, those that failed left out (writes in flight count).
  */
 export async function labelRoom(db: Db, now: number = Date.now()): Promise<{ room: number; next: number }> {
   const hour = Math.floor(now / 3_600_000) * 3_600_000;
-  const used = await countAudit(db, { action: "labels-apply", since: new Date(hour).toISOString() });
+  const used = await countAudit(db, { action: "labels-apply", since: new Date(hour).toISOString(), not: { state: "failed" } });
   return { room: Math.max(0, LABEL_AUTO_PER_HOUR - used), next: hour + 3_600_000 };
 }
 
