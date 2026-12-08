@@ -411,10 +411,20 @@ function gatesOf(nodes: readonly NodeWrite[], readAt: string) {
   return { gates, truncated };
 }
 
-/** Stores the writer opinions of items a page found as the mirror holds them: their rows stay, the opinions are compared and written like a full write's. */
+/**
+ * Stores the writer opinions of items a page found as the mirror holds them: their rows stay, the opinions are compared and written
+ * like a full write's, and the item core hears a reviewer's changed verdict or the end of failed review reads in the same transaction.
+ */
 async function writeGatesOf(db: Db, nodes: readonly NodeWrite[], readAt: string, client?: Querier): Promise<void> {
   const { gates, truncated } = gatesOf(nodes, readAt);
-  if (gates.length) await saveGates(db, gates);
+  if (gates.length) {
+    const keys = gates.map((g) => ({ repo: g.repo, number: g.number }));
+    await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", async () => {
+      const before = await mirrorBefore(db, keys, keys);
+      await saveGates(db, gates);
+      await emitMirrorChanges(db, keys, before);
+    });
+  }
   if (client) for (const t of truncated) await readTruncatedGate(db, client, t.repo, t.number);
 }
 

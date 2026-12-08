@@ -599,3 +599,29 @@ test("an issue whose text depends on an open issue waits for it: it starts once 
     await t.close();
   }
 });
+
+test("a search page's reviewer verdict for an item the mirror already holds reaches the core like a full write's", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    // A refusal only a person's review clears: an approval the mirror stores ends it.
+    const refused = { head: "a".repeat(40), at: START, reason: "a required review is missing", canClear: false };
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by, mergeRefused: refused } } });
+    assert.ok((await loadItemRow(db, key(1)))?.mergeRefused, "the refusal is held");
+    const { syncBySearch } = await import("../src/mirror.ts");
+    const { HOME_OWNER_KEY } = await import("../src/owners.ts");
+    await saveSettings(db, [{ key: HOME_OWNER_KEY, value: TEST_OWNER }], "test");
+    await reloadRepoOwners(db);
+    const { saveGates } = await import("../src/data/mirror/checks.ts");
+    const { gateRow, writerReviews } = await import("../src/merge/writer-reviews.ts");
+    const opinion = (state: string) => ({ id: "R1", author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: START, submittedAt: START, state });
+    await saveGates(db, [gateRow("app", 1, writerReviews([opinion("CHANGES_REQUESTED")]), at(1))]);
+    // The item is stored at the update time the page shows, so it is held: its row is not written, but its review reading is.
+    const node = { __typename: "PullRequest", repository: { name: "app", owner: { login: TEST_OWNER } }, number: 1, title: "PR 1", updatedAt: START, state: "OPEN", mergeable: null, reviewDecision: null,
+      commits: { nodes: [] }, latestOpinionatedReviews: { totalCount: 1, nodes: [opinion("APPROVED")] } };
+    const c = { spent: 0, remaining: 5000 as number | null, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node] } }; } };
+    await syncBySearch(db, c as never, ["app"], at(-60), at(60).replace(/\.\d+Z$/, "Z"), []);
+    assert.equal((await loadItemRow(db, key(1)))?.mergeRefused, null, "the core heard the approval");
+  } finally {
+    await t.close();
+  }
+});
