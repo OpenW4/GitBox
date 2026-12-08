@@ -10,8 +10,9 @@
 // `emitLocal`. That link work runs once the write committed (relinkAfterMirror), after the write's events are applied: it reads
 // every open item and writes items outside the write's own.
 // The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
-// read or sent while core_v2 is off. Each event carries a key that names the change, so a change seen twice (a webhook
-// and a poll) applies once.
+// sent while core_v2 is off. `mirrorBefore` and `emitLocal` then read only the switch; `coreView`, called for every sync
+// write, still reads the core's rows and the pushes in one wave with it. Each event carries a key that names the change, so a
+// change seen twice (a webhook and a poll) applies once.
 import type { Db } from "./db/index.ts";
 import { itemId, type ItemEvent, type ItemKey, type ItemRow } from "./item/contract.ts";
 import { emit, emitOn } from "./item/events.ts";

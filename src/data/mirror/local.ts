@@ -161,8 +161,8 @@ const same = (a: unknown, b: unknown): boolean => (a ?? null) === (b ?? null) ||
  * that changed or left (an identical comment writes nothing), the writer opinions that replace the stored ones (gateReplaces), and
  * `item_reads`. The org high water is advanced last, in the same transaction, so what the sync records commits with the items or not at
  * all. An item given twice keeps its last entry. A read never replaces what a later-started read stored; a row equal to the stored
- * one writes nothing unless `force`. The queued model calls of items the write moves from open to merged or closed are withdrawn in
- * the same transaction (runners withdrawGoneItemCalls). It reads no row of another item: the logins it saw with an account id are
+ * one writes nothing unless `force` (the call's or the entry's). The queued model calls of items the write moves from open to merged
+ * or closed are withdrawn in the same transaction (runners withdrawGoneItemCalls). It reads no row of another item: the logins it saw with an account id are
  * returned for bindAuthors, after the commit. Returns what it changed (SavedItems).
  */
 export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOptions): Promise<SavedItems> {
@@ -198,6 +198,7 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         return typeof last !== "string" || !(Date.parse(last) > Date.parse(readAt(e)));
       });
       const changed = o.force ? current : current.filter((e) => {
+        if (e.force) return true;
         const s = old.get(ref(e));
         return !s || !ITEM_COLUMNS.every((c) => same(s[c], (e.row as Record<string, unknown>)[c]));
       });
@@ -224,7 +225,8 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         const after = written.has(ref(e)) ? { ...Object.fromEntries(ITEM_COLUMNS.map((c) => [c, (e.row as Record<string, unknown>)[c] ?? null])), mergeable: m } : s;
         if (after) out.after.set(ref(e), after);
       }
-      for (const { row } of changed) if (typeof row.author === "string" && typeof row.author_id === "number" && !out.authors.has(row.author)) out.authors.set(row.author, row.author_id);
+      // Unchanged rows too: a binding that failed after an earlier write's commit is made by the next read.
+      for (const { row } of current) if (typeof row.author === "string" && typeof row.author_id === "number" && !out.authors.has(row.author)) out.authors.set(row.author, row.author_id);
       // The comments of items written with them: those the read no longer lists go, new and changed ones are written.
       const byItem = new Map<RefKey, Record<string, unknown>[]>();
       for (const c of stored) (byItem.get(refKey(String(c.repo), Number(c.number))) ?? byItem.set(refKey(String(c.repo), Number(c.number)), []).get(refKey(String(c.repo), Number(c.number)))!).push(c);

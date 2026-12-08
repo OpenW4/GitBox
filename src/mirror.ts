@@ -377,7 +377,7 @@ function commentRows(repo: string, kind: Kind, n: Node, own: string[]): CommentI
 }
 
 /** One item read: its repo, kind and detail level, and the node GitHub returned. */
-type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When this node's own read started, if not the call's. */ readAt?: string };
+type NodeWrite = { repo: string; kind: Kind; detail: Detail; n: Node; /** When this node's own read started, if not the call's. */ readAt?: string; /** The call's `force`, for this item alone. */ force?: boolean };
 
 /** `force` rewrites an item and its comments even when the row is unchanged (a comment edit leaves the item row as it was). */
 /**
@@ -406,7 +406,7 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
   return section("mirror", () => writeNodesNow(...args));
 }
 
-/** Per handle: the application of the last background write's events, which the next one waits for (WriteOpts.background). */
+/** Per handle: the application of the background writes' events so far, which the next one waits for (WriteOpts.background). */
 const applying = new WeakMap<Db, Promise<void>>();
 
 async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpts = {}): Promise<void> {
@@ -422,7 +422,7 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
     coreView(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), items.filter((w) => w.kind === "pr").map((w) => ({ repo: w.repo, number: w.n.number })))]));
   // Rows are built before the write lock. An item read twice keeps its last read (the writer also keeps one entry per item).
   const entries: ItemEntry[] = section("rows", () => nodes.map((w) => ({
-    repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }),
+    repo: w.repo, kind: w.kind, detail: w.detail, row: toRow(w.repo, w.kind, w.n, w.detail), comments: w.detail === "full" ? commentRows(w.repo, w.kind, w.n, own) : [], ...(w.readAt !== undefined && { readAt: w.readAt }), ...(w.force && { force: true }),
   })));
   if (!entries.length && !opts.inside) return;
   const keys = entries.map((e) => ({ repo: e.repo, number: e.row.number }));
@@ -456,7 +456,8 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   const o = { pipeline: true, ...(background ? { afterCommit: "background" as const } : {}) };
   if (keys.length) await domainWrite(db, keys.map(itemDomain), "the mirror rows of other items", write, o);
   else await db.write(write, o);
-  if (done) applying.set(db, done);
+  // With the ones stored since this write waited: background writers on a handle overlap (the reconcile and the webhook drain).
+  if (done) applying.set(db, Promise.all([applying.get(db), done]).then(() => undefined));
   if (opts.client) for (const t of truncated) await readTruncatedGate(db, opts.client, t.repo, t.number);
 }
 
@@ -811,14 +812,16 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     const stored = await loadStoredUpdates(db, refs);
     noteMissed(stored, items);
     // An item the mirror holds at this update time (a read since, or AutoCraft's own write recorded with its time) is not
-    // written again unless a column that changes without the update time did; only its read time moves.
-    const held = new Set(items.filter((w) => holds(stored.get(`${w.repo}#${w.n.number}`), w)));
-    const fresh = items.filter((w) => !held.has(w));
+    // written again unless a column that changes without the update time did; only its read time moves. One with a queued re-read
+    // is written with its comments compared, as that re-read would (a comment edit leaves the item row as it was).
+    const queued = (w: NodeWrite): boolean => !!stored.get(`${w.repo}#${w.n.number}`)?.queued;
+    const held = new Set(items.filter((w) => !queued(w) && holds(stored.get(`${w.repo}#${w.n.number}`), w)));
+    const fresh = items.filter((w) => !held.has(w)).map((w) => (queued(w) ? { ...w, force: true } : w));
     if (fresh.length) await writeEach(db, fresh, { readAt: startedAt, inside, client, background: true });
     else if (inside) await db.write(inside);
     await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
-    // The page read these items after the deliveries queued until the run started: their re-reads would read them again.
-    await dropSyncRequestsReadBy(db, refs, startedAt);
+    // The page read these items after the deliveries queued before the run started: their re-reads would read them again.
+    await dropSyncRequestsReadBy(db, items.filter(queued).map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;
     for (const w of items) if (w.n.updatedAt > (repoNewest.get(w.repo) ?? "")) repoNewest.set(w.repo, w.n.updatedAt);
   }

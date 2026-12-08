@@ -11,7 +11,8 @@ import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } fr
 import { DRAIN_BATCH, drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
 import { CI_WAIT_CAP_MS, loadSyncState, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
-import { pollReason, queueNewItems, writeItemNode } from "../src/mirror.ts";
+import { pollReason, queueNewItems, syncBySearch, writeItemNode } from "../src/mirror.ts";
+import { setHomeOwner } from "../src/repos.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -189,6 +190,35 @@ test("a drain of the requests someone waits for leaves CI rows queued", async ()
   await drainSyncRequests(db, r.c, { only: "person" });
   assert.deepEqual(r.read, [3]);
   assert.deepEqual((await queued(db)).map((x) => x.number), [1, 2]);
+});
+
+test("a drain that nears the rate reserve inside a batch sends no read below it and leaves the rest queued", async () => {
+  const db = await scratch();
+  const numbers = Array.from({ length: DRAIN_BATCH }, (_, i) => i + 1);
+  await queueSyncRequests(db, numbers.map((n) => ({ repo: "a", number: n, event: "issues", requestedAt: ago(60) })));
+  const asked: number[] = [];
+  const c = { spent: 0, remaining: 1003 as number | null, async query() {
+    // What the runner's client looks at before it sends: below its reserve it sleeps until the reset.
+    asked.push(c.remaining!);
+    await new Promise((r) => setImmediate(r));
+    c.remaining!--;
+    return { repository: { issueOrPullRequest: null } };
+  } };
+  await drainSyncRequests(db, c);
+  assert.ok(asked.length > 0 && asked.every((n) => n >= 1000), `asked at ${asked.join(", ")}`);
+  assert.equal((await queued(db)).length, numbers.length - asked.length, "the reads not sent stay queued");
+});
+
+test("a poll that covers a queued re-read of an unchanged item stores its edited comment before it drops the request", async () => {
+  const db = await scratch();
+  await setHomeOwner(db, "t", "storytold");
+  const node = (body: string) => ({ ...issue(5), commentCount: { totalCount: 1 }, comments: { nodes: [{ id: "c1", author: { login: "x", __typename: "User" }, authorAssociation: "NONE", createdAt: "2026-01-02T00:00:00Z", body, url: "u" }] } });
+  await writeItemNode(db, "a", node("as written"), new Date(Date.now() - 120_000));
+  await queueSyncRequests(db, [{ repo: "a", number: 5, event: "issue_comment", requestedAt: ago(60) }]);
+  const search = validating({ spent: 0, remaining: 4000 as number | null, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node("edited")] } }; } });
+  await syncBySearch(db, search, ["a"], ago(600), ago(0), []);
+  assert.equal((await db.get(db.k.selectFrom("comments").select("body").where("id", "=", "c1")))!.body, "edited");
+  assert.deepEqual(await queued(db), []);
 });
 
 test("re-reading an unchanged item bumps no items topic and keeps its newest comments", async () => {

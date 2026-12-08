@@ -6,6 +6,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemDomain } from "../../db/domains.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import type { DepPin } from "../../deps/reader.ts";
 import { pinsInherited } from "../../deps/policy.ts";
 import { mainHeadsOf } from "../mirror/fragments.ts";
@@ -513,11 +514,12 @@ export async function loadRelinkRequests(db: Db, before: string, limit: number):
   return rows.map((r) => ({ ...r, id: Number(r.id), number: Number(r.number) }));
 }
 
-/** Deletes requests whose links were found. */
+/** Deletes requests whose links were found: bookkeeping rows named by id, a row write. */
 export async function removeRelinkRequests(db: Db, ids: readonly number[]): Promise<void> {
   if (!ids.length) return;
   const q = queryDb(db);
-  await db.write(async () => {
-    for (const part of kx.batches(ids)) await q.run(q.k.deleteFrom("main.relink_requests").where(kx.inList(db, "id", [...part], "bigint")));
-  });
+  const parts = kx.batches(ids);
+  await retryRows(db, () => atomically(db, parts.length, async () => {
+    for (const part of parts) await q.run(q.k.deleteFrom("main.relink_requests").where(kx.inList(db, "id", [...part], "bigint")));
+  }));
 }

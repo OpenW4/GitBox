@@ -108,7 +108,7 @@ export type ItemRowInput = ItemFull;
 /** The item columns the hash functions read. */
 export type HashFields = Pick<ItemFull, "repo" | "number" | "kind" | "title" | "body" | "additions" | "deletions" | "changed_files" | "author_association">;
 export type ItemHashes = { embed_hash: string | null; class_hash: string | null; class_scheme: string | null };
-export type ItemEntry = { repo: string; kind: ItemKind; detail: "full" | "light"; row: ItemRowInput; comments: CommentInsert[]; readAt?: string };
+export type ItemEntry = { repo: string; kind: ItemKind; detail: "full" | "light"; row: ItemRowInput; comments: CommentInsert[]; readAt?: string; /** SaveItemsOptions' `force`, for this item alone. */ force?: boolean };
 /** `gates`: readings of PRs' writer opinions to store with the items (saveGates' rule). */
 export type SaveItemsOptions = { readAt: string; force?: boolean; advanceOrgHighWater?: string; gates?: readonly GateRead[] };
 /** What saveItems changed, for the item core (src/mirror-events.ts) and the author bindings after it (bindAuthors). */
@@ -122,7 +122,7 @@ export type SavedItems = {
   comments: Map<RefKey, { before: string[]; after: { id: string; author: string | null; created_at: string | null }[] }>;
   /** Each PR given a reading of its writer opinions: the stored reading before and after. */
   gates: Map<RefKey, { before: Gate | null; after: Gate | null }>;
-  /** The logins of the written rows with their account ids, for bindAuthors. */
+  /** The logins of the page's rows, written or unchanged (not those of an older read), with their account ids, for bindAuthors. */
   authors: Map<string, number>;
 };
 
