@@ -73,10 +73,12 @@ export async function endSessionRow(db: Db, id: number, at: string): Promise<{ w
 
 /** The item's sessions, oldest first. 1 statement. */
 export async function sessionsOf(db: Db, item: ItemKey): Promise<ItemSession[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
-  return rows.map(sessionOf);
+  return sessionRowsOf(await queryDb(db).all(sessionsQuery(db, item)));
 }
+
+/** The query of sessionsOf, for a statement that reads it beside its own; sessionRowsOf maps its rows. */
+export const sessionsQuery = (db: Db, item: ItemKey) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions"))
+  .where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id");
 
 /** Every live session, for the sweep that ends those of closed or merged items. 1 statement. */
 export async function liveSessions(db: Db): Promise<ItemSession[]> {
@@ -147,10 +149,15 @@ export async function takeOverRun(db: Db, runId: number, max: number): Promise<b
     .where("id", "=", runId).where("ended_at", "is", null).where("job_ends", "<", max).returning("id")))));
 }
 
+/** The query of loadPassRecord or loadSteerRecord, for a statement that reads it beside its own; runRecordOf maps its row. */
+export const runRecordQuery = (db: Db, runId: number, record: "pass_record" | "steer_record") => queryDb(db).k.selectFrom("main.task_runs").select(record).where("id", "=", runId);
+
+/** A run's record as loadPassRecord or loadSteerRecord gives it, from runRecordQuery's row (none: the run is gone). Pure. */
+export const runRecordOf = <T extends PassRecord | ReviewSteer>(r: Raw | undefined, record: "pass_record" | "steer_record"): T | null => parse<T>(r?.[record]);
+
 /** A run's passes record (task_runs.pass_record), null when it has none. 1 statement. */
 export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord | null> {
-  const q = queryDb(db);
-  return parse<PassRecord>((await q.get(q.k.selectFrom("main.task_runs").select("pass_record").where("id", "=", runId)))?.pass_record);
+  return runRecordOf<PassRecord>(await queryDb(db).get(runRecordQuery(db, runId, "pass_record")), "pass_record");
 }
 
 /** Replaces a live run's passes record (null clears it). 1 statement. */
@@ -161,8 +168,7 @@ export async function savePassRecord(db: Db, runId: number, record: PassRecord |
 
 /** A review run's steer record (task_runs.steer_record), null when it has none. 1 statement. */
 export async function loadSteerRecord(db: Db, runId: number): Promise<ReviewSteer | null> {
-  const q = queryDb(db);
-  return parse<ReviewSteer>((await q.get(q.k.selectFrom("main.task_runs").select("steer_record").where("id", "=", runId)))?.steer_record);
+  return runRecordOf<ReviewSteer>(await queryDb(db).get(runRecordQuery(db, runId, "steer_record")), "steer_record");
 }
 
 /** Replaces a live run's steer record; false when the run has ended. 1 statement. */

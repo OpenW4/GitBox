@@ -236,6 +236,7 @@ const ALLOWED: Record<string, string> = {
   "sandbox/repo-docs.ts:heads": CACHE,
   "sandbox/session-store.ts:pruning": PROCESS,
   "task/journal.ts:current": ALS,
+  "task/run-rows.ts:keptRuns": KEYED,
   "transcripts/index.ts:sealer": SETUP,
   "transcripts/index.ts:busy": PROCESS,
   "transcripts/index.ts:storing": PROCESS,

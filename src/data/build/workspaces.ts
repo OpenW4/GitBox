@@ -234,6 +234,26 @@ export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "
   return out;
 }
 
+/**
+ * The query of liveBoundCalls for workspace `id`, for a statement that reads it beside its own: its calls that are queued or leased,
+ * the one workspaces.remote_call_id names (`alone`) and those bound by remote_calls.workspace_id. boundCallsOf maps its rows.
+ */
+export function boundCallsQuery(db: Db, id: number) {
+  const k = queryDb(db).k;
+  const primary = () => k.selectFrom("main.workspaces as w").select("w.remote_call_id").where("w.id", "=", id);
+  return k.selectFrom("main.remote_calls as c").select((eb) => ["c.id", "c.state", "c.since", "c.queued_since", eb.case().when("c.id", "in", primary()).then(1).else(0).end().as("alone")])
+    .where((eb) => eb.or([eb("c.workspace_id", "=", id), eb("c.id", "in", primary())])).where("c.state", "in", ["queued", "leased"]).orderBy("c.id");
+}
+
+/** The calls of boundCallsQuery's rows, as liveBoundCalls lists them for their workspace. Pure. */
+export function boundCallsOf(rows: readonly Record<string, unknown>[]): BoundCall[] {
+  return rows.flatMap((r) => {
+    const s = r.state;
+    if (s !== "queued" && s !== "leased") return [];
+    return [{ id: Number(r.id), state: s, alone: Number(r.alone) === 1, queuedSince: s === "queued" ? Number(r.queued_since ?? r.since) : null }];
+  });
+}
+
 /** The workspace whose tools call `callId` uses: its remote_calls.workspace_id, else the workspace whose remote_call_id it is. 1 or 2 statements. */
 export async function callWorkspaceId(db: Db, callId: number): Promise<number | null> {
   const q = queryDb(db);

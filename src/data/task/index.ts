@@ -5,10 +5,12 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { deferWakeJobs, wakeJobs, wakeKey } from "../jobs/index.ts";
-import { envWorkspacesQuery, workspacesByIdQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
+import { boundCallsOf, boundCallsQuery, envsColumns, envsOf, envWorkspacesQuery, workspacesByIdQuery, workspacesOf, type BoundCall, type EnvRecord, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
+import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
+import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
-import { liveSessionsQuery, sessionRowsOf } from "./sessions.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
@@ -1055,32 +1057,91 @@ export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
   return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
 }
 
-/** The change topics whose counters a task run's kept rows (src/task/run-rows.ts) are read at: the task's and its workspace's. */
-export const RUN_ROW_TOPICS = { task: "core", workspace: "workspaces" } as const;
+/**
+ * The change topics whose counters a task run's kept rows (src/task/run-rows.ts) are read at: its task and its steer record (task_runs
+ * is a `core` table), its workspace, and the environments (their rows only), repo and item a wake reads.
+ */
+export const RUN_ROW_TOPICS = { task: "core", steer: "core", workspace: "workspaces", envs: "envs", repo: "repos", item: "items" } as const;
+export type RunRowPart = keyof typeof RUN_ROW_TOPICS;
 
 /**
- * A task run's rows in one statement: the counters of RUN_ROW_TOPICS, the task, and workspace `workspaceId` when given. A part
- * whose topic's counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read
- * it. Inside a write transaction every part is read, as Postgres moves the counters only at commit.
+ * What a wake of a task run (each start of its job: the first, a resume after a restart, or a wake from a park) reads beside the kept parts: the item's sessions, the run's
+ * passes record, the calls `callIds` with the session each continues and the prompt it was queued with, the calls bound to the
+ * workspace, the environments, the repo and the item (its `ref` row).
  */
-export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; kept: { task?: number; workspace?: number } }): Promise<{
-  seqs: { task: number; workspace: number }; task: Task | null | undefined; workspace: WorkspaceRow | null | undefined;
-}> {
+export type RunRowsWake = { item: ItemKey; callIds: readonly number[] };
+
+/** The rows readRunRows read; a kept part it skipped is undefined, and so is a part it was not asked for. */
+export type RunRowsRead = {
+  seqs: Record<RunRowPart, number>;
+  task: Task | null | undefined;
+  workspace: WorkspaceRow | null | undefined;
+  /** The run's steer record (null: none, or the run is gone). */
+  steer?: ReviewSteer | null;
+  /** The run's passes record (null: none, or the run is gone). */
+  pass?: PassRecord | null;
+  sessions?: ItemSession[];
+  calls?: Map<number, CallSummary>;
+  origins?: Map<number, CallOrigin>;
+  bound?: BoundCall[];
+  envs?: EnvRecord[];
+  repo?: RepoRow | null;
+  item?: ItemOf<"ref"> | null;
+};
+
+/**
+ * A task run's rows in one statement: the counters of RUN_ROW_TOPICS, the task, workspace `workspaceId` when given and run
+ * `runId`'s steer record when given (its passes record too with `wake`); with `wake`, also the parts RunRowsWake names. A kept part (one of RUN_ROW_TOPICS) whose topic's
+ * counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read it. The
+ * sessions and calls have no counter of their own and are read whenever asked for. Inside a write transaction every part is read,
+ * as Postgres moves the counters only at commit.
+ */
+export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; runId?: number; wake?: RunRowsWake; kept: Partial<Record<RunRowPart, number>> }): Promise<RunRowsRead> {
   const k = queryDb(db).k;
   const fresh = db.inTransaction("write");
-  const part = (query: SelectQueryBuilder<any, any, any>, topic: string, kept: number | undefined): kx.ColumnRead => (fresh || kept === undefined ? query : {
-    query, skip: (eb) => eb(eb.fn.coalesce(eb.selectFrom("change_seq").select("seq").where("topic", "=", topic), eb.lit(0)), "=", kept),
-  });
-  const cols: Record<string, kx.ColumnRead> = {
-    seqs: k.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", Object.values(RUN_ROW_TOPICS)),
-    task: part(k.selectFrom("tasks").select(TASK_COLS).where("id", "=", o.taskId), RUN_ROW_TOPICS.task, o.kept.task),
+  const part = (query: SelectQueryBuilder<any, any, any>, name: RunRowPart): kx.ColumnRead => {
+    const kept = o.kept[name];
+    return fresh || kept === undefined ? query : {
+      query, skip: (eb) => eb(eb.fn.coalesce(eb.selectFrom("change_seq").select("seq").where("topic", "=", RUN_ROW_TOPICS[name]), eb.lit(0)), "=", kept),
+    };
   };
-  if (o.workspaceId !== null) cols.workspace = part(workspacesByIdQuery(db, [o.workspaceId]), RUN_ROW_TOPICS.workspace, o.kept.workspace);
+  const cols: Record<string, kx.ColumnRead> = {
+    seqs: k.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", [...new Set(Object.values(RUN_ROW_TOPICS))]),
+    task: part(k.selectFrom("tasks").select(TASK_COLS).where("id", "=", o.taskId), "task"),
+  };
+  if (o.workspaceId !== null) cols.workspace = part(workspacesByIdQuery(db, [o.workspaceId]), "workspace");
+  if (o.runId !== undefined) cols.steer = part(runRecordQuery(db, o.runId, "steer_record"), "steer");
+  const w = o.wake;
+  if (w) {
+    const ids = [...new Set(w.callIds)];
+    if (o.runId !== undefined) cols.pass = runRecordQuery(db, o.runId, "pass_record");
+    cols.sessions = sessionsQuery(db, w.item);
+    if (ids.length) {
+      cols.calls = callsQuery(db, ids);
+      cols.origins = callOriginsQuery(db, ids);
+    }
+    if (o.workspaceId !== null) cols.bound = boundCallsQuery(db, o.workspaceId);
+    cols.envs = part(envsColumns(db).envs, "envs");
+    cols.repo = part(reposQuery(db, { names: [w.item.repo] }), "repo");
+    cols.item = part(itemsQuery(db, [w.item], "ref"), "item");
+  }
   const r = await kx.readColumns(db, cols, "task.readRunRows");
   const seq = (t: string): number => Number((r.seqs ?? []).find((x) => x.topic === t)?.seq ?? 0);
   const task = r.task === null ? undefined : r.task[0] ? taskOf(r.task[0] as unknown as TaskDbRow) : null;
   const workspace = o.workspaceId === null ? null : r.workspace === null ? undefined : workspacesOf(r.workspace ?? []).get(o.workspaceId) ?? null;
-  return { seqs: { task: seq(RUN_ROW_TOPICS.task), workspace: seq(RUN_ROW_TOPICS.workspace) }, task, workspace };
+  const out: RunRowsRead = { seqs: Object.fromEntries(Object.entries(RUN_ROW_TOPICS).map(([name, topic]) => [name, seq(topic)])) as Record<RunRowPart, number>, task, workspace };
+  if (o.runId !== undefined && r.steer !== null) out.steer = runRecordOf<ReviewSteer>(r.steer?.[0], "steer_record");
+  if (w) {
+    if (o.runId !== undefined) out.pass = runRecordOf<PassRecord>(r.pass?.[0], "pass_record");
+    out.sessions = sessionRowsOf(r.sessions ?? []);
+    out.calls = callsOf(r.calls ?? []);
+    out.origins = new Map((r.origins ?? []).map((x) => [Number(x.id), callOriginOf(x as Parameters<typeof callOriginOf>[0])]));
+    if (o.workspaceId !== null) out.bound = boundCallsOf(r.bound ?? []);
+    if (r.envs !== null) out.envs = envsOf(r.envs ?? [], [], []);
+    if (r.repo !== null) out.repo = reposOf(r.repo ?? []).get(w.item.repo) ?? null;
+    if (r.item !== null) out.item = itemsFrom<"ref">(r.item ?? []).get(refKey(w.item.repo, w.item.number)) ?? null;
+  }
+  return out;
 }
 
 /** A task and its runs, oldest first, in one statement: what a run's end reads (its newest run, the run, its stops). */

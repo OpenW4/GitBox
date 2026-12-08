@@ -13,10 +13,17 @@ const items = (text: string): ItemRef[] => JSON.parse(text) as ItemRef[];
 /** Summaries of calls by id. 1 statement. */
 export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, CallSummary>> {
   if (!ids.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", ids, "bigint")));
+  return callsOf(await queryDb(db).all(callsQuery(db, ids)));
+}
+
+/** The query of loadCalls, for a statement that reads it beside its own; callsOf maps its rows. */
+export const callsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", [...ids], "bigint"));
+
+/** Call summaries by id, as loadCalls gives them. Pure. */
+export function callsOf(rows: readonly Record<string, any>[]): Map<number, CallSummary> {
   return new Map(rows.map((r) => [Number(r.id), { id: Number(r.id), state: r.state as CallState, error: r.error, promptId: r.prompt_id, items: items(r.items), userLogin: r.user_login, ownLane: Number(r.own_lane) === 1,
-    runId: r.run_id, since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at, jobId: r.job_id,
+    runId: r.run_id === null ? null : Number(r.run_id), since: Number(r.since), queuedSince: r.queued_since === null ? null : Number(r.queued_since), consumedAt: r.consumed_at === null ? null : Number(r.consumed_at), jobId: r.job_id === null ? null : Number(r.job_id),
     leasedAt: r.leased_at === null ? null : Number(r.leased_at) }]));
 }
 
@@ -46,20 +53,34 @@ export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersio
  * The session call `id` continues (`parentId`, null for a fresh call) and the prompt it was queued with (`stdin`: as queued, before
  * a lease rewrote it), or null when the call is gone. 1 statement.
  */
-export async function loadCallOrigin(db: Db, id: number): Promise<{ parentId: number | null; stdin: string | null } | null> {
+export async function loadCallOrigin(db: Db, id: number): Promise<CallOrigin | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select(["parent_id", "base_stdin", "bundle"]).where("id", "=", id), { alone: true, label: "runners.loadCallOrigin" });
-  if (!r) return null;
+  const r = await q.get(callOriginsQuery(db, [id]), { alone: true, label: "runners.loadCallOrigin" });
+  return r ? callOriginOf(r) : null;
+}
+
+/** What loadCallOrigin gives for a call. */
+export type CallOrigin = { parentId: number | null; stdin: string | null };
+
+/**
+ * The query of loadCallOrigin for calls `ids`, for a statement that reads it beside its own; callOriginOf maps a row. The bundle,
+ * which holds the whole stdin, is read only for a call queued with no base_stdin.
+ */
+export const callOriginsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(inList(db, "id", [...ids], "bigint"));
+
+/** A row of callOriginsQuery as loadCallOrigin gives it: the prompt from the bundle when no base_stdin was kept. Pure. */
+export function callOriginOf(r: { parent_id: unknown; base_stdin: string | null; bundle: string | null }): CallOrigin {
   let stdin = r.base_stdin;
   if (stdin === null) {
     try {
-      const s = (JSON.parse(r.bundle) as { stdin?: unknown }).stdin;
+      const s = (JSON.parse(r.bundle ?? "") as { stdin?: unknown }).stdin;
       stdin = typeof s === "string" ? s : null;
     } catch {
       stdin = null;
     }
   }
-  return { parentId: r.parent_id === null ? null : Number(r.parent_id), stdin };
+  return { parentId: r.parent_id === null || r.parent_id === undefined ? null : Number(r.parent_id), stdin };
 }
 
 /** The reply and its call; `alone` because the reply is up to 4 MB. */
