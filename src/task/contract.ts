@@ -931,6 +931,11 @@ export type KindModule = {
    * restart cut off, or a run going on from a stop, calls it again only when the run kept a record (PassContext.saved).
    */
   passes?(db: Db, c: PassContext): Promise<PassPlan | null>;
+  /**
+   * What a fresh try after an infrastructure end goes on from, of the plan state an earlier run saved (PassContext.save). Null:
+   * nothing in it is worth keeping, so the passes are planned anew. A kind without it keeps nothing.
+   */
+  carryPasses?(saved: unknown): unknown;
 };
 
 /**
@@ -941,7 +946,8 @@ export type KindModule = {
  * the report asked again of its harness session when the reply was read; only a key with no call, or one whose call ended, asks
  * afresh. `ms`: the turn's time. A `sibling` turn is a read-only call beside other siblings in the workspace, routed to any
  * runner that takes the task (src/task/session.ts). `saved`: the plan state `save` kept on the run, which a try a restart cut
- * off or a run going on from a progress stop gets back (null for a fresh try): the kind rebuilds its plan from it.
+ * off or a run going on from a progress stop gets back, and of which a fresh try after an infrastructure end gets what
+ * KindModule.carryPasses keeps (null for any other fresh try): the kind rebuilds its plan from it.
  */
 export type PassContext = {
   task: Task; input: SessionInput;
