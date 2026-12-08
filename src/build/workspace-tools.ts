@@ -396,7 +396,8 @@ export class WorkspaceSession {
         if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
         if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
         if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
-        await watch.wait(wakeListening(this.db) ? READY_FALLBACK_MS : READY_POLL_MS);
+        // Never past the limit: a workspace that sends no wake times out at READY_LIMIT_MS, not a fallback later.
+        await watch.wait(Math.min(wakeListening(this.db) ? READY_FALLBACK_MS : READY_POLL_MS, from + READY_LIMIT_MS + 1 - Date.now()));
       }
     } finally {
       watch.off();

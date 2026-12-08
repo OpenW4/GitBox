@@ -23,7 +23,12 @@ import { canWriteOf, freeSlotsOf, itemFilterIn, loadView, settingsOf, type Remot
 
 /** How long an empty claim counts as an idle helper (src/data/runners/calls-shared.ts). */
 export { IDLE_FRESH_MS };
-/** How often a waiting caller stamps its call's `seen_at` (it polls more often, but writes only this often). */
+/**
+ * How often a waiting caller stamps its call's `seen_at` at most, at a read of its calls (src/remote/calls.ts CallPoller): a
+ * caller that polls reads more often but writes only this often; one that waits on wakes reads a queued call this often and a
+ * call a Task Runner runs only every LEASED_SEEN_MS, so such a call is stamped that rarely while no other call of the process
+ * is read.
+ */
 export const SEEN_EVERY_MS = scaled(30_000);
 /** A queued call whose caller has not stamped it for this long has lost its caller and is not counted or claimed: two stamps and some slack. */
 export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);

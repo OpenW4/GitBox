@@ -158,6 +158,23 @@ describe("user-local remote calls", async () => {
     assert.ok(polled > 2 * woken, `a wait on wakes reads the call at its start and its end only: ${woken} statements, polled ${polled}`);
   });
 
+  test("with wakes, a call awaited while another call's read is minutes away is read at its first wait", { timeout: 20_000, skip: sqliteOnly("the wakes come over the in-process bus") }, async () => {
+    const h = withLocalNotify(db);
+    const first = await queue();
+    const running = awaitCall(h, first);
+    const lease = (await leaseFor("bob"))!;
+    // The first call's read that finds it run by a Task Runner sets the poller's next read minutes ahead.
+    await sleep(20 * allocation.pollMs);
+    const second = await queue();
+    const done = (await leaseFor("bob"))!;
+    assert.equal(done.id, second);
+    await submitCall(h, done.secret, { ok: true, text: "already done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    const out = await awaitCall(h, second);
+    assert.equal(out.state === "done" && out.text, "already done", "the second call is read at once, not at the first call's fallback");
+    await submitCall(h, lease.secret, { ok: true, text: "ran", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+    assert.equal((await running).state, "done");
+  });
+
   test("a lost lease that cannot be expired fails its own caller; another call's reply of the same poll is delivered", async (t) => {
     const ids = [await queue(), await queue()];
     const leases = [(await leaseFor("bob"))!, (await leaseFor("bob"))!];

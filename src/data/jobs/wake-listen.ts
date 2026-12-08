@@ -3,7 +3,8 @@
 // again on every pass. Every wake goes out on the channel (wakeJobs), so the waits hear of the same events that wake parked jobs.
 // One subscription per handle (a job process listens through its runner, src/db/ipc-listener.ts) hands each key to its waiters.
 // A wake is a hint to read the row again, never the data. While the subscription is not listening (SQLite, which has no NOTIFY;
-// a Postgres connection that is down or not yet listening) a wake may be missed: the waits then poll as before.
+// a Postgres connection that is down or not yet listening) a wake may be missed: the waits then poll as before, and a drop of the
+// connection wakes every waiter, so none sits out its long fallback.
 import type { Db, Subscription } from "../../db/index.ts";
 import { WAKE_CHANNEL, wakeKeysOf } from "./park.ts";
 
@@ -29,8 +30,9 @@ function hubOf(db: Db): Hub {
   if (!h) {
     const hub: Hub = { sub: null, fns: new Map() };
     hubs.set(db, hub);
-    // Background: the waits keep their own timers, and a handle that waits for nothing must not be kept alive by it.
-    hub.sub = db.listen(WAKE_CHANNEL, (p) => deliver(hub, p), { background: true });
+    // Background: the waits keep their own timers, and a handle that waits for nothing must not be kept alive by it. When the
+    // connection stops listening every waiter is woken, so a wait armed with its long fallback looks again and polls from then on.
+    hub.sub = db.listen(WAKE_CHANNEL, (p) => deliver(hub, p), { background: true, onListening: (on) => { if (!on) deliver(hub, null); } });
     h = hub;
   }
   return h;

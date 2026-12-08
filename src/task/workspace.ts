@@ -301,7 +301,8 @@ async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean; keys?:
       if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
       if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
       await park?.(Math.min(until, now() + PARK_RECHECK_MS));
-      await watch.wait(wakeListening(e.db) ? READY_FALLBACK_MS : e.pollMs ?? 3000);
+      // Never past the limit: a workspace that sends no wake is found lost at READY_LIMIT_MS, not a fallback later.
+      await watch.wait(Math.min(wakeListening(e.db) ? READY_FALLBACK_MS : e.pollMs ?? 3000, until + 1 - now()));
     }
   } finally {
     watch.off();
