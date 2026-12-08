@@ -114,11 +114,39 @@ export async function markSavedVersion(db: Db, id: number, version: number): Pro
 }
 
 /**
+ * The channel every wake also goes out on, whether or not a job is parked on its keys: the running jobs that wait in their
+ * process (a model call's end, a workspace leaving its start, a task's stop) wait on it (src/data/jobs/wake-listen.ts) instead of
+ * reading their rows again on every pass. Payload: some of the wake's keys as jobs.wake_key holds them (wakeKeyText).
+ */
+export const WAKE_CHANNEL = "job_wake";
+/** The longest payload a wake notification carries; Postgres takes up to 8000 bytes. */
+const WAKE_PAYLOAD_MAX = 7000;
+
+/** The payloads of WAKE_CHANNEL notifications that carry `keys`: each as many keys as fit WAKE_PAYLOAD_MAX, as wakeKeyText writes them. */
+export function wakePayloads(keys: readonly string[]): string[] {
+  const out: string[] = [];
+  let part: string[] = [], size = 1;
+  for (const k of new Set(keys)) {
+    if (part.length && size + k.length + 1 > WAKE_PAYLOAD_MAX) {
+      out.push(wakeKeyText(part));
+      part = [];
+      size = 1;
+    }
+    part.push(k);
+    size += k.length + 1;
+  }
+  if (part.length) out.push(wakeKeyText(part));
+  return out;
+}
+
+/**
  * Wakes the parked jobs that wait for any of `keys`: back to `queued`, where the runner starts them as resumed jobs, or (dispatched
- * ones, see woken) a job worker claims them; for those a NOTIFY on JOBS_READY_CHANNEL goes out in the same transaction. Called inside
+ * ones, see woken) a job worker claims them; for those a NOTIFY on JOBS_READY_CHANNEL follows. Called inside
  * the transaction that made the event (a call ended or requeued, a workspace ready, a task stopped), after its write to the row the
  * key names, or right after that write commits (a build task's end, src/data/build/ended.ts): a park reads the row for share, so
  * the end either waits for the park and then wakes it, or commits first and the park's look sees it. Only row locks: a wake moves no job to running, and a parked job already counts as live for every enqueue rule.
+ * The keys also go out on WAKE_CHANNEL for the jobs that wait while they run, sent at the commit: on Postgres in the same round
+ * trip as the wake's update (one batch); on SQLite through Db.notify, which sends nothing there (its waiters poll).
  */
 export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number> {
   const list = [...new Set(keys)].filter((k) => KEY.test(k));
@@ -126,16 +154,27 @@ export async function wakeJobs(db: Db, keys: readonly string[]): Promise<number>
   const q = queryDb(db);
   const parts = kx.batches(list.map((key) => ({ key })));
   const at = new Date().toISOString();
+  const update = (part: { key: string }[]) => q.k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
+    .where((eb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at");
+  const payloads = wakePayloads(list);
+  if (db.dialect === "postgres") {
+    const notify = q.k.selectNoFrom(kx.pgNotifies(WAKE_CHANNEL, payloads));
+    const out = await q.batch([...parts.map(update), notify], { rows: true });
+    const rows = out.slice(0, parts.length).flatMap((r) => r.rows as { dispatched_at: string | null }[]);
+    // Inside an open write it is sent at that write's commit (Db.notify).
+    if (rows.some((r) => r.dispatched_at !== null)) await jobsReady(db);
+    return rows.length;
+  }
   // One statement more for the notify, so the wake is a transaction it is sent at the commit of.
   return await atomically(db, parts.length + 1, async () => {
     let n = 0, dispatched = false;
     for (const part of parts) {
-      const rows = await q.all(q.k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
-        .where((eb) => eb.or(part.map((p) => kx.like(db, "wake_key", eb.val(`%|${p.key}|%`))))).returning("dispatched_at"));
+      const rows = await q.all(update(part));
       n += rows.length;
       dispatched ||= rows.some((r) => r.dispatched_at !== null);
     }
     if (dispatched) await jobsReady(db);
+    for (const p of payloads) await db.notify(WAKE_CHANNEL, p);
     return n;
   });
 }

@@ -110,6 +110,11 @@ export const NODE_LOST_MS = 5 * 60_000;
 const KEPT_RETRY_MS = 10_000;
 /** The longest a workspace takes from requested (or parked) to ready before the launcher fails it; a minute more covers its pass interval. */
 export const READY_LIMIT_MS = PENDING_LIMIT_MS + SEED_LIMIT_MS + 60_000;
+/**
+ * A wait for a workspace to be ready that its wake ends (the workspace leaving its start, src/data/build/workspaces.ts
+ * moveWorkspaces) reads the row again this long after the last read, for a wake that was missed.
+ */
+export const READY_FALLBACK_MS = 60_000;
 /** While the bound remote call is leased, the idle time is counted from at most this long ago, so it parks only after the lease ends. */
 const LEASE_TOUCH_MS = 60_000;
 /** A bound call back in the queue (its Task Runner was lost) gets a fresh checkpoint for the next session's prompt, tried this often. */

@@ -51,6 +51,11 @@ export function envWorkspacesQuery(db: Db, states: readonly WorkspaceStateName[]
   return queryDb(db).k.selectFrom("main.workspaces").select(COLUMNS).orderBy("id").$if(env !== undefined, (b) => b.where("env_id", "=", env!)).where("state", "in", [...states]);
 }
 
+/** The query of loadWorkspaces for the rows `ids` (no checkpoint), for a statement that reads it beside its own; workspacesOf maps its rows. */
+export function workspacesByIdQuery(db: Db, ids: readonly number[]) {
+  return queryDb(db).k.selectFrom("main.workspaces").select(COLUMNS).where(kx.inList(db, "id", [...ids], "bigint")).orderBy("id");
+}
+
 /** Workspace rows by id, as loadWorkspaces gives them. Pure. */
 export function workspacesOf(rows: readonly Record<string, unknown>[]): Map<number, WorkspaceRow> {
   const out = new Map<number, WorkspaceRow>();

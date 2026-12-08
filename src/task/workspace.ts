@@ -13,7 +13,8 @@ import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
 import { latestSeedFetch, recordNoFetch, recordNoMirror, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
-import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
+import { READY_FALLBACK_MS, READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
+import { WakeWatch, wakeListening } from "../data/jobs/index.ts";
 import { CloneIncompleteError, isCloneIncompleteText, missingObjects, type RepairFetch } from "../build/clone-repair.ts";
 import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
@@ -63,7 +64,11 @@ export type WorkspaceEnv = {
  * before its first model call), which the run takes as made at its seed; `requested` notes a workspace on the run as soon as
  * it is requested, so the run's next job finds it while it starts.
  */
-export type RunWorkspace = { own?: string | null; requested?: (id: string) => Promise<void> };
+export type RunWorkspace = {
+  own?: string | null; requested?: (id: string) => Promise<void>;
+  /** The wake key of what the ready wait's `stop` checks (the task's stop, wakeKey.task): its wake ends the wait at once. */
+  stopKey?: string;
+};
 
 /** A session's pod lives this long from its start; the session sweep (src/task/session.ts sweepSessions) ends sessions of stopped items sooner. */
 export const SESSION_WORKSPACE_DEADLINE_SEC = 24 * 3600;
@@ -72,7 +77,6 @@ export const INPUT_DIR = "/work/inputs";
 const SRC = "/work/src";
 const SHA = /^[0-9a-f]{40}$/;
 const short = (s: string) => s.slice(0, 8);
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** The cluster API, guarded by the database fence; a box that is not in the cluster has none (infra, layer cluster). */
 export function clusterApi(db: Db): KubeApi {
@@ -172,7 +176,7 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     });
   }
   for (;;) {
-    const ready = await readyRow(e, id);
+    const ready = await readyRow(e, id, { ...(run.stopKey && { keys: [run.stopKey] }) });
     // A workspace a stop ended reads as lost: the stop, never a new workspace.
     await stop();
     if ("lost" in ready) {
@@ -270,29 +274,37 @@ export async function workspaceAsIs(db: Db, session: ItemSession, id: string, en
 }
 
 /**
- * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each poll first calls the
- * env's stop check and logs a change of the workspace's state. While the pod starts, a task run's job may park (src/runner/park.ts):
+ * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each pass first calls the
+ * env's stop check and logs a change of the workspace's state. A pass waits for the workspace's wake (it left its start,
+ * src/data/build/workspaces.ts moveWorkspaces) or a wake of `keys` (the task's stop), with READY_FALLBACK_MS behind them; while
+ * wakes do not reach the process it polls every `pollMs`. While the pod starts, a task run's job may park (src/runner/park.ts):
  * the workspace leaving its start wakes it, and its resumed run finds the session's workspace here again.
  */
-async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean } = {}): Promise<WorkspaceRow | { lost: string }> {
+async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean; keys?: readonly string[] } = {}): Promise<WorkspaceRow | { lost: string }> {
   const now = e.now ?? Date.now;
   const until = now() + READY_LIMIT_MS;
   const park = o.park === false ? null : parkPoint([wakeKey.workspace(id)]);
+  // Made before the first read, so a wake between a read and the next wait ends that wait at once.
+  const watch = new WakeWatch(e.db, [wakeKey.workspace(id), ...(o.keys ?? [])]);
   let seen: string | null = null;
-  for (;;) {
-    await e.stop?.();
-    const w = await getWorkspace(e.db, id);
-    if (!w) return { lost: `workspace ${id} is gone` };
-    if (w.state !== seen) {
-      if (seen !== null) e.log(`workspace ${id}: ${w.state}`);
-      seen = w.state;
+  try {
+    for (;;) {
+      await e.stop?.();
+      const w = await getWorkspace(e.db, id);
+      if (!w) return { lost: `workspace ${id} is gone` };
+      if (w.state !== seen) {
+        if (seen !== null) e.log(`workspace ${id}: ${w.state}`);
+        seen = w.state;
+      }
+      if (w.state === "ready") return w;
+      if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
+      if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
+      if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
+      await park?.(Math.min(until, now() + PARK_RECHECK_MS));
+      await watch.wait(wakeListening(e.db) ? READY_FALLBACK_MS : e.pollMs ?? 3000);
     }
-    if (w.state === "ready") return w;
-    if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
-    if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
-    if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
-    await park?.(Math.min(until, now() + PARK_RECHECK_MS));
-    await sleep(e.pollMs ?? 3000);
+  } finally {
+    watch.off();
   }
 }
 

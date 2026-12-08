@@ -6,7 +6,7 @@
 // queue's interval. workspace_calls is in no change topic, so the relay's writes never wake the planner.
 import { holderId, mayTakeOver } from "./holder.ts";
 import { allocation } from "../agents/call.ts";
-import type { Db } from "../db/index.ts";
+import type { Db, Subscription } from "../db/index.ts";
 import {
   addWorkspaceCalls, callWorkspaceId, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaceCallSince, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
@@ -478,7 +478,7 @@ export class WorkspaceServer {
   /** The call is a read-only sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). */
   readonly sibling: boolean;
   readonly #rows: WorkspaceRows;
-  #sub: { off(): void } | null = null;
+  #sub: Subscription | null = null;
 
   private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession, sibling: boolean) {
     this.db = db;
@@ -506,6 +506,11 @@ export class WorkspaceServer {
   /** Calls still running on the session. */
   get running(): number {
     return this.#rows.running;
+  }
+
+  /** Whether the workspace's tool calls reach this server by their wake now (CALL_CHANNEL); while false its caller polls for them. */
+  listening(): boolean {
+    return this.#sub?.listening() ?? false;
   }
 
   async serve(): Promise<void> {

@@ -34,6 +34,8 @@ import { excluded } from "../src/db/kx.ts";
 import { dropQueueCache, SESSION_FALLBACK_PREFIX } from "../src/data/runners/calls-shared.ts";
 import { markHelperIdle } from "../src/data/runners/index.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
+import { withLocalNotify } from "./helpers/local-notify.ts";
+import { sqliteOnly } from "./test-db.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "remote-calls-"));
@@ -135,6 +137,25 @@ describe("user-local remote calls", async () => {
     await done(lease.secret, "ok");
     assert.equal((await out).state, "done");
     assert.deepEqual(lines, ["reading a.rs", "reading b.rs"]);
+  });
+
+  test("with wakes, an awaited call is not read while a Task Runner runs it, and its submit hands its reply out once", { timeout: 20_000, skip: sqliteOnly("compares with a handle that gets no wakes") }, async () => {
+    // The wait of a call that runs for 40 poll intervals, measured in the await's own context; the submit goes through the same
+    // handle, whose notifications the bus carries.
+    const wait = async (h: typeof db) => {
+      const id = await queue();
+      const out = h.meter(() => awaitCall(h, id));
+      const lease = (await leaseFor("bob"))!;
+      await sleep(40 * allocation.pollMs);
+      await submitCall(h, lease.secret, { ok: true, text: "ran long", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 });
+      const { value, stats } = await out;
+      assert.equal(value.state === "done" && value.text, "ran long", "the submit's wake hands the reply out: the next read without it is minutes away");
+      assert.equal((await db.get(db.k.selectFrom("remote_calls").select(["reply", "consumed_at"]).where("id", "=", id)))!.reply, null, "the reply was taken");
+      return stats.statements;
+    };
+    const woken = await wait(withLocalNotify(db));
+    const polled = await wait(db);
+    assert.ok(polled > 2 * woken, `a wait on wakes reads the call at its start and its end only: ${woken} statements, polled ${polled}`);
   });
 
   test("a lost lease that cannot be expired fails its own caller; another call's reply of the same poll is delivered", async (t) => {

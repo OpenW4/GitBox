@@ -1,11 +1,11 @@
 // Reads and writes of tasks and task_runs (design 8.1), on SQLite and Postgres. T1.2. Sessions: ./sessions.ts (T1.5).
-import type { AliasedExpression } from "kysely";
+import type { AliasedExpression, SelectQueryBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
-import { envWorkspacesQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
+import { envWorkspacesQuery, workspacesByIdQuery, workspacesOf, type WorkspaceRow, type WorkspaceStateName } from "../build/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { liveSessionsQuery, sessionRowsOf } from "./sessions.ts";
@@ -1038,6 +1038,34 @@ export async function itemRunCost(db: Db, item: ItemKey): Promise<{ cost: number
 export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
   const q = queryDb(db);
   return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
+}
+
+/** The change topics whose counters a task run's kept rows (src/task/run-rows.ts) are read at: the task's and its workspace's. */
+export const RUN_ROW_TOPICS = { task: "core", workspace: "workspaces" } as const;
+
+/**
+ * A task run's rows in one statement: the counters of RUN_ROW_TOPICS, the task, and workspace `workspaceId` when given. A part
+ * whose topic's counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read
+ * it. Inside a write transaction every part is read, as Postgres moves the counters only at commit.
+ */
+export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; kept: { task?: number; workspace?: number } }): Promise<{
+  seqs: { task: number; workspace: number }; task: Task | null | undefined; workspace: WorkspaceRow | null | undefined;
+}> {
+  const k = queryDb(db).k;
+  const fresh = db.inTransaction("write");
+  const part = (query: SelectQueryBuilder<any, any, any>, topic: string, kept: number | undefined): kx.ColumnRead => (fresh || kept === undefined ? query : {
+    query, skip: (eb) => eb(eb.fn.coalesce(eb.selectFrom("change_seq").select("seq").where("topic", "=", topic), eb.lit(0)), "=", kept),
+  });
+  const cols: Record<string, kx.ColumnRead> = {
+    seqs: k.selectFrom("change_seq").select(["topic", "seq"]).where("topic", "in", Object.values(RUN_ROW_TOPICS)),
+    task: part(k.selectFrom("tasks").select(TASK_COLS).where("id", "=", o.taskId), RUN_ROW_TOPICS.task, o.kept.task),
+  };
+  if (o.workspaceId !== null) cols.workspace = part(workspacesByIdQuery(db, [o.workspaceId]), RUN_ROW_TOPICS.workspace, o.kept.workspace);
+  const r = await kx.readColumns(db, cols, "task.readRunRows");
+  const seq = (t: string): number => Number((r.seqs ?? []).find((x) => x.topic === t)?.seq ?? 0);
+  const task = r.task === null ? undefined : r.task[0] ? taskOf(r.task[0] as unknown as TaskDbRow) : null;
+  const workspace = o.workspaceId === null ? null : r.workspace === null ? undefined : workspacesOf(r.workspace ?? []).get(o.workspaceId) ?? null;
+  return { seqs: { task: seq(RUN_ROW_TOPICS.task), workspace: seq(RUN_ROW_TOPICS.workspace) }, task, workspace };
 }
 
 /** A task and its runs, oldest first, in one statement: what a run's end reads (its newest run, the run, its stops). */

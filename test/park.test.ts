@@ -33,7 +33,8 @@ const { failQueuedTasks, loadTasks } = await import("../src/data/build/index.ts"
 const { awaitBuildTask, gateTaskOnce, LINT_STEP } = await import("../src/task/build-check.ts");
 const { JobScope } = await import("../src/runner/job-scope.ts");
 const { SAVED_STATE_VERSION } = await import("../src/runner/saved-state.ts");
-const { JOBS_READY_CHANNEL, wakeJobs } = await import("../src/data/jobs/index.ts");
+const { JOBS_READY_CHANNEL, WAKE_CHANNEL, wakeJobs, wakeKeysOf, wakePayloads } = await import("../src/data/jobs/index.ts");
+const { withLocalNotify } = await import("./helpers/local-notify.ts");
 type TurnRequest = import("../src/task/session.ts").TurnRequest;
 type SessionDeps = import("../src/task/session.ts").SessionDeps;
 type KindModule = import("../src/task/contract.ts").KindModule;
@@ -492,6 +493,29 @@ for (const take of ["claim", "adoption"] as const) {
     await s.t.close();
   });
 }
+
+test("every wake goes out on the wake channel for the waits of running jobs, also when no job is parked on it, at its write's commit", async () => {
+  const t = await testDatabase();
+  // SQLite has no NOTIFY: an in-process bus carries the handle's notifications as Postgres would.
+  const db = withLocalNotify(await t.open({ app: true }));
+  const heard: string[] = [];
+  const sub = db.listen(WAKE_CHANNEL, (p) => { if (p !== null) heard.push(...wakeKeysOf(p)); })!;
+  for (let end = Date.now() + 10_000; !sub.listening() && Date.now() < end;) await sleep(20);
+  assert.equal(await wakeJobs(db, ["call:5", "task:9", "not a key"]), 0, "no job is parked");
+  for (let end = Date.now() + 10_000; heard.length < 2 && Date.now() < end;) await sleep(20);
+  assert.deepEqual(heard.sort(), ["call:5", "task:9"], "the keys go out, a malformed one not");
+  // Inside a write that rolls back nothing goes out.
+  await assert.rejects(db.write(async () => { await wakeJobs(db, ["call:6"]); throw new Error("rolled back"); }), /rolled back/);
+  await sleep(100);
+  assert.ok(!heard.includes("call:6"), "a rolled-back wake sends nothing");
+  sub.off();
+  await t.close();
+  // A wake of many keys is split into payloads Postgres takes, every key in one of them.
+  const many = Array.from({ length: 2000 }, (_, i) => `call:${i}`);
+  const parts = wakePayloads(many);
+  assert.ok(parts.length > 1 && parts.every((p) => p.length < 8000));
+  assert.deepEqual(parts.flatMap(wakeKeysOf), many);
+});
 
 test("a wake of a dispatched parked job, by its key or at its time, keeps it dispatched at its rank and tells the job workers", async () => {
   const s = await setup(true);

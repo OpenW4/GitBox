@@ -70,6 +70,7 @@ const ALLOWED: Record<string, string> = {
   "data/access/identity.ts:inflight": CACHE,
   "data/access/identity.ts:invalidations": CACHE,
   "data/build/ended.ts:waiters": KEYED,
+  "data/jobs/wake-listen.ts:hubs": KEYED,
   "data/build/sizes.ts:historyCache": CACHE,
   "data/control/hidden.ts:namePatterns": CACHE,
   "data/control/settings.ts:liveCache": CACHE,

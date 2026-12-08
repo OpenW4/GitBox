@@ -15,14 +15,14 @@ import { referenceDir } from "../reference.ts";
 import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
-  addGateRecord, bindTaskSession, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, taskStops, updateSession, beginStage, endStage, loadStage, loadStagesOf, restartStage,
+  addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadTask, loginCutsOf, markStop, noteRun,
+  runsOf, savePassRecord, sessionsOf, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
 import { adoptCall, ASK_PROMPT, loadCallOrigin, loadCalls, loadSessionParents, SESSION_FALLBACK_PREFIX, withdrawCalls } from "../data/runners/index.ts";
-import { liveBoundCalls, loadLastCallOf, loadWorkspaces } from "../data/build/index.ts";
+import { liveBoundCalls, loadLastCallOf } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
@@ -64,6 +64,7 @@ import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { visibleConsumersOf } from "../deps/consumers.ts";
 import { ciLogPath, PR_DIFF_PATH, REPO_DOC_NAMES, REPO_DOCS_DIR, requestedBase, workspaceDeps, type DependencyFetch, type InputFile, type Seed, type WorkspaceDeps, type WorkspaceRef } from "./workspace.ts";
 import type { UpstreamClones } from "./upstreams.ts";
+import { RunRows } from "./run-rows.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** How a run that ended because its workspace stopped answering begins its error. */
@@ -714,7 +715,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
   const gateOf = deps.gate ?? ((d: Db, i: GateInput) => gate(d, i, gateDeps));
   const mergeOf = deps.mergeGate ?? ((d: Db, i: GateInput) => mergeGate(d, i, gateDeps));
   const record = deps.recordGate ?? addGateRecord;
-  const stateOf = deps.taskState ?? (async (d: Db, id: number) => (await loadTask(d, id))?.state ?? null);
+  // The run's task and workspace rows, read again only after a write to their tables (RunRows).
+  const rows = new RunRows(db, task.id);
+  const stateOf = deps.taskState ?? (async () => await rows.taskState());
   const stopIfEnded = async (): Promise<void> => {
     const s = await stateOf(db, task.id);
     if (s !== "running") throw new TaskStoppedError(task.id, s);
@@ -802,7 +805,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         // A pass call queued just before a restart whose id never reached the record is no one's: it is withdrawn before the integrator's call joins the workspace.
         if (!o.sibling && Object.keys(book.record.calls).length) {
           const known = new Set(Object.values(book.record.calls).map((c) => Number(c.call)));
-          const ws = (await loadWorkspaces(db, { ids: [Number(at.id)] })).get(Number(at.id));
+          const ws = await rows.workspace(Number(at.id));
           const orphans = ws ? (await liveBoundCalls(db, [ws])).get(Number(at.id))?.filter((c) => !c.alone && !known.has(c.id)) ?? [] : [];
           if (orphans.length) await withdrawCalls(db, orphans.map((c) => ({ id: c.id, reason: "withdrawn: a review pass call the restart left without a record" })));
         }
@@ -859,8 +862,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           to = await routed(as, true);
           adopt = undefined;
         }
-        await updateSession(db, s.id, { addTurns: 1, addCost: r.cost ?? 0 });
-        await noteRun(db, run.id, { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
+        await recordTurn(db, { sessionId: s.id, session: { addTurns: 1, addCost: r.cost ?? 0 }, runId: run.id, run: { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) } });
         return { ...r, ms: Date.now() - started };
       },
     };
@@ -935,6 +937,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A run its job left before its first call goes on in the workspace it requested; a new request is noted on the run at once.
     ws = await w.workspaceFor(db, session, seed, stopIfEnded, {
       ...(run.callId === null && run.requestedWorkspaceId != null && { own: run.requestedWorkspaceId }), requested: async (id) => await noteRun(db, run.id, { requestedWorkspaceId: id }),
+      stopKey: wakeKey.task(task.id),
     });
     await noteRun(db, run.id, { workspaceId: ws.id });
     const { input, files } = await sessionInput(db, task, session, { run, inputs: deps.inputs, kind, ...(ws.upstreams && { upstreams: ws.upstreams }) });
@@ -1360,9 +1363,11 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     adopt = undefined;
     adoptAskAgain = false;
     n++;
-    await updateSession(db, session.id, { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 });
+    await recordTurn(db, {
+      sessionId: session.id, session: { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 },
+      runId: run.id, run: { callId: r.callId, addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) },
+    });
     session.lastCallId = r.callId;
-    await noteRun(db, run.id, { callId: r.callId, addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) });
     resume = r.callId;
     if (r.stopped) {
       const limit = r.stopped.limit;

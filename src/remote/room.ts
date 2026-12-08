@@ -27,6 +27,12 @@ export { IDLE_FRESH_MS };
 export const SEEN_EVERY_MS = scaled(30_000);
 /** A queued call whose caller has not stamped it for this long has lost its caller and is not counted or claimed: two stamps and some slack. */
 export const CALLER_STALE_MS = 2 * SEEN_EVERY_MS + scaled(15_000);
+/**
+ * How often a caller that waits on wakes (src/remote/calls.ts CallPoller) reads and stamps a call a Task Runner runs, for what
+ * moves with time alone and sends no wake (a lease running out). It must stay well under CALLER_GONE_MS (src/data/runners), past
+ * which a call whose caller stopped stamping is withdrawn.
+ */
+export const LEASED_SEEN_MS = scaled(2 * 60_000);
 
 
 /**

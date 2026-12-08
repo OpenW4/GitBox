@@ -16,7 +16,7 @@ import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { loadPublicNamesOf } from "../data/discord/index.ts";
-import { CALL_WAIT_LIMIT } from "../data/jobs/index.ts";
+import { CALL_WAIT_LIMIT, onWake, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
 import { LEASE_IDLE_MS } from "../data/runners/index.ts";
 import { ERROR_MAX, LOGIN_CUT_SUMMARY } from "../data/inference/types.ts";
@@ -32,7 +32,7 @@ import { itemsFit, type ItemFilter } from "./task-items.ts";
 import { INTERACTIVE_HELPER, interactive, slotsOf, takesEverything } from "./interactive-slots.ts";
 import { holdMs, Ticket, type ClaimTry, type ClaimWaits, type EmptyReply } from "./claim-wait.ts";
 import { scaled, scaledS } from "./time-scale.ts";
-import { CALLER_STALE_MS, SEEN_EVERY_MS } from "./room.ts";
+import { CALLER_STALE_MS, LEASED_SEEN_MS, SEEN_EVERY_MS } from "./room.ts";
 import { loadQueuedWorkspaces } from "../data/build/index.ts";
 import { WorkspaceServer, type ToolSession } from "../build/workspace-relay.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
@@ -1024,51 +1024,85 @@ export type Outcome =
    */
   | { state: "unclaimed"; why: string };
 
-/** What an await serves while its call is leased: the tool calls of its workspace. */
-type Held = { workspaceId: number | null };
+/**
+ * What an await serves while its call is leased: the tool calls of its workspace. `tools`: whether those tool calls reach the
+ * await's workspace server by their own wake now (WorkspaceServer.listening); while one does not, the poll reads them.
+ */
+type Held = { workspaceId: number | null; tools?: () => boolean };
 /** A call's poll, with whether a tool call of it waits to be run. */
 type Polled = runners.CallPoll & { tools: boolean };
 
 /**
  * The change topics whose writes change a waiting call's poll (src/data/runners/triggers.ts, src/data/build/triggers.ts): its
  * state and progress, its lease starting or ending, the queue and Task Runners a queued call waits on,
- * and its workspace's tool calls.
+ * and its workspace's tool calls. Read only while wakes do not reach the process (CallPoller).
  */
 const POLL_TOPICS = ["remote-calls", "remote-queue", "remote-helpers", "workspaces"];
 
 /**
- * The poll of every call this process waits on, one read wave whatever their number (runners.loadCallPolls), with the tool
- * calls that wait for them, and the caller's `seen_at` stamp for all of them every SEEN_EVERY_MS. The wave
- * runs for a call not polled yet, when a counter of POLL_TOPICS moved, and at least every SEEN_EVERY_MS, for what moves with
- * time alone (a lease running out, a session's helper going idle). At the other poll intervals only the counters are read, and
- * the waiters get the last poll again without its tool calls. A lost lease or a gone call among them is ended
+ * The poll of every call this process waits on, one read wave whatever their number (runners.loadCallPolls), and the caller's
+ * `seen_at` stamp for all of them every SEEN_EVERY_MS, made at a read. While the call's wakes reach the process (wakeListening:
+ * every end of a call, its return to the queue and, with the setting workspace_tool_host `job`, its lease go out on WAKE_CHANNEL,
+ * src/data/jobs/park.ts wakeJobs) and its workspace's tool calls reach its workspace server by their own wake, a call is read
+ * at its first wait, on its wake, and otherwise only at its fallback, for what moves with time alone and sends no wake (a lease
+ * running out, a session's helper going idle, the queue a queued call waits in): SEEN_EVERY_MS while it is queued,
+ * LEASED_SEEN_MS while a Task Runner runs it. Its waiters wait until then; a running session costs no read per poll interval.
+ * When wakes start to reach the process every held call is read once more, as a wake may have been missed before.
+ * While wakes do not reach it (SQLite, a Postgres listening connection that is down or not yet listening) the poller polls
+ * every allocation.pollMs as before: the wave, with the tool calls that wait for the calls, runs for a call not polled yet, when
+ * a counter of POLL_TOPICS moved, and at least every SEEN_EVERY_MS; at the other intervals only the counters are read, and the
+ * waiters get the last poll again without its tool calls. A lost lease or a gone call among them is ended
  * (runners.expireLeases) and read again in the same poll; a queued call's poll carries the waits' fields. A failed read of the
  * wave fails every call waiting on it (no reply is taken by then); a write that fails after it fails only the calls it was for,
  * and a stamp that fails none: the next poll stamps again.
  */
 class CallPoller {
   readonly #db: Db;
-  /** The last full poll of each held call, with the POLL_TOPICS counters read with it and when it was read. */
+  /** The last full poll of each held call, with the POLL_TOPICS counters read with it ("" when none were) and when it was read. */
   #polls = new Map<number, { poll: runners.CallPoll; stamp: string; at: number }>();
   #waiting = new Map<number, { resolve: (p: Polled) => void; reject: (e: unknown) => void }[]>();
-  /** Calls awaited now, with how many awaits hold each and what else they wait for. */
-  #held = new Map<number, Held & { n: number }>();
+  /** Calls awaited now, with how many awaits hold each, what else they wait for, and the end of their wake subscription. */
+  #held = new Map<number, Held & { n: number; off: () => void }>();
+  /** Held calls woken since their last read. */
+  #woken = new Set<number>();
   #timer: NodeJS.Timeout | null = null;
   #running = false;
   #last = 0;
   #seenAt = 0;
+  /** Whether wakes reached the process at the last tick. */
+  #listened = false;
   constructor(db: Db) { this.#db = db; }
 
   hold(id: number, o: Held): void {
     const h = this.#held.get(id);
-    this.#held.set(id, { n: (h?.n ?? 0) + 1, workspaceId: o.workspaceId ?? h?.workspaceId ?? null });
+    if (h) {
+      h.n++;
+      h.workspaceId = o.workspaceId ?? h.workspaceId;
+      h.tools = o.tools ?? h.tools;
+      return;
+    }
+    const off = onWake(this.#db, [wakeKey.call(id)], () => this.#wake(id));
+    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), off });
   }
   release(id: number): void {
     const h = this.#held.get(id);
     if (h && --h.n <= 0) {
+      h.off();
       this.#held.delete(id);
       this.#polls.delete(id);
+      this.#woken.delete(id);
     }
+  }
+
+  /** A wake of call `id` (or of every call): it is read at the next tick, which comes at once when one of its awaits waits. */
+  #wake(id: number): void {
+    if (!this.#held.has(id)) return;
+    this.#woken.add(id);
+    if (this.#waiting.has(id) && this.#timer) {
+      clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+    this.#schedule();
   }
 
   async #stampOf(): Promise<string> {
@@ -1076,7 +1110,24 @@ class CallPoller {
     return POLL_TOPICS.map((t) => s[t] ?? 0).join(",");
   }
 
-  /** The next poll of call `id`: the first at once, later ones a poll interval after the one before. */
+  /** Whether call `id` is read on its wakes: wakes reach the process and, while it holds a workspace, its tool calls reach their server. */
+  #onWakes(id: number, listening: boolean): boolean {
+    return listening && (this.#held.get(id)?.tools?.() ?? true);
+  }
+
+  /** The fallback of a call read on its wakes: a read after this long, for what moves with time alone. */
+  static #fallbackOf(poll: runners.CallPoll): number {
+    return poll.call?.state === "leased" ? LEASED_SEEN_MS : SEEN_EVERY_MS;
+  }
+
+  /** When call `id`, read on its wakes, is read next: at once when it was not read yet or was woken, else at its fallback. */
+  #dueAt(id: number, now: number): number {
+    if (this.#woken.has(id)) return now;
+    const c = this.#polls.get(id);
+    return c ? c.at + CallPoller.#fallbackOf(c.poll) : now;
+  }
+
+  /** The next poll of call `id`: the first at once, later ones at its next read (see CallPoller). */
   next(id: number): Promise<Polled> {
     return new Promise((resolve, reject) => {
       const list = this.#waiting.get(id);
@@ -1088,19 +1139,36 @@ class CallPoller {
 
   #schedule(): void {
     if (this.#timer || this.#running || !this.#waiting.size) return;
+    const now = Date.now(), listening = wakeListening(this.#db);
+    let at = Infinity;
+    for (const id of this.#waiting.keys()) {
+      // Polled: a poll interval after the last tick. The first tick after wakes start to reach the process reads every call.
+      at = Math.min(at, this.#onWakes(id, listening) && this.#listened ? this.#dueAt(id, now) : this.#last + allocation.pollMs);
+    }
     // The process's poller serves every job's calls: its ticks run as no job's (src/runner/job-scope.ts).
-    this.#timer = outsideJob(() => setTimeout(() => void this.#tick(), Math.max(0, this.#last + allocation.pollMs - Date.now())));
+    this.#timer = outsideJob(() => setTimeout(() => void this.#tick(), Math.max(0, at - Date.now())));
   }
 
   async #tick(): Promise<void> {
     this.#timer = null;
     this.#running = true;
     this.#last = Date.now();
-    const batch = this.#waiting;
-    this.#waiting = new Map();
-    const db = this.#db, ids = [...batch.keys()];
+    const db = this.#db, now = Date.now();
+    const listening = wakeListening(db);
+    // Wakes reach the process from now on: a wake may have been missed before, so every held call is read once more.
+    if (listening && !this.#listened) for (const id of this.#held.keys()) this.#woken.add(id);
+    this.#listened = listening;
+    // The calls read on their wakes whose read is not due stay waiting.
+    const quiet = (id: number): boolean => this.#onWakes(id, listening) && this.#dueAt(id, now) > now;
+    const ids = [...this.#waiting.keys()].filter((id) => !quiet(id));
+    const batch = new Map(ids.map((id) => [id, this.#waiting.get(id)!]));
+    for (const id of ids) {
+      this.#waiting.delete(id);
+      // Cleared before the read: a wake during it reads the call again.
+      this.#woken.delete(id);
+    }
     try {
-      const now = Date.now();
+      if (!ids.length) return;
       // The caller's liveness stamp; claims and the room count a call while it is fresher than CALLER_STALE_MS.
       if (now - this.#seenAt >= SEEN_EVERY_MS && this.#held.size) {
         try {
@@ -1110,19 +1178,21 @@ class CallPoller {
           console.error(`the liveness of this process's model calls is not stored: ${(e as Error).message}`);
         }
       }
+      // Polled calls whose counters did not move get their last poll again.
+      const polled = ids.filter((id) => !this.#onWakes(id, listening));
       const cached = ids.map((id) => this.#polls.get(id));
-      if (cached.every((c) => c && now - c.at < SEEN_EVERY_MS)) {
+      if (polled.length === ids.length && cached.every((c) => c && c.stamp !== "" && now - c.at < SEEN_EVERY_MS)) {
         const stamp = await this.#stampOf();
         if (cached.every((c) => c!.stamp === stamp)) {
           ids.forEach((id, i) => { for (const w of batch.get(id)!) w.resolve({ ...cached[i]!.poll, tools: false }); });
           return;
         }
       }
-      const held = ids.map((id) => ({ callId: id, ...this.#held.get(id) }));
-      const workspaces = held.flatMap((h) => (h.workspaceId != null ? [{ callId: h.callId, workspaceId: h.workspaceId }] : []));
-      // The counters are read in the same statement as the polls, so a write after them moves the counters.
+      // The tool calls only of the calls whose tool calls send no wake to their server.
+      const workspaces = polled.flatMap((id) => { const w = this.#held.get(id)?.workspaceId; return w != null ? [{ callId: id, workspaceId: w }] : []; });
+      // The counters are read in the same statement as the polls, so a write after them moves the counters; none for calls read on their wakes.
       const [stamp, polls, tools] = await db.together(() => Promise.all([
-        this.#stampOf(), runners.loadCallPolls(db, ids, now), loadQueuedWorkspaces(db, workspaces),
+        polled.length ? this.#stampOf() : Promise.resolve(""), runners.loadCallPolls(db, ids, now), loadQueuedWorkspaces(db, workspaces),
       ]));
       // A done call's poll carries the reply this wave takes, so it is never served again from here.
       for (const id of ids) {
@@ -1168,8 +1238,8 @@ const pollerOf = (db: Db): CallPoller => {
 };
 
 /**
- * Waits for the call's result. The process's poller reads every waiting call together every allocation.pollMs (CallPoller)
- * and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
+ * Waits for the call's result. The process's poller reads every waiting call together, on the call's wakes with a bounded
+ * fallback while wakes reach the process and every allocation.pollMs while they do not (CallPoller), and ends a lost lease. A queued call is withdrawn when the job is cancelled or the pipeline is switched off (the halt is
  * thrown), after `maxWaitMs` in the queue (WaitLimitError; a GivenBackError when its bound runner stayed full at every look of the wait, parks included), and, for a follow-up, after STICKY_MS while its session's helper
  * runs no live lease and reported no status lately, else after STICKY_CAP_MS unless `stickyCap` is false; such a follow-up, and
  * one a claim withdrew because its helper no longer holds the session (SESSION_FALLBACK_PREFIX), comes back `unclaimed` with
@@ -1179,12 +1249,12 @@ const pollerOf = (db: Db): CallPoller => {
  * ItemWithdrawnError: the item is skipped without a failure, and nothing plans it again on that account. While the
  * call is leased, each poll runs the tool calls of the workspace bound to the call (src/build/workspace-relay.ts), which also run as soon as their wake
  * arrives; with the setting workspace_tool_host `pool` the workspace's tool host serves them instead (src/build/workspace-host.ts), and the wait
- * only reads the call. The helper's progress lines go to `onProgress`, each once. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
+ * only reads the call. The helper's progress lines go to `onProgress`, each once, as the call's reads find them. `workspace` gives the session they run on (default: the process's session on the workspace, jobSession).
  */
 export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Promise<Outcome> {
   const ws = (await toolHostMode(db)) === "pool" ? null : await WorkspaceServer.open(db, id, opts.workspace);
   const poller = pollerOf(db);
-  poller.hold(id, { workspaceId: ws?.workspaceId ?? null });
+  poller.hold(id, { workspaceId: ws?.workspaceId ?? null, ...(ws && { tools: () => ws.listening() }) });
   try {
     return await pollCall(db, id, opts, ws, poller);
   } finally {

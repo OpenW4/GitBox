@@ -668,6 +668,14 @@ export async function rowValues(db: Db, queries: readonly SelectQueryBuilder<any
   return queries.map((_, k) => { const v = row?.[`c${k}`]; return v === null || v === undefined ? [] : (JSON.parse(v) as unknown[]); });
 }
 
+/**
+ * Postgres: one `pg_notify(channel, payload)` select-list expression per payload, for a `selectNoFrom` that a write sends with its
+ * other statements (QueryDb.batch), so its notifications go out at that write's commit without a round trip of their own.
+ */
+export function pgNotifies(channel: string, payloads: readonly string[]): AliasedRawBuilder<null, string>[] {
+  return payloads.map((p, i) => sql<null>`pg_notify(${channel}, ${p})`.as(`n${i}`));
+}
+
 /** A query of `readColumns`; with `skip`, its column is NULL (not read) where `skip` holds. */
 export type ColumnRead = SelectQueryBuilder<any, any, any> | { query: SelectQueryBuilder<any, any, any>; skip: (eb: ExpressionBuilder<DB, never>) => Expression<SqlBool> };
 
