@@ -2062,6 +2062,13 @@ describe("next() beside an open question", () => {
     assert.ok(keptBeside(asked, started));
     // The automatic rule's request waits.
     assert.ok(asking(decide(at({ row: approved({ parts, requests: [{ ...spec, requestedBy: { ...MIRA, login: AUTO_RULE } }] }) }))));
+    // A person's read-only request does not start beside the question, and neither does a pushing one while a read-only task
+    // of the item is claimed or queued.
+    assert.ok(asking(decide(at({ row: approved({ parts, requests: [{ ...spec, kind: "plan", pushes: false }] }) }))));
+    for (const claimed of [true, false]) {
+      const live = { pushing: null, readOnly: [{ task: task("review", { id: 50 }), claimed }] };
+      assert.ok(asking(decide(at({ row: approved({ parts, requests: [spec] }), live }))), `read-only task claimed ${claimed}`);
+    }
     // A person's live task goes on as any live task: queued, it waits for its runner; claimed, the item works.
     const queued = at({ live: { pushing: { task: update(), claimed: false }, readOnly: [] } });
     const waits = decide(queued);

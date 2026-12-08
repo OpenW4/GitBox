@@ -121,8 +121,10 @@ function besideQuestion(f: Facts, q: Question): Next | "live" {
   const asking: Next = { type: "done", state: "asking", why: `Question ${q.id} (${q.kind}) is open and its cause holds` };
   const pushing = f.live.pushing;
   if (pushing && askedByPerson(pushing.task)) return "live";
-  if (!pushing && !mirrorLags(f)) {
-    const request = f.row.requests.find((r) => askedByPerson(r) && afterUpdateOf(f, r)?.state !== "dropped");
+  // Only a pushing request starts beside the question (a read-only one leaves it to be withdrawn, keptBeside), and only when
+  // no claimed or queued read-only task, or merge call, of the item is live: without a question liveDecision runs first.
+  if (!pushing && !mirrorLags(f) && !liveDecision(f)) {
+    const request = f.row.requests.find((r) => r.pushes && askedByPerson(r) && afterUpdateOf(f, r)?.state !== "dropped");
     const n = request ? holdNext(f) ?? requestNext(f, request) : null;
     if (n?.type === "start-task") return { ...n, why: `${n.why}, beside question ${q.id}` };
   }
@@ -644,7 +646,8 @@ const NOT_OURS_MAX = 3;
 /**
  * Check 18 after a CI fix that pushed nothing while the failing checks had no readable log and the default branch does not fail
  * them (Tries.undiagnosed), for the same failing checks: the PR's own failure that AutoCraft cannot diagnose. A person is asked
- * once (`undiagnosedAsk`), and no update or CI fix starts while that question is open. Once it is answered, the failed jobs are
+ * once (`undiagnosedAsk`), and no update or CI fix of AutoCraft's own starts while that question is open (a person's update
+ * still runs beside it, besideQuestion). Once it is answered, the failed jobs are
  * rerun once where they can be, then the CI fix runs again. Null: another failing set, or the answer's steps are done.
  */
 function afterUndiagnosed(f: PrFacts, checks: readonly string[]): Next | null {

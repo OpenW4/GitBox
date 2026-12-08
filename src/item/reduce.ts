@@ -1869,8 +1869,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       }
       case "ask": {
         const open = facts.question && facts.question.state === "open" ? facts.question : null;
-        // next() asks the open question again only when causeHolds read its cause as gone: the open one stays, so a disagreement
-        // between the two cannot withdraw and re-ask it on every pass.
+        // next() asks the open question again either unchanged (the open one stays, so a disagreement between it and causeHolds
+        // cannot withdraw and re-ask it on every pass) or, after a person's push while its cause holds (pushedAgain), with a
+        // new first sentence, which is a different question: the open one is withdrawn and asked again.
         if (open && sameQuestion(open, n.ask)) {
           notes.push(`question ${open.id} stays open: asked again unchanged`);
           queued = null;
