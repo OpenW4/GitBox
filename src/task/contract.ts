@@ -79,7 +79,10 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
-  /** `fix`: the parts to make. */
+  /**
+   * `fix`: the parts to make. A push `do` that answers a review's recommendation (src/commands/apply.ts): the open parts that
+   * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
+   */
   parts?: number[];
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
@@ -112,6 +115,11 @@ export type TaskTrigger = {
   reviewed?: string;
   /** `review` fix-check: the fix task whose own diff it reads; `parts` are the parts that fix targeted. */
   fixTask?: number;
+  /**
+   * `review` fix-check of a push `do` that answered a recommendation (not a fix-up): the head that `do` pushed, at which the check's
+   * end marks the parts it finds made fixed (src/item/reduce.ts fixCheckEnds).
+   */
+  doHead?: string;
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */

@@ -180,3 +180,27 @@ test("after a fix and an accepted author push, the question no longer recommends
   assert.deepEqual(n.ask.recommendation.map((c) => c.word), ["merge"]);
   assert.notEqual(n.ask.text, rec.text);
 });
+
+test("a push do that answered the review's recommendation owes a fix-check, and counts as made once it is checked", () => {
+  const goalReview = row({ goal: "review", fullReview: false, approved: null, acceptedHead: "b" });
+  const full = task(1, { result: { summary: "", recommendation: { text: "Fix 1 and 3, then merge.", commands: [{ word: "fix", parts: [1, 3] }, { word: "merge", fullReview: false }] } } });
+  const answer = task(2, { kind: "do", scope: "push", pushes: true, outcome: "pushed", headAtStart: "a", pushedHead: "b", trigger: { questionId: 9, parts: [1, 3] } });
+  const edges = ownEdges([], [full, answer]);
+  const owed = reviewFacts(goalReview, "b", [full, answer], edges);
+  assert.deepEqual(owed.fixCheck, { fixTask: 2, parts: [1, 3], doHead: "b" });
+  assert.equal(owed.fixedSince, undefined);
+  const check = task(3, { scope: "fix-check", headAtStart: "b", trigger: { fixTask: 2, parts: [1, 3], doHead: "b" } });
+  const done = reviewFacts(goalReview, "b", [full, answer, check], edges);
+  assert.equal(done.fixCheck, undefined);
+  assert.equal(done.fixedSince, true);
+  // A do that answered no recommendation owes nothing.
+  const plain = { ...answer, trigger: {} };
+  assert.equal(reviewFacts(goalReview, "b", [full, plain], ownEdges([], [full, plain])).fixCheck, undefined);
+  // On an approved merge the review's cover and the pre-merge review's reach past the do only once it is checked.
+  const merging = row({ fullReview: false, acceptedHead: "b" });
+  const pre = task(4, { scope: "pre-merge", headAtStart: "a" });
+  const unchecked = reviewFacts(merging, "b", [full, answer, pre], edges);
+  assert.deepEqual([unchecked.finalCovered, unchecked.preMerge?.covered], [false, false]);
+  const covered = reviewFacts(merging, "b", [full, answer, pre, check], edges);
+  assert.deepEqual([covered.finalCovered, covered.preMerge?.covered], [true, true]);
+});
