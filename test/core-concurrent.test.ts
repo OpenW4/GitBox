@@ -600,6 +600,13 @@ test("pipelined item steps: one event sent on two connections at once applies on
       return wrote;
     }, { locks: [itemDomain(item)], pipeline: true });
     assert.deepEqual({ answer, tries, hooks }, { answer: false, tries: 2, hooks: 1 });
+    // A batch inside the pipelined write keeps one result per statement.
+    const q = queryDb(a);
+    const batched = await a.write(async () => {
+      await loadItemRow(a, item);
+      return await q.batch([q.k.selectNoFrom((eb) => eb.lit(1).as("n")), q.k.selectNoFrom((eb) => eb.lit(2).as("n"))]);
+    }, { locks: [itemDomain(item)], pipeline: true });
+    assert.deepEqual(batched.map((r) => Number(r.rows[0]?.n)), [1, 2]);
 
     // Another copy took the runner's lease: the step's one message carries the fence check, and nothing of it commits.
     setFence({ role: "runner", epoch: Number((await takeLease(a, "runner", "me", 60_000))!.epoch) });

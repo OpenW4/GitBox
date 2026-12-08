@@ -1120,8 +1120,14 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         const text = BATCH_MARK + parts.join(";\n");
         let i = 0;
         const done = showBatchAs(text, BATCH_MARK + parts.map((p) => (p === body[i] ? statements[i++]!.sql : p)).join(";\n"));
+        // In a pipelined transaction the batch goes by itself, after what the pipe holds (drainPipe): as one gathered part its
+        // several results would be read as one statement's.
+        const exec = pipes.has(tx) ? rawRuns.get(conn) ?? conn.executeQuery.bind(conn) : conn.executeQuery.bind(conn);
         try {
-          return (await conn.executeQuery(raw(text))).rows as unknown as Pg.QueryResult[];
+          return (await exec(raw(text))).rows as unknown as Pg.QueryResult[];
+        } catch (e) {
+          if (pipes.has(tx)) throw pipeError(tx, e, false);
+          throw e;
         } finally {
           done();
         }
