@@ -70,7 +70,9 @@ export type Waiting = {
 
 /**
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
- * `ci-red`: its own CI is red at the head; `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
+ * `ci-red`: its own CI is red at the head with a failure that is new against the default branch's current head, or that cannot be
+ * compared (a failing set unread, a stored read that names no failure or lacks a check that is red now, or a failure known only by
+ * its check's name); `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
  * branch AutoCraft cannot update; `review`: the newest code review at the head left changed files unread, or the newest stored review at the head has doubts it did not settle. `text`: one public-safe line.
  */
 export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
@@ -120,6 +122,8 @@ export type Car = {
   /** Reruns of its failed jobs (at most one per tip), and when the last one was asked for. */
   ciReruns: number;
   ciRerunAt: string | null;
+  /** When its first refused rerun was taken back: the refusal bound counts from it. Null: none refused, or a rerun started or counts as used since. */
+  rerunRefusedAt: string | null;
   /** The merge.culprit call it waits for; null: none asked. */
   culpritCall: number | null;
   /** The one rebuild of a car on which no check reported within the CI report bound. */
@@ -140,8 +144,10 @@ export type Car = {
   /** The car CI fixes (car_fixes ids) it was built with, merged with their PRs' merges (build.ts). */
   carFixes: number[];
   /**
-   * The PRs of red car `parentId` moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that
-   * car's triage, culprit call, reruns and first failed job. A moved car is never moved again.
+   * The PRs of a red car moved to the top of the train while its failure is diagnosed (failure.ts moveRed): it carries that car's
+   * triage, culprit call, reruns and wait note. `parentId` names that red car, or, for a moved car rebuilt while it waits for its
+   * triage (outside.ts rebuildUnder), the moved car it rebuilt, whose parents lead back to the red car (outside.ts movedFrom). A
+   * moved car is never moved again.
    */
   moved: boolean;
   /** One public-safe line: why it waits, ended or failed. */
@@ -319,7 +325,7 @@ export type CarCiReading = { state: CarCiState; runs: CarRun[]; first: FirstFail
 
 /**
  * How a rerun of a car's failed jobs went: `started` (a rerun runs, or may: the car waits for it), `again` (nothing started and the
- * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first failure), `used` (no rerun can start:
+ * refusal may clear: the next pass asks again, within RERUN_REFUSED_MAX_MS of the car's first refused try), `used` (no rerun can start:
  * nothing can be rerun, the refusal is final, or it went on past that bound; the car is handled as one whose rerun was used).
  */
 export type RerunStart = "started" | "again" | "used";
@@ -413,6 +419,8 @@ export type TrainDeps = {
   /** Every git and gh command. */
   exec: Exec;
   querier: Querier;
+  /** The client of the reads after a landing's push, which cannot be undone: none keeps back a read for its reserve. Defaults to `querier`. */
+  afterLanding?: Querier;
   now: () => Date;
   /** Directory holding one bare cache repository per repo. */
   root: string;
@@ -438,6 +446,12 @@ export type PassCtx = {
   queue: readonly Waiting[];
   /** PRs of the queue snapshot that landed or were ejected earlier in the pass, as `<number>@<head>`: no car takes them. */
   gone?: ReadonlySet<string>;
+  /**
+   * PRs held out of the queue only by a merge pause or unread pins (ItemRow.mergePaused), each with the head it was queued at: a
+   * car keeps such a member at that head and does not land until it is queued again. A car whose CI had not started stays
+   * unstarted; one whose CI had started keeps running. Absent: none.
+   */
+  paused?: ReadonlyMap<number, string>;
   now: Date;
   /** Applies an item event and resolves once it is written. */
   emit: (e: MergeEvent) => Promise<void>;

@@ -29,6 +29,13 @@ test("the runner updates itself only to a newer version, and never from a git ch
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a held runner checks for an update only when the server's last reply named a newer runner", () => {
+  assert.equal(helper.heldUpdateHint("1.16.2", "1.16.1"), "1.16.2", "a newer served runner is checked while held");
+  assert.equal(helper.heldUpdateHint("1.16.1", "1.16.1"), undefined);
+  assert.equal(helper.heldUpdateHint("1.15.9", "1.16.1"), undefined, "an older served runner is never installed");
+  assert.equal(helper.heldUpdateHint(undefined, "1.16.1"), undefined, "never told, or a server without the field");
+});
+
 test("an interactive claim carries no other lane field, even with the own lane on", () => {
   assert.deepEqual(helper.claimLaneFlags(true, false, true, true), { interactiveLane: true });
   assert.deepEqual(helper.claimLaneFlags(false, false, true, false), { withOwnLane: true });

@@ -44,6 +44,19 @@ both("claimJob takes a queued job only when no running job does the same work or
   return results;
 });
 
+both("claimJob takes a queued dupes job while a dupes-compare job runs: the two steps share no mutex", async (db) => {
+  const { STEPS, claimRulesOf } = await import("../../src/runner/steps.ts");
+  const steps = new Map(STEPS.map((s) => [s.name, s]));
+  const rules = claimRulesOf({ step: "dupes", repo: null, params: "{}" }, steps.get("dupes")!, steps, Infinity, "/tmp/x.log");
+  assert.ok(!rules.mutexSteps.includes("dupes-compare"), `dupes mutex steps: ${rules.mutexSteps.join(", ")}`);
+  const [compare, dupes] = await seedJobs(db, [{ step: "dupes-compare", state: "running", repo: null }, { step: "dupes", repo: null }]);
+  const claimed = (await claimJob(db, { ...rules, id: dupes!, holder: "test:1" })) !== null;
+  assert.ok(claimed, "the dupes job is claimed beside the running compare job");
+  const rows = await loadJobs(db, [compare!, dupes!]);
+  assert.deepEqual([rows.get(compare!)!.state, rows.get(dupes!)!.state], ["running", "running"]);
+  return { mutexSteps: rules.mutexSteps, claimed };
+});
+
 both("setPids and failQueued write many rows in one statement each and leave a started job alone", async (db) => {
   const [a, b, c] = await seedJobs(db, [{ state: "running" }, { state: "queued" }, { state: "running" }]);
   assert.equal(await setPids(db, [{ id: a!, pid: 11 }, { id: c!, pid: 12 }]), 2);

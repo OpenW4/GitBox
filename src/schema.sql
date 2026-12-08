@@ -558,37 +558,7 @@ CREATE TABLE IF NOT EXISTS ever_tracked_repos (name TEXT PRIMARY KEY) WITHOUT RO
 CREATE TRIGGER IF NOT EXISTS tracked_repos_ever AFTER INSERT ON tracked_repos BEGIN
   INSERT OR IGNORE INTO ever_tracked_repos (name) VALUES (NEW.name);
 END;
--- Seeded once; the flag keeps the seed from returning after an operator empties the list.
-INSERT INTO tracked_repos (name, added_by, added_at)
-SELECT column1, 'seed', strftime('%Y-%m-%dT%H:%M:%SZ', 'now') FROM (VALUES
-  ('photocraft'),
-  ('pdfcraft'),
-  ('wordcraft'),
-  ('filmcraft'),
-  ('gridcraft'),
-  ('lightcraft'),
-  ('cadcraft'),
-  ('vectorcraft'),
-  ('effectcraft'),
-  ('designcraft'),
-  ('deckcraft'),
-  ('artcraft'),
-  ('soundcraft'),
-  ('figcraft'),
-  ('texturecraft'),
-  ('materialcraft'),
-  ('stencilcraft'),
-  ('craft-libs'),
-  ('craft-launcher'),
-  ('craft-anything'),
-  ('craft-i18n'),
-  ('craft-fonts'),
-  ('font-preview-service'),
-  ('artcraft-services'),
-  ('egui'),
-  ('winit')
-) WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = 'tracked_seeded')
-  AND NOT EXISTS (SELECT 1 FROM tracked_repos);
+-- Keep older releases from seeding the repo list on rollback.
 INSERT OR IGNORE INTO settings VALUES ('tracked_seeded', '1');
 
 -- Pipeline jobs: the only channel from the dashboard to the runner
@@ -669,6 +639,7 @@ CREATE TABLE IF NOT EXISTS sync_requests (
   number INTEGER NOT NULL,
   event TEXT NOT NULL,
   requested_at TEXT NOT NULL,
+  first_at TEXT,                      -- when the CI wait cap starts counting: the request time, kept by a CI delivery over a CI row; NULL (a row from requestReadsAfter or before the column): requested_at
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- Commands a person wrote to the GitHub App in a comment (`@<app> merge queue`, `@<app> autorepin <pr>`, src/github/commands.ts), for the runner to
@@ -1247,6 +1218,8 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   node TEXT,                          -- the node the run was placed on; its volume binds there
   reserved_cpu_m INTEGER,             -- the run's largest stage request, held on that node for the run's life
   reserved_mem_bytes INTEGER,
+  reserved_lim_cpu_m INTEGER,         -- the run's reserved CPU and memory limits, counted against a quota on limits; null on runs of before them
+  reserved_lim_mem_bytes INTEGER,
   disruptions INTEGER NOT NULL DEFAULT 0, -- stage pods the cluster took away (preemption, eviction) and that were recreated
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
   log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
@@ -3615,7 +3588,8 @@ CREATE INDEX IF NOT EXISTS ci_fixes_to_head ON ci_fixes(to_head) WHERE to_head I
 CREATE INDEX IF NOT EXISTS conflict_merges_to_head ON conflict_merges(to_head) WHERE to_head IS NOT NULL;
 
 -- The causes the hourly self-evaluation found (eval, src/eval): one row per cause key, with its evidence, the model's
--- investigation and the issue filed for it on the eval repo.
+-- investigation and the issue filed for it on the eval repo. A row keyed detector:<name> gathers the causes of one detector
+-- that misreads its records (verdict detector-wrong) into one issue (src/eval/file.ts).
 CREATE TABLE IF NOT EXISTS eval_causes (
   cause_key TEXT PRIMARY KEY,
   detector TEXT NOT NULL,
@@ -3627,7 +3601,7 @@ CREATE TABLE IF NOT EXISTS eval_causes (
   seen INTEGER NOT NULL DEFAULT 0,    -- distinct evidence ids seen in all
   investigated_at TEXT,
   investigated_seen INTEGER NOT NULL DEFAULT 0, -- seen when the last investigation was asked
-  verdict TEXT,                       -- defect | not-defect | failed
+  verdict TEXT,                       -- defect | not-defect | detector-wrong | failed
   failures INTEGER NOT NULL DEFAULT 0, -- investigations in a row without a valid reply; 3 stop the retries until new evidence
   finding TEXT,                       -- JSON: the investigation's reply as kept
   model TEXT,
@@ -3638,6 +3612,37 @@ CREATE TABLE IF NOT EXISTS eval_causes (
   commented_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, -- creates of the issue tried
   note TEXT
+) WITHOUT ROWID;
+
+-- The grooming of AutoCraft's own open issues (groom, src/groom): one row per issue and reference that landed on the default
+-- branch, a merged pull request (`pr:<n>`) or a commit the default branch contains (`commit:<sha>`). A row with no checked_at is
+-- a new reference the next run sends to the model with every reference of the issue; the verdict and what was written are kept,
+-- so a rerun neither asks again nor writes twice.
+CREATE TABLE IF NOT EXISTS groom_refs (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  ref_key TEXT NOT NULL,              -- pr:<number> | commit:<sha>
+  ref_at TEXT,                        -- a pull request's merge time; for a commit, when GitHub recorded its reference to the issue
+  title TEXT NOT NULL DEFAULT '',     -- the pull request's or the commit's title, as it was when the reference was found
+  found_at TEXT NOT NULL,
+  checked_at TEXT,                    -- the check that judged it; NULL: due
+  verdict TEXT,                       -- done | partly | not-done
+  evidence TEXT,                      -- JSON [{path, line, change}]
+  missing TEXT,                       -- JSON [text], partly only
+  model TEXT,
+  failures INTEGER NOT NULL DEFAULT 0, -- checks in a row without a valid answer, or writes of a verdict that failed; GROOM_MAX_FAILURES stop them until a new reference
+  acted TEXT NOT NULL DEFAULT 'none', -- none | commented | closed
+  comment_url TEXT,
+  PRIMARY KEY (repo, number, ref_key)
+) WITHOUT ROWID;
+-- Per repo: when the grooming last read the timelines of its own open issues for commit references (the daily sweep), and the
+-- latest merge time of a pull request into the default branch its last run saw and how many such pull requests the mirror held
+-- then (a later merge, or one the mirror syncs late with an older merge time, makes the next run due).
+CREATE TABLE IF NOT EXISTS groom_marks (
+  repo TEXT PRIMARY KEY,
+  swept_at TEXT,
+  merged_seen TEXT,
+  merged_count INTEGER
 ) WITHOUT ROWID;
 
 -- The issue reviews a maintainer asked for (`review` on an issue, src/issuereview): one row per review of an issue's workflow.

@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { namedKeys, type Ref } from "../keys.ts";
 import { loadAuditMax } from "../control/audit.ts";
 import { loadShown } from "../mirror/items.ts";
-import { NEWER_STATE_FAILED, RUNNER_STOPPED } from "./fragments.ts";
+import { NEWER_STATE_FAILED, RUNNER_CRASH_LIMIT, RUNNER_STOPPED } from "./fragments.ts";
 import { loadLogTail } from "./logs.ts";
 import { hasFilter, numberOf, repoVisible } from "./sql.ts";
 import type { ActiveJob, DeadlineStop, FailedJob, HiddenRepos, ItemsByBucket, JobDetail, JobItemRow, JobRow, JobState, JobStamp, LiveBoard, RefKey, StageState, StepRun } from "./types.ts";
@@ -17,6 +17,8 @@ export const LOG_TAIL_BYTES = 48 * 1024;
 const DURATION_SAMPLES = 60;
 /** How many of the newest jobs the deadline stops look at. */
 const STOP_WINDOW = 5000;
+/** The step that is not queued while a crash-limit end of it is unacknowledged (loadCrashHold): its warning is read past STOP_WINDOW too. */
+const HELD_STEP = "eval";
 
 const isHidden = (h: HiddenRepos, repo: string): boolean => (h.visible ? !h.visible.includes(repo) : h.includes(repo));
 const jobCols = (alias?: string) => kx.cols("jobs", alias) as never as ReturnType<typeof kx.cols<"jobs">>;
@@ -98,6 +100,23 @@ export async function loadLastJobPerStep(db: Db, steps: string[], hidden?: Hidde
     .select(jobCols("j")));
   for (const r of rows) out.set(r.step, r as unknown as JobRow);
   return out;
+}
+
+/** How many job ids before the newest status job `endedSince` looks back: a job that ends after it was requested started within them. */
+const ENDED_LOOKBACK_IDS = 2000;
+
+/**
+ * Whether a job of one of `steps` ended after `since` (null: ever) that may have changed rows: it acted, failed, was cancelled or
+ * was resumed (a resumed job records only its last run's count), after it started. Not only the newest job of a step, so an acting
+ * job behind a newer one still counts. 1 statement; `after` is the id of the job `since` is the request time of (0 when none).
+ */
+export async function endedSince(db: Db, steps: readonly string[], since: string | null, after: number): Promise<boolean> {
+  if (!steps.length) return false;
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("jobs").select("id").where(kx.inList(db, "step", [...steps])).where("id", ">", Math.max(0, after - ENDED_LOOKBACK_IDS))
+    .where("started_at", "is not", null).where("ended_at", "is not", null).$if(since !== null, (b) => b.where("ended_at", ">", since!))
+    .where((eb) => eb.or([eb("acted", ">", 0), eb("state", "in", ["failed", "cancelled"]), eb("resumes", ">", 0)])).limit(1));
+  return rows.length > 0;
 }
 
 /** Per stage: any running, any queued or parked, else the state of the newest finished job of its steps; two statements in one wave. */
@@ -203,8 +222,8 @@ export async function loadJobStamp(db: Db, repo: string, refs?: Ref[]): Promise<
 }
 
 /**
- * Finished runs of the jobs `requestedBy` started, among the newest `window` job ids, ended in the last `sinceDays` days, a runner restart's left out,
- * newest first: the newest `last` of each step and repo, and of a step and repo whose newest `last` all failed every done one.
+ * Finished runs of the jobs `requestedBy` started, among the newest `window` job ids, ended in the last `sinceDays` days, those with RUNNER_STOPPED
+ * or NEWER_STATE_FAILED left out (a restart's crash-limit end, RUNNER_CRASH_LIMIT, is counted), newest first: the newest `last` of each step and repo, and of a step and repo whose newest `last` all failed every done one.
  */
 export async function loadStepRuns(db: Db, o: { requestedBy: string; sinceDays: number; window: number; last: number; nowMs: number }): Promise<StepRun[]> {
   const q = queryDb(db);
@@ -219,16 +238,37 @@ export async function loadStepRuns(db: Db, o: { requestedBy: string; sinceDays: 
     .where((eb) => eb.or([eb("c.rn", "<=", o.last), eb.and([eb("c.failed", "=", o.last), eb("c.state", "=", "done")])])).orderBy("c.id", "desc"));
 }
 
+/** Whether the step's newest acknowledgement (`ack`) covers a job that ended at `endedAt`. */
+const isAcked = (ack: string | undefined, endedAt: string | null): boolean => !!ack && endedAt !== null && ack >= endedAt;
+
 /**
- * Jobs the runner stopped for running past their step's limit that nobody has acknowledged and no later job of the step has
- * beaten: failed stop rows of the last 5000 ids and the last done id per step in one wave, then the acknowledgements of the stopped steps
- * (only when there are any).
+ * The newest job of `step` that ended at the crash limit (RUNNER_CRASH_LIMIT), unless a later job of the step succeeded or an operator
+ * acknowledged it; else null. It looks past the newest job and past STOP_WINDOW, so the hold it stands for stays however many jobs follow.
+ */
+export async function loadCrashHold(db: Db, step: string): Promise<number | null> {
+  const q = queryDb(db);
+  const crashed = await q.get(q.k.selectFrom("jobs").select(["id", "ended_at"]).where("step", "=", step).where("state", "=", "failed").where("error", "=", RUNNER_CRASH_LIMIT).orderBy("id", "desc").limit(1));
+  if (!crashed) return null;
+  const [done, acked] = await db.together(() => Promise.all([
+    q.get(q.k.selectFrom("jobs").select("id").where("step", "=", step).where("state", "=", "done").where("id", ">", crashed.id).limit(1)),
+    loadAuditMax(db, "deadline-ack", [`step:${step}`]),
+  ]));
+  return done || isAcked(acked.get(`step:${step}`), crashed.ended_at) ? null : Number(crashed.id);
+}
+
+/**
+ * Jobs the runner stopped for running past their step's limit, or ended at the crash limit (RUNNER_CRASH_LIMIT), that nobody has
+ * acknowledged and no later job of the step has beaten: failed stop rows of the last 5000 ids (and the eval's older crash-limit ends,
+ * which still hold it) and the last done id per step in one wave, then the acknowledgements of the stopped steps (only when there are any).
+ * `count` is of the rows of the newest one's kind (a crash-limit end, or a deadline or no-progress stop) since the step's last done job.
  */
 export async function loadDeadlineStops(db: Db): Promise<DeadlineStop[]> {
   const q = queryDb(db);
-  const stopped = () => q.k.selectFrom("jobs").select(["step", "id", "error", "ended_at"])
-    .where("id", ">", (eb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STOP_WINDOW)).where("state", "=", "failed")
-    .where((eb) => eb.or([kx.like(db, "error", eb.val("stopped: ran past %")), kx.like(db, "error", eb.val("stopped: no progress for %"))]));
+  const failed = () => q.k.selectFrom("jobs").select(["step", "id", "error", "ended_at"]).where("state", "=", "failed");
+  const floor = (eb: kx.AnyEb) => eb(eb.selectFrom("jobs as mx").select((e) => e.fn.max<number>("mx.id").as("m")), "-", STOP_WINDOW);
+  const stopped = () => failed().where("id", ">", (eb) => floor(eb))
+    .where((eb) => eb.or([kx.like(db, "error", eb.val("stopped: ran past %")), kx.like(db, "error", eb.val("stopped: no progress for %")), eb("error", "=", RUNNER_CRASH_LIMIT)]))
+    .unionAll(failed().where("step", "=", HELD_STEP).where("error", "=", RUNNER_CRASH_LIMIT).where("id", "<=", (eb) => floor(eb)));
   const [rows, done] = await db.together(() => Promise.all([
     q.all(stopped().orderBy("id", "desc")),
     q.all(q.k.selectFrom("jobs").select((eb) => ["step", eb.fn.max<number>("id").as("m")]).where("state", "=", "done").where("step", "in", (eb) => eb.selectFrom(stopped().as("s")).select("s.step")).groupBy("step")),
@@ -240,9 +280,9 @@ export async function loadDeadlineStops(db: Db): Promise<DeadlineStop[]> {
     const mine = rows.filter((r) => r.step === step), latest = mine[0]!;
     const doneId = lastDone.get(step) ?? 0;
     if (doneId > latest.id) continue;
-    const ack = acked.get(`step:${step}`);
-    if (ack && latest.ended_at !== null && ack >= latest.ended_at) continue;
-    out.push({ step, jobId: latest.id, error: latest.error!, endedAt: latest.ended_at, count: mine.filter((r) => r.id > doneId).length });
+    if (isAcked(acked.get(`step:${step}`), latest.ended_at)) continue;
+    const crash = latest.error === RUNNER_CRASH_LIMIT;
+    out.push({ step, jobId: latest.id, error: latest.error!, endedAt: latest.ended_at, count: mine.filter((r) => r.id > doneId && (r.error === RUNNER_CRASH_LIMIT) === crash).length });
   }
   return out;
 }

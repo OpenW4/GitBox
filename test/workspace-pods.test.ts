@@ -4,23 +4,27 @@
 // command keeps a workspace from parking; a parked one comes back for its bound call, on its volume or rebuilt from the
 // base and the checkpoint; on a new volume, at its first start or rebuilt, it fetches its crates through the crate mirror before a
 // call that needs them runs. The cargo config seeding writes names only the workspace's own crates. Under cluster capacity
-// the pool is what fits, and holds while one of its pods cannot be placed.
+// the pool is what fits, and holds while one of its pods cannot be placed. A clone that lacks objects of the base commit is
+// repaired before the seed, and one the repair cannot complete fails the seed once.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { computeCapacity } from "../src/build/capacity.ts";
-import { createEnv, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
+import { computeCapacity, poolRoom, toCapNode, type CapNode } from "../src/build/capacity.ts";
+import { createEnv, envSettings, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
 import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
-import { launcherPass, LauncherState } from "../src/build/launcher.ts";
+import { launcherPass, LauncherState, type LauncherDeps } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { CHECKPOINT_EVERY_MS, IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { createWorkspace, endWorkspace, getCheckpoint, getWorkspace, RESUME_TRIES, resumeWorkspace } from "../src/build/workspaces.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
-import { FETCH_LABEL, memberOptConfig } from "../src/build/workspace-pods.ts";
+import { FETCH_LABEL, fetchCommand, memberOptConfig, movedBuildPodSpec, workspaceBuildPodSpec, workspaceFetchPodSpec } from "../src/build/workspace-pods.ts";
+import { parseSettings, settingsOf, type KubeSettings } from "../src/build/pods.ts";
+import { idleReady } from "../src/build/workspace-idle.ts";
 import { seedFetchDir, seedFetchWait } from "../src/build/workspace-fetch.ts";
+import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -52,6 +56,45 @@ git(src, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-
 const LOCK_SHA = git(src, "rev-parse", "HEAD");
 mkdirSync(join(dir, "fixups"));
 git(dir, "clone", "-q", "--bare", src, join(dir, "fixups", "open-app"));
+// A second repo whose tree is over 1 MiB: a file of 1.5 MiB beside the README.
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('big-app', 1)");
+await putRepos(db, { name: "big-app", visibility: "public" });
+const big = join(dir, "big");
+mkdirSync(big);
+git(big, "init", "-q");
+writeFileSync(join(big, "README.md"), "hello\n");
+writeFileSync(join(big, "blob.bin"), Buffer.alloc(1.5 * 1024 ** 2, 7));
+git(big, "add", "-A");
+git(big, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "big");
+const BIG_SHA = git(big, "rev-parse", "HEAD");
+git(dir, "clone", "-q", "--bare", big, join(dir, "fixups", "big-app"));
+// A third repo, whose clone lacks a blob and a tree of its commit, as a fetch cut off partway leaves it.
+await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('broken-app', 1)");
+await putRepos(db, { name: "broken-app", visibility: "public" });
+const broken = join(dir, "broken");
+mkdirSync(join(broken, "d", "e"), { recursive: true });
+git(broken, "init", "-q");
+writeFileSync(join(broken, "README.md"), "hello\n");
+writeFileSync(join(broken, "lost.txt"), "the lost file\n");
+writeFileSync(join(broken, "d", "e", "deep.txt"), "deep\n");
+git(broken, "add", "-A");
+git(broken, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "broken");
+const BROKEN_SHA = git(broken, "rev-parse", "HEAD");
+/** AutoCraft's clone of broken-app made again as loose objects, without the blob of lost.txt and the tree of d. */
+function breakClone(): void {
+  const clone = join(dir, "fixups", "broken-app");
+  rmSync(clone, { recursive: true, force: true });
+  git(dir, "clone", "-q", "--bare", "--no-local", broken, clone);
+  const packs = join(clone, "objects", "pack");
+  const pack = readdirSync(packs).find((n) => n.endsWith(".pack"))!;
+  renameSync(join(packs, pack), join(dir, "broken.pack"));
+  for (const n of readdirSync(packs)) rmSync(join(packs, n));
+  execFileSync("git", ["unpack-objects", "-q"], { input: readFileSync(join(dir, "broken.pack")), env: { ...process.env, GIT_DIR: clone } });
+  for (const path of ["lost.txt", "d"]) {
+    const id = git(broken, "rev-parse", `${BROKEN_SHA}:${path}`);
+    rmSync(join(clone, "objects", id.slice(0, 2), id.slice(2)));
+  }
+}
 
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);
@@ -65,6 +108,8 @@ class FakeKube implements KubeApi {
   /** The pod of each exec, in the same order. */
   execPods: string[] = [];
   untarBytes = 0;
+  /** The tar of the last untar. */
+  tar: Buffer | null = null;
   /** Whether the volume still holds the tree (the resume check's answer). */
   kept = true;
   put: Buffer | null = null;
@@ -76,7 +121,9 @@ class FakeKube implements KubeApi {
   nodes = new Map<string, KNode>([["node-a", { metadata: { name: "node-a" }, status: { conditions: [{ type: "Ready", status: "True" }] } }]]);
   async getNode(name: string) { return this.nodes.get(name) ?? null; }
   async listPods(_ns: string, sel: string) { return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel)); }
-  async createPod(_ns: string, pod: object) { const p = structuredClone(pod) as Pod; this.pods.set(p.metadata.name, { ...p, status: { phase: "Pending" } }); }
+  /** The namespace each pod was created in, by name. */
+  podNs = new Map<string, string>();
+  async createPod(ns: string, pod: object) { const p = structuredClone(pod) as Pod; this.pods.set(p.metadata.name, { ...p, status: { phase: "Pending" } }); this.podNs.set(p.metadata.name, ns); }
   async deletePod(_ns: string, name: string) { this.pods.delete(name); }
   async podLog() { return ""; }
   async listPvcs(_ns: string, sel: string) { return [...this.pvcs.values()].filter((v) => matches(v.metadata.labels, sel)); }
@@ -98,6 +145,7 @@ class FakeKube implements KubeApi {
       for await (const c of Buffer.isBuffer(input) ? [input] : input) chunks.push(c);
       const tar = Buffer.concat(chunks);
       this.untarBytes = tar.length;
+      this.tar = tar;
       // A tar of the base commit: the ustar magic of its first header, and the file in it.
       assert.equal(tar.subarray(257, 262).toString(), "ustar");
       assert.ok(tar.includes(Buffer.from("hello\n")));
@@ -129,7 +177,7 @@ class FakeKube implements KubeApi {
 let clock = Date.now();
 const kube = new FakeKube();
 const state = new WorkspaceState();
-const deps = { db, api: kube, defaultImage: null, log: () => {}, now: () => clock };
+const deps: LauncherDeps = { db, api: kube, defaultImage: null, log: () => {}, now: () => clock };
 const pass = async () => {
   await workspacePass(deps, state);
   await state.idle();
@@ -231,6 +279,86 @@ test("a seed whose exec connection drops is tried once more; a second drop fails
   }
 });
 
+test("a source over the repo's size limit fails its seed once, naming the size, the limit and the setting; the repo's own limit wins", async () => {
+  const untars = () => kube.execs.filter((a) => a[1] === "untar").length;
+  const seeded = async () => {
+    const id = await createWorkspace(db, { repo: "big-app", baseSha: BIG_SHA, envId: "pods", owner: "cli" }, clock);
+    await pass();
+    kube.run(`ws-${id}`);
+    await pass();
+    return id;
+  };
+  try {
+    await setSourceMaxMib(db, "big-app", 1, "test");
+    const before = untars();
+    const id = await seeded();
+    let w = (await getWorkspace(db, id))!;
+    assert.equal(w.state, "failed", `${w.state} ${w.error}`);
+    assert.match(w.error ?? "", /Seeding failed: the source of big-app@\w+ is [\d.]+ MiB, over the 1 MiB source size limit \(setting source_max_mib:big-app\)/);
+    assert.doesNotMatch(w.error ?? "", /tries/, "no second seed");
+    assert.equal(untars(), before, "nothing went to the pod");
+    clock += 20_000;
+    await pass();
+    assert.equal(untars(), before, "a later pass seeds nothing again");
+    await endWorkspace(db, id, clock);
+    await pass();
+
+    // The instance's limit is below the source and the repo's above it: the repo's wins.
+    await setSourceMaxMib(db, null, 1, "test");
+    await setSourceMaxMib(db, "big-app", 8, "test");
+    const ok = await seeded();
+    w = (await getWorkspace(db, ok))!;
+    assert.equal(w.state, "ready", `${w.state} ${w.error}`);
+    await endWorkspace(db, ok, clock);
+    await pass();
+  } finally {
+    await setSourceMaxMib(db, null, null, "test");
+    await setSourceMaxMib(db, "big-app", null, "test");
+  }
+});
+
+test("a clone that lacks objects of the base commit is repaired before the seed; one the repair cannot complete fails the seed once", async () => {
+  const untars = () => kube.execs.filter((a) => a[1] === "untar").length;
+  const seeded = async () => {
+    const id = await createWorkspace(db, { repo: "broken-app", baseSha: BROKEN_SHA, envId: "pods", owner: "cli" }, clock);
+    await pass();
+    kube.run(`ws-${id}`);
+    await pass();
+    return id;
+  };
+  try {
+    // The repair's fetch from the fixture repository (file transport, which AutoCraft's own git config refuses).
+    deps.repairFetch = async (to, _repo, sha) => {
+      execFileSync("git", ["-c", "protocol.file.allow=always", "fetch", "-q", "--depth=1", "--no-tags", `file://${broken}`, `+${sha}:refs/repair/head`], { env: { ...process.env, GIT_DIR: to, GIT_CONFIG_GLOBAL: "/dev/null" } });
+    };
+    breakClone();
+    const ok = await seeded();
+    let w = (await getWorkspace(db, ok))!;
+    assert.equal(w.state, "ready", `${w.state} ${w.error}`);
+    assert.ok(kube.tar?.includes(Buffer.from("the lost file\n")) && kube.tar.includes(Buffer.from("deep\n")), "the seed's tar holds the lost objects");
+    await endWorkspace(db, ok, clock);
+    await pass();
+
+    // A fetch that brings nothing: the seed fails at once, naming the clone, and nothing goes to the pod.
+    deps.repairFetch = async () => {};
+    breakClone();
+    const before = untars();
+    const id = await seeded();
+    w = (await getWorkspace(db, id))!;
+    assert.equal(w.state, "failed", `${w.state} ${w.error}`);
+    assert.match(w.error ?? "", /^Seeding failed: AutoCraft's clone of broken-app lacks 2 objects of \w+/);
+    assert.doesNotMatch(w.error ?? "", /tries/, "no second seed");
+    assert.equal(untars(), before, "nothing went to the pod");
+    clock += 20_000;
+    await pass();
+    assert.equal(untars(), before, "a later pass seeds nothing again");
+    await endWorkspace(db, id, clock);
+    await pass();
+  } finally {
+    delete deps.repairFetch;
+  }
+});
+
 test("a background command the session has not seen end keeps the workspace from parking", async () => {
   const id = await readyWorkspace();
   const done = (tool: string, acct: object) => db.run(db.k.insertInto("workspace_calls").values({
@@ -246,6 +374,22 @@ test("a background command the session has not seen end keeps the workspace from
   await pass();
   assert.equal((await getWorkspace(db, id))!.state, "ready", "a status that saw it running does not let it go");
   await done("shell_status", { ref: bg, ms: 2000, bytes: 0, ended: 1 });
+  await pass();
+  assert.equal((await getWorkspace(db, id))!.state, "parked", "parked once the session saw it end");
+});
+
+test("a foreground command waiting in line for its build pod keeps the workspace from parking past its own limit", async () => {
+  const id = await readyWorkspace();
+  const queued = Number((await db.get(db.k.insertInto("workspace_calls").values({
+    workspace_id: id, n: 8, tool: "shell", state: "done", result: JSON.stringify({ text: "", acct: { bg: 1, limit: 120, later: 1 } }), created_at: iso(clock), started_at: iso(clock), finished_at: iso(clock),
+  }).returning("id")))!.id);
+  clock += IDLE_PARK_MS + 60_000;
+  await pass();
+  assert.equal((await getWorkspace(db, id))!.state, "ready", "the waiting command holds the pod past its own limit");
+  assert.ok(!(await idleReady(db, "pods", clock)).has(id), "and its slot");
+  await db.run(db.k.insertInto("workspace_calls").values({
+    workspace_id: id, n: 8, tool: "shell_status", state: "done", result: JSON.stringify({ text: "", acct: { ref: queued, ms: 1000, bytes: 0, ended: 1 } }), created_at: iso(clock), started_at: iso(clock), finished_at: iso(clock),
+  }));
   await pass();
   assert.equal((await getWorkspace(db, id))!.state, "parked", "parked once the session saw it end");
 });
@@ -457,17 +601,72 @@ test("the opt-level config names only the workspace's members, and only names a 
   assert.equal(memberOptConfig(JSON.stringify({ packages: [], workspace_members: [] })), null);
 });
 
+test("workspacePriority cluster-default leaves the priority class out of a review workspace and its session pods; without it they keep Craft's classes", async () => {
+  await createEnv(db, {
+    id: "ops", label: "Ops", kind: "kubernetes", slots: 1,
+    settings: { namespace: "ops-review", image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, workspacePriority: "cluster-default" },
+  }, "op");
+  const stored = async (id: string) => envSettings((await loadEnvs(db, { ids: [id] }))[0]!);
+  const ops = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "ops", owner: "cli" }, clock);
+  const craft = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "pods", owner: "cli" }, clock);
+  try {
+    await pass();
+    const opsPod = kube.pods.get(`ws-${ops}`)!, craftPod = kube.pods.get(`ws-${craft}`)!;
+    assert.ok(opsPod && craftPod, "both workspaces' pods were created");
+    assert.equal(kube.podNs.get(`ws-${ops}`), "ops-review");
+    assert.ok(!("priorityClassName" in opsPod.spec), "the cluster's default priority");
+    assert.ok(craftPod.spec.priorityClassName, "Craft's environment names a class");
+    // Only the priority differs: isolation, labels and scheduling rules are the same.
+    const rest = (p: Pod) => {
+      const { priorityClassName: _class, ...spec } = p.spec;
+      const { "craft.build/env": _env, "craft.build/workspace": _id, ...labels } = p.metadata.labels!;
+      return { labels, securityContext: spec.securityContext, affinity: spec.affinity, nodeSelector: spec.nodeSelector, keys: Object.keys(spec).sort(),
+        containers: [...spec.initContainers, ...spec.containers].map((c: { name: string; securityContext: unknown }) => [c.name, c.securityContext]) };
+    };
+    assert.deepEqual(rest(opsPod), rest(craftPod));
+
+    // The session pods, built from the stored settings as the fetch, build and move jobs build them.
+    const sessionPods = (s: KubeSettings, envId: string, id: number) => {
+      const base = { s, envId, id, appImage: "autocraft:test", toolchainImage: "rust-stable:test", toolchain: "rust-stable", pvc: `ws-${id}` };
+      const ci = { checkout: "/src", prepared: { env: {}, checkouts: [], cacheVersion: null, cargoLock: null }, copy: null };
+      const build = workspaceBuildPodSpec({ ...base, name: `ws-${id}-build-1`, ci, n: 1, limitSec: 600, cwd: "/src", command: "cargo test", stdinFile: null, size: { cpuM: 4000, cpuLimitM: 8000, memoryRequest: "4Gi", memoryLimit: "8Gi", threads: 4 } });
+      const moved = movedBuildPodSpec({
+        s, name: `ws-${id}-build-1-m1`, labels: build.metadata.labels, appImage: "autocraft:test", ci, cargoLock: "d".repeat(64), storageBytes: 1e10,
+        use: { target: "pvc", node: "node-b", key: "k", commit: "b".repeat(40), bytes: 1e9, sameLock: true },
+        container: build.spec.containers[0]!, n: 1, limitSec: 600, cwd: "/src", command: "cargo test", stdinFile: null,
+      });
+      return [workspaceFetchPodSpec({ ...base, name: `ws-${id}-fetch-1`, command: fetchCommand("/work/src") }), build, moved];
+    };
+    for (const p of sessionPods(await stored("ops"), "ops", ops)) {
+      assert.ok(!("priorityClassName" in p.spec), `${p.metadata.name} names no priority class`);
+      assert.equal(p.metadata.namespace, "ops-review");
+    }
+    // An environment stored before the setting existed keeps Craft's classes.
+    const { workspacePriority: _unset, ...older } = await stored("pods");
+    for (const s of [await stored("pods"), settingsOf(JSON.stringify(older))]) {
+      const classes = sessionPods(s, "pods", craft).map((p) => p.spec.priorityClassName);
+      assert.ok(classes.every((c) => c && c === classes[0] && c !== craftPod.spec.priorityClassName), `one session class of their own, not the workspace's: ${classes.join(", ")}`);
+    }
+    assert.throws(() => parseSettings({ workspacePriority: "none" }), /workspacePriority must be craft or cluster-default/);
+  } finally {
+    await endWorkspace(db, ops, clock);
+    await endWorkspace(db, craft, clock);
+    await pass();
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "ops"));
+  }
+});
+
 test("under cluster capacity the pool is what fits below its ceiling, and holds while one of its pods cannot be placed", async () => {
   const GI = 1024 ** 3;
   await createEnv(db, {
     id: "roomy", label: "Roomy", kind: "kubernetes", slots: 1,
     settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, capacity: "cluster", workspaceSlots: 4, workspaceCpuRequest: "1", workspaceMemoryRequest: "1Gi" },
   }, "op");
-  // The build pass's shared view: one node, with room for one such workspace at first.
+  // The workspace pass's capacity view: one node, with room for one such workspace at first.
   let room = { cpu: 1500, mem: 8 * GI };
   state.capacity = async () => ({
     cap: computeCapacity({ nodes: [{ name: "node-a", ready: true, unschedulable: false, arch: "amd64", labels: {}, allocatable: room }], pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } }),
-    tooLarge: () => null, capped: (want) => want, hard: null, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Set(),
+    tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-a", room, usable: true }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Map(),
   });
   const stored = async (id: string) => (await loadEnvs(db, { ids: [id] }))[0]!;
   await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
@@ -496,6 +695,37 @@ test("under cluster capacity the pool is what fits below its ceiling, and holds 
     state.capacity = null;
     await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "roomy"));
+  }
+});
+
+test("under cluster capacity the pool counts no room on a node whose taint keeps workspace pods off", async () => {
+  await createEnv(db, {
+    id: "tainted", label: "Tainted", kind: "kubernetes", slots: 1,
+    settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, capacity: "cluster", workspaceSlots: 4, workspaceCpuRequest: "1", workspaceMemoryRequest: "1Gi" },
+  }, "op");
+  const knode = (name: string, cpu: string, taints?: { key: string; effect: string }[]): KNode => ({
+    metadata: { name, labels: { "kubernetes.io/arch": "amd64" } }, spec: taints ? { taints } : undefined,
+    status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu, memory: "8Gi" } },
+  });
+  // Room for one workspace on the node that takes them, for several on the one whose taint refuses them.
+  const open = toCapNode(knode("node-open", "1500m")), refusing = toCapNode(knode("node-tainted", "8", [{ key: "dedicated", effect: "NoSchedule" }]));
+  const view = (nodes: CapNode[]) => computeCapacity({ nodes, pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } });
+  state.capacity = async () => ({ cap: view([open, refusing]), tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-open", room: { cpu: 1500, mem: 8 * 1024 ** 3 }, usable: true }, { node: "node-tainted", room: { cpu: 8000, mem: 8 * 1024 ** 3 }, usable: false }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Map() });
+  await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
+  try {
+    const ids = [];
+    for (let i = 0; i < 3; i++) ids.push(await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "tainted", owner: "cli" }, clock));
+    await pass();
+    const states = await Promise.all(ids.map(async (id) => (await getWorkspace(db, id))!.state));
+    assert.equal(states.filter((s) => s === "starting").length, 1, "only what the untainted node holds starts");
+    assert.equal(states.filter((s) => s === "requested").length, 2, "the rest wait");
+    const env = (await loadEnvs(db, { ids: ["tainted"] }))[0]!;
+    const untaintedOnly = poolRoom(4, 0, view([open]), { cpu: 1000, mem: 1024 ** 3 }, false);
+    assert.ok(workspaceSlotsOf(env) <= untaintedOnly, "the pool is sized to the untainted node's room alone");
+  } finally {
+    state.capacity = null;
+    await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "tainted"));
   }
 });
 

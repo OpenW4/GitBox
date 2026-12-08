@@ -5,11 +5,12 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { saveFollowPosts } from "../src/data/discord/index.ts";
+import { loadFollowPostsOf, saveFollowPosts } from "../src/data/discord/index.ts";
 import { AtCommands } from "../src/discord/at-commands.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
 import { Pings } from "../src/discord/pings.ts";
+import { ThreadResults } from "../src/discord/results.ts";
 import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
 import type { Search } from "../src/discord/search.ts";
 import { handleDispatch } from "../src/discord/store.ts";
@@ -114,7 +115,7 @@ test("a yes in a thread with two items answers only the item whose question it i
   await follow(db, keys, { targetHash, channelHash: keys.hash("channel", "c2"), target: { kind: "thread", guildId: "g1", channelId: "th1", messageId: "cmd" }, author: keys.hash("author", "u70"), items, command: "review", login: "nora", at });
   const rec = "Fix 1 and 2, then merge.";
   const post = { targetHash, repo: "texturecraft", number: 854 };
-  await saveFollowPosts(db, [{ ...post, statusHash: "s", resultKey: "k", resultHash: "h", linkHash: "l", sealed: keys.seal({ guildId: "g1", channelId: "th1", messageId: "bot-854", at }, resultAad(post)), at }]);
+  await saveFollowPosts(db, [{ ...post, statusHash: "s", resultKey: "k", resultHash: "h", linkHash: "l", head: "", sealed: keys.seal({ guildId: "g1", channelId: "th1", messageId: "bot-854", at }, resultAad(post)), at }]);
   const blocker = { id: "bot-854", author: "100", content: "**texturecraft#854** Stopped at a blocker. Reply yes to fix 1 and 2, then merge." };
   const about850 = async () => (await eventLines(db, { repo: "texturecraft", number: 850 })).filter((e) => /\/y-\d$/.test((e.data as { key?: string } | null)?.key ?? "")).length;
   const answered854 = async () => (await eventLines(db, { repo: "texturecraft", number: 854 })).filter((e) => e.kind === "answer").length;
@@ -131,4 +132,24 @@ test("a yes in a thread with two items answers only the item whose question it i
     assert.equal(await about850(), 0);
     assert.equal(await answered854(), answers + 1);
   }
+});
+
+test("a thread post records the PR head it showed, and a command there on that one item sends it as the head the person saw", async () => {
+  const at = new Date(Date.now() - 60_000).toISOString();
+  await db.run(db.k.insertInto("discord_channels").values({ channel_id: "th2", guild_id: "g1", guild_name: "G", name: "twelve", watched: 0, parent_id: "c2" } as never));
+  const targetHash = threadTarget(keys, "th2");
+  await follow(db, keys, { targetHash, channelHash: keys.hash("channel", "c2"), target: { kind: "thread", guildId: "g1", channelId: "th2", messageId: "cmd12" }, author: keys.hash("author", "u70"), items: [{ repo: "photocraft", number: 12 }], command: "review", login: "nora", at });
+  await new ThreadResults({ db, keys, rest, log: (l) => assert.fail(l) }).sync();
+  const posted = (await loadFollowPostsOf(db, [targetHash])).find((p) => p.number === 12);
+  assert.equal(posted?.head, "sha12", "the post records the head it showed");
+
+  // The author pushes after the post: the head the person saw in the thread is the one their approval accepts.
+  await db.run(db.k.updateTable("items").set({ head_oid: "sha12b" }).where("repo", "=", "photocraft").where("number", "=", 12));
+  await say("h-1", "u70", "<@100> merge", { channel: "th2" });
+  const row = (await loadItemRow(db, { repo: "photocraft", number: 12 }))!;
+  assert.deepEqual([row.approved?.head, row.acceptedHead], ["sha12", "sha12"]);
+
+  // A command on two items names no one head: each records the head it has now.
+  await say("h-2", "u70", "<@100> merge photocraft#12 and photocraft#850", { channel: "th2" });
+  assert.equal((await loadItemRow(db, { repo: "photocraft", number: 12 }))?.approved?.head, "sha12b");
 });

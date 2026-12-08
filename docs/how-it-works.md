@@ -46,11 +46,11 @@ Model work happens in a session on a Task Runner whose tools run in a restricted
 
 ## Merge queue
 
-An item merges when a maintainer approved it, its code is accepted, no blocking problem is open, and CI is green. Blocking means a regression, a security problem, data loss, or a change that does not do what it says. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge; everything else becomes a follow-up issue. A pull request whose CI is fresh merges at once. When CI must run again, all such pull requests go into one batch and CI runs once for the batch. A red default branch does not stop merging: a pull request merges when it adds no new failing test, and the fix for a red default branch is an ordinary pull request.
+An item merges when a maintainer approved it, its code is accepted, no blocking problem is open, and CI is green. Blocking means a regression, a security problem, data loss, or a change that does not do what it says. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge, and so are those of the pre-merge review in files the pull request changes; each fix-up AutoCraft makes after the approval gets a narrow check first. Everything else becomes a follow-up issue. A pull request whose CI is fresh merges at once. When CI must run again, all such pull requests go into one batch and CI runs once for the batch. A red default branch does not stop merging: a pull request merges when it adds no new failing test, and the fix for a red default branch is an ordinary pull request.
 
 ## Post-merge review
 
-When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, a model reviews what landed. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it gets no such review.
+When AutoCraft changed the code after the approval, or merged a pull request by the automatic rule, a model reviews the pull request before the merge, beside CI, and the merge waits for it. After the merge a review runs only when the merge landed more than the head that review read, or when no such review covered the head. Each defect that no open item covers becomes a follow-up issue. A pull request that merged as a person approved it, with no change by AutoCraft after, gets no such review.
 
 ## What needs a person
 

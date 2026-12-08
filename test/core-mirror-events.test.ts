@@ -2,6 +2,7 @@
 // commit and survives a lost application; the sweep applies an end or reopening the mirror shows for a row in any state;
 // a write GitHub's budget holds back counts no try; the pipeline's account follows whether AutoCraft works the item.
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
@@ -12,11 +13,14 @@ import { addInbox } from "../src/data/item/inbox.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
+import { invariants, STRANDED_GRACE_MS, sweep, type SweepCursor, type SweepDeps } from "../src/item/sweep.ts";
 import { sweepStep } from "../src/runner/core-steps.ts";
 import { loadSweepMark } from "../src/data/jobs/index.ts";
 import { enqueue, runOutbox } from "../src/effects/outbox.ts";
 import { WritePacedError } from "../src/github/write.ts";
+import { Client, Transient } from "../src/mirror.ts";
+import { claimForWork } from "../src/github/claim.ts";
+import { pacedResultOf } from "../src/effects/paced.ts";
 import { assignmentEffect } from "../src/effects/assignment.ts";
 import { onPermissionsChanged } from "../src/item/permissions.ts";
 import { insertQuestion, loadQuestion } from "../src/data/item/index.ts";
@@ -148,16 +152,19 @@ test("a sweep stops at its time slice after the item it is on, and the next one 
     const first = await run(null, 2);
     assert.deepEqual(first.rechecked, [1, 2], "stops once its slice is used");
     assert.deepEqual(first.r.resumeAfter, key(2), "and says where it stopped");
+    assert.equal(first.r.start, null, "its part began at the first item");
     const faulty = (r: { violations: { invariant: string; item: ItemKey }[] }) => [...new Set(r.violations.filter((v) => v.invariant === "I2").map((v) => v.item.number))].sort();
     assert.deepEqual(faulty(first.r), [1, 2], "the invariants are checked on the rows it re-ran, not reported on the ones it did not reach");
 
     const next = await run(first.r.resumeAfter, 99);
     assert.deepEqual(next.rechecked, [3, 4, 5], "the next sweep goes on after it");
+    assert.deepEqual(next.r.start, first.r.resumeAfter, "and its part begins where the first one stopped");
     assert.deepEqual(faulty(next.r), [3, 4, 5], "and checks the rows it re-ran");
     assert.equal(next.r.resumeAfter, null, "and the one after starts at the first item again");
 
     const past = await run(key(5), 99);
     assert.deepEqual(past.rechecked, [1, 2, 3, 4, 5], "a resume point with no item after it starts again at the first item");
+    assert.equal(past.r.start, null, "and says its part began there");
 
     const late = await run(null, 0);
     assert.deepEqual(late.rechecked, [1], "a slice used from the start still re-runs one item");
@@ -194,6 +201,68 @@ test("the sweep step saves where its re-runs stopped and runs its later passes; 
   }
 });
 
+test("the sweep record keeps the faults an earlier part found until the part covering their item checks it again, or the item leaves the swept states", async () => {
+  const t = await testDatabase("", "sqlite");
+  const t2 = await testDatabase("", "sqlite");
+  try {
+    const working = { github: "OPEN" as const, row: { state: "working" as const, goal: "review" as const, started: by } };
+    /**
+     * Items 1–3 working; item 1's review runs with no open run, its run ended past the grace, and the database refuses the sweep's
+     * correction: it stays working with no claimed run (I2). Item 4 is closed on GitHub with an idle row, which the first sweep
+     * corrects.
+     */
+    const setup = async (tdb: typeof t) => {
+      const db = await world(tdb, { 1: working, 2: working, 3: working, 4: { github: "CLOSED", row: {} } });
+      const task = await insertTask(db, { item: key(1), kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "a".repeat(40) }, at(-60));
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: at(-60) }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(-60) });
+      assert.ok(await endRun(db, run.id, { end: "infra", layer: "runner", error: "lost" }, { at: at(-STRANDED_GRACE_MS / 60_000) }));
+      const raw = new DatabaseSync(tdb.file!, { timeout: 5000 });
+      raw.exec("CREATE TRIGGER refuse_stranded BEFORE INSERT ON item_events WHEN NEW.kind = 'task-stranded' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+      raw.close();
+      return { db, task };
+    };
+    const faultOn1 = async (db: Db) => ((await loadSweepMark(db))?.violations ?? []).some((v) => v.ref === "app#1" && v.invariant === "I2");
+    const firstPartOnly = { timeUp: async () => true };
+
+    {
+      const { db, task } = await setup(t);
+      await sweepStep(db, at(10), undefined, firstPartOnly);
+      const first = await loadSweepMark(db);
+      assert.deepEqual(first?.resumeAfter, key(1), "the first part re-runs item 1 alone");
+      assert.ok(await faultOn1(db), "and finds its fault");
+      assert.ok(first?.corrected.some((c) => c.ref === "app#4"), "and corrects item 4");
+
+      await sweepStep(db, at(20));
+      const second = await loadSweepMark(db);
+      assert.equal(second?.resumeAfter, null, "the second part reaches the last item");
+      assert.ok(await faultOn1(db), "the fault the first part found stays in the record");
+      assert.ok(!second?.corrected.some((c) => c.ref === "app#4"), "corrections are the last sweep's own");
+
+      // A run claimed for the task: the part covering item 1 finds it fixed.
+      await insertRun(db, { taskId: task.id, try: 2, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at(25) });
+      await sweepStep(db, at(30), undefined, firstPartOnly);
+      assert.deepEqual((await loadSweepMark(db))?.resumeAfter, key(1));
+      assert.ok(!(await faultOn1(db)), "the fault is gone once its item was checked again");
+    }
+
+    {
+      const { db } = await setup(t2);
+      await sweepStep(db, at(10), undefined, firstPartOnly);
+      assert.ok(await faultOn1(db));
+      const { queryDb } = await import("../src/db/query-db.ts");
+      const q = queryDb(db);
+      await q.run(q.k.updateTable("main.items").set({ state: "CLOSED", closed_at: at(15), updated_at: at(15) }).where("repo", "=", "app").where("number", "=", 1));
+      await sweepStep(db, at(20));
+      assert.equal((await loadItemRow(db, key(1)))?.state, "closed", "the sweep applies the close the mirror shows");
+      assert.ok(!(await faultOn1(db)), "a fault on an item that left the swept states is not kept");
+    }
+  } finally {
+    await t.close();
+    await t2.close();
+  }
+});
+
 test("the sweep queues the next try of a task left running after its report was lost, with no work try counted, and leaves a run ending now to its own end", async () => {
   const t = await testDatabase("", "sqlite");
   try {
@@ -219,6 +288,9 @@ test("the sweep queues the next try of a task left running after its report was 
     assert.ok(r.corrected.some((c) => c.item.number === 1), "a correction");
     assert.deepEqual(r.violations.filter((v) => v.item.number === 1), [], "and no violation");
     assert.equal((await loadTask(db, ending.id))?.state, "running", "a run that ended within the grace is left to its own end");
+    const pending = await loadItemRow(db, key(2));
+    assert.equal(pending?.state, "working", "its item still works for it");
+    assert.deepEqual(r.violations.filter((v) => v.item.number === 2), [], "and is no violation while its end may still apply");
 
     await sweep(db, at(1 + STRANDED_GRACE_MS / 60_000 + 31));
     const { queryDb } = await import("../src/db/query-db.ts");
@@ -226,6 +298,23 @@ test("the sweep queues the next try of a task left running after its report was 
     const corrections = await q.all(q.k.selectFrom("main.item_events").select("line").where("number", "=", 1).where("kind", "=", "task-stranded"));
     assert.equal(corrections.length, 1, "a second sweep corrects nothing again");
     assert.equal((await loadTask(db, lost.id))?.tries, lost.tries);
+
+    // Past the grace, the run's end never applied: the sweep corrects it like the other.
+    const late = await sweep(db, at(60 + STRANDED_GRACE_MS / 60_000 + 1));
+    assert.notEqual((await loadTask(db, ending.id))?.state, "running", "a run ending past the grace is corrected");
+    const ended = await q.all(q.k.selectFrom("main.item_events").select("line").where("number", "=", 2).where("kind", "=", "task-stranded"));
+    assert.equal(ended.length, 1, "by one task-stranded event");
+    assert.notEqual((await loadItemRow(db, key(2)))?.state, "working");
+    assert.deepEqual(late.violations.filter((v) => v.item.number === 2), [], "and no violation");
+
+    // The skip needs a live running task, all of whose runs ended within the grace.
+    assert.ok(pending);
+    const running = { ...(await loadTask(db, ending.id))!, state: "running" as const };
+    const i2 = (live: Parameters<typeof invariants>[1]) => invariants(pending, live).filter((v) => v.invariant === "I2");
+    const none = { claimedRuns: 0, mergeInFlight: false, questions: [] };
+    assert.equal(i2({ ...none, tasks: [running], pendingEnd: new Set([ending.id]) }).length, 0);
+    assert.equal(i2({ ...none, tasks: [], pendingEnd: new Set([ending.id]) }).length, 1, "a working row with no live task and no run");
+    assert.equal(i2({ ...none, tasks: [running], pendingEnd: new Set() }).length, 1, "a running task outside the grace");
   } finally {
     await t.close();
   }
@@ -253,6 +342,38 @@ test("a write GitHub's budget holds back stays pending with no try counted, and 
   } finally {
     await t.close();
   }
+});
+
+test("a write whose client is below its reserve stays pending as rate-limited with no try counted", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: { state: "working", goal: "review", started: by } } });
+    await enqueue(db, [{ item: key(1), as: null, key: "comment:app#1:x", kind: "comment", body: "hello" }], at(0));
+    // The effects job's client: it fails at the reserve instead of sleeping until the reset.
+    const client = new Client(1000, {}, { waits: false });
+    client.remaining = 10;
+    let requests = 0;
+    (client as unknown as { run: unknown }).run = () => { requests++; throw new Error("no request goes out below the reserve"); };
+    const paced = await runOutbox(db, at(1), { send: async () => ({ ok: true, result: await client.query("mutation { x }", {}) }) });
+    assert.equal(paced.paced, 1);
+    assert.equal(paced.failed + paced.retried, 0, "no failed try");
+    assert.equal(requests, 0);
+    const [held] = await effectsOf(db, key(1));
+    assert.equal(held?.state, "pending");
+    assert.equal(held?.tries, 0, "a write held at the reserve is no failed try");
+    assert.ok(held && held.nextAt > at(1), "sent again later");
+    assert.equal(pacedResultOf(held?.result)?.ref, "rate-limit");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an assignment GitHub's rate limit holds back is an error the outbox keeps pending, where other stages still log it and go on", async () => {
+  const q = { query: async () => { throw new Transient("rate limit reserve: 10 points left, reserve 1000"); }, spent: 0, remaining: null };
+  const w = { db: null as never, login: "core" };
+  const me = { login: "bot", id: "U1" } as never;
+  assert.equal(await claimForWork(w, {} as never, q, "app", 1, "pr", me), false, "a stage's claim never stops it");
+  await assert.rejects(claimForWork(w, {} as never, q, "app", 1, "pr", me, {}, () => {}, true), /rate limit reserve/);
 });
 
 test("the pipeline's account is assigned when AutoCraft takes up work and unassigned when the item stops for a person", () => {
@@ -342,10 +463,9 @@ test("a sweep a restart interrupted goes on after the last item it saved, and it
   const rerun: number[] = [];
   let stopAt = 40;
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    liftPostMergeTrips: async () => [], rowsOffMirror: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
-    loadItemRow: async (_db, item) => row(item),
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
     recheckItem: async (_db, item) => {
@@ -374,8 +494,8 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
   const row = (item: ItemKey) => ({ item, state: "asking", wait: null }) as unknown as ItemRow;
   const rerun: number[] = [], ended: number[] = [];
   const deps: Partial<SweepDeps> = {
-    liftPostMergeTrips: async () => [], strandedTasks: async () => [], liveRuns: async () => [], restingRowsWithWork: async () => [],
-    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallLive: async () => false,
+    liftPostMergeTrips: async () => [], strandedTasks: async () => ({ stranded: [], pendingEnd: new Set() }), liveRuns: async () => [], restingRowsWithWork: async () => [],
+    openItemsWithoutRow: async () => [], ensureItemRows: async () => [] as never, mergeCallsLive: async (_db, s) => s.map(() => false),
     rowsOffMirror: async () => [10, 11].map((n) => ({ item: key(n), state: "idle", github: "MERGED", mergedBy: null, updatedAt: null })) as never,
     reduceItem: async (_db, event) => {
       if (event.item.number === 10) throw new TypeError("Cannot read properties of undefined (reading 'length')");
@@ -383,7 +503,6 @@ test("an item whose step throws is reported and skipped: the sweep applies the o
       return { after: "merged" } as never;
     },
     itemsInStates: async (_db, _states, o) => items.filter((k) => !o?.after || k.number > o.after.number).slice(0, o?.limit ?? 200),
-    loadItemRow: async (_db, item) => row(item),
     loadItemRows: async (_db, page) => new Map(page.map((k) => [`${k.repo}#${k.number}`, row(k)])),
     liveTasksMany: async () => new Map(), openQuestionsOf: async () => new Map(),
     recheckItem: async (_db, item) => {

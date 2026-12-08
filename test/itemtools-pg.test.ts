@@ -16,7 +16,6 @@ import { putRepos } from "./helpers/repos.ts";
 const vec = (...x: number[]) => new Uint8Array(new Float32Array(x).buffer);
 
 async function fill(db: Db): Promise<void> {
-  // The tracked-repo seed of a new database already has a row for photocraft.
   await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "secretcraft", visibility: "internal" }]);
   const item = db.prepare("INSERT INTO items (repo, number, kind, state, title, body, author, labels, is_draft, comments_count, additions) VALUES (?,?,?,?,?,?,?,?,?,?,?)");
   await item.run("photocraft", 7, "pr", "OPEN", "Fix kerning", "Adjusts glyph spacing with ligatures", "alice", '["bugfix"]', 1, 2, 30);

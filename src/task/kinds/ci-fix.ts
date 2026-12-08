@@ -1,7 +1,9 @@
 // Task kind `ci-fix` (design 3.3): read the failing logs, find the cause, fix it; say so when the failure is not the PR's.
 // A failure that is not the PR's ends as nothing-to-do, which is no failed try: next() merges the default branch into the PR or
 // reruns the failed jobs, and asks a person only when a further CI fix finds the same (next.ts afterNotOurs). On a red-main PR
-// (design 4.4) the failure is the task, never someone else's.
+// (design 4.4) the failure is the task, never someone else's. When no failing check had a readable log, the end that pushed
+// nothing says so (TaskResult.noLog), with whether the default branch fails those checks too: without that, the session had no
+// evidence that the failure is not the PR's, and next() asks a person instead (ci-undiagnosed).
 // The workspace holds the tree CI tested: a failing pull_request run tests the head merged with the default branch, and a merge
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
@@ -9,7 +11,9 @@
 // (`onMain`), so the session sees whether the failure is still there; a failure
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
-// the PR's head (a merge batch is where the default branch meets the PR).
+// the PR's head (a merge batch is where the default branch meets the PR), and the prompt says so; a change that does not apply
+// there ends the task with a `fork-workflows` cannot marked `onHead`, since a second try from the same seed meets the same head;
+// the marker tells the reducer that no change of AutoCraft's waits to be pushed.
 // A red merge train car whose log traces to no PR gets its triage on its last PR (`trigger.carFix`, runCarFix): the session works on
 // the car's tip, judges the failure (carTriageEnd), and only a clear fix goes to AutoCraft's own branch and car_fixes, never to the
 // PR's branch.
@@ -18,9 +22,10 @@ import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type K
 import { InfraError } from "../../effects/infra.ts";
 import { loadBatches } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { checkFamily } from "../../mainci/no-new.ts";
+import { pinNoLogChecks } from "../../data/task/index.ts";
+import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
 import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
-import { logsFirst, runTask, type SessionDeps } from "../session.ts";
+import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
 import type { Git } from "../../github/git.ts";
@@ -70,6 +75,10 @@ export type CiFixDeps = {
   identity?: (db: Db, repo: string) => Promise<{ name: string; email: string }>;
   branch?: BranchRead;
   now?: () => string;
+  /** Whether the default branch fails these checks too (`checksRedOnDefault`), for an end with no log to judge by (TaskResult.noLog). */
+  redOnDefault?: (db: Db, repo: string, checks: readonly string[]) => Promise<boolean>;
+  /** Records what the logs the run's session was given showed (TaskRun.noLogChecks); `pinNoLogChecks` when absent. */
+  pinNoLog?: (db: Db, runId: number, checks: string[] | null) => Promise<void>;
 };
 
 /** The ref that keeps an item's ci-fix seed in AutoCraft's clone while the workspace is seeded from it. */
@@ -128,7 +137,8 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
 /**
  * The session's change (`commit`, made on the merge `seed`) applied on the PR's `head` alone: a three-way merge with the seed as
  * base, committed with the head as its only parent. A change that does not apply there, or makes no difference there, fails
- * the try: no edit of the session's tree changes what the head holds.
+ * the try, and runCiFix ends the try that failed on it with a `fork-workflows` cannot marked `onHead` (CannotBlock): no edit of
+ * the session's tree changes what the head holds, and no change of AutoCraft's is left to push.
  */
 export async function changeOnHead(git: Git, seed: string, commit: string, head: string, message: string, who: { name: string; email: string }): Promise<ReadChange> {
   const r = await git.git(["merge-tree", "--write-tree", "--name-only", "-z", `--merge-base=${seed}`, head, commit]);
@@ -146,9 +156,9 @@ export async function changeOnHead(git: Git, seed: string, commit: string, head:
 
 /**
  * The seams of a session whose change goes onto the PR's head (`changeOnHead`): the change read from the pod is applied there,
- * and the gate judges that commit against the head alone, with no merge parent.
+ * and the gate judges that commit against the head alone, with no merge parent. A change that fails there is noted in `failed`.
  */
-function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDeps): SessionDeps {
+function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDeps, failed: { fails: string | null }): SessionDeps {
   const w: WorkspaceDeps = deps.session.workspace ?? workspaceDeps;
   const identity = deps.identity ?? defaultIdentity;
   const gateOf = deps.session.gate ?? ((d: Db, i: GateInput) => gate(d, i, gateDeps));
@@ -159,7 +169,11 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
       async readChange(d, ws, base, message) {
         const change = await w.readChange(d, ws, base, message);
         if (!change || !("commit" in change)) return change;
-        return await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
+        const onHead = await changeOnHead(m.git, base, change.commit, m.head, message, await identity(d, task.item.repo));
+        // Every read sets it, a cut turn's note too, and a later end may read nothing: runCiFix makes the cannot only when the
+        // end's `why` is this text, so only the read that ended the try counts.
+        failed.fails = "fails" in onHead ? onHead.fails : null;
+        return onHead;
       },
     },
     gate: async (d, input) => {
@@ -175,11 +189,89 @@ function onHeadSession(task: Task, m: { git: Git; head: string }, deps: CiFixDep
  * branch that the merge would give workflow changes gets the session's change alone, on its head (`onHeadSession`).
  */
 export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDeps): Promise<RunEnd> {
-  // A run resumed after a restart goes on with its call (session.ts cutOff), whose inputs were read when it began.
+  // A run resumed after a restart (its call set) does not read the logs first: it may go on with its call in the workspace that
+  // holds the inputs it was first given (session.ts cutOff), or start again with inputs its session reads then.
   const first = run.callId === null ? await logsFirst(db, task, depsIn.session) : { deps: depsIn.session };
   if ("end" in first) return first.end;
-  const deps: CiFixDeps = { ...depsIn, session: first.deps };
+  let deps: CiFixDeps = { ...depsIn, session: first.deps };
   if (task.trigger.carFix) return await runCarFix(db, task, run, deps, task.trigger.carFix);
+  // Whether the session had any failed step's log to judge by. The first execution records what its read found on the run,
+  // before the session starts. A resumed run that goes on in its workspace takes that record; one whose session starts again
+  // with logs read afresh judges and records those instead (`fresh`).
+  let unread: string[] | null = null;
+  const fresh: { unread?: string[] | null } = {};
+  if (noLogNeeded(task)) {
+    const pin = deps.pinNoLog ?? pinNoLogChecks;
+    if ("logs" in first) {
+      unread = unreadChecks(task, first.logs);
+      try {
+        await pin(db, run.id, unread);
+      } catch (e) {
+        return harnessError(e);
+      }
+    } else {
+      unread = run.noLogChecks !== undefined ? run.noLogChecks : await logsAgain(db, task, deps);
+      const reader = deps.session.inputs?.ciLogs ?? inputDeps.ciLogs;
+      const placed = deps.session.inputsPlaced;
+      let read: CiLogs | null = null;
+      deps = {
+        ...deps,
+        session: {
+          ...deps.session,
+          inputs: { ...deps.session.inputs, ciLogs: async (d, t) => (read = await reader(d, t)) },
+          inputsPlaced: async (d) => {
+            await placed?.(d);
+            if (!read) return;
+            const checks = unreadChecks(task, read);
+            await pin(d, run.id, checks);
+            fresh.unread = checks;
+          },
+        },
+      };
+    }
+  }
+  const end = await runCiFixOn(db, task, run, deps);
+  const judged = fresh.unread !== undefined ? fresh.unread : unread;
+  return judged ? await withNoLog(db, task, end, judged, deps) : end;
+}
+
+/** Whether a CI fix's end can count as not the PR's (notOursEnd), and so needs to say when it had no log to judge by. */
+const noLogNeeded = (task: Task): boolean => !onRedMain(task) && !task.trigger.failedBatch && task.trigger.buildTask === undefined;
+
+/**
+ * The checks with no readable log, from the failing checks' logs read once more, for a resumed run that recorded no first read
+ * (it started before TaskRun.noLogChecks). An empty read counts as no readable log, as a first read's does (unreadChecks). A
+ * read that fails says nothing of what the session read when it began, so it gives null: no noLog mark.
+ */
+async function logsAgain(db: Db, task: Task, deps: CiFixDeps): Promise<string[] | null> {
+  let logs: CiLogs;
+  try {
+    logs = await (deps.session.inputs?.ciLogs ?? inputDeps.ciLogs)(db, task);
+  } catch (e) {
+    console.error(`task ${task.id}: the failing checks' logs could not be read again for a resumed run: ${(e as Error).message}`);
+    return null;
+  }
+  return unreadChecks(task, logs);
+}
+
+/**
+ * An end that pushed nothing, of a session that had no failed step's log of any failing check: its result says so
+ * (TaskResult.noLog), with whether the default branch fails those checks too. A failed read of the default branch, or no known
+ * default-branch head to compare with, leaves that out: the end counts as one that found no failure there.
+ */
+async function withNoLog(db: Db, task: Task, end: RunEnd, checks: string[], deps: CiFixDeps): Promise<RunEnd> {
+  if (end.end !== "outcome" || end.outcome === "failed" || end.outcome === "pushed") return end;
+  let onDefault = false;
+  try {
+    onDefault = await (deps.redOnDefault ?? checksRedOnDefault)(db, task.item.repo, checks);
+  } catch (e) {
+    console.error(`task ${task.id}: the default branch's CI could not be read for the unreadable checks ${checks.join(", ")}: ${(e as Error).message}`);
+    onDefault = false;
+  }
+  return { ...end, result: { ...end.result, noLog: { checks, ...(onDefault && { onDefault: true as const }) } } };
+}
+
+async function runCiFixOn(db: Db, task: Task, run: TaskRun, deps: CiFixDeps): Promise<RunEnd> {
   let merged: Awaited<ReturnType<typeof mergedSeed>>;
   try {
     merged = await mergedSeed(db, task, deps);
@@ -201,10 +293,16 @@ export async function runCiFix(db: Db, task: Task, run: TaskRun, depsIn: CiFixDe
   const kind: KindModule = {
     ...ciFixKind,
     seed: () => ({ at: "merge-commit", ref: m.commit, parents: [m.sha] }),
-    prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) } }),
+    prompt: (input) => ciFixText(input, { redMain: onRedMain(input.task), merged: { branch: m.branch, sha: m.sha, ...(m.batch !== undefined ? { batch: m.batch } : {}) }, onHead: workflows.length > 0 }),
   };
   if (!workflows.length) return await runTask(db, task, run, kind, deps.session);
-  const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps));
+  const onHead: { fails: string | null } = { fails: null };
+  const end = await runTask(db, task, run, kind, onHeadSession(task, m, deps, onHead));
+  // The same seed and head would meet the same failure at a second try: the reducer carries the PR on AutoCraft's side or asks.
+  // Only the end that failure caused (session.ts `failed(change.fails)`) becomes the cannot: a cut turn's note can leave the text
+  // set while the try ends later for a reason of its own, which is a plain failed end.
+  // Its `onHead` marker says that no change of AutoCraft's waits to be pushed: a person brings the branch up to date and fixes it.
+  if (end.end === "outcome" && end.outcome === "failed" && onHead.fails !== null && end.why === onHead.fails) return { ...end, cannot: { rule: "fork-workflows", detail: onHead.fails, onHead: true } };
   // A fix of the PR's own CI on such a branch records it as the head's landing refusal: that CI tested a default branch the branch
   // cannot take, so the PR goes on through a merge batch. A batch's failure is the PR's own on the current default branch.
   if (end.end !== "outcome" || end.outcome === "failed" || task.trigger.failedBatch || !task.headAtStart) return end;

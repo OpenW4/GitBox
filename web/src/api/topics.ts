@@ -15,7 +15,7 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // The Stats page's spend and model-call rates come from agent_runs.
   ["v2:stats-", ["agents"]],
   ["v2:", ["core", "items"]],
-  // The Overview reads nearly every queue: items and tasks (core), the mirror's merges, the trains, jobs, breakers and limits, the
+  // The Overview reads nearly every queue: items and tasks (core), the mirror's merges, the landing queues, jobs, breakers and limits, the
   // Task Runners and their calls, build environments and workspaces. Its service numbers come from runner marks no topic moves,
   // so the page also reads again on a timer.
   ["v2:overview", ["core", "items", "queue", "jobs", "limits", "remote-helpers", "remote-calls", "agents", "envs", "tasks", "workspaces"]],
@@ -59,6 +59,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["envs-repos", ["repos"]],
   // The workspace pages read only their own tables; a settled call's output never changes.
   ["workspaces", ["workspaces"]],
+  // The build share also shows the viewer's own limits, which are on the access row.
+  ["workspaces:agent-builds", ["workspaces", "access"]],
   ["workspace:", ["workspaces"]],
   ["workspace-output:", []],
   // The person's own settings: their own changes come back with the write; the repo choices follow tracked repos and access.

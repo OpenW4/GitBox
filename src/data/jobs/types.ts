@@ -1,5 +1,6 @@
 import type { Selectable } from "kysely";
 import type { DB } from "../../db/types.ts";
+import type { DbSiteStats } from "../../db/index.ts";
 import type { HiddenRepos } from "../control/types.ts";
 import type { RefKey } from "../mirror/types.ts";
 
@@ -10,15 +11,22 @@ export type JobState = "queued" | "running" | "waiting" | "done" | "failed" | "c
 /** A `jobs` row with `state` typed. */
 export type JobRow = Omit<Selectable<DB["jobs"]>, "state"> & { state: JobState };
 export type NewJob = { step: string; params: Record<string, unknown>; repo: string | null; by: string };
-export type LiveJob = { id: number; step: string; state: JobState; repo: string | null; number: number | null; params: string; items: number | null; requested_by: string; requested_at?: string; resumes: number; cancel_requested_at: string | null; started_at: string | null; pid: number | null; wake_key?: string | null; wake_at?: string | null };
-export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number };
+export type LiveJob = { id: number; step: string; state: JobState; repo: string | null; number: number | null; params: string; items: number | null; requested_by: string; requested_at?: string; resumes: number; cancel_requested_at: string | null; started_at: string | null; pid: number | null; wake_key?: string | null; wake_at?: string | null; /** The saved-state version a park or handover stamped (src/runner/saved-state.ts); null when none. */ saved_version?: number | null };
+/** `dispatched`: the runner dispatched it to the job workers (jobs.dispatched_at), `rank` its place in their claim order. */
+export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number; dispatched: boolean; rank: number | null };
 export type RunningState = { id: number; cancel_requested_at: string | null; error: string | null; started_at: string | null; queued: boolean; lastLeaseAt: number | null };
 export type LogCursor = { lastSeq: number; lastNextStart: number; bytes: number[] };
 export type JobPatch = { progress?: string | null; items?: number; acted?: number };
 /** What `openJobPulse` needs of the claimed row: a resumed job's counts add to those of its earlier runs. */
 export type PulseRow = Pick<JobRow, "id"> & Partial<Pick<JobRow, "items" | "acted" | "resumes" | "started_at">>;
 export type JobFlags = { cancel_requested_at: string | null; error: string | null; started_at: string | null };
-export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch; stats?: { statements: number; roundTrips: number; ms: number; effects: number } };
+export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch;
+  /**
+   * What the run cost the database, added to the row's counts. `sites`: this run's statements by call site (DbStats.sites of each of
+   * its meters), added to `sitesBefore`, the record of the earlier runs as the run read it from the row (jobs.db_sites).
+   * `countsBefore`: the row's counts as the run read them, which go to "other" when the row has counts and no record.
+   */
+  stats?: { statements: number; roundTrips: number; ms: number; effects: number; sites?: readonly ReadonlyMap<string, DbSiteStats>[]; sitesBefore?: string | null; countsBefore?: Pick<JobRow, "db_statements" | "db_round_trips" | "db_ms"> } };
 
 /** Buffered progress writer of one running job (replaces `ctx.progress`, `handled`, `acted`, `cancelled`, `timeUp`). */
 export interface JobPulse {

@@ -31,6 +31,8 @@ test("a call given back by its bound Task Runner is bound again at once and does
   const t = { ...resetTries("h1", null), infra: 3 };
   const d = retryRule(t, givenBack, T0);
   assert.ok(d.type === "backoff" && d.until === T0 && d.infraFailures === t.infra);
+  const stayedFull = retryRule(t, { ...givenBack, error: "call given back: m's Task Runner stayed full for 30 min" }, T0);
+  assert.ok(stayedFull.type === "backoff" && stayedFull.until === T0 && stayedFull.infraFailures === t.infra, "a runner that stayed full is no infra failure");
   assert.equal(retryRule(t, { ...givenBack, error: "no user-local helper took the call in time" }, T0).type, "infra");
 });
 

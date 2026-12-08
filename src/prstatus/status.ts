@@ -90,8 +90,9 @@ function shown(s: string): string {
 }
 
 /**
- * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested): the new title, and for each
- * edit the wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
+ * A description change a fix suggested for a part on a PR AutoCraft did not open (Part.suggested), as the view's parts hold it
+ * (an applied suggestion, and every one on a merged or closed PR, is gone from them): the new title, and for each edit the
+ * wording it replaces on one line and the new wording quoted. Model text, so no mentions, HTML or item references.
  * The comment has a size limit, so each text is cut at SUGGESTED_TEXT_MAX and the edits stop once the section is `max` characters;
  * the rest are counted, not shown.
  */
@@ -115,9 +116,15 @@ export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, m
 
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
-  if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+  if (q.car) return t("In car {index} of the landing queue.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
-  return q.place <= QUEUE_EXACT ? t("Place {place} in the merge queue.", { place: q.place }) : t("In the merge queue.");
+  return q.place <= QUEUE_EXACT ? t("Place {place} in the landing queue.", { place: q.place }) : t("In the landing queue.");
+}
+
+/** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */
+export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
+  const list = breaks.map((b) => (b.uses === 1 ? t("{consumer} (1 use)", { consumer: b.consumer }) : t("{consumer} ({uses} uses)", { consumer: b.consumer, uses: b.uses }))).join(", ");
+  return t("Breaks: {list}.", { list });
 }
 
 function peopleLine(p: View["people"]): string | null {
@@ -139,13 +146,15 @@ function peopleLine(p: View["people"]): string | null {
  * the commands line goes out with the next edit.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
-  // The state as its headline (view.ts): without the runner, counts in parentheses or what ends the wait, which live on the item
-  // page, so the comment is not edited at every check that settles. A state whose headline is only its label prints the label once.
-  const out: string[] = [v.headline === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.headline}`];
+  // The state's public form (View.public): no runner, login, slot, quota or infrastructure detail, no counts and not what ends the
+  // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
+  // only its label prints the label once.
+  const out: string[] = [v.public === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.public}`];
   const people = peopleLine(v.people);
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {
     if (!p.suggested || p.state === "dropped") continue;
@@ -159,6 +168,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (v.question && !v.question.offGithub) {
     const q = [`**${t("Question:")}** ${v.question.text}`];
     if (o.slug && v.question.yesRuns.length) q.push(t("Reply `@{slug} yes` to run: {commands}.", { slug: o.slug, commands: v.question.yesLine }));
+    else if (o.slug && v.question.carries) q.push(t("Reply `@{slug} yes` to {commands}.", { slug: o.slug, commands: v.question.yesLine }));
     else if (o.slug) q.push(t("Reply to `@{slug}` with what to do.", { slug: o.slug }));
     for (const x of v.question.options) q.push(`- ${x.label}`);
     out.push(q.join("\n"));

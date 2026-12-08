@@ -26,7 +26,11 @@ export type Release = { version: string; at: string };
 const VERSIONS_KEPT = 50;
 
 export async function loadCoreHealth(db: Db): Promise<CoreHealth> {
-  const raw = (await freshConfig(db, [SETTINGS.coreHealth.name])).coreHealth;
+  return coreHealthOf((await freshConfig(db, [SETTINGS.coreHealth.name])).coreHealth);
+}
+
+/** The health of the stored core health setting's value. */
+export function coreHealthOf(raw: string | null): CoreHealth {
   try {
     const v = raw ? (JSON.parse(raw) as Omit<Partial<CoreHealth>, "releasedFor"> & { releasedFor?: unknown }) : {};
     return {

@@ -140,8 +140,9 @@ export type WorkspaceEnv = { id: string; enabled: boolean; slots: number; health
  * The workspace pool's requests, each against the free slots of its own pool: a requested workspace against its environment's
  * slots less its starting, seeding and ready ones (the launcher's count), unless it still waits for its CI gate read; a claim
  * that found no slot (an item waiting on `pod` workspace:<repo>) against the session environment's slots less its requested,
- * starting, seeding and ready ones (the claim's count). `claimActive`: the claim's own count with the runs it holds slots for
- * (src/item/facts.ts workspacePool), when read. `promised`: the slots of the session environment promised to claimed runs whose workspace
+ * starting, seeding and ready ones (the claim's count, which also holds the parked workspaces the launcher is about to resume).
+ * `claimActive`: the claim's own count with the runs it holds slots for and those parked workspaces (src/item/facts.ts
+ * workspacePool), when read. `promised`: the slots of the session environment promised to claimed runs whose workspace
  * is not requested yet (src/build/slot-promises.ts promisedSlots), when read; while they and the item sessions' requested workspaces
  * fill the free slots, the launcher keeps every other requested workspace waiting, so those are `kept`, not idle.
  */
@@ -171,10 +172,11 @@ export function workspaceEntry(o: {
   }
   const session = o.envs.find((e) => e.id === o.session && e.enabled);
   if (session && session.slots - live(session.id, CLAIM_STATES) > 0) {
-    // Runs claimed without a workspace yet hold a slot by the claim's rule; past them, the claim missed a slot that freed.
+    // Runs claimed without a workspace yet, and parked workspaces about to resume (not among the rows counted above), hold a slot by
+    // the claim's rule; past them, the claim missed a slot that freed.
     const counted = o.claimActive !== undefined && o.claimActive !== null && o.claimActive >= session.slots;
     for (const c of o.claims) {
-      (counted ? kept : requests).push({ waitedMs: o.nowMs - Date.parse(c.since), rule: counted ? "the claim counts runs claimed without a workspace yet as holding slots" : "the claim found no slot and was not re-checked when one freed" });
+      (counted ? kept : requests).push({ waitedMs: o.nowMs - Date.parse(c.since), rule: counted ? "the claim counts runs claimed without a workspace yet, and parked workspaces the launcher is about to resume, as holding slots" : "the claim found no slot and was not re-checked when one freed" });
     }
   }
   return { idle: entryOf(free, requests), kept: entryOf(free, kept) };

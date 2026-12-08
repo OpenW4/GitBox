@@ -10,6 +10,14 @@
 // FAKE_CLAUDE_LINGER set: after its result it never exits, not even once stdin ends, until a signal stops it.
 // FAKE_CLAUDE_RESULT_AT_EOF set: it prints an assistant event that ends its turn (stop_reason "end_turn") and holds its result
 // until stdin ends.
+// With none of FAKE_CLAUDE_STEER_WAIT, FAKE_CLAUDE_LINGER and FAKE_CLAUDE_RESULT_AT_EOF set it behaves as claude does with stdin
+// kept open: its main-session assistant events carry `stop_reason: null`, and it holds its result until stdin ends. It prints a
+// text event, a tool_use event and the tool_result, waits FAKE_CLAUDE_TURN_MS (default 0), prints its final text event and reads
+// user messages until stdin ends; the report's `inputEndedEarly` says whether stdin ended before that final text. Each further
+// user message gets a text event as soon as it is read. Once stdin ended it prints the result of the prompt's turn, and for each
+// further message FAKE_CLAUDE_LATER_TURN ms of silence when that is set and a result whose `steered` lists the texts of the
+// further messages up to that one. Then it exits.
+// The assistant events of every mode carry `stop_reason: null` unless they end the turn as above.
 import { readdirSync, readFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
@@ -60,12 +68,12 @@ const report = {
 };
 say({ type: "system", subtype: "init", model: `claude-${model}-fake`, session_id: session });
 if (streamed && process.env.FAKE_CLAUDE_STEER_WAIT) {
-  say({ type: "assistant", session_id: session, message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Working on it." }], usage: { input_tokens: 1, output_tokens: 1 } } });
+  say({ type: "assistant", session_id: session, message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Working on it." }], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
   const t = await next();
   const steered = [...(t === null ? [] : [t]), ...inbox.splice(0)];
   if (process.env.FAKE_CLAUDE_LATER_TURN) {
     say({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(report), session_id: session, num_turns: 1, total_cost_usd: 0, usage: { input_tokens: stdin.length, output_tokens: 1 } });
-    say({ type: "assistant", session_id: session, message: { id: "msg_2", role: "assistant", content: [{ type: "text", text: "On the new message." }], usage: { input_tokens: 1, output_tokens: 1 } } });
+    say({ type: "assistant", session_id: session, message: { id: "msg_2", role: "assistant", content: [{ type: "text", text: "On the new message." }], stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
     await new Promise((r) => setTimeout(r, Number(process.env.FAKE_CLAUDE_LATER_TURN)));
   }
   report.steered = steered;
@@ -74,6 +82,30 @@ if (streamed && process.env.FAKE_CLAUDE_RESULT_AT_EOF) {
   say({ type: "assistant", session_id: session, parent_tool_use_id: null, message: { id: "msg_1", role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } } });
   while ((await next()) !== null) { /* the result comes once stdin ends */ }
 }
-say({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(report, null, 1), session_id: session, num_turns: 1, total_cost_usd: 0, usage: { input_tokens: stdin.length, output_tokens: 1 } });
-if (streamed) while ((await next()) !== null) { /* claude reads on until stdin ends */ }
-if (process.env.FAKE_CLAUDE_LINGER) setInterval(() => {}, 60_000);
+const result = (r, turns) => say({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(r, null, 1), session_id: session, num_turns: turns, total_cost_usd: 0, usage: { input_tokens: stdin.length, output_tokens: 1 } });
+if (streamed && !process.env.FAKE_CLAUDE_STEER_WAIT && !process.env.FAKE_CLAUDE_LINGER && !process.env.FAKE_CLAUDE_RESULT_AT_EOF) {
+  // claude with stdin kept open: no stop_reason on the streamed events, and no result until stdin ends.
+  const main = (id, content) => say({ type: "assistant", session_id: session, parent_tool_use_id: null, message: { id, role: "assistant", content, stop_reason: null, usage: { input_tokens: 1, output_tokens: 1 } } });
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  main("msg_1", [{ type: "text", text: "Let me look." }]);
+  main("msg_1", [{ type: "tool_use", id: "toolu_fake_1", name: "Read", input: { file_path: "/repo/README.md" } }]);
+  say({ type: "user", session_id: session, parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_fake_1", content: "# readme" }] } });
+  await pause(Number(process.env.FAKE_CLAUDE_TURN_MS ?? 0));
+  report.inputEndedEarly = ended;
+  main("msg_2", [{ type: "text", text: "Done." }]);
+  const further = [];
+  for (let t = await next(); t !== null; t = await next()) {
+    // A message read with stdin open starts a turn at once: its text comes now, its result once stdin ends.
+    main(`msg_${3 + further.length}`, [{ type: "text", text: "On the new message." }]);
+    further.push(t);
+  }
+  result(report, 1);
+  for (let i = 0; i < further.length; i++) {
+    if (process.env.FAKE_CLAUDE_LATER_TURN) await pause(Number(process.env.FAKE_CLAUDE_LATER_TURN));
+    result({ ...report, steered: further.slice(0, i + 1) }, 2 + i);
+  }
+} else {
+  result(report, 1);
+  if (streamed) while ((await next()) !== null) { /* claude reads on until stdin ends */ }
+  if (process.env.FAKE_CLAUDE_LINGER) setInterval(() => {}, 60_000);
+}

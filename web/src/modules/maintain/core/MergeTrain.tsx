@@ -1,4 +1,4 @@
-// The merge trains on the Merge train page as one list per repo, grouped by car: the car that lands next first, then the PRs waiting for the
+// The landing queues on the Landing queue page as one list per repo, grouped by car: the car that lands next first, then the PRs waiting for the
 // next car. A group's head says when its car lands; each PR row says who queued it. Filters narrow it to the viewer's own PRs, one repo
 // or words in the title; "Add" beside them approves PRs' merges and queues them. A car's head opens its checks and timeline. The last landed cars and the PRs ejected in the last day fold away.
 import { useId, useState, type ReactNode } from "react";
@@ -187,7 +187,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
     ...(last ? [t("last lands ~{time}", { time: clock(last) })] : []),
   ].join(" · ");
   return (
-    <section aria-label={t("Merge train of {repo}", { repo: r.repo })} className="flex flex-col gap-2">
+    <section aria-label={t("Landing queue of {repo}", { repo: r.repo })} className="flex flex-col gap-2">
       <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
         {showName && <span className="text-sm font-semibold">{r.repo}</span>}
         <span className="num text-xs text-ink/60">{summary}{red > 0 && <span className="text-bad"> · {red === 1 ? t("1 car red") : t("{n} cars red", { n: red })}</span>}</span>
@@ -240,7 +240,7 @@ function RepoTrain({ r, keep, filtering, now, showName }: { r: Repo; keep: (e: Q
 }
 
 /**
- * The trains of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. With
+ * The landing queues of every repo with something queued, with the filters above them. Filters live in the URL so a link keeps them. With
  * nothing queued it shows that and Add: the toolbar keeps one shape, so Add is the same element before and after a PR is queued
  * (its reply and the overlay's return focus survive the reload).
  */

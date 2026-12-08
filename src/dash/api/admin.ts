@@ -9,7 +9,7 @@ import { mayRunRepo } from "../repo-access.ts";
 import type {
   AccessOverview, AuditEntry, AuditPage, Contributor, ContributorList, ContributorSort, RulePreview, RepoApproval, RepoSwitch, Tier, TrackedRepo, WhitelistRule,
 } from "../../../web/src/api/types.ts";
-import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setRole } from "../../access.ts";
+import { AccessError, addLogin, getAccess, isRole, LOGIN, listAccess, removeLogin, ROLES, setAgentLimits, setRole } from "../../access.ts";
 import { optionalChecksOf, seenChecksOf, setOptionalCheck } from "../../optional-checks.ts";
 import { setWorkspaceExcluded, workspaceExcluded } from "../../sandbox/workspace.ts";
 import { isFeature, repoSwitches, shownFeatures } from "../../build/features.ts";
@@ -25,7 +25,7 @@ import type { Req } from "../types.ts";
 import { hiddenRepos, visibleRepos } from "./visible.ts";
 import { canSeeInternals } from "./staff.ts";
 import type { Db } from "../../db/index.ts";
-import { setting } from "../../data/control/index.ts";
+import { readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { mergeSettingsProblem, saveMergeSettings, type MergeRepoSettings, type MergeSettingsPatch } from "../../merge/settings.ts";
 import { mergeDryRun, setMergeDryRun } from "../../merge/dry-run.ts";
 import { setMergeCheck } from "../../merge/check.ts";
@@ -38,11 +38,11 @@ const AUDIT_PAGE = 50;
 export const operatorOnly = (a: string) => a.startsWith("access-") || a.startsWith("github-app-") || a.startsWith("github-mention-") || a.startsWith("app-") || a.startsWith("account-") || a.startsWith("mcp-token-") || a.startsWith("runner-") || ["session-revoke", "sign-in", "sign-in-refused", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "transcript-store",
     "abuse-limits", "outside-release", "outside-release-author", "stage-trip", "github-identity", "home-owner", "owners-explicit", "env-rotate-key"].includes(a);
 export const AUDIT_ACTIONS = [
-  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces",
+  "answer", "undo", "dispute", "dispute-resolve", "answer-sweep", "adopt", "opinion", "opinion-retract", "comment", "override", "rule", "access-add", "access-remove", "access-role", "access-workspaces", "access-agent-limits",
   "session-revoke", "mcp-token-create", "mcp-token-revoke", "app-owner-allow", "app-owner-remove", "app-install-removed", "webhook-redeliver", "app-foreign-install-ack", "runner-migrate", "runner-approve", "runner-deny", "runner-revoke", "runner-scopes", "runner-rename", "usage-reserve", "my-repos", "max-calls", "interactive-slots", "manual-only", "runner-private", "remote-pick", "remote-unpick", "remote-pick-minutes", "call-steer", "sign-in", "sign-in-refused", "account-add", "account-change", "account-login-start", "account-login-code", "account-login-cancel", "account-token-start", "account-token-code", "account-token-cancel", "account-token-set", "account-token-remove", "account-sign-out", "account-refresh", "repo-track", "repo-untrack", "reference-import", "labels-approve", "labels-revoke", "labels-apply", "merge-approve", "merge-revoke", "comment-approve", "comment-revoke", "act-comment", "act-close", "act-reopen", "act-open-issue", "discord-issue-open", "discord-issue-bot", "discord-issue-label", "act-unlabel", "act-transfer", "act-request-reviewers", "act-skip", "push-approve", "push-revoke", "fixup-push", "fixup-comment", "fixup-comment-edit", "fixissue-approve", "fixissue-revoke", "prstatus-approve", "prstatus-revoke", "pr-status-comment", "pr-status-comment-edit", "pr-status-ping", "mainfix-approve", "mainfix-revoke", "optional-check-add", "optional-check-remove", "fixissue-push", "fixissue-pr", "fixissue-comment", "implement-push", "implement-pr", "implement-comment",
   "job-request", "job-cancel", "security-scan-start", "security-scan-stop", "security-finding-dismiss", "security-finding-backlog", "security-finding-reopen", "security-finding-fix", "security-finding-land", "security-finding-advisory", "security-finding-publish", "security-land-push", "security-land", "security-land-opened", "security-landed", "security-advisory", "security-advisory-fork", "security-advisory-push", "security-advisory-pr", "security-advisory-ready", "security-publish", "security-published", "security-cve", "pipeline-switch", "stage-limit", "limit-reset", "pilot-set", "pilot-clear", "repo-pipeline", "github-identity", "home-owner", "owners-explicit", "review-post", "review-edit", "batch-again", "main-fast-forward", "reopen", "backlog-bulk", "withdraw",
   "single-merge-max", "merge-train-depth", "merge-train-note", "merge-dry-run", "merge-settings", "flake-forget", "merge-train-depth", "merge-train-note", "merge-check", "merge-check-update", "merge-check-setting", "ci-check", "ci-check-update", "ci-check-end", "ci-setting", "ci-rerun", "label-create", "batch-pr-close", "fork-create", "assign", "unassign", "merge", "batch-push", "batch-pr", "shared-repos",
-  "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-restart", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-edit", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
+  "fasttrack-add", "fasttrack-remove", "fasttrack-weight", "abuse-limits", "outside-release", "outside-release-author", "merge-hold", "merge-release", "areas-edit", "areas-accept", "prompt-edit", "prompt-rollback", "ci-approve", "ci-revoke", "ci-run-approve", "ci-runs-recheck", "ci-rerun", "ci-cancel", "ci-restart", "cifix-push", "cifix-comment", "cifix-check", "postmerge-file", "eval-issue", "eval-comment", "eval-edit", "groom-comment", "eval-repo", "postmerge-file-one", "nightly-issue", "nightly-select", "postmerge-review", "postmerge-backfill", "postmerge-followup-implement",
   "act-group-applied", "answer-used", "base-changed", "batch-end-too-late", "batch-hold", "batch-blame", "batch-rerun", "batch-merged-after-end", "batch-start", "carry-queued", "classify-run", "compare-again", "conflict-comment", "conflict-comment-edit", "conflict-push", "resolution-push", "conversation-card", "conversation-card-dismiss", "conversation-card-edit", "decision-withdrawn", "duplicate-answer", "duplicate-group-ended", "duplicate-member-released", "duplicate-superseded", "env-change", "env-create", "env-rotate-key", "fix-again", "fixissue-check", "fixissue-claim", "fixissue-unclaim", "fixup-check", "item-gone", "merge-answer-superseded", "merge-freshness", "merge-held-for-discussion", "merge-question-withdrawn", "merge-refused", "preapproval", "github-app-register", "github-app-register-failed", "github-app-remove", "github-app-login-mode", "github-mention-set", "github-mention-clear", "github-app-link-create", "github-app-link-revoke", "github-app-link-use", "github-app-manager", "operator-fixup", "review-again", "scope-answer-lapsed", "task-cancel", "verify-again", "workspace-exclude", "transcript-store",
 ];
 
@@ -376,15 +376,18 @@ export async function accessOverview(db: Db, req: Req): Promise<AccessOverview> 
   const sessions = await listSessions(db, nowMs);
   const perLogin = new Map<string, number>();
   for (const s of sessions) perLogin.set(s.login.toLowerCase(), (perLogin.get(s.login.toLowerCase()) ?? 0) + 1);
+  const defaults = await readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name, SETTINGS.agentBuildSlotsPerLogin.name, SETTINGS.agentBuildSlots.name]);
   return {
     entries: (await listAccess(db)).map((r) => ({
       login: r.login, role: r.role, addedBy: r.added_by, addedAt: r.added_at, note: r.note, sessions: perLogin.get(r.login.toLowerCase()) ?? 0,
+      agentWorkspaces: r.agent_workspaces_max === null ? null : Number(r.agent_workspaces_max), agentBuilds: r.agent_build_slots_max === null ? null : Number(r.agent_build_slots_max),
     })),
     sessions: sessions.map((s) => ({
       id: s.rowid, login: s.login, createdAt: s.created_at, lastSeen: s.last_seen, expiresAt: s.expires_at,
       userAgent: s.user_agent ? s.user_agent.slice(0, 200) : null, current: s.csrf === req.csrf,
     })),
     tokens: await listAllTokens(db),
+    agentDefaults: { workspaces: defaults.agentWorkspacesPerLogin, builds: Math.min(defaults.agentBuildSlotsPerLogin, defaults.agentBuildSlots) },
   };
 }
 
@@ -430,6 +433,20 @@ export async function accessRole(db: Db, req: Req): Promise<AccessOverview> {
   const login = required(b.login, "login");
   const changed = await refused(async () => await setRole(db, req.user.login, login, roleOf(b.role), { keepOperator: true }));
   if (!changed) throw new HttpError(409, `${login} already has that role`);
+  return await accessOverview(db, req);
+}
+
+/**
+ * POST /api/access/limits `{login, workspaces?, builds?}`: an operator sets the login's limits of live agent workspaces and agent
+ * build pods at once, each a whole number from 1 to 1000, or null or 0 to clear it (the instance setting applies); a field left
+ * out stays. Audited as `access-agent-limits`.
+ */
+export async function accessLimits(db: Db, req: Req): Promise<AccessOverview> {
+  requireOperator(req, "manage access");
+  const b = body(req);
+  for (const k of Object.keys(b)) if (!["login", "workspaces", "builds"].includes(k)) throw new HttpError(400, `unknown field "${k}"`);
+  const login = required(b.login, "login");
+  await refused(async () => await setAgentLimits(db, req.user.login, login, { workspaces: b.workspaces, builds: b.builds }));
   return await accessOverview(db, req);
 }
 

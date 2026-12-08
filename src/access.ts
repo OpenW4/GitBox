@@ -78,9 +78,42 @@ export async function setWorkspaces(db: Db, by: string, login: string, on: boole
   return r.changed;
 }
 
+export type AgentLimits = access.AgentLimits;
+/** The range of an operator's per-login limit of agents' live workspaces or build pods at once (the settings' range). */
+export const AGENT_LIMIT = { min: 1, max: 1000 } as const;
+
+/** One limit as given: a whole number in AGENT_LIMIT, or null or 0 to clear it (the instance setting applies); undefined leaves it. */
+export function agentLimitOf(v: unknown, what: string): number | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || v === 0) return null;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < AGENT_LIMIT.min || v > AGENT_LIMIT.max) throw new AccessError(`${what} must be a whole number from ${AGENT_LIMIT.min} to ${AGENT_LIMIT.max}, or null or 0 for the instance setting`);
+  return v;
+}
+
+/**
+ * Sets an operator's per-login limits of the login's agents (`workspaces`: live agent workspaces, `builds`: agent build pods at
+ * once), each a whole number from 1 to 1000, or null or 0 to clear it so the instance setting applies; a field left out stays.
+ * Audited as `access-agent-limits`. Only operators call this: the dashboard route and the MCP tools check the role.
+ */
+export async function setAgentLimits(db: Db, by: string, login: string, limits: { workspaces?: unknown; builds?: unknown }, o?: { via?: string }): Promise<{ changed: boolean; login: string; limits: AgentLimits }> {
+  const workspaces = agentLimitOf(limits.workspaces, "workspaces");
+  const builds = agentLimitOf(limits.builds, "builds");
+  if (workspaces === undefined && builds === undefined) throw new AccessError("give workspaces or builds");
+  return await refusing(() => access.setAgentLimits(db, by, login, { ...(workspaces !== undefined && { workspaces }), ...(builds !== undefined && { builds }) }, o));
+}
+
 export const operatorCount = access.countOperators;
 
-const USAGE = "usage: autocraft-server access list | add <login> [--operator|--maintainer] [--note TEXT] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off";
+const USAGE = "usage: autocraft-server access list | add <login> [--operator|--maintainer] [--note TEXT] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off | limits <login> [--workspaces N|default] [--builds N|default]";
+
+/** A CLI limit: a whole number, or `default` for the instance setting. */
+function cliLimit(v: string | undefined, flag: string): number | null {
+  if (v === "default") return null;
+  if (v === undefined || !/^\d{1,4}$/.test(v) || Number(v) === 0) throw new AccessError(`${flag} needs a whole number from ${AGENT_LIMIT.min} to ${AGENT_LIMIT.max}, or default\n${USAGE}`);
+  return Number(v);
+}
+
+const limitText = (v: number | null): string => (v === null ? "default" : String(v));
 
 async function run(args: string[]): Promise<void> {
   const [sub, login, ...rest] = args;
@@ -93,7 +126,8 @@ async function run(args: string[]): Promise<void> {
         for (const r of rows) {
           const ws = workspacesPermission({ role: r.role as Role, workspaces: r.workspaces, workspaces_off: r.workspaces_off });
           const wsText = ws === "granted" ? "  workspaces" : ws === "default" ? "  workspaces by default" : ws === "off" ? "  workspaces off" : "";
-          console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${wsText}${r.note ? `  ${r.note}` : ""}`);
+          const limits = `${r.agent_workspaces_max !== null ? `  workspaces max ${Number(r.agent_workspaces_max)}` : ""}${r.agent_build_slots_max !== null ? `  builds max ${Number(r.agent_build_slots_max)}` : ""}`;
+          console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${wsText}${limits}${r.note ? `  ${r.note}` : ""}`);
         }
         return;
       }
@@ -130,6 +164,18 @@ async function run(args: string[]): Promise<void> {
         console.log(`${login} ${changed ? "now" : "already"} ${on === "on" ? "has" : "lacks"} the workspaces permission${on === "off" ? " (turned off, also for an operator or maintainer, who have it by default); their workspaces are closed" : ""}`);
         return;
       }
+      case "limits": {
+        if (!login || !rest.length) break;
+        const limits: { workspaces?: number | null; builds?: number | null } = {};
+        for (let i = 0; i < rest.length; i++) {
+          if (rest[i] === "--workspaces") limits.workspaces = cliLimit(rest[++i], "--workspaces");
+          else if (rest[i] === "--builds") limits.builds = cliLimit(rest[++i], "--builds");
+          else throw new AccessError(`unknown argument ${rest[i]}\n${USAGE}`);
+        }
+        const r = await setAgentLimits(db, "cli", login, limits, { via: "cli" });
+        console.log(`${r.login} ${r.changed ? "now has" : "already had"} live agent workspaces ${limitText(r.limits.workspaces)}, agent build pods at once ${limitText(r.limits.builds)} (default: the instance setting)`);
+        return;
+      }
     }
     throw new AccessError(USAGE);
   } catch (e) {
@@ -142,5 +188,5 @@ async function run(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  access: { summary: "dashboard access list: list | add <login> [--operator|--maintainer] [--note] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off", run },
+  access: { summary: "dashboard access list: list | add <login> [--operator|--maintainer] [--note] | remove <login> | role <login> operator|maintainer|viewer | workspaces <login> on|off | limits <login> [--workspaces N|default] [--builds N|default]", run },
 };

@@ -2,10 +2,11 @@
 // default 127.0.0.1:8981), separate from the dashboard. Workers authenticate with a bearer
 // key; every call refreshes the environment's heartbeat. Bodies are size-capped and
 // everything a worker sends is stored as data, never executed, rendered or put in a prompt.
-// Under /remote/ it also serves what a remote call reads from the runner's disk (the item and
-// reference tools, tarball mounts) to a dashboard that does not share that disk; those requests
+// Under /remote/ it also serves what a remote call reads from the runner's disk (the item,
+// reference and consumer tools, tarball mounts) to a dashboard that does not share that disk; those requests
 // carry the call's lease secret, checked here as the dashboard checks it.
-import { createWriteStream, unlinkSync } from "node:fs";
+import { createWriteStream } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { parseListen } from "../dash/server/config.ts";
@@ -19,7 +20,7 @@ import { envVar } from "../env.ts";
 import type { Db } from "../db/index.ts";
 import { archiveOf, callTaskTool, taskLease } from "../remote/tools.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
-import { REFERENCE_SERVER } from "../remote/bundle.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
 import { handleInternal } from "./internal-api.ts";
 import { rootSection } from "../loop-sections.ts";
 
@@ -81,20 +82,22 @@ async function readJson(req: IncomingMessage, limit: number): Promise<unknown> {
 }
 
 /** Streams the body to a temp file, stopping at the cap. */
-function receive(req: IncomingMessage, taskId: number, limit: number): Promise<string> {
+async function receive(req: IncomingMessage, taskId: number, limit: number): Promise<string> {
   const declared = Number(req.headers["content-length"] ?? 0);
-  if (declared > limit) return Promise.reject(new Refusal(413, "an artifact is at most 50 MB", { connection: "close" }));
-  const path = tempPath(taskId);
+  if (declared > limit) throw new Refusal(413, "an artifact is at most 50 MB", { connection: "close" });
+  // The body waits unread (the request stays paused) until the listeners below are attached.
+  const path = await tempPath(taskId);
+  if (req.destroyed) throw new Error("upload aborted");
   const out = createWriteStream(path, { mode: 0o600 });
   let size = 0;
-  return new Promise((resolve, reject) => {
+  return await new Promise((resolve, reject) => {
     const fail = (e: Error) => {
       out.destroy();
-      try {
-        unlinkSync(path);
-      } catch { /* not created */ }
+      void unlink(path).catch(() => { /* not created */ });
       reject(e);
     };
+    // The open or a write can fail (the task's artifact directory removed meanwhile): without a listener the process ends.
+    out.on("error", fail);
     req.on("data", (c: Buffer) => {
       size += c.length;
       if (size > limit) {
@@ -104,7 +107,8 @@ function receive(req: IncomingMessage, taskId: number, limit: number): Promise<s
     });
     req.on("error", fail);
     req.on("aborted", () => fail(new Error("upload aborted")));
-    req.on("end", () => out.end(() => resolve(path)));
+    // The callback also runs when the stream failed, with the error: `fail` takes that.
+    req.on("end", () => out.end((e?: Error | null) => { if (!e) resolve(path); }));
   });
 }
 
@@ -144,7 +148,7 @@ export function handler(o: WorkerServerOptions) {
     if (!t) throw new Refusal(404, "no such endpoint");
     if (method !== "POST") throw new Refusal(405, "use POST");
     const server = t[1]!;
-    if (server !== ITEM_SERVER && server !== REFERENCE_SERVER) throw new Refusal(404, "the runner serves only the item and reference tools");
+    if (server !== ITEM_SERVER && server !== REFERENCE_SERVER && server !== CONSUMERS_SERVER) throw new Refusal(404, "the runner serves only the item, reference and consumer tools");
     if (!remoteTools.allow(String(lease.id))) throw new Refusal(429, "too many requests", { "retry-after": "60" });
     const args = await readJson(req, REMOTE_TOOL_BODY_LIMIT);
     const r = await callTaskTool(db, lease, secret, server, t[2]!, args, { local: true });
@@ -203,7 +207,7 @@ export function handler(o: WorkerServerOptions) {
         try {
           await ownedTask(db, env.id, id);
         } catch (e) {
-          unlinkSync(tmp);
+          await unlink(tmp).catch(() => { /* already gone */ });
           throw e;
         }
         return reply(res, 200, await storeArtifact(db, id, name, tmp));

@@ -16,10 +16,12 @@ import {
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
 import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFetch, NEEDS_DEPENDENCIES, NO_MIRROR_NOTE, seedFetchWait, STILL_FETCHING } from "./workspace-fetch.ts";
-import { READY_LIMIT_MS } from "./workspace-launch.ts";
+import { READY_FALLBACK_MS, READY_LIMIT_MS } from "./workspace-launch.ts";
+import { WakeWatch, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
 import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, buildTreeChange, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { remakeWait } from "./workspace-move.ts";
 import { releaseAgentBuildSlot } from "./agent-build-slots.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, EXEC_START, ExecStartError, isWorkspaceInfra, resumeWorkspace, startedHelper, takeCallNumber, type StartedRaw, type WsHeader, type WsRaw } from "./workspaces.ts";
@@ -379,18 +381,26 @@ export class WorkspaceSession {
 
   /**
    * Returns once the workspace is ready. A parked one is resumed (a new pod, on its volume or rebuilt from the checkpoint);
-   * one that is starting or seeding is waited for, up to the launcher's own limit.
+   * one that is starting or seeding is waited for, up to the launcher's own limit. The wait ends at the workspace's wake (it left
+   * its start: src/data/build/workspaces.ts moveWorkspaces) with READY_FALLBACK_MS behind it, or every READY_POLL_MS while wakes
+   * do not reach the process.
    */
   private async untilReady(): Promise<void> {
     const from = Date.now();
-    for (;;) {
-      const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
-      this.readyState = w?.state ?? null;
-      if (w?.state === "ready") return;
-      if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
-      if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
-      if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
-      await new Promise((r) => setTimeout(r, READY_POLL_MS));
+    const watch = new WakeWatch(this.db, [wakeKey.workspace(this.workspaceId)]);
+    try {
+      for (;;) {
+        const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
+        this.readyState = w?.state ?? null;
+        if (w?.state === "ready") return;
+        if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
+        if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
+        if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
+        // Never past the limit: a workspace that sends no wake times out at READY_LIMIT_MS, not a fallback later.
+        await watch.wait(Math.min(wakeListening(this.db) ? READY_FALLBACK_MS : READY_POLL_MS, from + READY_LIMIT_MS + 1 - Date.now()));
+      }
+    } finally {
+      watch.off();
     }
   }
 
@@ -618,7 +628,7 @@ export class WorkspaceSession {
     const n = Number(prior.n);
     const st = await this.exec(["status", String(n), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
     // Run again only when the pod never saw the command and no build pod of it waits to run it; an unclear answer must not run it twice.
-    const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? await buildPodOf(this.io(), n) : null;
+    const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? (await buildPodOf(this.io(), n)) ?? remakeWait(this.io(), n) : null;
     if (st.header?.kind === "error" && st.header.code === "nocall" && !waiting) return null;
     if (st.header?.kind !== "status" && !waiting) return helperFailure(st, "the command's state in the workspace is unknown, so it was not run again");
     // A moved build pod's call keeps being copied back after the restart.
@@ -731,7 +741,11 @@ export class WorkspaceSession {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
-      if (!found || found.pod.status?.phase !== "Running" || Date.now() - firstRead > BUILD_CALL_START_MS) {
+      // An ended moved pod, or no pod, while the mover makes the on-node pod again is not the call's end: the call waits for that pod.
+      const remaking = found
+        ? (found.pod.status?.phase === "Succeeded" || found.pod.status?.phase === "Failed") && buildCallWait(io, cmd.n, found) !== null
+        : remakeWait(io, cmd.n) !== null;
+      if ((found?.pod.status?.phase !== "Running" && !remaking) || Date.now() - firstRead > BUILD_CALL_START_MS) {
         // The pod may have run the call between the status read and the pod read.
         const again = await this.exec(["status", n, "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
         if (again.header?.kind !== "error" || again.header.code !== "nocall") {
@@ -770,7 +784,9 @@ export class WorkspaceSession {
     if (later) return later.why;
     const found = await buildPodOf(this.io(), n).catch(() => null);
     const phase = found?.pod.status?.phase;
-    if (!found || phase === "Succeeded" || phase === "Failed") return null;
+    if (!found) return remakeWait(this.io(), n);
+    // An ended moved pod whose mover makes the on-node pod again is still a wait; any other ended pod is not.
+    if (phase === "Succeeded" || phase === "Failed") return buildCallWait(this.io(), n, found);
     return buildCallWait(this.io(), n, found) ?? "the build pod is starting the command";
   }
 
@@ -837,7 +853,8 @@ export class WorkspaceSession {
    * Shell call `id` (call `n`), whose build pod an earlier job went on making (Later on its row) and which has no call files: a
    * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists, the command was seen ending, or
    * the workspace left the tree it was queued for (a new pod, a new commit): then the command is not run, its slot or place
-   * goes back, its call is marked killed and shell_status says it never started (relaunchOnce). Returns whether it now waits
+   * goes back, its call is marked killed and shell_status says it never started (relaunchOnce). A command found not run so
+   * (its row keeps the reason) reads as not run again even when it was seen ending. Returns whether it now waits
    * for its pod. Calls that come while one runs share it, so a command gets one loop that makes its pod, which a kill stops.
    */
   private relaunch(id: number, n: number): Promise<boolean> {
@@ -861,16 +878,18 @@ export class WorkspaceSession {
   private async relaunchOnce(id: number, n: number): Promise<boolean> {
     if (this.creating.has(id)) return true;
     const c = this.cmds.get(id);
-    if (!c?.later || c.endMs !== null) return false;
+    if (!c?.later) return false;
     const row = await this.rowOf(id);
     const later = laterOf(row?.result ?? null);
     if (later?.notRun !== undefined) {
-      // Found not run by an earlier job: the row says so; the call is marked killed again when that failed.
+      // Found not run by an earlier job: the row says so, also for a command a read already saw ending (load set its end
+      // from that read's row). The call is marked killed again when that failed, and the reason is told again.
       await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
       this.notRun(id, n, c, later.notRun);
       return false;
     }
-    if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null) return false;
+    if (c.endMs !== null) return false;
+    if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null || remakeWait(this.io(), n) !== null) return false;
     const changed = later.pod === undefined ? null : await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
     // An unread workspace: the next look tries again.
     if (changed === undefined) return false;
@@ -988,9 +1007,10 @@ export class WorkspaceSession {
     if (waitedForPod && r.header?.kind === "status" && r.header.state === "running" && left > 0) {
       r = await this.exec(["status", String(n), "--wait", String(Math.min(300, Math.ceil(left / 1000))), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: left + JOB_GRACE_MS });
     }
-    // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce).
+    // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce). With
+    // no call files, the not-run reason on its row also counts (an unmarked call this job holds no entry for).
     const entry = this.creating.get(id);
-    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? entry?.failed
+    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? entry?.failed ?? await this.notRunReason(id)
       : r.header?.kind === "status" && r.header.state === "killed" ? await this.notRunReason(id) : null;
     if (lost) {
       // A not-run reason stays for the next look; a failed create's is told once.

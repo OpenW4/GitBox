@@ -19,7 +19,12 @@ export async function optionalChecks(db: Db, repo: string): Promise<string[]> {
 /** optionalChecks() of every repo, read in one query. */
 export async function optionalChecksOf(db: Db): Promise<(repo: string) => string[]> {
   const rows = new Map((await listSettings(db, { scope: "repo" })).filter((r) => r.def === def && r.repo !== null).map((r) => [key(r.repo!), r.value ?? undefined]));
-  return (repo) => parseList(rows.get(key(repo)));
+  return optionalChecksFrom(rows);
+}
+
+/** optionalChecksOf from stored settings rows, by stored key. */
+export function optionalChecksFrom(rows: ReadonlyMap<string, string | null | undefined>): (repo: string) => string[] {
+  return (repo) => parseList(rows.get(key(repo)) ?? undefined);
 }
 
 /** Returns false when nothing changed. */

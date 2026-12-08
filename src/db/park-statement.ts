@@ -12,11 +12,12 @@ const lits = (states: readonly string[]): RawBuilder<unknown> => sql.join(states
 /**
  * The park as one Postgres statement: CTEs that read the wait's rows for share, the look over them (`ready`, and the keys of the
  * job's open calls besides the named ones), the job's update, the release of its work leases once it parked, and the caller
- * stamp of its calls once it waits. Like the SQLite park, the update clears the job's lease and stamps its saved-state version.
- * It returns the job's new state, or no row when it did not park. The values are ids, numbers, a time and the wake keys
+ * stamp of its calls once it waits. Like the SQLite park, the update clears the job's lease and stamps its saved-state version,
+ * and a dispatched job whose wait had ended gets its dispatched_at moved to now. It returns the job's new state and dispatched_at,
+ * or no row when it did not park. The values are ids, numbers, a time and the wake keys
  * (wakeKeyText checks them), so a batch may write them in.
  */
-export function parkStatement(db: Db, id: number, o: { wakeAt: number; wakeText: string; wait: ParkWait; starting: readonly string[]; terminal: readonly string[] }): Compilable<{ state: string }> {
+export function parkStatement(db: Db, id: number, o: { wakeAt: number; wakeText: string; wait: ParkWait; starting: readonly string[]; terminal: readonly string[] }): Compilable<{ state: string; dispatched_at: string | null }> {
   const q = queryDb(db);
   const OPEN_CALL = sql.join(["queued", "leased"].map((s) => sql.lit(s)));
   const T = (name: string) => sql.table(name);
@@ -49,14 +50,15 @@ export function parkStatement(db: Db, id: number, o: { wakeAt: number; wakeText:
     state = CASE WHEN look.ready THEN 'queued' ELSE 'waiting' END,
     wake_key = CASE WHEN look.ready THEN NULL ELSE ${o.wakeText} || coalesce(look.more || '|', '') END,
     wake_at = CASE WHEN look.ready THEN NULL ELSE ${new Date(o.wakeAt).toISOString()} END,
+    dispatched_at = CASE WHEN look.ready AND j.dispatched_at IS NOT NULL THEN ${sql.lit(new Date().toISOString())} ELSE j.dispatched_at END,
     waits = j.waits + 1, resumes = j.resumes + 1, pid = NULL, progress = NULL, held_by = NULL, held_until = NULL,
     saved_version = ${sql.lit(SAVED_STATE_VERSION)}
-    FROM look WHERE j.id = ${sql.lit(id)} AND j.state = 'running' AND j.cancel_requested_at IS NULL AND j.error IS NULL RETURNING j.state)`);
+    FROM look WHERE j.id = ${sql.lit(id)} AND j.state = 'running' AND j.cancel_requested_at IS NULL AND j.error IS NULL RETURNING j.state, j.dispatched_at)`);
   ctes.push(sql`released AS (DELETE FROM ${T("work_leases")} WHERE job_id = ${sql.lit(id)} AND EXISTS (SELECT 1 FROM parked) RETURNING key)`);
   const named = w.calls.length ? sql` OR ${inList(w.calls)}` : sql``;
   ctes.push(sql`stamped AS (UPDATE ${T("main.remote_calls")} SET seen_at = ${sql.lit(o.wakeAt)}
     WHERE (id IN (SELECT id FROM own)${named}) AND EXISTS (SELECT 1 FROM parked WHERE state = 'waiting') RETURNING id)`);
-  const stmt = sql<{ state: string }>`WITH ${sql.join(ctes)} SELECT state FROM parked`;
+  const stmt = sql<{ state: string; dispatched_at: string | null }>`WITH ${sql.join(ctes)} SELECT state, dispatched_at FROM parked`;
   return { compile: () => stmt.compile(q.k) };
 }
 

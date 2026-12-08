@@ -7,10 +7,12 @@ import { itemText } from "../../embed/text.ts";
 import { VectorIndex, type Hit } from "../../embed/vectors.ts";
 import { Semaphore } from "../server/limits.ts";
 import { HttpError } from "../server/util.ts";
+import { loadQuiet } from "../../data/security/index.ts";
 import { classifyRun, loadSettled } from "../../data/triage/index.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import type { Req } from "../types.ts";
 import { itemState } from "./shown.ts";
+import { canSeeInternals } from "./staff.ts";
 import { needVisible, visibleRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 
@@ -90,8 +92,18 @@ export async function similar(db: Db, req: Req, index: VectorIndex, gate?: Semap
 }
 
 export async function semanticSearch(db: Db, req: Req, index: VectorIndex, gate?: Semaphore): Promise<SimilarHit[]> {
+  const repo = req.query.get("repo")?.trim();
+  if (repo !== undefined) await needVisible(db, req, repo);
   const q = (req.query.get("q") ?? "").trim().slice(0, 500);
   if (!q) return [];
   await needVectors(db, index);
-  return await describe(db, await visibleHits(db, req, index, await embedOne(index, q, "query", gate), limitOf(req, 20)));
+  const vector = await embedOne(index, q, "query", gate);
+  const limit = limitOf(req, 20);
+  if (repo === undefined) return await describe(db, await visibleHits(db, req, index, vector, limit));
+  // Rank within the chosen repo. Viewers can only discover PRs visible on the Items page.
+  const staff = canSeeInternals(req);
+  const hits = await index.nearest(db, vector, staff ? limit : Math.min(limit * OVERFETCH, 200), undefined, repo);
+  if (staff) return await describe(db, hits);
+  const quiet = await loadQuiet(db, hits.map((h) => `${h.repo}#${h.number}`));
+  return await describe(db, hits.filter((h) => !quiet.has(`${h.repo}#${h.number}`)).slice(0, limit));
 }

@@ -1,5 +1,5 @@
 // The Overview page: whether AutoCraft is healthy or stuck, in one read. Capacity (Task Runners, call slots, model calls waiting),
-// the flow of work (item states and waits, what has not moved), the day's throughput, each merge train, AutoCraft's own queues and
+// the flow of work (item states and waits, what has not moved), the day's throughput, each landing queue, AutoCraft's own queues and
 // the service. Each count carries the dashboard list behind it. GET /api/v2/overview; the MCP and CLI `overview` read the same.
 import { loadOverviewFacts, CAR_JOB_WAIT_MS, type OverviewFacts, type OverviewOpenRow } from "../../../data/views/overview.ts";
 import { loadTrain, REBUILD_REASONS } from "../../../data/merge/index.ts";
@@ -43,7 +43,7 @@ function slotsOf(runners: OverviewFacts["runners"], runs: OverviewFacts["runs"],
   };
 }
 
-function capacity(f: OverviewFacts, staff: boolean): OverviewResponse["capacity"] {
+export function capacity(f: OverviewFacts, staff: boolean): OverviewResponse["capacity"] {
   const waiting = { ...count(f.calls.n, "/agents"), oldest: f.calls.oldestMs === null ? null : new Date(f.calls.oldestMs).toISOString() };
   if (!staff) return { runners: null, slots: null, families: null, waiting };
   const harnesses = [...new Set([...f.runners.map((r) => r.harness), ...f.runs.map((r) => r.harness)].filter((h): h is string => !!h))].sort();
@@ -139,7 +139,7 @@ async function trains(db: Db, f: OverviewFacts): Promise<OverviewResponse["train
     const waitingJobs = f.carJobs.filter((j) => j.repo === repo).filter((j) => !seen.has(`${j.car}\t${j.name}`) && !!seen.add(`${j.car}\t${j.name}`))
       .map(({ car, pr, name, since, url }) => ({ car, pr, name, since, url })).sort((a, b) => a.since.localeCompare(b.since) || a.car - b.car);
     return {
-      repo, link: `/merge-train?repo=${encodeURIComponent(repo)}`, queued: n, inCi: running.length, minutesLeft: left.length ? Math.max(...left) : null,
+      repo, link: `/landing-queue?repo=${encodeURIComponent(repo)}`, queued: n, inCi: running.length, minutesLeft: left.length ? Math.max(...left) : null,
       rebuilt: [...rebuilt].map(([reason, k]) => ({ reason, n: k })).sort((a, b) => b.n - a.n || a.reason.localeCompare(b.reason)), waitingJobs,
     };
   }));
@@ -166,7 +166,7 @@ function queues(f: OverviewFacts, r: Reader, repos: readonly string[]): Overview
   };
 }
 
-function service(f: OverviewFacts): NonNullable<OverviewResponse["service"]> {
+export function service(f: OverviewFacts): NonNullable<OverviewResponse["service"]> {
   const scale = scaleOf(f.marks?.scale);
   const builds = f.envs.filter((e) => e.enabled);
   const kube = builds.filter((e) => e.kind === "kubernetes").map((e) => envSettings(e)).filter((s) => !s.warmWriter);

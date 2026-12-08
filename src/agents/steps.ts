@@ -11,6 +11,7 @@ import type { ReferenceLintInput } from "../replylint.ts";
 import type { ClaudeStep, JevStep, TieredStep } from "./step.ts";
 import { parseRefereeReply, type Referee } from "../classify/parse.ts";
 import { lintEvalReply, parseEvalReply, type EvalFinding, type EvalInput } from "../eval/prompt.ts";
+import { parseGroomReply as parseGroomConfirmReply, type GroomInput as GroomConfirmInput, type GroomReply } from "../groom/prompt.ts";
 import { lintGroomReply, parseGroomReply, type GroomAction, type GroomInput } from "../eval/groom-prompt.ts";
 import { referenceProblems, type SemanticDeps } from "../reference-lint.ts";
 import { dropTexts } from "../replylint.ts";
@@ -179,6 +180,18 @@ export const EVAL_INVESTIGATE: ClaudeStep<EvalInput, EvalFinding> = {
   toPrompt: (x) => [x], size: () => 1,
   lint: { fields: ["evidence"], make: () => (text) => lintEvalReply(text) },
   parse: async (text) => { const r = parseEvalReply(text); return r === null ? null : { value: r }; },
+};
+
+/** What the grooming's confirm parse needs: the check that every evidence place exists in the checkout (src/groom/confirm.ts). */
+export type GroomCtx = { holds: (reply: GroomReply) => Promise<boolean> };
+/** The grooming's check of one issue: a reply whose evidence names a place the checkout does not have is no answer, and asked again. */
+export const GROOM_CONFIRM: ClaudeStep<GroomConfirmInput, GroomReply, GroomCtx> = {
+  provider: "claude", id: "groom.confirm",
+  toPrompt: (x) => [x], size: () => 1,
+  parse: async (text, _x, _ctx, c) => {
+    const r = parseGroomConfirmReply(text);
+    return r === null || !await c.holds(r) ? null : { value: r };
+  },
 };
 
 /** The self-evaluation's grooming of its open issues: actions naming an issue or cause not in the input go back as one fix turn. */

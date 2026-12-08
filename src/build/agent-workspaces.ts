@@ -21,6 +21,8 @@ import {
   markCalls, refuseAgentCalls,
 } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
+import { readConfig, SETTINGS } from "../data/control/index.ts";
+import { loadAgentLimitOverrides } from "../data/access/index.ts";
 import { loadMainCiAt } from "../data/mirror/index.ts";
 import { mainCiRepos } from "../mainci/index.ts";
 import { patchProblem } from "../worker/patch.ts";
@@ -48,8 +50,6 @@ export const DIFF_TOOL = "agent-diff";
 export const BUILD_TOOL = "agent-build";
 /** A workspace's session limits over its life, as a model session's (src/build/workspace-tools.ts SESSION_LIMITS, SESSION_IMAGES). */
 export const LIMITS_NOTE = `${SESSION_LIMITS.calls} tool calls, ${SESSION_LIMITS.shellMs / 3600_000} h of shell time and ${SESSION_IMAGES} images per workspace`;
-/** Live agent workspaces one login may hold. */
-export const MAX_PER_LOGIN = 3;
 /** Live agent workspaces an environment takes over all logins: half its workspace slots (at least one), so the pipeline's own sessions keep the rest. */
 const agentShare = (workspaceSlots: number): number => Math.max(1, Math.floor(workspaceSlots / 2));
 export const HOURS = { min: 1, max: 24, default: 8 } as const;
@@ -105,6 +105,13 @@ export function parseOpen(repo: string, raw: Record<string, unknown>, by: string
   return { repo, base: (raw.base as string | undefined) ?? null, ...(patch !== undefined && { patch }), ...(typeof raw.env === "string" && { envId: raw.env }), hours: hours as number, by };
 }
 
+/** The most live agent workspaces `login` may hold: an operator's limit for the login (`override`), else agent_workspaces_per_login. */
+export async function workspaceCap(db: Db, login: string): Promise<{ perLogin: number; override: boolean }> {
+  const [c, own] = await Promise.all([readConfig(db, [SETTINGS.agentWorkspacesPerLogin.name]), loadAgentLimitOverrides(db, "workspaces", login)]);
+  const mine = own.get(login.toLowerCase());
+  return mine === undefined ? { perLogin: c.agentWorkspacesPerLogin, override: false } : { perLogin: mine, override: true };
+}
+
 /** Requests the workspace (the launcher starts it when its environment has a free slot) and queues the patch's setup; returns its id. */
 export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   const head = await currentBase(db, i.repo);
@@ -118,10 +125,15 @@ export async function openWorkspace(db: Db, i: OpenInput): Promise<number> {
   if (!i.envId && envs.length > 1) throw new BuildError(400, `give env: ${envs.join(", ")} take workspaces`);
   const envId = i.envId ?? envs[0]!;
   const share = agentShare(slots.get(envId)!);
+  // The per-login cap (an operator's limit for the login, else the setting) is read outside the write, as the agent build share's caps are.
+  const { perLogin, override } = await workspaceCap(db, i.by);
   // Both counts and the insert are one write under the workspace slots' domain, so the caps hold under parallel calls.
   return await db.write(async () => {
     const mine = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, owner: ownerOf(i.by), live: true });
-    if (mine.length >= MAX_PER_LOGIN) throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.toReversed().join(", ")}); close one with workspace_close`);
+    if (mine.length >= perLogin) {
+      const which = override ? `the most ${i.by} may hold (an operator's limit for ${i.by})` : "the most one user may hold (agent_workspaces_per_login)";
+      throw new BuildError(429, `${i.by} already has ${mine.length} live workspaces (${mine.toReversed().join(", ")}); ${perLogin} live workspaces, ${which}; close one with workspace_close`);
+    }
     const all = await loadOwnedWorkspaceIds(db, { ownerPrefix: OWNER_PREFIX, envId, live: true });
     if (all.length >= share) throw new BuildError(429, `agents' workspaces on ${envId} are at their limit (${all.length} live, at most ${share} of its ${slots.get(envId)} workspace slots over all users); wait for one to close`);
     const id = await createWorkspace(db, { repo: i.repo, baseSha: base, envId, limits: { deadlineSec: i.hours * 3600 }, owner: ownerOf(i.by) });
@@ -288,6 +300,13 @@ export type BuildLine = {
   error?: string;
   /** The line passed its time limit and the runner is killing it, so a resumed build reports `timed out`, not `killed`. */
   limitHit?: true;
+  /**
+   * When the line's start call returned (ISO), or, for a command the pod still had after a restart, when an earlier runner's
+   * call settled its start row (the row's start when none did). The reported wait, and the run time where the pod's status gives
+   * none, count from here, also when a restarted runner follows the line; the time limit does not: it counts from the command's
+   * own start. Progress saved before this field has none.
+   */
+  calledAt?: string;
 };
 /** What a build has done so far, kept on its row by the runner as it goes: the live status needs no log. */
 export type BuildProgress = { startedAt: string; phase: "lines" | "files" | "ended"; lines: BuildLine[] };
@@ -301,6 +320,16 @@ export function progressOf(text: string | null): BuildProgress | null {
     return null;
   }
 }
+
+/**
+ * How long a command has run, or ran, in seconds, from the head of its status (shell_status, shell_kill): `running for 3.0 s`,
+ * `exited 1 after 12 s`, `timed out after 60 s` or `killed after 4.0 s`; undefined for any other head.
+ */
+const ranSeconds = (head: string): number | undefined => {
+  const m = /^(?:running for|exited \d+ after|timed out after|killed after) (\d+(?:\.\d+)?) s/.exec(head);
+  return m ? Number(m[1]) : undefined;
+};
+const roundSeconds = (sec: number | undefined): number | undefined => (sec === undefined ? undefined : Math.round(sec));
 
 /** How long a line waited before its command started, e.g. `4 min` or `20 s`. */
 const waitedText = (sec: number): string => (sec >= 120 ? `${Math.round(sec / 60)} min` : `${sec} s`);
@@ -653,33 +682,41 @@ export class AgentWorkspaceServer {
   }
 
   /**
-   * Runs one build line to its end or its time limit; `from` is when its start call was made (ms). With `resume` (an earlier
-   * runner started the line before it restarted), a line with a recorded call is followed through that call, from its row's
-   * start; one without hands its start row (`prior`) back to the session, which answers or re-attaches it, or starts the
-   * command on that row when the pod never received it, and goes from that start. While its command has not started (it waits
-   * for a slot of the agent build share or for cluster room), the line's progress names the wait, looked at every
-   * WAIT_LOOK_SEC, and the time limit counts from the command's start: a wait in line never times a line out.
+   * Runs one build line to its end or its time limit; `from` is when its start call returned (ms), or, for a command the pod
+   * still had after a restart, when its start row was settled (the row's start when it was not), and is saved on the line as
+   * `calledAt`. With `resume` (an earlier runner started the line before it restarted), a line with a recorded call is followed
+   * through that call, from its saved `calledAt` (from when its row was settled for progress saved before that field); one
+   * without hands its start row (`prior`) back to the session, which answers or re-attaches it, or starts the command on that
+   * row when the pod never received it, and goes from that start.
+   * While its command has not started (it waits for a slot of the agent build share or for cluster room), the line's progress
+   * names the wait, looked at every WAIT_LOOK_SEC, and the time limit counts from the command's start: a wait in line never
+   * times a line out. An ended line's seconds are the run time the pod reports for its command, where its status gives one.
    */
   async #line(r: Row, l: BuildLine, limitMs: number, save: () => Promise<void>, resume: boolean, prior?: WorkspaceCallRow): Promise<{ state: BuildLineState; exitCode: number | null; error?: string; from: number; seconds?: number }> {
     let from = Date.now();
-    const startedOf = (row: { started_at: string | null } | undefined): number => {
-      const at = row?.started_at ? Date.parse(row.started_at) : NaN;
+    // The session settles a start row when its start call returns; a row not settled has only its start.
+    const calledOf = (row: { started_at: string | null; finished_at: string | null } | undefined): number => {
+      const at = Date.parse(row?.finished_at ?? row?.started_at ?? "");
       return Number.isFinite(at) ? at : Date.now();
     };
     let call = l.call;
-    if (resume && call !== null) from = startedOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
-    else {
+    if (resume && call !== null) {
+      // The start row's own start is before the start call's wait (resuming a parked workspace, the seed's fetch), so older progress goes from when the row was settled.
+      const saved = l.calledAt ? Date.parse(l.calledAt) : NaN;
+      from = Number.isFinite(saved) ? saved : calledOf((await loadToolCalls(this.db, r.workspace_id, { id: call }))[0]);
+    } else {
       const args = lineStart(l);
       const start = prior ? { id: prior.id, out: await this.sessionOf(r.workspace_id).call("shell", args, prior.id) } : await this.#sub(r, "shell", args);
       if (start.out.isError) return { state: "failed", exitCode: null, error: start.out.text, from };
       // The line goes from after the session's start call (it may resume a parked workspace and wait for the seed's fetch), and,
-      // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's start.
+      // for a row the session ran again because the pod never saw the command, from now; only a command the pod still had keeps its row's earlier time.
       from = Date.now();
       if (prior && prior.n !== null) {
         const after = (await loadToolCalls(this.db, r.workspace_id, { id: prior.id }))[0];
-        if (after?.n != null && Number(after.n) === Number(prior.n)) from = startedOf(prior);
+        if (after?.n != null && Number(after.n) === Number(prior.n)) from = calledOf(prior);
       }
       l.call = call = start.id;
+      l.calledAt = new Date(from).toISOString();
       await save();
     }
     let until = Infinity;
@@ -702,8 +739,8 @@ export class AgentWorkspaceServer {
       if (until === Infinity) {
         // The look that first finds the command started may have blocked for up to WAIT_LOOK_SEC while it ran: the limit counts
         // from the command's own start, which the status gives as the time it ran.
-        const ran = /^(?:running for|exited \d+ after) ([\d.]+) s/.exec(head);
-        const startedAt = Date.now() - (ran ? Math.round(Number(ran[1]) * 1000) : 0);
+        const ran = ranSeconds(head);
+        const startedAt = Date.now() - (ran !== undefined ? Math.round(ran * 1000) : 0);
         until = startedAt + limitMs;
         if (waitFor !== null) {
           l.waited = { seconds: Math.max(0, Math.round((startedAt - from) / 1000)), for: waitFor };
@@ -714,14 +751,14 @@ export class AgentWorkspaceServer {
       // The header's own run time, not the time since `from`: a command that ended while the runner was down did not run through the outage.
       const exited = /^exited (\d+) after (\d+(?:\.\d+)?) s/.exec(head);
       if (exited) return { state: exited[1] === "0" ? "ok" : "failed", exitCode: Number(exited[1]), from, seconds: Math.round(Number(exited[2])) };
-      if (head.startsWith("timed out")) return { state: "timed out", exitCode: null, from };
-      if (head.startsWith("killed")) return { state: l.limitHit ? "timed out" : "killed", exitCode: null, from };
+      if (head.startsWith("timed out")) return { state: "timed out", exitCode: null, from, seconds: roundSeconds(ranSeconds(head)) };
+      if (head.startsWith("killed")) return { state: l.limitHit ? "timed out" : "killed", exitCode: null, from, seconds: roundSeconds(ranSeconds(head)) };
       if (Date.now() >= until) {
         // Saved before the kill, so a restart between the kill and the line's end still reports `timed out`.
         l.limitHit = true;
         await save();
-        await this.#sub(r, "shell_kill", { id: call });
-        return { state: "timed out", exitCode: null, from };
+        const kill = await this.#sub(r, "shell_kill", { id: call });
+        return { state: "timed out", exitCode: null, from, seconds: kill.out.isError ? undefined : roundSeconds(ranSeconds(kill.out.text.split("\n", 1)[0]!)) };
       }
     }
   }

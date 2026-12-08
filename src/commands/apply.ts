@@ -32,8 +32,8 @@ export type ApplyContext = {
   head: string | null;
   /**
    * The pull request's head the person saw when they wrote the command (the comment's head, the dashboard's view). A start
-   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts, and a start or approval
-   * records no head (By.head), since the surface did not say which head the person saw.
+   * accepts this head, so commits after it get a delta review (next() 8). Absent: the head in the facts (`head`), which a start
+   * then accepts and a start or approval records (By.head).
    */
   seenHead?: string | null;
   live: LiveTasks;
@@ -60,6 +60,13 @@ export type ApplyContext = {
    * `body` from the item's text. While one holds, pushing work a person sends waits in the row's requests.
    */
   holds?: readonly { item: ItemKey; source: "after" | "body" }[];
+  /**
+   * An issue's open implementation PR (IssueFacts.implementationPr): instructions an `implement` gives now are handed to it
+   * (Part.handedTo), and the request plans them on the PR.
+   */
+  implementationPr?: number | null;
+  /** The issue's labels call for an investigation, whoever asked for one (IssueFacts.bug). */
+  bug?: boolean;
 };
 
 /** Commands that set or change an item's goal work, which waits for an `update` earlier in the same message (ItemRow.updateFirst). */
@@ -77,6 +84,11 @@ export function reviewedOf(f: Facts | null): Reviewed | undefined {
   return f.kind === "pr"
     ? { ended: f.review.fullCovered, recommendation: f.review.recommendation }
     : { ended: f.reviewEnded, recommendation: f.review?.recommendation ?? null };
+}
+
+/** An issue's open implementation PR (ApplyContext.implementationPr), or null. */
+export function implementationPrOf(f: Facts | null): number | null {
+  return f?.kind === "issue" && f.implementationPr?.state === "open" ? f.implementationPr.number : null;
 }
 
 /** Commands in an issue review's recommendation that say not to implement it now, whatever else it names. */
@@ -300,7 +312,8 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
  * form, `autorepin`) meets `live.pushing` by the rule of TaskSpec.pushes. Pure.
  */
 export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: ApplyContext): Applied {
-  // A By arriving with the command names no head of its own: only the surface's head (ApplyContext.seenHead) is recorded.
+  // A By arriving with the command names no head of its own: the surface's head (ApplyContext.seenHead) is recorded, or, from a
+  // surface with none, the facts' head on the sender's own start or approval (atSeen).
   const { head: _sent, ...by } = sender;
   const r: ItemRow = { ...row, parts: row.parts.map((p) => ({ ...p })), requests: [...row.requests] };
   const tasks: TaskSpec[] = [];
@@ -313,11 +326,13 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
 
   const list = expandAnswer(commands, o.question);
   // `after`: the work this message sets waits for those items (ItemRow.after). Goal or pushing work sent without one ends the
-  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it.
+  // wait an earlier `after` set; a hold, backlog, weight, take or question leaves it. The reply names only the items that still
+  // hold (ApplyContext.holds): one that has landed no longer held anything, so it leaves the row silently.
   const afterCmd = list.find((c): c is Extract<Command, { word: "after" }> => c.word === "after");
   const clearsAfter = !afterCmd && !!r.after?.length && list.some((c) => CLEARS_AFTER.has(c.word) || (c.word === "do" && c.form === "push") || c.word === "answer");
   if (clearsAfter) {
-    lines.push(t("No longer waits for {items}.", { items: (r.after ?? []).map(itemId).join(", ") }));
+    const waiting = (r.after ?? []).filter((k) => (o.holds ?? []).some((h) => h.source === "after" && itemId(h.item) === itemId(k)));
+    if (waiting.length) lines.push(t("No longer waits for {items}.", { items: waiting.map(itemId).join(", ") }));
     delete r.after;
   }
   // While a dependency holds the work, pushing work waits in the requests: next() starts it once each has landed.
@@ -346,10 +361,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   const fixUpBlind = r.kind === "pr" && list.some((c) => c.word === "fix" && c.parts === null) && !r.parts.some(isOpen);
   // A yes to "the approver lost write access" approves in the answerer's name: keeping the old approver would ask it again.
   const reapproves = o.question !== null && answersQuestion(commands) && o.question.cause.kind === "cannot" && o.question.cause.rule === "approver-access";
-  // A person's start or merge approval on a PR records the head their surface showed them (By.head); a carry needs it at the
-  // carried head.
-  const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? null : null;
-  const atSeen = (b: By): By => (given ? { ...b, head: given } : b);
+  // A person's start or merge approval on a PR records the head their surface showed them (By.head), or, from a surface that names
+  // none, the head the start accepts (the facts' head); a carry needs it at the carried head. The facts' head goes only on the
+  // sender's own By: another person's earlier start or approval stays as it was, since they never acted on that head.
+  const given = by.login !== AUTO_RULE && r.kind === "pr" ? o.seenHead ?? o.head : null;
+  const atSeen = (b: By): By => (given && (o.seenHead || b.login === by.login) ? { ...b, head: given } : b);
   const keepApproval = (): By => atSeen(r.approved && r.approved.login !== AUTO_RULE && !reapproves ? r.approved : by);
   const start = (goal: Goal): void => {
     if (r.goal === null || r.started === null || r.started.login === AUTO_RULE) r.started = by;
@@ -392,10 +408,12 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   /**
    * `investigate` on an issue: the investigation of the bug is queued at once, whatever the issue's classification and whether an
    * issue review ended already; a live issue review gives way to it, and a live investigation goes on. The item's review is then
-   * that investigation (IssueFacts.investigates), so its retries investigate too.
+   * that investigation (IssueFacts.investigates), so its retries investigate too, until a plain review is asked for after it
+   * (issueReviewAsked).
    */
   const investigation = (): void => {
     if (row.kind !== "issue") return;
+    r.reviewAskedAt = null;
     const live = o.live.readOnly.filter((x) => isIssueReview(x.task) && !replaced.includes(x.task.id));
     if (live.some((x) => x.task.scope === "investigate") || tasks.some((x) => x.kind === "review" && x.scope === "investigate")) return;
     replaced.push(...live.map((x) => x.task.id));
@@ -403,6 +421,21 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       item: row.item, kind: "review", scope: "investigate", pushes: pushesOf("review", "investigate"), instruction: null,
       trigger: { replyTo, ...(o.said ? { said: o.said } : {}) }, requestedBy: by, headAtStart: o.head,
     });
+  };
+  /**
+   * A plain `review`, `review and implement` or `review and plan` on an issue, or a `plan` that has the issue reviewed first (a
+   * bare one, or any on an issue with no goal): the person's latest review request is the issue review, so an investigation asked
+   * for before it no longer makes the item investigate (ItemRow.reviewAskedAt). Where the labels do not call for an investigation
+   * (ApplyContext.bug), a live one, a person's or a retry, gives way to it, as a live issue review gives way to `investigate`, and
+   * next() then starts the issue review; on a bug the live one is that review and goes on. After an issue review that has ended
+   * (reviewEnded) no new review starts, so nothing changes here and a live investigation goes on.
+   */
+  const issueReviewAsked = (): void => {
+    if (row.kind !== "issue" || reviewEnded) return;
+    r.reviewAskedAt = by.at;
+    if (o.bug) return;
+    for (const x of o.live.readOnly) if (x.task.kind === "review" && x.task.scope === "investigate" && !replaced.includes(x.task.id)) replaced.push(x.task.id);
+    for (let i = tasks.length - 1; i >= 0; i--) if (tasks[i]!.kind === "review" && tasks[i]!.scope === "investigate") tasks.splice(i, 1);
   };
   // A hold, backlog, release or close also stops a carry that has not ended (ItemRow.carry); an ended one stays at its head.
   const clearWork = (): void => {
@@ -426,6 +459,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           lines.push(t("Investigation started by {login}: AutoCraft reproduces the bug, finds its root cause and writes a failing test; it comes back with one recommendation.", who));
           break;
         }
+        issueReviewAsked();
         lines.push(t("Review started by {login}; it comes back with one recommendation.", who));
         break;
       case "merge":
@@ -454,6 +488,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         if (reviews && !ended) r.afterReview = "implement";
         r.approved = c.thenMerge ? keepApproval() : null;
         r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
+        if (c.reviewFirst === true && !investigates) issueReviewAsked();
         if (investigates) {
           investigation();
           lines.push(c.thenMerge
@@ -470,7 +505,21 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
             ? t("Implementation started by {login}; the pull request merges when its review finds no blocker.", who)
             : t("Implementation started by {login}; the pull request comes back with one recommendation.", who));
         }
-        if (c.instructions) lines.push(t("Your instructions are part of the implementation."));
+        if (c.instructions) {
+          // Instructions after the implementation started reach its session only if it starts its prompt again (its push then
+          // makes them). Otherwise the open implementation PR plans them (the part is handed to it, and the request reduces them
+          // onto the PR), or the running implementation's hand-over does once its PR opens (handOver, and again at the run's end).
+          // Either way a fix makes them before the merge.
+          const implementing = o.live.pushing?.task.kind === "implement" && o.live.pushing.claimed ? o.live.pushing.task : null;
+          const pr = row.kind === "issue" ? o.implementationPr ?? null : null;
+          if (pr !== null) {
+            const titles = new Set([c.instructions, recommended?.instructions].filter((x): x is string => !!x));
+            r.parts = r.parts.map((p) => (p.source === "person" && p.state === "planned" && titles.has(p.title) ? { ...p, handedTo: pr } : p));
+            lines.push(t("Your instructions are made on #{pr}, before it merges.", { pr }));
+          } else if (implementing && row.kind === "issue") {
+            lines.push(t("Task {id} is implementing the issue: your instructions are made before it merges, in the implementation if its session starts again, otherwise on its pull request once it opens.", { id: implementing.id }));
+          } else lines.push(t("Your instructions are part of the implementation."));
+        }
         break;
       }
       case "plan": {
@@ -487,6 +536,7 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
           if (!ended || recommended) r.afterReview = "plan";
           r.parts = withInstructions(withInstructions(r.parts, c.instructions), recommended?.instructions);
           if (investigates) investigation();
+          else issueReviewAsked();
           lines.push(investigates ? t("Investigation started by {login}; AutoCraft plans the fix if the investigation reproduces the bug, and comes back with the plan. Any other outcome comes back to you.", who)
             : !ended ? t("Review started by {login}; AutoCraft plans the issue if the review recommends implementing it, and comes back with the plan. Any other recommendation comes back to you.", who)
             : recommended ? t("The issue review recommends implementing it: AutoCraft plans it and comes back with the plan.")

@@ -11,8 +11,11 @@ import type { CarLanding, NextCarLanding } from "../../../merge/landing.ts";
 /** The state fields every surface shows, copied from `View`. */
 export type StateFields = Pick<View, "label" | "line" | "delayed" | "state" | "goal" | "fullReview" | "weight" | "people" | "queue" | "task">;
 
-/** A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. */
-export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[] };
+/**
+ * A person's question as the pages draw it; `yesLine` is the sentence of what a yes runs. `planFeedback`: the open question of a
+ * plan (View `question.planFeedback`): text that is no command changes the plan at once, and no Task Runner reads it.
+ */
+export type QuestionShape = { id: number; askedAt: string; kind: QuestionKind; text: string; yesRuns: Command[]; yesLine: string; options: QuestionOption[]; planFeedback?: true };
 
 /** The mirror's facts about the item that the core row does not hold. */
 export type ItemFacts = { title: string; author: string | null; url: string | null; githubState: string; draft: boolean; createdAt: string | null; updatedAt: string | null };
@@ -62,10 +65,12 @@ export type ItemsResponse = {
 export type ItemRunShape = {
   id: number; try: number; runner: string | null; claimedAt: string; endedAt: string | null;
   /**
-   * "outcome", "infra", "stopped" (the session was stopped at its progress limits), "fault" (AutoCraft's own fault) or "unread"
-   * (the PR's diff could not be read) once ended.
+   * "outcome", "infra", "stopped" (the session was stopped at its progress limits), "fault" (AutoCraft's own fault), "unread"
+   * (the PR's diff could not be read), "source-size" (the source is over the repo's size limit), "clone-incomplete" (AutoCraft's
+   * clone lacks objects of the seed's commit, and a repair did not bring them) or "cancelled" (the task was cancelled while the
+   * run ran) once ended.
    */
-  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | null; outcome: Outcome | null; layer: InfraLayer | null;
+  end: "outcome" | "infra" | "stopped" | "fault" | "unread" | "source-size" | "clone-incomplete" | "cancelled" | null; outcome: Outcome | null; layer: InfraLayer | null;
   /** `cost`: what its turns reported, in USD; `costUnreported`: its turns that reported no cost (absent: none), shown as not reported, never as $0. */
   turns: number; cost: number; costUnreported?: number;
   /** Staff only: the failure reason or infra error text. */
@@ -102,6 +107,11 @@ export type ItemResponse = ItemFacts & StateFields & {
   planned: boolean;
   /** An issue's newest investigation of its bug (View.investigation); null when it has none or is veiled. */
   investigation: ViewInvestigation | null;
+  /**
+   * A pull request's downstream consumers that its newest full review found the change breaks, with their uses (View.breaks); those
+   * the reader cannot see are left out, and it is empty when there are none or the item is veiled.
+   */
+  breaks: { consumer: string; uses: number }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
@@ -386,6 +396,36 @@ export type OverviewSlots = { total: number; busy: number; avg1h: number; avg24h
 export type OverviewWaitKind = WaitKind;
 /** Why a train rebuild superseded a car (src/data/merge/types.ts RebuildReason); `other`: no reason stored (cars superseded before it was; cars that did not land and cut-over cars are not counted). */
 export type OverviewRebuildReason = "outside" | "left" | "ejected" | "silent" | "below" | "other";
+
+/** One piece of a monitor finding's evidence: its stable id, time and line, the item it is about and its dashboard page (null: none). */
+export type MonitorEvidence = { id: string; at: string; note: string; ref: ItemKey | null; link: string | null };
+/**
+ * One current problem (src/eval/monitor.ts): a detector's group with its rule. `impact` ranks it: the items it blocks (at least 1)
+ * times its age in hours. `blocked` lists at most 50 of the `blockedCount` items; `firstSeen` is its oldest evidence, from which
+ * the age counts; `lastSeen` its newest evidence; `count` its pieces of evidence, of which the newest 10 are
+ * in `evidence`. `folded`: the findings it causes (items behind a stalled car, asks after a failing step), folded under it.
+ * `outside`, on a folded finding only: the items it blocks that the finding it is folded under (the top one) does not, at most 50 of `count`.
+ */
+export type MonitorFinding = {
+  key: string; detector: string; rule: string; summary: string; impact: number; blocked: ItemKey[]; blockedCount: number; ageMs: number;
+  firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
+  outside?: { items: ItemKey[]; count: number };
+};
+/** A read of the monitor that failed: the stall, rate, question and train records, the health checks or the Task Runner waits. */
+export type MonitorUnread = "records" | "health" | "runner-waits";
+/** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
+export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };
+/** Capacity (staff only): Task Runners and call slots, model calls waiting and the oldest wait, build and workspace pod room. */
+export type MonitorCapacity = {
+  runners: number; slots: { total: number; busy: number }; waiting: number; oldestWait: string | null;
+  buildPods: { inUse: number; slots: number }; workspacePods: { inUse: number; slots: number };
+};
+/**
+ * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
+ * repo's train line and, for staff, the capacity line. Findings tied to no repo (health), rate drops, Task Runner waits and
+ * capacity are staff only. `unread`: what could not be read for this answer, so problems may be missing.
+ */
+export type MonitorResponse = { now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null };
 
 /**
  * `GET /api/v2/overview`: whether AutoCraft is healthy or stuck, in one read over the repos the reader sees. Parts that only

@@ -49,6 +49,10 @@ export type ClaimedTask = {
   requires: Requires;
   plan: TaskStep[];
   sourceUrl: string;
+  /** The largest tree the source may unpack to: the repo's source size limit (setting `source_max_mib`); absent from an older coordinator. */
+  sourceMaxBytes?: number;
+  /** The setting `sourceMaxBytes` comes from (`source_max_mib` or `source_max_mib:<repo>`), which a refusal over it names; absent from an older coordinator. */
+  sourceSetting?: string;
   /** Every repo owner the server knows, by repo name: a worker has no database to look up the task's repo or the repos its CI gate reads. */
   owners?: Record<string, string>;
   /** The instance's gate workflow and extra checkouts (ext-checkouts.ts); absent: no gate. */

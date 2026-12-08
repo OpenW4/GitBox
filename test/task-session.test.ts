@@ -3,21 +3,24 @@
 // workspace at the new head; a read-only review runs in a session and workspace of its own that end with it, and one that reports a
 // push never reaches the change or the gate; a task cancelled between turns stops before its next turn. An issue's task gets no
 // PR diff; a delta review of commits that leave the PR's own diff as it was ends accepted before any model turn; a lint step the
-// change made fail goes back to the model as a finding, and only a lint task that ran no step is infra. A review's discussion
+// change made fail goes back to the model as a finding, and so does cargo's stderr when it stopped before building (no clippy
+// output); a lint task that ran no step, or returned neither clippy artifact, is infra. A review's discussion
 // leaves out ours, bots' and resolved threads and keeps maintainers' words first; its prompt says who approved and settled the
 // item, it gets the default branch's rules (placed again before each turn) and the reference tools, and a report that would post
 // a leak gets one fix turn, after which what is left is removed; a conflict names a listed owner statement.
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { test } from "node:test";
+import { storeArtifact, tempPath } from "../src/build/artifacts.ts";
 import { createEnv, hello } from "../src/build/envs.ts";
 import { appendLog, claim, createTask, finishTask } from "../src/build/tasks.ts";
 import { sessionsOf } from "../src/data/task/sessions.ts";
 import type { GateInput, GateResult, KindModule, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
-import { lintPlan, readLint } from "../src/task/lint/index.ts";
+import { CLIPPY_ERR_ARTIFACT, lintPlan, readLint } from "../src/task/lint/index.ts";
 import { reviewBeforeRun, type ReviewContextDeps } from "../src/task/review/context.ts";
 import { fitDiscussion, liveEntries, type LivePr, type Writers } from "../src/task/review/discussion.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
-import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionInput, sessionFor, TaskStoppedError, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
+import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionInput, sessionFor, TaskStoppedError, WORKSPACE_STOPPED, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
@@ -170,10 +173,13 @@ test("an issue's task gets no PR diff, a CI fix whose failure logs are not serve
   // readable log, or a log that is gone (no `notYet`), goes to the model as before, read once.
   const fix = task(12, { kind: "ci-fix", scope: null, pushes: true, trigger: { failingChecks: ["gate (windows)", "gate (linux)"] } });
   const placeholder = (check: string, notYet: boolean) => ({ check, text: "(no failed step's log could be read)\n", ...(notYet && { notYet: true as const }) });
-  type Logs = { check: string; text: string; notYet?: true }[];
+  type Logs = { check: string; text: string; notYet?: true; unread?: true }[];
   const first = (logs: Logs) => logsFirst(db, fix, { turn: async () => { throw new Error("no turn"); }, inputs: { ...inputs, ciLogs: async () => logs } });
   const later = await first([placeholder("gate (windows)", true), placeholder("gate (linux)", true)]);
   assert.ok("end" in later && later.end.end === "infra" && later.end.layer === "github");
+  // One log not served yet beside one that is gone waits too: a later read may find it.
+  const mixed = await first([{ ...placeholder("gate (windows)", true), unread: true }, { ...placeholder("gate (linux)", false), unread: true }]);
+  assert.ok("end" in mixed && mixed.end.end === "infra" && mixed.end.layer === "github");
   for (const logs of [[placeholder("gate (windows)", true), { check: "gate (linux)", text: "error[E0308]" }], [placeholder("gate (windows)", false)]] as Logs[]) {
     const goes = await first(logs);
     assert.ok("deps" in goes && (await goes.deps.inputs!.ciLogs!(db, fix)).length === logs.length);
@@ -196,7 +202,7 @@ test("an issue's task gets no PR diff, a CI fix whose failure logs are not serve
   await t.close();
 });
 
-test("a lint step the change made fail is a finding for the model; a fetch the change did not break and a task that ran no step are infra", async () => {
+test("a lint step the change made fail, or cargo stopping before it built, is a finding for the model; a fetch the change did not break and a task that ran no step are infra", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "demo", pipeline: 1 }]));
@@ -233,6 +239,30 @@ test("a lint step the change made fail is a finding for the model; a fetch the c
   const lost = await lintTask();
   await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });
   assert.equal((await readLint(db, lost)).kind, "infra-failed");
+
+  // Cargo stopped before it built anything: clippy.txt was empty and not stored, and its stderr is the change's finding.
+  const allPassed = [{ step: "fetch deps", exitCode: 0, durationMs: 5, timedOut: false }, { step: "format", exitCode: 0, durationMs: 5, timedOut: false }, { step: "clippy", exitCode: 0, durationMs: 5, timedOut: false }];
+  const onlyStderr = async (stderr: string) => {
+    const id = await lintTask(source);
+    const tmp = await tempPath(id);
+    writeFileSync(tmp, stderr);
+    await storeArtifact(db, id, CLIPPY_ERR_ARTIFACT, tmp);
+    await finishTask(db, env, id, { results: allPassed, summary: "done" });
+    return readLint(db, id);
+  };
+  const MANIFEST_ERROR = "error: failed to parse manifest at `/src/Cargo.toml`\n\nCaused by:\n  duplicate key `serde` in table `dependencies`\n";
+  const broken = await onlyStderr(MANIFEST_ERROR);
+  assert.equal(broken.kind, "result", "cargo's own error goes to the model");
+  assert.ok(broken.kind === "result" && broken.findings.length === 1 && broken.findings[0]!.file === "" && broken.findings[0]!.rendered === MANIFEST_ERROR.trim() && !broken.findings[0]!.message.includes("step"), "one finding carries cargo's stderr as it is, not a failed step's log");
+  const dropped = await onlyStderr("    Checking demo v0.1.0 (/src)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.10s\n");
+  assert.equal(dropped.kind, "infra-failed", "a clippy output lost after cargo finished is not the change's failure");
+  const coloured = await onlyStderr("\u001b[1m\u001b[32m    Finished\u001b[0m `dev` profile [unoptimized + debuginfo] target(s) in 3.10s\n");
+  assert.equal(coloured.kind, "infra-failed", "cargo's coloured Finished line counts too");
+  const failedBuild = await onlyStderr("    Checking demo v0.1.0 (/src)\nerror: could not compile `demo` (lib) due to 3 previous errors\n");
+  assert.equal(failedBuild.kind, "infra-failed", "a clippy output lost after a failed build has no diagnostics to report");
+  const nothing = await lintTask(source);
+  await finishTask(db, env, nothing, { results: allPassed, summary: "done" });
+  assert.equal((await readLint(db, nothing)).kind, "infra-failed", "a task that returned neither clippy artifact is infra");
   await t.close();
 });
 
@@ -290,7 +320,7 @@ test("a review reads the discussion maintainers first, gets the default branch's
       ownerStatements: async () => ["demo#3 (2026-01-01): We will not add a second config format."],
       standing: async () => ({ goal: "merge", started: null, approved: { login: "mira", at: at(1), via: "github" } }),
       repoDocs: async () => [{ name: "AGENTS.txt", text: "Use tabs." }],
-      reference: () => true,
+      reference: async () => true,
     },
   };
   const end = await runTask(db, task(20, { kind: "review", scope: "full", pushes: false, headAtStart: HEAD1, trigger: {} }), run(20, 20), reviewKind, deps);
@@ -314,13 +344,16 @@ test("a review reads the discussion maintainers first, gets the default branch's
   await t.close();
 });
 
-test("a session that fails after its last fetch_dependencies call failed in AutoCraft's infrastructure ends on that call's layer, not as a try", async () => {
+test("a failed session ends on a stopped workspace's layer, else on the layer of its last infra-failed fetch_dependencies call, up to each one's cap", async () => {
   const t = await testDatabase();
   const db = await t.open({ app: true });
   const at = new Date().toISOString();
   const wsId = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "demo", base_sha: HEAD1, env_id: "k", state: "ready", state_at: at, created_at: at, updated_at: at }).returning("id")))!.id);
-  /** A model call whose session made the fetch_dependencies calls `fetches` (their stored results), then a successful read. */
-  const modelCall = async (fetches: object[]): Promise<string> => {
+  type Call = { tool: string; result: object };
+  /** The fetch_dependencies calls `fetches` (their stored results), then a successful read. */
+  const fetchesThenRead = (fetches: object[]): Call[] => [...fetches.map((result) => ({ tool: "fetch_dependencies", result })), { tool: "read", result: { text: "fn main() {}" } }];
+  /** A model call whose session made the tool calls `calls`, in order. */
+  const modelCall = async (calls: Call[]): Promise<string> => {
     const call = Number((await db.get(db.k.insertInto("remote_calls").values({
       step: "fix", stage: 1, prompt_id: "task.fix", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state: "done",
       since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
@@ -329,11 +362,11 @@ test("a session that fails after its last fetch_dependencies call failed in Auto
       step: "fix", stage: 1, prompt_id: "task.fix", prompt_version: "1", provider: "remote", model: "opus", state: "done", started_at: at, call_id: call,
     }).returning("id")))!.id);
     const row = (tool: string, result: object) => ({ workspace_id: wsId, run_id: agentRun, tool, args: "{}", state: "done", result: JSON.stringify(result), created_at: new Date().toISOString() });
-    await db.run(db.k.insertInto("workspace_calls").values([...fetches.map((f) => row("fetch_dependencies", f)), row("read", { text: "fn main() {}" })]));
+    await db.run(db.k.insertInto("workspace_calls").values(calls.map((c) => row(c.tool, c.result))));
     return String(call);
   };
-  const runWith = async (id: number, fetches: object[]) => {
-    const callId = await modelCall(fetches);
+  const runWith = async (id: number, calls: Call[]) => {
+    const callId = await modelCall(calls);
     const deps: SessionDeps = {
       turn: async () => ({ callId, report: { outcome: "failed", summary: "Cargo.lock could not be updated" }, cost: 0 }),
       workspace: {
@@ -352,30 +385,88 @@ test("a session that fails after its last fetch_dependencies call failed in Auto
   };
 
   const mirror = { text: "failed: the crate mirror did not accept connections within 30 s", isError: true, infra: true, layer: "network" };
-  const down = await runWith(30, [mirror]);
+  const down = await runWith(30, fetchesThenRead([mirror]));
   assert.ok(down.end === "infra" && down.layer === "network", JSON.stringify(down));
   assert.ok(down.end === "infra" && down.error.startsWith(DEPENDENCY_FETCH_DOWN) && down.error.includes("crate mirror"), "the error names the fetch's failure");
 
   const cargo = { text: "failed: cargo fetch exited 101 after 3 s\nerror: no matching package named `craft-lib`", isError: true };
-  const work = await runWith(31, [cargo]);
+  const work = await runWith(31, fetchesThenRead([cargo]));
   assert.ok(work.end === "outcome" && work.outcome === "failed", "cargo refusing the change is the work's failure");
-  const fetchedLater = await runWith(32, [mirror, { text: "cargo fetch finished in 3 s through the crate mirror." }]);
+  const fetchedLater = await runWith(32, fetchesThenRead([mirror, { text: "cargo fetch finished in 3 s through the crate mirror." }]));
   assert.ok(fetchedLater.end === "outcome" && fetchedLater.outcome === "failed", "a later fetch that worked leaves the failure the work's");
 
   // Three infra fetch rows in a row are the mirror's failure, not the workspace having stopped.
-  const three = await runWith(33, [mirror, mirror, mirror]);
+  const three = await runWith(33, fetchesThenRead([mirror, mirror, mirror]));
   assert.ok(three.end === "infra" && three.layer === "network" && three.error.startsWith(DEPENDENCY_FETCH_DOWN), JSON.stringify(three));
 
   // Past the cap of earlier ends for the task, the run ends with the outcome the session reported.
   const tried = new Date().toISOString();
-  await db.run(db.k.insertInto("tasks").values({ id: 34, repo: "demo", number: 7, kind: "do", scope: "read-only", state: "running", created_at: tried }));
-  for (let i = 1; i <= 2; i++) {
-    await db.run(db.k.insertInto("task_runs").values({
-      task_id: 34, try: 1, runner_login: "maintainer", claimed_at: tried, ended_at: tried, end_kind: "infra", layer: "network",
-      error: `${DEPENDENCY_FETCH_DOWN}: the crate mirror did not accept connections`, turns: 1, cost: 0,
-    }));
-  }
-  const capped = await runWith(34, [mirror, mirror, mirror]);
+  const fetchEnd = { layer: "network", error: `${DEPENDENCY_FETCH_DOWN}: the crate mirror did not accept connections` };
+  const stopEnd = { layer: "workspace", error: `${WORKSPACE_STOPPED}: its last 3 tool calls failed` };
+  /** Task `id` with two earlier runs of each end in `ends`, which is that end's cap. */
+  const cappedTask = async (id: number, ...ends: (typeof fetchEnd)[]): Promise<void> => {
+    await db.run(db.k.insertInto("tasks").values({ id, repo: "demo", number: 7, kind: "do", scope: "read-only", state: "running", created_at: tried }));
+    for (const end of ends.flatMap((e) => [e, e])) {
+      await db.run(db.k.insertInto("task_runs").values({
+        task_id: id, try: 1, runner_login: "maintainer", claimed_at: tried, ended_at: tried, end_kind: "infra", ...end, turns: 1, cost: 0,
+      }));
+    }
+  };
+  await cappedTask(34, fetchEnd);
+  const capped = await runWith(34, fetchesThenRead([mirror, mirror, mirror]));
   assert.ok(capped.end === "outcome" && capped.outcome === "failed", JSON.stringify(capped));
+
+  // A workspace that stopped after a fetch the mirror refused ends on the workspace's layer, under and past the fetch's cap.
+  const pod = { tool: "shell", result: { text: "failed: workspace 3: its pod is not running", isError: true, infra: true } };
+  const stoppedAfterFetch = [{ tool: "fetch_dependencies", result: mirror }, pod, pod, pod];
+  const stopped = await runWith(35, stoppedAfterFetch);
+  assert.ok(stopped.end === "infra" && stopped.layer === "workspace" && stopped.error.startsWith(WORKSPACE_STOPPED), JSON.stringify(stopped));
+  await cappedTask(36, fetchEnd);
+  const stoppedCapped = await runWith(36, stoppedAfterFetch);
+  assert.ok(stoppedCapped.end === "infra" && stoppedCapped.layer === "workspace" && stoppedCapped.error.startsWith(WORKSPACE_STOPPED), JSON.stringify(stoppedCapped));
+
+  // Past the stop's cap the fetch's end still applies, until its own cap is reached too.
+  await cappedTask(37, stopEnd);
+  const pastStops = await runWith(37, stoppedAfterFetch);
+  assert.ok(pastStops.end === "infra" && pastStops.layer === "network" && pastStops.error.startsWith(DEPENDENCY_FETCH_DOWN), JSON.stringify(pastStops));
+  await cappedTask(38, stopEnd, fetchEnd);
+  const pastBoth = await runWith(38, stoppedAfterFetch);
+  assert.ok(pastBoth.end === "outcome" && pastBoth.outcome === "failed", JSON.stringify(pastBoth));
+  await t.close();
+});
+
+test("a session that fails after its last tool calls' execs never started waits on the workspace layer, whose check runs an exec", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  const at = new Date().toISOString();
+  const wsId = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "demo", base_sha: HEAD1, env_id: "k", state: "ready", state_at: at, created_at: at, updated_at: at }).returning("id")))!.id);
+  const call = Number((await db.get(db.k.insertInto("remote_calls").values({
+    step: "do", stage: 1, prompt_id: "task.do", prompt_version: "1", tier: "top", effort: "medium", asked_model: "opus", bundle: "{}", state: "done",
+    since: Date.now() - 1000, seen_at: Date.now(), max_attempts: 1, timeout_ms: 60_000,
+  }).returning("id")))!.id);
+  const agentRun = Number((await db.get(db.k.insertInto("agent_runs").values({
+    step: "do", stage: 1, prompt_id: "task.do", prompt_version: "1", provider: "remote", model: "opus", state: "done", started_at: at, call_id: call,
+  }).returning("id")))!.id);
+  const start = { text: "failed: workspace exec could not start: error dialing backend", isError: true, infra: true, layer: "cluster", start: "exec" };
+  await db.run(db.k.insertInto("workspace_calls").values(Array.from({ length: 3 }, () => ({
+    workspace_id: wsId, run_id: agentRun, tool: "shell", args: "{}", state: "done", result: JSON.stringify(start), created_at: new Date().toISOString(),
+  }))));
+  const deps: SessionDeps = {
+    turn: async () => ({ callId: String(call), report: { outcome: "failed", summary: "The workspace did not answer" }, cost: 0 }),
+    workspace: {
+      workspaceFor: async (_db, s, seed) => ({ id: String(wsId), repo: s.item.repo, head: seed.ref! }),
+      placeInputs: async () => {},
+      readChange: async () => null,
+      releaseWorkspace: async () => {},
+    },
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Bump craft-libs", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      prDiff: async () => ({ ok: true, text: "" }), ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+  };
+  const end = await runTask(db, task(40, { kind: "do", scope: "read-only", pushes: false, trigger: {} }), run(40, 40), kind("do"), deps);
+  assert.ok(end.end === "infra" && end.layer === "workspace", JSON.stringify(end));
+  assert.ok(end.end === "infra" && end.error.startsWith("the workspace stopped answering") && end.error.includes("dialing backend"), "the error names the workspace stopping");
   await t.close();
 });

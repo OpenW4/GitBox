@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { dropsWords } from "../src/commands/plan.ts";
 import { classifyText } from "../src/commands/classify.ts";
-import { parse, statedWeight } from "../src/commands/parse.ts";
+import { parse, parseComment, statedWeight } from "../src/commands/parse.ts";
 import { WEIGHT_WORDS, type Parsed } from "../src/commands/parsed.ts";
 
 const words = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.map((x) => x.word) : [p.kind]);
@@ -46,17 +46,27 @@ test("only a message that is commands in the registry's words is an exact match;
   assert.deepEqual(words(parse("fix the UV seam normals, drop export dialog, then merge", { titles: true })), ["fix", "drop", "merge"]);
 });
 
-test("after a command word's colon, a clause that puts the merge off keeps the work from merging, and any other clause about the process runs nothing", () => {
-  for (const wait of ["we'll merge it later", "wait for me before merging", "keep it open", "hold the merge until the release", "let me look before it goes in", "I'll review before merge"]) {
-    const p = parse(`fix-up: rename the helper, ${wait}`);
-    assert.deepEqual(words(p), ["fix-up", "fix", "no-merge"], wait);
-    assert.ok(fixText(p)?.includes(wait), `${wait}: the instructions stay as written`);
+test("after a work word's colon, the tail is the instructions verbatim: no clause in it puts the merge off or runs nothing", () => {
+  for (const clause of ["we'll merge it later", "wait for me before merging", "keep it open", "hold the merge until the release", "let me look before it goes in", "I'll review before merge", "then merge", "merge once CI is green", "don't wait for me", "ping me when it's done"]) {
+    const p = parse(`fix-up: rename the helper, ${clause}`);
+    assert.deepEqual(words(p), ["fix-up", "fix"], clause);
+    assert.ok(fixText(p)?.includes(clause), `${clause}: the instructions stay as written`);
   }
-  assert.deepEqual(words(parse("implement: store it per document, we'll merge it later")), ["implement", "fix", "no-merge"]);
-  for (const unclear of ["then merge", "merge once CI is green", "don't wait for me", "ping me when it's done"]) {
-    assert.equal(parse(`fix-up: rename the helper, ${unclear}`).kind, "ambiguous", unclear);
+  assert.deepEqual(words(parse("implement: store it per document, we'll merge it later")), ["implement", "fix"]);
+  assert.deepEqual(words(parse("fix-up and merge: rename the helper, keep it open")), ["fix-up", "merge", "fix"], "only the head decides the merge");
+  const rows = [
+    "implement: fix the reader, then merge",
+    "implement: candidates are merged PRs into the default branch",
+    "implement: hold the lock while reading",
+    "implement and merge: read a missing check run as pending until it lands, never as no check reported",
+    "implement and merge: the train moves on once its checks read green",
+  ];
+  for (const row of rows) {
+    const p = parse(row, { repo: "autocraft", titles: true });
+    const head = row.slice(0, row.indexOf(":"));
+    assert.deepEqual(words(p), [...head.split(" and "), "fix"], row);
+    assert.equal(fixText(p), row.slice(row.indexOf(":") + 1).trim(), row);
   }
-  assert.equal(parse("fix-up and merge: rename the helper, keep it open").kind, "ambiguous", "a merge before the colon and a wait after it contradict");
   // Clauses about the code pass, whatever command words they use.
   for (const code of ["merge main first", "merge the two layers", "close the dialog", "merge them into one entry"]) {
     assert.deepEqual(words(parse(`fix-up: rename the helper, ${code}`)), ["fix-up", "fix"], code);
@@ -75,9 +85,9 @@ test("instructions that open with merging the default branch run the command, in
     assert.equal(fixText(p), sent.slice(sent.indexOf(":") + 1).trim(), `${sent}: the instructions stay as written`);
   }
   // A merge of the pull request after a condition word is still a wait.
-  assert.deepEqual(words(parse("fix-up: rename the helper, hold it until after merging the PR")), ["fix-up", "fix", "no-merge"]);
+  assert.deepEqual(words(parse("fix-up: rename the helper, hold it until after merging the PR")), ["fix-up", "fix"]);
   // Only the before/until/till/after alternative catches this one; no hold word is in it.
-  assert.deepEqual(words(parse("fix-up: rename the helper, only after merging the PR")), ["fix-up", "fix", "no-merge"]);
+  assert.deepEqual(words(parse("fix-up: rename the helper, only after merging the PR")), ["fix-up", "fix"]);
 });
 
 test("`do after merging main, …` runs as a do task with the instructions as sent", () => {
@@ -95,7 +105,11 @@ test("politeness around a whole command keeps it an exact match; a leading no or
   for (const hold of ["please stop", "hold please", "hold for now", "no, wait", "stop, thanks", "Please hold for now."]) {
     assert.deepEqual(words(parse(hold)), ["hold"], hold);
   }
-  for (const yes of ["yes please", "lgtm, thanks", "go ahead, thanks", "Yes, thank you!"]) assert.equal(parse(yes).kind, "yes", yes);
+  for (const yes of ["yes please", "lgtm, thanks", "go ahead, thanks", "Yes, thank you!", "sure", "sure thing", "👍", "lgtm 👍"]) assert.equal(parse(yes).kind, "yes", yes);
+  assert.deepEqual(words(parse("implement this")), ["implement"]);
+  assert.notEqual(parse("fix this").kind, "commands");
+  const great = parse("great, implement");
+  assert.deepEqual([great.kind, words(great), great.kind === "commands" && great.yes], ["commands", ["implement"], true]);
   for (const merge of ["merge please", "merge, thanks", "please merge", "please merge it", "ship it", "looks good, land it"]) assert.deepEqual(words(parse(merge)), ["merge"], merge);
   for (const not of ["no, merge", "merge for now", "no, yes", "merge this one please", "thanks"]) assert.equal(parse(not).kind, "ambiguous", not);
 });
@@ -110,7 +124,9 @@ test("work and merge before a colon keep the instructions whole, doubt words and
   }
   assert.ok(words(parse(`fix-up and merge: ${text}`)).includes("merge"));
   assert.equal(parse("merge: but don't change the tests").kind, "ambiguous");
-  assert.equal(parse("fix-up and merge: actually, cancel that").kind, "ambiguous");
+  const back = parse("fix-up and merge: actually, cancel that");
+  assert.deepEqual(words(back), ["fix-up", "merge", "fix"]);
+  assert.equal(fixText(back), "actually, cancel that");
 });
 
 test("after a merge's colon, words that doubt or take it back leave the message to the router, and a bare yes or thanks adds nothing", () => {
@@ -118,9 +134,12 @@ test("after a merge's colon, words that doubt or take it back leave the message 
     assert.equal(parse(`merge: ${back}`).kind, "ambiguous", back);
   }
   // A branch named after merge's colon may mean update, and an update's take-back is no instruction.
-  for (const branch of ["merge: main", "merge: master", "merge: the default branch", "merge: main and rework the builds", "merge main: cancel that"]) {
+  for (const branch of ["merge: main", "merge: master", "merge: the default branch", "merge: main and rework the builds"]) {
     assert.equal(parse(branch).kind, "ambiguous", branch);
   }
+  const upd = parse("merge main: cancel that");
+  assert.deepEqual(words(upd), ["update", "fix"]);
+  assert.equal(fixText(upd), "cancel that");
   for (const empty of ["ok", "thanks", "ok, thanks"]) assert.deepEqual(words(parse(`merge: ${empty}`)), ["merge"], empty);
   // Inline code is the person's words about the code.
   assert.deepEqual(words(parse("fix-up and merge: rename `dont_wait` to `eager`")), ["fix-up", "merge", "fix"]);
@@ -138,10 +157,50 @@ test("after a close's colon, the words are its closing comment; words that doubt
   // A reason after the colon is the reason, as without the colon; words after it are the comment.
   assert.deepEqual(closeOf("close: duplicate of #12"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } } });
   assert.deepEqual(closeOf("close: duplicate of #12: same loader bug"), { word: "close", reason: { as: "duplicate", of: { repo: null, number: 12 } }, comment: "same loader bug" });
-  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged"]) {
+  // The `not` of a not-planned reason doubts nothing; only the comment after the reason is checked.
+  for (const notPlanned of ["close: not planned", "close: as not planned"]) {
+    assert.deepEqual(closeOf(notPlanned), { word: "close", reason: { as: "not-planned" } }, notPlanned);
+  }
+  assert.deepEqual(closeOf("close: not planned: out of scope"), { word: "close", reason: { as: "not-planned" }, comment: "out of scope" });
+  // A reason may end with a full stop or exclamation mark.
+  for (const ended of ["close: not planned.", "close: Not planned!"]) {
+    assert.deepEqual(closeOf(ended), { word: "close", reason: { as: "not-planned" } }, ended);
+  }
+  assert.deepEqual(closeOf("close: completed."), { word: "close", reason: { as: "completed" } });
+  assert.deepEqual(closeOf("close: not planned.: out of scope"), { word: "close", reason: { as: "not-planned" }, comment: "out of scope" });
+  assert.equal(parse("close: not planned: maybe later").kind, "ambiguous");
+  // The reason may also end at a comma or a space, and `dupe` or `dup` names a duplicate as `duplicate` does.
+  const dup12 = { as: "duplicate", of: { repo: null, number: 12 } };
+  assert.deepEqual(closeOf("close: duplicate of #12, same bug"), { word: "close", reason: dup12, comment: "same bug" });
+  assert.deepEqual(closeOf("close: duplicate of #12 same bug"), { word: "close", reason: dup12, comment: "same bug" });
+  assert.deepEqual(closeOf("close: dupe of #12"), { word: "close", reason: dup12 });
+  assert.deepEqual(closeOf("close: dup of photocraft#12"), { word: "close", reason: { as: "duplicate", of: { repo: "photocraft", number: 12 } } });
+  // A space after `completed` starts a sentence: the whole tail stays the comment.
+  for (const said of ["completed by #99", "completed the migration, see notes", "completed - shipped"]) {
+    assert.deepEqual(closeOf(`close: ${said}`), { word: "close", comment: said }, said);
+  }
+  // A comment after a duplicate's reason that names more items is the router's.
+  for (const many of ["duplicate of #12 and #13 too", "duplicate of #12, see #13", "duplicate of #12: see #13", "dup of #12 see issue 13"]) {
+    assert.equal(parse(`close: ${many}`).kind, "ambiguous", many);
+  }
+  for (const unclear of ["sorry, wrong issue", "not yet", "once #121 is merged", "duplicate of the loader issue"]) {
     assert.equal(parse(`close: ${unclear}`).kind, "ambiguous", unclear);
   }
   assert.deepEqual(closeOf("close: thanks"), { word: "close" }, "a tail of only thanks adds no comment");
+  // A command on a later line is the router's, not part of the comment; a line of prose stays in it.
+  for (const twoCommands of ["close: fixed by #121\nmerge photocraft#5", "close: fixed by #121\n\nmerge photocraft#5", "close as not planned: out of scope\nreview photocraft#5", "close: fixed by #121\nplease merge photocraft#5", "close: fixed by #121\nmerge photocraft#5 please", "close: fixed by #121\nmerge photocraft#5, thanks", "close:\nmerge photocraft#5", "close as completed:\nmerge photocraft#5", "close:\n\nmerge photocraft#5"]) {
+    assert.equal(parse(twoCommands, { repo: "photocraft" }).kind, "ambiguous", twoCommands);
+  }
+  for (const second of ["merge photocraft#5", "please merge photocraft#5"]) {
+    assert.equal(parseComment(`@autocraft close: fixed by #121\n@autocraft ${second}`, "autocraft", { repo: "photocraft" })?.kind, "ambiguous", second);
+  }
+  assert.deepEqual(closeOf("close:\nThe loader resumes correctly now."), { word: "close", comment: "The loader resumes correctly now." });
+  assert.deepEqual(closeOf("close: fixed by #121\nThe loader resumes correctly now."), { word: "close", comment: "fixed by #121\nThe loader resumes correctly now." });
+  // A sign-off of only thanks stays in the comment; a later line that is a yes or a weight is the router's.
+  assert.deepEqual(closeOf("close: fixed by #121\nThanks!"), { word: "close", comment: "fixed by #121\nThanks!" });
+  for (const line of ["ok", "LGTM", "lgtm, thanks", "low"]) {
+    assert.equal(parse(`close: fixed by #121\n${line}`, { repo: "photocraft" }).kind, "ambiguous", line);
+  }
   // A list after the colon is still the items to close.
   const listed = parse("close: photocraft#12 #15");
   assert.deepEqual(listed.kind === "commands" && listed.items.map((i) => i.number), [12, 15]);
@@ -156,7 +215,7 @@ test("a first sentence that is only an entry command opens its instructions; yes
   assert.equal(parse("Sure. Fix the typo").kind, "ambiguous");
   // A review or a plan comes back anyway: asking it to tell the person something is what it reports.
   assert.deepEqual(words(parse("plan: how would we support PDF/A? Tell me which modules change.")), ["plan", "fix"]);
-  assert.deepEqual(words(parse("fix-up: rename the helper and tell me when it's done")), ["ambiguous"]);
+  assert.deepEqual(words(parse("fix-up: rename the helper and tell me when it's done")), ["fix-up", "fix"]);
   const yesBut = parse("yes but drop 3");
   assert.deepEqual(yesBut.kind === "commands" && { words: words(yesBut), yes: yesBut.yes }, { words: ["drop"], yes: true });
   assert.equal(parse("yes but leave the merge to me").kind, "ambiguous");
@@ -199,6 +258,23 @@ test("a weight word after a command word sets the weight with the command; the r
   assert.equal(statedWeight("fix the low contrast"), null);
   assert.equal(statedWeight("please implement this, low, then urgent"), null, "two different weights state none");
   assert.equal(statedWeight("support three levels: high, medium, low"), null, "a list after a colon is the message's own words");
+
+  // Numbered plan parts with a weight after them, in the same list item, and bare numbers that continue them.
+  const numbered = (p: Parsed): string[] => (p.kind === "commands" ? p.parts.flatMap((x) => ("part" in x ? [`${x.word} ${x.part}`] : [])) : []);
+  for (const [text, parts, weight] of [
+    ["fix 1 urgent", ["fix 1"], WEIGHT_WORDS.urgent], ["drop 2 low", ["drop 2"], WEIGHT_WORDS.low],
+    ["fix 1 and 3 urgent", ["fix 1", "fix 3"], WEIGHT_WORDS.urgent], ["fix parts 1 2 weight 3", ["fix 1", "fix 2"], 3],
+  ] as const) {
+    const p = parse(text);
+    assert.deepEqual(numbered(p), parts, text);
+    assert.equal(weightOf(p), weight, text);
+    assert.equal(statedWeight(text), weight, text);
+  }
+  // Words other than part numbers before the weight, two different weights, or numbers that continue no numbered fix stay unread.
+  for (const unread of ["fix the contrast low", "fix 1 in the header low", "fix 1 urgent, low", "fix 1 weight 11", "merge, 2 high", "fix 1, yes urgent, 3 low"]) {
+    assert.equal(parse(unread).kind, "ambiguous", unread);
+    assert.equal(statedWeight(unread), null, unread);
+  }
 });
 
 test("an after clause at the end of goal work names the items it waits for, and no other after is read", () => {

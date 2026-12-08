@@ -4,7 +4,8 @@
 // verdict on the code is told from a failure a CI fix reads, and the default branch's such run runs again a bounded number of times.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { ciPass } from "../src/autoci/index.ts";
+import { ACTIVE_MAX, ciPass } from "../src/autoci/index.ts";
+import { openBurst } from "../src/data/merge/index.ts";
 import { finalOutput, liveOutput, LOG_TEXT_MAX } from "../src/autoci/report.ts";
 import { LOCK_SOURCE_EXIT, SOURCE_REFUSED } from "../src/worker/node.ts";
 import type { TaskResult, TaskStep } from "../web/src/api/types.ts";
@@ -101,6 +102,24 @@ test("a fetch the tree broke, and a step that times out on every run, report a f
   assert.equal(finalOutput(hung, "running 12 tests", 2).conclusion, "failure", "a timeout after the reruns is the code's");
 });
 
+test("a node:test failure is annotated with its name without the duration, and a long run of spaces on its line is read quickly", () => {
+  const plan: TaskStep[] = [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 600 }];
+  const failed = { state: "failed" as const, summary: null, plan, results: [{ step: "test", exitCode: 1, durationMs: 1000, timedOut: false }] };
+  const out = finalOutput(failed, "test at test/a.test.ts:12:3\n✖ splits (a) and (b) (12.5ms)\n  AssertionError: boom\n");
+  assert.equal(out.annotations?.length, 1);
+  const [a] = out.annotations!;
+  assert.equal(a!.path, "test/a.test.ts");
+  assert.equal(a!.line, 12);
+  assert.equal(a!.title, "splits (a) and (b)", "the duration is dropped, the name's own parentheses kept");
+  assert.match(a!.message, /AssertionError: boom/);
+
+  const start = Date.now();
+  const long = finalOutput(failed, `test at test/b.test.ts:3:1\n✖ x${" ".repeat(60_000)}y (2ms)\n`);
+  const took = Date.now() - start;
+  assert.ok(took < 1000, `read in ${took} ms`);
+  assert.ok(long.annotations?.some((x) => x.path === "test/b.test.ts" && x.line === 3), "the long line's failure is annotated");
+});
+
 test("the default branch's run that could not run runs again, a bounded number of times", async () => {
   const w = (current = await (await world()).repo());
   await mainHead(w, sha("1"), T0);
@@ -187,4 +206,19 @@ test("the steps of a parallel run show together, each with its own time, and all
     assert.ok(live.title.includes(step));
   }
   assert.ok(!/done: (check|test)/.test(live.summary), "no step of the run is done before its result");
+});
+
+test("a merge train car's run starts first and past the repo's cap of runs going at once", async () => {
+  const w = (current = await (await world()).repo());
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('ci:app', 'autocraft')").run();
+  for (let n = 1; n <= ACTIVE_MAX + 2; n++) await w.pr(n, { head: `${n}`.padStart(40, "a") });
+  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app'").run();
+  // The newest PR is the integration PR of a car.
+  const car = ACTIVE_MAX + 2;
+  const [c] = await openBurst(w.db, [{ repo: "app", base: sha("0"), tip: `${car}`.padStart(40, "a"), below: null, root: sha("0"), members: [{ number: 1, head: sha("1"), resolved: false }] }], T0, "t");
+  await w.db.prepare("UPDATE merge_batches SET pr_number = ?, pr_url = 'https://github.invalid/pr' WHERE id = ?").run(car, c!.id);
+  await pass(w, []);
+  const started = (await tasks(w)).map((t) => t.number);
+  assert.ok(started.includes(car), "the car's run has a build");
+  assert.ok(!started.includes(car - 1), "an older PR run waits for room");
 });

@@ -6,22 +6,31 @@
 // model takes part. The commit is dated like the car tip, so a rebuild of the same car is the same commit.
 //
 // A car whose repin waits for its lockfile stays `checking`: its CI starts once the repin commit is written (pass.ts startPending).
-// A repin that fails rebuilds the car without the members that change the moved pins; they go back to the queue with the reason. The
-// second failure of a repin to the same target asks the repo's maintainers on one of those PRs (a `cannot` question, repin-failed).
+// A repin that fails rebuilds the car without the members that change the moved pins; they go back to the queue with the reason.
+// A failed try counts against a car that moves every upstream the try moved, until a later done repin and a later yes to a
+// repin-failed question have covered them. A lockfile rebuild whose step exited with an error counts with the others of the same
+// error, whatever the target commit: from the second, a car queues no lockfile rebuild but fails at once. Any failure counts with
+// the others to the same target commit. The second of either asks the repo's maintainers on one of those PRs (a `cannot` question,
+// repin-failed), unless one is open about those upstreams already; while it is, cars are built without the members that move them.
 // An upstream whose reader has no repin, or whose pins are not commits on its default branch, merges as plain git.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cancelTasks, loadArtifactFiles } from "../../data/build/index.ts";
 import { loadTrackedRepos } from "../../data/control/index.ts";
-import { addCarRepin, loadCarRepin, loadFailedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
+import { answeredQuestionsSince, openQuestionsIn } from "../../data/item/index.ts";
+import { addCarRepin, loadCarRepin, loadEndedRepins, updateCarRepin, type CarRepin, type RepinPlan, type RepinTarget } from "../../data/merge/index.ts";
 import type { Db } from "../../db/index.ts";
+import { blankCargoRevs } from "../../deps/cargo.ts";
 import { highestNeeded } from "../../deps/history.ts";
 import { pinCommit } from "../../deps/on-default.ts";
 import { READERS, type DepPin, type DepReader } from "../../deps/reader.ts";
 import { absolute } from "../../build/artifacts.ts";
-import { createTask, getTask, MAX_PATCH_BYTES, TERMINAL } from "../../build/tasks.ts";
+import { createTask, failureTail, getTask, MAX_PATCH_BYTES, TERMINAL } from "../../build/tasks.ts";
 import { outcomeOf } from "../../build/outcome.ts";
+import { scrub } from "../../runner/scrub.ts";
+import { REPIN_MANY_TARGETS } from "../../item/contract.ts";
+import type { TaskResult } from "../../../web/src/api/types.ts";
 import { DEFAULT_TOOLCHAIN, isRustToolchain, repoToolchain } from "../../build/toolchain-choice.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -36,8 +45,12 @@ import type { PassCtx } from "./types.ts";
 
 /** The build task step name of a repin's lockfile rebuild. */
 export const REPIN_STEP = "merge-repin";
-/** The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed). */
-export const REPIN_ASK = "the merge train could not repin";
+/**
+ * The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed, which the refusal's
+ * `repin` picks, not this text). Reasons stored before the rename say "the merge train could not repin"; src/item/next.ts
+ * (REPIN_ASK_BEFORE) reads those with these words.
+ */
+export const REPIN_ASK = "the landing queue could not repin";
 
 const short = (sha: string): string => sha.slice(0, 8);
 const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);
@@ -48,7 +61,8 @@ const CRATE = /^[A-Za-z0-9_-]{1,64}$/;
 /**
  * What the train needs to move an ecosystem's pins beyond its reader's `repin`: the toolchain the lock command runs in, the step
  * that runs it (fixed command lines; the repository's tree is the only input), and how pins and the lockfile's git sources read
- * when their commits are blanked (a conflict that is gone once they are is only in pins).
+ * when their commits are blanked (a conflict that is gone once they are is only in pins). `blankManifest` blanks only the pins
+ * `setPin` moves, and keeps the text's lines (it changes only their insides).
  */
 type Ecosystem = {
   toolchain(repoToolchain: string): string;
@@ -65,7 +79,8 @@ const ECOSYSTEMS: Record<string, Ecosystem> = {
       name: "repin lockfile", network: "fetch", timeoutSec: 900, artifacts: [artifactOf(lock)],
       cmd: ["sh", "-c", fetchScript([command.map(quote).join(" "), `cp ${quote(lock)} ${quote(`/out/${artifactOf(lock)}`)}`])],
     }),
-    blankManifest: (text) => text.replace(/(\brev\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*')/g, '$1"_"'),
+    // Only the pins setPin moves: a `rev` elsewhere (package metadata, a source not on GitHub) is not a pin the repin can restore.
+    blankManifest: blankCargoRevs,
     blankLock: (text) => text.split(/(?=^\[\[package\]\]\s*$)/m).filter((b) => !/^source\s*=\s*"git\+/m.test(b)).join("").replace(/git\+[^"\s)]*/g, "git"),
   },
 };
@@ -108,21 +123,31 @@ export type RepinEnv = {
 
 // ---- planning -----------------------------------------------------------------------
 
-async function pinsAt(git: BatchGit, sha: string, reader: DepReader): Promise<DepPin[]> {
+/** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. */
+async function pinsAt(git: BatchGit, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
   const files = new Map<string, string>();
-  for (const path of reader.files) {
+  for (const path of new Set([...reader.files, ...paths])) {
     const f = await git.file(sha, path);
     if (f.ok) files.set(path, f.content);
   }
-  return reader.read(files) ?? [];
+  return reader.repin!.pins(files);
 }
 
-const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? "?"))].sort();
+/** The paths between two commits that `reader` reads pins from: its own files and every manifest its repin edits. */
+async function pinPathsChanged(git: BatchGit, from: string, to: string, reader: DepReader): Promise<string[]> {
+  const changed = (await git.must(["diff", "--name-only", "--no-renames", "-z", from, to])).split("\0").filter(Boolean);
+  return changed.filter((p) => reader.files.includes(p) || reader.repin!.manifest(p));
+}
+
+/** The commits `pins` build `slug` at; a pin with no known commit (a short `rev` with no lockfile) stands as `?<ref>`, so a change of it shows. */
+const commitsOn = (pins: readonly DepPin[], slug: string): string[] => [...new Set(pins.filter((p) => p.repo === slug).map((p) => pinCommit(p) ?? `?${p.ref ?? ""}`))].sort();
 
 /**
  * What the repin of a car moves: per reader with a repin, per tracked upstream that the base and the members that change its pin
- * (against their merge base with the car base) pin at more than one commit, every one a `rev` pin on a commit of the upstream's
- * default branch, the target its highest needed commit, when the tip does not already pin exactly that. `movers`: the members that
+ * (against their merge base with the car base, in the reader's files or any manifest they change, nested ones included: the
+ * manifests any member changes are read at the base and the tip too) pin at more than one commit, every one a `rev` pin on a
+ * commit of the upstream's default branch, the target its highest needed commit, when the tip does not already pin exactly
+ * that. `movers`: the members that
  * change a moved pin. `uncovered`: car-side members (merged with the car's side of their pin conflicts) whose own pins the plan
  * does not move, so their pins would be lost.
  */
@@ -131,23 +156,27 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
   const moved = new Set<number>();
   const uncovered = new Set<number>();
   for (const reader of movers()) {
-    // One read per car when no member touched the reader's files: a car-side merge may leave them as the base has them.
-    if (!car.carSide.size && !(await git.must(["diff", "--name-only", car.base, car.tip, "--", ...reader.files])).trim()) continue;
+    // One read per car when no member touched the reader's files or manifests: a car-side merge may leave them as the base has them.
+    if (!car.carSide.size && !(await pinPathsChanged(git, car.base, car.tip, reader)).length) continue;
     const covered = new Set<string>();
     const members: { number: number; pins: DepPin[]; changes: Set<string> }[] = [];
+    // Every manifest a member changed, nested ones included: their pins are read at the base and the tip as well.
+    const paths = new Set<string>();
     for (const m of car.members) {
       const mb = (await git.git(["merge-base", car.base, m.head])).stdout.trim();
-      // A member that does not touch the reader's files changes no pin.
-      if (mb && !(await git.must(["diff", "--name-only", mb, m.head, "--", ...reader.files])).trim()) continue;
-      const pins = await pinsAt(git, m.head, reader);
-      const before = mb ? await pinsAt(git, mb, reader) : [];
+      const own = new Set(mb ? await pinPathsChanged(git, mb, m.head, reader) : []);
+      // A member that does not touch the reader's files or any manifest changes no pin.
+      if (mb && !own.size) continue;
+      for (const p of own) paths.add(p);
+      const pins = await pinsAt(git, m.head, reader, own);
+      const before = mb ? await pinsAt(git, mb, reader, own) : [];
       const slugs = new Set([...pins, ...before].map((p) => p.repo));
       members.push({ number: m.number, pins, changes: new Set([...slugs].filter((s) => commitsOn(pins, s).join() !== commitsOn(before, s).join())) });
     }
     const slugs = new Set(members.flatMap((m) => [...m.changes]));
     if (!slugs.size) continue;
-    const base = await pinsAt(git, car.base, reader);
-    const tip = await pinsAt(git, car.tip, reader);
+    const base = await pinsAt(git, car.base, reader, paths);
+    const tip = await pinsAt(git, car.tip, reader, paths);
     for (const slug of [...slugs].sort()) {
       const name = up.tracked.get(slug);
       const changers = members.filter((m) => m.changes.has(slug));
@@ -159,6 +188,7 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
         const h = await up.history(name);
         // An upstream whose history cannot be read stays a plain git merge, like one with no target.
         if (!h) continue;
+        // A pin on a commit the upstream cache lacks gets no target either, and so stays a plain git merge.
         target = await highestNeeded(h.git, h.head, [...commits]);
       }
       if (!target) continue;
@@ -172,8 +202,14 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
   return { targets, movers: [...moved].sort((a, b) => a - b), uncovered: [...uncovered].sort((a, b) => a - b) };
 }
 
+/**
+ * The target's crates are the names its lock command updates. A crate a [patch] entry names is left out: once setPin moves the
+ * patch's rev, the lockfile's entry no longer matches its source and `cargo update -p` refuses the name ("did not match any
+ * packages"), while the update re-resolves the patched crate on its new source anyway.
+ */
 function targetOf(reader: DepReader, upstream: string, slug: string, commit: string, pins: readonly DepPin[]): RepinTarget {
-  return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].sort() };
+  const patched = new Set(pins.flatMap((p) => p.patched ?? []));
+  return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].filter((c) => !patched.has(c)).sort() };
 }
 
 // ---- the repin commit -----------------------------------------------------------------
@@ -209,7 +245,7 @@ async function pinnedTree(git: BatchGit, tip: string, targets: readonly RepinTar
 async function repinCommit(git: BatchGit, tip: string, plan: RepinPlan, locks: ReadonlyMap<string, string>, who: { name: string; email: string }): Promise<string> {
   const tree = await pinnedTree(git, tip, plan.targets, [...locks].map(([path, content]) => ({ path, content })));
   const lines = plan.targets.map((t) => `- ${t.slug} at ${t.commit}`);
-  const message = `Repin ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")}\n\nThe merge train pins each upstream that this car's pull requests pin at different commits once, at the oldest default-branch commit that holds all of them:\n\n${lines.join("\n")}\n`;
+  const message = `Repin ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")}\n\nThe landing queue pins each upstream that this car's pull requests pin at different commits once, at the oldest default-branch commit that holds all of them:\n\n${lines.join("\n")}\n`;
   return await git.mergeCommit(tree, [tip], message, who, await git.fixedDate([tip]));
 }
 
@@ -266,6 +302,22 @@ export function repinHook(env: RepinEnv): CarRepinHook {
       if (had?.state === "pending") return { kind: "pending", note: pendingNote(had.plan, had.taskId) };
       if (env.dryRun) return { kind: "pending", note: pendingNote(stored, null) };
       const at = env.now.toISOString();
+      // A lock command that already exited twice with one error for upstreams this car moves would fail again whatever the target,
+      // so no build task is queued and the car's start asks (advanceRepin, pass.ts repinFailed).
+      const same = sameError(countedAgainst(await endedRepins(env), stored));
+      if (same.length >= 2) {
+        // While the repo's maintainers are asked about those upstreams, the members that move them wait in the queue for the answer
+        // and the car goes on without them: held for a repin that is not tried, it would hold every car above it until then.
+        const failing = stored.targets.filter((t) => same.some((r) => r.plan.targets.some((x) => x.slug === t.slug)));
+        if (await repinAsked(env.db, env.repo, { ...stored, targets: failing })) {
+          const names = [...new Set(failing.map((t) => t.upstream))].join(", ");
+          return { kind: "out", numbers: stored.movers, why: `it moves the pin of ${names}, whose repin failed ${same.length} times the same way since it last worked; the repo's maintainers are asked about ${names} already: it waits for their answer` };
+        }
+        const last = same[0]!.reason!;
+        await addCarRepin(env.db, { repo: env.repo, from: car.tip, plan: stored, taskId: null, state: "failed", reason: last.replace(/^its lockfile rebuild/, NOT_TRIED), at });
+        const upstreams = [...new Set(same.flatMap((r) => r.plan.targets.map((t) => t.upstream)))].join(", ");
+        return { kind: "pending", note: `its repin was not tried: the repin of ${upstreams} failed ${same.length} times the same way since it last worked: ${last}` };
+      }
       const input = await jobInput(env, car.tip, stored);
       if ("why" in input) {
         // Recorded as a failed try: the car's start reads it and rebuilds the car without the members that moved the pins.
@@ -290,7 +342,10 @@ export function repinHook(env: RepinEnv): CarRepinHook {
 /**
  * Where the repin of a car (at its tip before the repin) stands: `none` (no repin, or it is written: the car starts), `wait` (its
  * lockfile rebuild runs; ends when the task ends or REPIN_LOCK_MAX_MS after it was queued), `done` (the repin commit, the car's new
- * tip), `failed` (the try failed now; `failures`: failed tries for the same targets in the last 7 days, this one included).
+ * tip), `failed` (the try failed now; `failures`: the failed tries of the last 7 days that count against it (countedAgainst), this
+ * one included: those with its error, or those to one of its target commits, whichever are more; `why` carries REPIN_MANY_TARGETS
+ * when those with its error moved an upstream to more than one commit; `plan`: the car's, or for a try that was not made only the
+ * targets whose upstreams keep failing).
  */
 export type RepinProgress =
   | { kind: "none" }
@@ -305,11 +360,11 @@ export async function advanceRepin(env: RepinEnv, tip: string): Promise<RepinPro
   const at = env.now.toISOString();
   const fail = async (why: string): Promise<RepinProgress> => {
     if (row.state === "pending") await updateCarRepin(env.db, row.id, at, { state: "failed", reason: why });
-    return { kind: "failed", why, plan: row.plan, failures: await failuresOf(env, row) };
+    return await failedOf(env, row.plan, why);
   };
   if (row.state === "failed") {
     // Failed while the car was built (or the pass stopped before it was handled): handled once, by the car that holds it.
-    return { kind: "failed", why: row.reason ?? "the repin failed", plan: row.plan, failures: await failuresOf(env, row) };
+    return await failedOf(env, row.plan, row.reason ?? "the repin failed");
   }
   if (row.taskId === null) return fail("its lockfile rebuild has no build task");
   const r = await env.jobs.read(row.taskId, locksOf(row.plan));
@@ -329,26 +384,137 @@ export async function advanceRepin(env: RepinEnv, tip: string): Promise<RepinPro
   return { kind: "done", tip: commit, plan: row.plan };
 }
 
-const targetKey = (t: RepinTarget): string => `${t.slug}@${t.commit}`;
+/** How far back repin failures count. */
+const FAILURES_MS = 7 * 86_400_000;
+/** Where a repin reason's log text starts (lockFailure). */
+const LOG_TAIL = "; its log ends:";
+/** How the reason of a try that queued no lockfile rebuild starts: it repeats an earlier car's failure and is not one itself. */
+const NOT_TRIED = "its lockfile rebuild was not tried: that of an earlier car";
+/** The reason of a lockfile rebuild whose step ran and exited with a status (advanceRepin), or of a try that repeats one. */
+const STEP_EXITED = new RegExp(`^(?:its lockfile rebuild|${NOT_TRIED}) \\(build task #\\d+\\) failed: (step [^;]+ exited \\d+)(?:${LOG_TAIL}(.*))?$`, "s");
 
-/** Failed tries in the last 7 days that moved one of `row`'s targets. */
-async function failuresOf(env: RepinEnv, row: CarRepin): Promise<number> {
-  const keys = new Set(row.plan.targets.map(targetKey));
-  const since = new Date(env.now.getTime() - 7 * 86_400_000).toISOString();
-  const failed = await loadFailedRepins(env.db, env.repo, since);
-  return failed.filter((f) => f.plan.targets.some((t) => keys.has(targetKey(t)))).length;
+/**
+ * What a failed lockfile rebuild says about the lock command, as two failures compare: its step, exit status and error, without the
+ * commits and versions that change with the target. Null for any other reason (not queued, timed out, cancelled, lost, a car too
+ * large, a commit that could not be written): such a failure counts only with the others to its own target commit.
+ */
+export function reasonKey(reason: string | null): string | null {
+  const m = STEP_EXITED.exec(reason ?? "");
+  return m ? `${m[1]}:${(m[2] ?? "").replace(/\b[0-9a-f]{7,64}\b/g, "<commit>").replace(/\d+(?:\.\d+)+/g, "<version>")}` : null;
 }
 
-/** The text of a repin failure for the PRs that leave the car, and of the question its repeat asks. */
+/** The ended repin tries of the last FAILURES_MS, newest first, and per upstream (tracked name) the newest yes to a repin-failed question about it. */
+type Ended = { rows: CarRepin[]; yes: Map<string, string> };
+
+async function endedRepins(env: RepinEnv): Promise<Ended> {
+  const since = new Date(env.now.getTime() - FAILURES_MS).toISOString();
+  const rows = await loadEndedRepins(env.db, env.repo, since);
+  const yes = new Map<string, string>();
+  for (const q of await answeredQuestionsSince(env.db, env.repo, "cannot", since)) {
+    if (q.cause.kind !== "cannot" || q.cause.rule !== "repin-failed" || !q.answer?.commands.length) continue;
+    if (!q.answer.commands.every((c) => c.word === "yes" || c.word === "merge")) continue;
+    for (const name of askedUpstreams(q.cause.detail ?? "")) if ((yes.get(name) ?? "") < q.answer.by.at) yes.set(name, q.answer.by.at);
+  }
+  return { rows, yes };
+}
+
+/** The upstreams a repin-failed reason (repinFailedText) names. */
+function askedUpstreams(reason: string): string[] {
+  if (!reason.startsWith(`${REPIN_ASK} `)) return [];
+  const end = reason.indexOf(" for its car:");
+  if (end < 0) return [];
+  return reason.slice(REPIN_ASK.length + 1, end).split(", ").map((p) => p.replace(/ to [0-9a-f?]+$/, "")).filter(Boolean);
+}
+
+/** Whether open repin-failed questions of `repo` already name every upstream of `plan`. */
+export async function repinAsked(db: Db, repo: string, plan: RepinPlan): Promise<boolean> {
+  const named = new Set((await openQuestionsIn(db, repo, "cannot")).flatMap((q) => (q.cause.kind === "cannot" && q.cause.rule === "repin-failed" ? askedUpstreams(q.cause.detail ?? "") : [])));
+  return plan.targets.every((t) => named.has(t.upstream));
+}
+
+/**
+ * The failed tries that count against a repin of `plan`, newest first: those that moved no upstream `plan` does not move (a failure
+ * of several together says nothing about one of them alone), without the tries not made, and without those whose every upstream has
+ * since had a done repin or a yes.
+ */
+function countedAgainst(ended: Ended, plan: RepinPlan): CarRepin[] {
+  const slugs = new Set(plan.targets.map((t) => t.slug));
+  const worked = new Set<string>();
+  const out: CarRepin[] = [];
+  for (const r of ended.rows) {
+    const moved = r.plan.targets;
+    if (r.state === "done") for (const t of moved) worked.add(t.slug);
+    else if (!r.reason?.startsWith(NOT_TRIED) && moved.every((t) => slugs.has(t.slug))
+      && !moved.every((t) => worked.has(t.slug)) && !moved.every((t) => (ended.yes.get(t.upstream) ?? "") >= r.updatedAt)) out.push(r);
+  }
+  return out;
+}
+
+/** Those of `failures` whose reasonKey is `key` (default: that of the newest that has one). */
+function sameError(failures: readonly CarRepin[], key = failures.map((r) => reasonKey(r.reason)).find((k) => k !== null) ?? null): CarRepin[] {
+  return key === null ? [] : failures.filter((r) => reasonKey(r.reason) === key);
+}
+
+/** The `failed` progress (RepinProgress) of a repin of `plan` that failed with `why`, already recorded. */
+async function failedOf(env: RepinEnv, plan: RepinPlan, why: string): Promise<Extract<RepinProgress, { kind: "failed" }>> {
+  const counted = countedAgainst(await endedRepins(env), plan);
+  const same = sameError(counted, reasonKey(why));
+  // A reason that differs on every run, or says nothing about the lock command, still asks when its target fails again.
+  const atTarget = counted.filter((r) => r.plan.targets.some((x) => plan.targets.some((t) => t.slug === x.slug && t.commit === x.commit)));
+  const many = plan.targets.filter((t) => new Set(same.flatMap((r) => r.plan.targets.filter((x) => x.slug === t.slug).map((x) => x.commit))).size >= 2);
+  // A try that was not made is about the upstreams that keep failing only, so the question, and its yes, name no other.
+  const failing = why.startsWith(NOT_TRIED) ? plan.targets.filter((t) => same.some((r) => r.plan.targets.some((x) => x.slug === t.slug))) : [];
+  return {
+    kind: "failed",
+    why: many.length ? `the lockfile rebuild of ${[...new Set(many.map((t) => t.upstream))].join(", ")} ${REPIN_MANY_TARGETS}: ${why}` : why,
+    plan: failing.length ? { ...plan, targets: failing } : plan,
+    failures: Math.max(same.length, atTarget.length),
+  };
+}
+
+/** `s` in at most `n` characters, losing its middle at word boundaries: its start and its end stay. */
+function clip(s: string, n: number): string {
+  if (s.length <= n) return s;
+  const first = Math.floor(n / 3);
+  return `${s.slice(0, first).replace(/\s*\S*$/, "")} … ${s.slice(first + 3 - n).replace(/^\S*\s*/, "")}`;
+}
+
+/**
+ * The text of a repin failure for the PRs that leave the car, and of the question its repeat asks: about 400 characters. Only log
+ * text is cut, so the upstreams (askedUpstreams reads them back) and what failed stay whole.
+ */
 export function repinFailedText(plan: RepinPlan, why: string): string {
-  return `${REPIN_ASK} ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} for its car: ${why}`.slice(0, 400);
+  const head = `${REPIN_ASK} ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")} for its car: `;
+  const at = why.indexOf(LOG_TAIL);
+  if (at < 0) return head + why;
+  const kept = `${head}${why.slice(0, at)}${LOG_TAIL} `;
+  return kept + clip(why.slice(at + LOG_TAIL.length).trim(), Math.max(400 - kept.length, 120));
+}
+
+/**
+ * Why a lockfile rebuild task that ran its steps failed: the first failing step with its own exit status (or timeout), and the last
+ * lines of its log from the last `error` line on, scrubbed. A long one keeps the error's first words and the end of the log, cut by
+ * words so that a commit or version of another length leaves the same words (reasonKey). Null when no step result failed (outcomeOf
+ * says why).
+ */
+export function lockFailure(results: readonly TaskResult[], tail: string): string | null {
+  const bad = results.find((r) => r.exitCode !== 0 || r.timedOut);
+  if (!bad) return null;
+  const what = `step ${bad.step} ${bad.timedOut ? "timed out" : bad.exitCode === null ? "could not be run" : `exited ${bad.exitCode}`}`;
+  const lines = tail.split("\n").map((l) => l.trim()).filter(Boolean);
+  const from = lines.findLastIndex((l) => /^error\b/i.test(l));
+  const words = scrub(lines.slice(from >= 0 ? from : -3).join(" ")).split(/\s+/).filter(Boolean).map((w) => w.slice(0, 120));
+  const said = (words.length > 36 ? [...words.slice(0, 12), "…", ...words.slice(-24)] : words).join(" ");
+  return said ? `${what}${LOG_TAIL} ${said}` : what;
 }
 
 // ---- pin-only conflicts --------------------------------------------------------------------
 
 /**
  * The tree of merging `head` onto `onto` with the car's side of every conflict, when each conflicted file is a manifest or lockfile
- * of a reader with a repin and its conflicts are gone once pins (and the lockfile's git sources) are blanked; null otherwise. The
+ * of a reader with a repin and its conflicts are gone once pins (and the lockfile's git sources) are blanked; null otherwise. Only
+ * the pins the repin moves are blanked (Ecosystem.blankManifest), and planRepin reads them in every manifest a member changes, so a
+ * pin that takes the car's side here is either moved by the car's repin or makes its PR uncovered (the conflict path). The
  * PR's other changes in those files are kept: the car side wins only inside conflicting hunks, and the result must blank to the
  * blanked three-way merge.
  */
@@ -384,12 +550,19 @@ export async function pinOnlyMerge(git: BatchGit, onto: string, head: string): P
   }
 }
 
-/** `merged` (blanked) with every blanked line filled from the first of `sides` that has the same blanked line, each used once. */
+/**
+ * `merged` (blanked) with every blanked line filled from the first of `sides` that has the same blanked line, each used once. Each
+ * side is blanked whole, since whether a line is a pin depends on the table it is in; blanking keeps the lines, so the blanked
+ * text's lines pair with the side's by index.
+ */
 function fillPins(merged: string, sides: readonly string[], blank: (text: string) => string): string {
   const pools = sides.map((text) => {
     const pool = new Map<string, string[]>();
-    for (const line of text.split("\n")) {
-      const key = blank(line);
+    const lines = text.split("\n");
+    const keys = blank(text).split("\n");
+    if (keys.length !== lines.length) throw new Error("blanking a manifest changed its lines");
+    for (const [i, line] of lines.entries()) {
+      const key = keys[i]!;
       if (key !== line) (pool.get(key) ?? pool.set(key, []).get(key)!).push(line);
     }
     return pool;
@@ -446,6 +619,16 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
       if (!task) return { state: "failed", why: "the build task is gone" };
       if (!TERMINAL.includes(task.state)) return { state: "running", queuedAt: task.queuedAt };
       const out = outcomeOf(task);
+      // A step that ran and failed is named with its own exit status (outcomeOf words the networked step as a download failure).
+      if (out.kind !== "pass" && (task.state === "failed" || task.state === "lost")) {
+        const bad = task.results.find((r) => r.exitCode !== 0 || r.timedOut);
+        const tail = bad ? await failureTail(db, taskId, bad.step).catch((e: unknown) => {
+          ctx.log(`  the log of build task #${taskId} could not be read, so its repin's reason has none of it: ${oneLine(String((e as Error).message ?? e), 160)}`);
+          return "";
+        }) : "";
+        const why = lockFailure(task.results, tail);
+        if (why) return { state: "failed", why };
+      }
       if (out.kind === "fail") return { state: "failed", why: `step ${out.step} ${out.timedOut ? "timed out" : `exited ${out.exitCode ?? "without a code"}`}` };
       if (out.kind === "error") return { state: "failed", why: out.reason };
       const files = await loadArtifactFiles(db, locks.map((l) => ({ taskId, name: artifactOf(l) })));

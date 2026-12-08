@@ -13,7 +13,7 @@ import type { FakeRunners, SessionWork, SimEnd } from "./contract.ts";
 import type { SimPods } from "./pods.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../src/task/contract.ts";
 import { LOGIN_CUT_MIN_MS, LOGIN_ROOM_SLACK_MS } from "../../src/remote/view.ts";
-import { GIVE_BACK_AFTER_MS } from "../../src/runner/core-route.ts";
+import { GIVE_BACK_AFTER_MS, TURN_QUEUE_WAIT_MS } from "../../src/runner/core-route.ts";
 import { markLoginRenewal } from "../../src/data/runners/index.ts";
 import { claudeLoginRoom, claudeLoginToken } from "../../worker/autocraft.mjs";
 import { pairKey, send, type SimState } from "./world.ts";
@@ -104,15 +104,17 @@ export function fakeRunners(state: SimState, pods: SimPods): SimRunners {
 
   /**
    * A turn on a runner whose login expires, as the claim and the core take it: while the login's room is at least
-   * LOGIN_CUT_MIN_MS the claim cuts the call to it and it starts at once; with less the call stays queued, and unless the
-   * refresh comes first the core gives it back after GIVE_BACK_AFTER_MS (src/runner/core-route.ts giveBackCheck), as infra on
-   * the runner layer. A call that waited is recorded with the runner's free slots meanwhile.
+   * LOGIN_CUT_MIN_MS the claim cuts the call to it and it starts at once; with less the call stays queued: the core keeps it for
+   * a refresh that comes within TURN_QUEUE_WAIT_MS, else gives it back after GIVE_BACK_AFTER_MS unless the refresh comes first
+   * (src/runner/core-route.ts giveBackCheck), as infra on the runner layer. A call that waited is recorded with the runner's free
+   * slots meanwhile.
    */
   const loginWait = async (r: RunnerSim, item: ItemKey): Promise<void> => {
     const c = r.claude!, from = clock.ms();
     const fits = () => roomMs(c, clock.ms()) >= Math.min(SESSION_LIMIT_DEFAULTS.capMinutes * 60_000, LOGIN_CUT_MIN_MS);
     if (fits()) return;
-    await clock.sleep(Math.min(claudeLoginRoom(creds(c), from)!.refreshAt, from + GIVE_BACK_AFTER_MS) - from);
+    const refreshAt = claudeLoginRoom(creds(c), from)!.refreshAt;
+    await clock.sleep(Math.min(refreshAt, from + (refreshAt - from <= TURN_QUEUE_WAIT_MS ? TURN_QUEUE_WAIT_MS : GIVE_BACK_AFTER_MS)) - from);
     state.classEvents.push({ kind: "idle", at: new Date(from).toISOString(), item, login: r.login, ms: clock.ms() - from, why: `the call waited for the Claude login's refresh with ${r.slots - r.busy} of ${r.slots} slots free` });
     if (!fits()) throw new InfraError("runner", `call given back: ${r.login}'s Task Runner can no longer take it (login-refresh)`);
   };

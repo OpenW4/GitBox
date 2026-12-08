@@ -2,6 +2,8 @@
 // tables the dashboard reads. Triggers fire for writes from every process (runner,
 // sync, sandbox worker, dashboard), so no code path can forget to signal.
 import type { DatabaseSync } from "node:sqlite";
+import type { RawBuilder, SqlBool } from "kysely";
+import { sql } from "./sql.ts";
 
 /**
  * Columns that move without a change to what a page shows: fetch and compute times, content hashes
@@ -35,7 +37,8 @@ export const BOOKKEEPING_SETTINGS = [
   "full_sync_cursor", "org_high_water", "main_ci_polled_at", "releases_polled_at", "releases_offset", "search_catchup_at", "repos_refreshed_at", "sync_rate_remaining", "sync_rate_reset_at",
   "flow_summary_marks", "warm_gc_at", "warm_report", "liveness_at", "liveness_open", "classify_run", "discord_role_panel", "worker_update_pending", "worker_update_failures",
 ];
-const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "%\\_points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
+// Each family is anchored at the start of the key: a per-repo key is `<key>:<repo>`, so a suffix would match repo names.
+const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
 
 /** SQL condition on `key` that is true for the settings that matter to a page. */
 export function shownSettings(key: string): string {
@@ -43,6 +46,9 @@ export function shownSettings(key: string): string {
   const likes = BOOKKEEPING_SETTING_LIKE.map((l) => ` AND ${key} NOT LIKE '${l}' ESCAPE '\\'`).join("");
   return `${key} NOT IN (${names})${likes}`;
 }
+
+/** shownSettings as a Kysely condition on the column `key`. */
+export const shownSettingsWhere = (key: string): RawBuilder<SqlBool> => sql<SqlBool>`${sql.raw(shownSettings(key))}`;
 
 /** One table's contribution to a topic: its writes bump the topic's counter when `when` (SQLite syntax, `new`/`old` rows) holds. */
 export type Source = {

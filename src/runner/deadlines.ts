@@ -1,8 +1,10 @@
 // The longest a job of a step may run. The bound comes from the code's own limits: every model call the job can make, at its
 // prompt's time limit, times its attempts, plus a turn for each lint round, times the items of the job. The registry's `maxMin` (src/stages/registry.ts) is the floor from the history of finished jobs;
 // the deadline is the larger of the two, so a job is never stopped while the code would still let it work.
+import { GROOM_MAX_CHECKS } from "../groom/schedule.ts";
 import { CLAUDE_PROMPTS, type ClaudePromptId } from "../prompts/index.ts";
-import { TRY_TURNS_MAX, TURN_QUEUE_WAIT_MS } from "../task/session.ts";
+import { TRY_TURNS_MAX } from "../task/session.ts";
+import { TURN_QUEUE_WAIT_MS } from "./core-route.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../task/contract.ts";
 import { stepMaxMin } from "../stages/registry.ts";
 
@@ -27,6 +29,8 @@ export const STEP_PLANS: Record<string, Plan> = {
   "dupes-compare": { calls: [item("dupes.compare-prs.opus"), item("dupes.compare-issues.sonnet")], items: 20 },
   "areas-propose": { calls: [item("areas.propose")], items: 1 },
   "areas-suggest": { calls: [item("areas.suggest")], items: 1 },
+  // One groom.confirm call per due issue, at most GROOM_MAX_CHECKS in a run (they run in turn when the Task Runners have less room).
+  groom: { calls: [item("groom.confirm")], items: GROOM_MAX_CHECKS },
 };
 
 /** Minutes one call can take: each attempt runs the first turn and the lint follow-ups at the prompt's time limit. */

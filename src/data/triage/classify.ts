@@ -1,5 +1,6 @@
 // Run cursor, classify state and verdict rows (M08 triage-a).
 // reads: mirror.items (pruneClassifyState, through the mirror's fragment)
+import type { Expression } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -105,7 +106,7 @@ export async function pruneClassifyState(db: Db): Promise<number> {
 const FULL = ["c.repo", "c.number", "c.classifier", "c.run_id", "c.at", "c.type_label", "c.flags", "c.probs", "c.reason", "c.input_hash"] as const;
 
 /** The run's rows of `keys`. `slim` drops Jev's per-type probabilities and keeps `reason` only on sonnet rows (what `settle` reads). */
-function verdictQuery(db: Db, keys: KeySource, run: string, slim: boolean) {
+function verdictQuery(db: Db, keys: KeySource, run: string | ((eb: kx.AnyEb) => Expression<string | null>), slim: boolean) {
   const q = queryDb(db);
   const base = q.k.selectFrom("main.classifications as c").innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "c.repo").onRef("kk.number", "=", "c.number"));
   const sel = slim
@@ -114,7 +115,17 @@ function verdictQuery(db: Db, keys: KeySource, run: string, slim: boolean) {
       eb.case().when("c.classifier", "=", "sonnet").then(eb.ref("c.reason")).end().as("reason"),
     ])
     : base.select(FULL);
-  return sel.where("c.run_id", "=", run).orderBy("c.repo").orderBy("c.number").orderBy("c.classifier");
+  return sel.where((eb) => eb("c.run_id", "=", typeof run === "string" ? run : run(eb))).orderBy("c.repo").orderBy("c.number").orderBy("c.classifier");
+}
+
+/** loadSettled's statement with the current run (classifyRun) read in it. */
+export const settledQuery = (db: Db, keys: KeySource) => verdictQuery(db, keys, (eb) => runExpr(eb) as Expression<string | null>, true);
+
+/** loadSettled from the rows of settledQuery. */
+export function settledFrom(rows: readonly unknown[]): Map<RefKey, Settled> {
+  const by = new Map<RefKey, ClsRow[]>();
+  for (const r of rows as ClsRow[]) push(by, refKey(r.repo, Number(r.number)), r);
+  return new Map([...by].map(([ref, list]) => [ref, settledOfRows(list)]));
 }
 
 /** Verdict rows of the run; the slim form drops Jev's probabilities and keeps `reason` for sonnet rows only. */

@@ -2,7 +2,8 @@
 // approved, moves that work to a pull request of AutoCraft's own that keeps the author's commits, and closes the carried PR.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { carryEndedKey, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow } from "../src/item/contract.ts";
+import { carryEndedKey, itemId, type Facts, type ItemEvent, type ItemKey, type ItemRow, type Question } from "../src/item/contract.ts";
+import { questionLine, yesText } from "../src/item/line.ts";
 import type { RunEnd, Task, TaskSpec } from "../src/task/contract.ts";
 import { EFFECT_BACKOFF_MS, type Effect, type EffectRow } from "../src/effects/contract.ts";
 import type { Db } from "../src/db/index.ts";
@@ -62,7 +63,7 @@ const refused: RunEnd = {
 const ended: ItemEvent = { item: key(7), at: T0, kind: "run-ended", taskId: 1, runId: 2 };
 
 /** The carry writer's GitHub and event sink, recording what it did; events for another item are applied to that item's row. */
-function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { number: number; head: string }[]; closeMoved?: boolean; closeFails?: boolean; onOpen?: () => Promise<void> } = {}) {
+function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { number: number; head: string }[]; closeMoved?: boolean; closeFails?: boolean | string; onOpen?: () => Promise<void> } = {}) {
   const pushed: string[] = [];
   const opened: { head: string; body: string }[] = [];
   const closed: { item: ItemKey; head: string; text: string }[] = [];
@@ -79,7 +80,7 @@ function writer(db: Db, o: { live?: string | null; changes?: string[]; open?: { 
     mirror: async () => true,
     close: async (_db, item, head, text) => {
       if (o.closeMoved) return { moved: "the head moved" };
-      if (o.closeFails) throw new Error("GitHub refused the close (403)");
+      if (o.closeFails) throw new Error(typeof o.closeFails === "string" ? o.closeFails : "GitHub refused the close (403)");
       closed.push({ item, head, text });
       return "closed";
     },
@@ -235,6 +236,139 @@ test("no carry without a lasting refusal of a head a person accepted, on a fork 
   assert.equal(end(carrying, factsOf(carrying, update)).row.carry, null, "a carrying PR is not carried again");
 });
 
+/** A ci-fix a person asked for on PR 7 at HEAD, and its end: GitHub refuses the push of the merged workflow files to the fork. */
+const ciFix: Task = {
+  id: 3, item: key(7), kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { replyTo: reply }, requestedBy: mira, headAtStart: HEAD,
+  state: "running", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: T0, endedAt: null,
+} as Task;
+const workflowsRefused: RunEnd = {
+  end: "outcome", outcome: "failed", why: "Nothing was pushed",
+  cannot: { rule: "fork-workflows", detail: "the merge with the default branch the session worked on brings in CI workflow changes, which GitHub lets no app push to a fork" },
+};
+const ciFixEnded: ItemEvent = { item: key(7), at: T0, kind: "run-ended", taskId: 3, runId: 4 };
+
+test("a merge approved from Discord, which sends no head, carries the fork PR whose ci-fix push GitHub refuses for workflow changes", () => {
+  // The approval comes from a surface that names no head the person saw: the head in the facts is the one it accepts.
+  const fresh = rowOf(7, { acceptedHead: null, seenHead: null });
+  const approve: ItemEvent = { item: key(7), at: T0, key: "discord:m1", kind: "command", by: { login: "mira", at: T0, via: "discord" }, commands: [{ word: "merge", fullReview: false }], text: "merge" };
+  const approved = applyIntent(fresh, approve, { facts: factsOf(fresh, null) }).row;
+  assert.equal(approved.acceptedHead, HEAD);
+
+  const out = applyIntent(approved, ciFixEnded, { facts: factsOf(approved, ciFix), task: ciFix, end: workflowsRefused });
+  assert.ok(!out.asks.some((a) => /A person must push this change/.test(a.text)), "nobody is asked to push it");
+  assert.equal(out.row.carry?.head, HEAD, "the PR is carried at the refused head");
+  assert.equal(out.row.requests[0]?.kind, "ci-fix", "the refused ci-fix runs again on the carrying PR first");
+});
+
+test("a merge from a surface that sends no head puts the head on the sender's own approval, not on an earlier approver's", () => {
+  const before = "c".repeat(40);
+  const row = rowOf(7, { goal: "merge", started: { ...mira, head: before }, approved: { ...mira, head: before } });
+  const send = (login: string): ItemRow => applyIntent(row, { item: key(7), at: T0, key: `discord:${login}`, kind: "command", by: { login, at: T0, via: "discord" }, commands: [{ word: "merge", fullReview: false }], text: "merge" }, { facts: factsOf(row, null) }).row;
+  assert.deepEqual([send("lee").approved?.login, send("lee").approved?.head], ["mira", before], "another person's merge leaves the earlier approval at the head they gave it");
+  assert.deepEqual([send("mira").approved?.login, send("mira").approved?.head], ["mira", HEAD], "the approver's own merge records the head");
+});
+
+test("a yes to a refused push on a fork PR accepts the question's head and carries it; a head nobody accepted is not carried", () => {
+  const before = "c".repeat(40);
+  const lee = { login: "lee", at: T0, via: "discord" as const };
+  // Approved at an older head; the commits since were accepted (a delta review), so HEAD is the accepted head but not the approval's.
+  const row = rowOf(7, { goal: "merge", started: { ...mira, head: before }, approved: { ...mira, head: before } });
+  const ended = applyIntent(row, ciFixEnded, { facts: factsOf(row, ciFix), task: ciFix, end: workflowsRefused });
+  assert.equal(ended.row.carry, null, "the refusal alone carries no head the approval did not name");
+  const ask = ended.asks[0];
+  assert.ok(ask?.cause.kind === "cannot" && ask.cause.carry, "the question offers the carry");
+  const asked = { id: 11, item: key(7), kind: ask.kind, text: ask.text, recommendation: ask.recommendation, options: [], cause: ask.cause, taskId: ciFix.id, askedAt: T0, inbox: [], state: "open" } as Question;
+  assert.match(questionLine(asked), /Recommended: carry it to a pull request of AutoCraft's own/);
+
+  const done = { ...ciFix, state: "done", outcome: "failed" } as Task;
+  const answer = (r: ItemRow, f: Facts, q: Question = asked) =>
+    applyIntent(r, { item: key(7), at: T0, key: "discord:yes", kind: "answer", by: lee, questionId: 11, text: "yes", commands: [{ word: "yes" }] }, { facts: { ...f, question: q, asker: done } as Facts, causeTask: done });
+  const yes = (r: ItemRow, f: Facts): ItemRow => answer(r, f).row;
+  const carried = yes(ended.row, factsOf(ended.row, null));
+  assert.equal(carried.carry?.head, HEAD, "the yes carries the PR at the question's head");
+  assert.deepEqual([carried.approved?.login, carried.approved?.head], ["lee", HEAD], "the approval names the person whose yes accepted the head, and that head");
+  assert.equal(carried.requests[0]?.kind, "ci-fix", "the refused ci-fix runs again on the carrying PR");
+
+  // A head that is not the accepted head (author commits nobody accepted) is not carried by a yes.
+  const unaccepted = { ...ended.row, acceptedHead: before };
+  const stays = yes(unaccepted, factsOf(unaccepted, null));
+  assert.equal(stays.carry, null);
+  assert.equal(stays.approved?.head, before, "the approval keeps its head");
+  // Nor is a question whose head the PR has moved past.
+  const moved = factsOf(ended.row, null);
+  const past = answer(ended.row, { ...moved, github: { ...moved.github, head: "e".repeat(40) } } as Facts);
+  assert.equal(past.row.carry, null);
+  assert.equal(past.row.approved?.head, before);
+  assert.match(past.line ?? "", /did not carry the pull request/, "the answer says why the offered carry did not happen");
+  assert.match(answer(unaccepted, factsOf(unaccepted, null)).line ?? "", /did not carry the pull request/);
+
+  // A question asked before the offer (no carry flag, nothing recommended) carries the same, and its yes line no longer says "nothing".
+  const old = { ...asked, cause: { ...ask.cause, carry: undefined } } as Question;
+  assert.equal(answer(ended.row, factsOf(ended.row, null), old).row.carry?.head, HEAD);
+  assert.doesNotMatch(yesText(old), /^nothing$/);
+  assert.match(yesText(asked), /carry it to a pull request/);
+  assert.equal(answer(unaccepted, factsOf(unaccepted, null), old).line, "lee answered: Answered by lee.", "an old question that cannot carry says nothing more");
+});
+
+/** The ends of a ci-fix whose change could not go onto the fork's own head (CannotBlock `onHead`): it conflicts, or makes no difference. */
+const onFork = "on the pull request's head aaaaaaaa, which is on the author's fork: the merge with the default branch the session worked on brings in CI workflow changes, which GitHub lets no app push to a fork";
+const onHeadEnds: RunEnd[] = [
+  { end: "outcome", outcome: "failed", why: "Nothing was pushed", cannot: { rule: "fork-workflows", detail: `the change does not apply cleanly ${onFork}; it conflicts in a.txt`, onHead: true } },
+  { end: "outcome", outcome: "failed", why: "Nothing was pushed", cannot: { rule: "fork-workflows", detail: `the change makes no difference ${onFork}`, onHead: true } },
+];
+/** What a question about such an end says: no change of AutoCraft's is left, so a person brings the branch up to date and pushes. */
+function saysNoChange(text: string, detail: string): void {
+  assert.ok(text.includes(detail), "the question names why the change could not go onto the head");
+  assert.match(text, /No AutoCraft change is waiting to be pushed/);
+  assert.match(text, /merges or rebases the branch on the default branch, fixes the failure and pushes/);
+  assert.doesNotMatch(text, /push this change/, "nobody is told to push a change they cannot see");
+}
+
+test("a ci-fix whose change cannot go onto the fork's own head asks a person to update the branch, not to push a change", () => {
+  const before = "c".repeat(40);
+  const detailOf = (e: RunEnd): string => (e.end === "outcome" && e.outcome === "failed" ? e.cannot!.detail : "");
+  // Approved at an older head whose commits since nobody accepted: neither carried nor offered a carry.
+  const plain = rowOf(7, { goal: "merge", started: { ...mira, head: before }, approved: { ...mira, head: before }, acceptedHead: before });
+  for (const end of onHeadEnds) {
+    const out = applyIntent(plain, ciFixEnded, { facts: factsOf(plain, ciFix), task: ciFix, end });
+    assert.equal(out.row.carry, null);
+    const ask = out.asks[0];
+    assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && !ask.cause.carry && ask.cause.onHead, "a plain cannot keeps the marker on its cause");
+    saysNoChange(ask.text, detailOf(end));
+  }
+  const unmarked = applyIntent(plain, ciFixEnded, { facts: factsOf(plain, ciFix), task: ciFix, end: workflowsRefused }).asks[0];
+  assert.match(unmarked?.text ?? "", /A person must push this change/, "a refused push of a change keeps its way out");
+
+  // Approved at an older head, HEAD accepted since: the question offers the carry, and a yes carries with the marker.
+  const offered = rowOf(7, { goal: "merge", started: { ...mira, head: before }, approved: { ...mira, head: before } });
+  for (const end of onHeadEnds) {
+    const ended = applyIntent(offered, ciFixEnded, { facts: factsOf(offered, ciFix), task: ciFix, end });
+    const ask = ended.asks[0];
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.carry && ask.cause.onHead, "the offer keeps the marker on its cause");
+    assert.match(ask.text, /Answer yes to carry/);
+    saysNoChange(ask.text, detailOf(end));
+    const q = { id: 11, item: key(7), kind: ask.kind, text: ask.text, recommendation: ask.recommendation, options: [], cause: ask.cause, taskId: ciFix.id, askedAt: T0, inbox: [], state: "open" } as Question;
+    const done = { ...ciFix, state: "done", outcome: "failed" } as Task;
+    const f = factsOf(ended.row, null);
+    const yes = applyIntent(ended.row, { item: key(7), at: T0, key: "discord:yes", kind: "answer", by: mira, questionId: 11, text: "yes", commands: [{ word: "yes" }] }, { facts: { ...f, question: q, asker: done } as Facts, causeTask: done }).row;
+    assert.ok(yes.carry?.refusal.kind === "cannot" && yes.carry.refusal.onHead, "the carry the yes sends keeps the marker");
+  }
+});
+
+test("a carried ci-fix whose change could not go onto the fork's own head is asked without a change to push when the carry ends", () => {
+  const approved = rowOf(7, { goal: "merge", started: miraAt, approved: miraAt });
+  for (const end of onHeadEnds) {
+    const row: ItemRow = applyIntent(approved, ciFixEnded, { facts: factsOf(approved, ciFix), task: ciFix, end }).row;
+    assert.ok(row.carry?.refusal.kind === "cannot" && row.carry.refusal.onHead, "the carry keeps the marker");
+    const ev: ItemEvent = { item: key(7), at: T0, kind: "carry-ended", key: carryEndedKey(key(7), HEAD, row.carry.at), head: HEAD, since: row.carry.at, why: "refused" };
+    const out = applyIntent(row, ev, { facts: factsOf(row, null) });
+    const ask = out.asks[0];
+    assert.ok(ask?.kind === "cannot" && ask.cause.kind === "cannot" && ask.cause.onHead, "the not-carried question keeps the marker on its cause");
+    saysNoChange(ask.text, row.carry.refusal.detail);
+    assert.match(ask.text, /It was not carried to a pull request of AutoCraft's own: refused/);
+  }
+});
+
 test("a hold stops a carry, and a carry the writer refuses ends with the refusal answered and no wait left", async () => {
   const row = carriedRow();
   const by = { login: "mira", at: T0, via: "github" as const };
@@ -330,6 +464,12 @@ test("a carrying PR that holds the work while the carried PR stays open is close
     await assert.rejects(writeCarry(db, send, effectRow(send, EFFECT_BACKOFF_MS.length), w.deps), /refused the close/);
     assert.equal(w.closedOwn.length, 1);
     assert.match(w.closedOwn[0]!.text, /^The work goes on in #7: the carry failed/);
+  });
+  // A rate limit on the last try counts no try, so the carrying PR stays open for the retry and is not closed as a failed carry.
+  await withPr(row, async (db) => {
+    const w = writer(db, { closeFails: "rate limit reserve: 120 points left, reserve 1000" });
+    await assert.rejects(writeCarry(db, send, effectRow(send, EFFECT_BACKOFF_MS.length), w.deps), /rate limit reserve/);
+    assert.equal(w.closedOwn.length, 0);
   });
   // An earlier try's failure is retried with the carrying PR left as it is.
   await withPr(row, async (db) => {

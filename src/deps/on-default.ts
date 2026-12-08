@@ -24,7 +24,8 @@ export const tryDue = (d: OnDefault, nowMs: number): boolean => !d.fails || !d.a
 /**
  * Whether the head changes pin `p` compared with its repo's default branch (`base`: that branch's stored pins, repo_deps): no
  * pin there of the same repo builds the same commit. Only such pins must be on their upstream's default branch: a pin the PR
- * leaves as the default branch has it changes nothing the merge brings.
+ * leaves as the default branch has it changes nothing the merge brings. The function compares any pin; its callers skip a head
+ * whose complete file list touches no manifest, since that head only inherits its pins (pinsInherited).
  */
 export function changedFrom(base: readonly DepPin[], p: DepPin): boolean {
   const commit = pinCommit(p);
@@ -116,9 +117,10 @@ const holds = (status: string | undefined): boolean => status === "BEHIND" || st
  * hold, of each other integration branch (integrationBranches, read in the same query as the first commit of each upstream).
  * A commit that is the mirror's default branch head needs no read. A commit GitHub could not compare with the default branch
  * is left out: the caller counts the read as failed; one it could not compare with another branch counts as not on it. Rate
- * limits and transient failures throw.
+ * limits and transient failures throw. `heard` gets each commit whose comparison GitHub answered without an error, also one
+ * left out, with the default branch head the answer named ("" when none).
  */
-export async function readOnDefault(client: Querier, asks: readonly DefaultAsk[], nowMs: number = Date.now()): Promise<Map<string, Reading>> {
+export async function readOnDefault(client: Querier, asks: readonly DefaultAsk[], nowMs: number = Date.now(), heard: Map<string, string> = new Map()): Promise<Map<string, Reading>> {
   const out = new Map<string, Reading>();
   const todo: DefaultAsk[] = [];
   for (const a of new Map(asks.map((a) => [defaultKey(a.slug, a.commit), a])).values()) {
@@ -147,6 +149,7 @@ export async function readOnDefault(client: Querier, asks: readonly DefaultAsk[]
       if (ref?.name) defaults.set(a.slug.toLowerCase(), ref.name);
       if (node?.object) holding.set(defaultKey(a.slug, a.commit), node.object);
       const main = ref?.target?.oid?.toLowerCase();
+      heard.set(defaultKey(a.slug, a.commit), main ?? "");
       const status = ref?.compare?.status;
       if (!main || !status) return;
       out.set(defaultKey(a.slug, a.commit), { main, on: holds(status) });

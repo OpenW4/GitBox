@@ -34,3 +34,17 @@ test("a pull request GitHub could not read is a read failure as it is, without a
   assert.deepEqual(await orGit(async () => unread, git.fromGit)("demo", 5), unread);
   assert.deepEqual(git.asked, []);
 });
+
+test("a head GitHub found moved on stays a move through the cached read a review makes, without asking git", async () => {
+  const moved: DiffResult = { ok: false, tooLarge: false, error: "head moved to ccccccc since eeeeeee", moved: "c".repeat(40) };
+  const git = gitStub({ ok: true, text: diff });
+  assert.deepEqual(await cachedOrGit("demo", 6, "e".repeat(40), async () => moved, git.fromGit), moved);
+  assert.deepEqual(git.asked, []);
+});
+
+test("a head GitHub found moved on stays marked through orGit, without asking git", async () => {
+  const moved: DiffResult = { ok: false, tooLarge: false, error: "head moved to ccccccc since eeeeeee", moved: "c".repeat(40) };
+  const git = gitStub({ ok: true, text: diff });
+  assert.deepEqual(await orGit(async () => moved, git.fromGit)("demo", 7, "e".repeat(40)), moved);
+  assert.deepEqual(git.asked, []);
+});

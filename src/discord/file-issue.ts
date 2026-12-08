@@ -22,7 +22,7 @@ import type { Db } from "../db/index.ts";
 import { countAudit } from "../data/control/index.ts";
 import { filingRefusal, loadFilingCounts, releaseFiling, reserveFiling, setFiledNumber, setFoundNumber } from "../data/discord/index.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
-import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
+import { BOT_FILED_MARK, DISCORD_TAKE_WAIT_MS } from "./limits.ts";
 
 /** Filing from Discord under the person's account is built but off: the sign-in needs a Discord identity step first, so a forwarded sign-in link cannot link someone else's GitHub account. While off, the draft offers only the prefilled GitHub link and the sign-in routes answer 404. */
 export const FILING_IN_DISCORD = false;
@@ -217,7 +217,7 @@ export function creditName(name: string): string {
   return t || "a Discord member";
 }
 
-export const botFooter = (name: string): string => `Reported on Discord by ${creditName(name)}. Filed by AutoCraft on their behalf.`;
+export const botFooter = (name: string): string => `Reported on Discord by ${creditName(name)}. ${BOT_FILED_MARK}`;
 
 const botWrites = (db: Db, since: string): Promise<number> => countAudit(db, { action: [AUDIT_ACTION, BOT_ACTION], since, not: { state: "failed" } });
 

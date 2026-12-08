@@ -18,6 +18,9 @@ cd "$(dirname "$0")/.."
 IMAGE="${AUTOCRAFT_TEST_PG_IMAGE:-postgres:18}"
 # Size limit of the tmpfs the data lives on. The suite's databases, 20 MB each, are dropped when their test file ends.
 TMPFS_SIZE="${AUTOCRAFT_TEST_PG_TMPFS:-12g}"
+# Memory limit of the container, with no swap beyond it. The tmpfs pages count against it, so it must be larger than the data
+# in use plus shared_buffers (512MB) and the backends of MAX_CONNECTIONS; past it Postgres is OOM-killed.
+MEMORY="${AUTOCRAFT_TEST_PG_MEMORY:-16g}"
 # The server's max_connections (the load test runs at production's 200).
 MAX_CONNECTIONS="${AUTOCRAFT_TEST_PG_MAX_CONNECTIONS:-400}"
 DEFAULT_TESTS=(test/pg-db.test.ts test/itemtools-pg.test.ts test/pg-copy.test.ts test/kx.test.ts test/portable.test.ts test/pg-upgrade.test.ts)
@@ -45,6 +48,7 @@ start() {
   # is thrown away, so nothing is written for a crash, a replica or a vacuum.
   id=$(docker run -d --rm -e POSTGRES_PASSWORD=test -p 127.0.0.1::5432 \
     -v "$dir/s:/socket" --label "$LABEL=$dir" \
+    --memory "$MEMORY" --memory-swap "$MEMORY" \
     --tmpfs "/var/lib/postgresql:rw,size=${TMPFS_SIZE}" "$IMAGE" \
     -c unix_socket_directories=/var/run/postgresql,/socket \
     -c fsync=off -c synchronous_commit=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0 \

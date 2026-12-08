@@ -48,7 +48,7 @@ export type GateDeps = {
    * `denied`: GitHub refuses the push for good (no access to the branch, a workflow file); only a person can change that.
    * `workflows`: the refusal is of a workflow change on the author's fork, which GitHub lets no app push.
    */
-  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number } | { ok: false; detail: string; denied?: true; workflows?: true }>;
+  push(input: GateInput, db: Db): Promise<{ ok: true; head: string; pr?: number; handed?: number[] } | { ok: false; detail: string; denied?: true; workflows?: true }>;
   /**
    * The licence (an SPDX expression) of each named crate as Cargo resolves it on a fresh build pod; null when it has none.
    * `failed`: Cargo could not resolve the change's dependencies, or (`tooLarge`) the change is over the build task's patch limit.
@@ -209,13 +209,15 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     step = "push";
     const pushed = await deps.push(input, db);
     if (!pushed.ok) return { pass: false, step, problems: [pushProblem(pushed)] };
-    return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
+    return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), ...(pushed.handed?.length ? { handed: pushed.handed } : {}), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
     if (e instanceof GateCannot) return { pass: false, step, problems: [], cannot: e.cannot };
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
     const source = e instanceof SourceRefusedError ? { source: e.source } : {};
-    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300), ...source } };
+    // A refused source's error has the task's whole summary after its own words (SOURCE_SUMMARY_MAX): the setting at its end stays.
+    const max = e instanceof SourceRefusedError ? 600 : 300;
+    return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, max), ...source } };
   }
 }
 

@@ -3,6 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { parallelRuns } from "../../build/pods.ts"; // value import of a pure function, only called inside loadCiStop
 import { loadLogTails } from "./artifacts.ts";
 import { byteLen } from "./rows.ts";
 import { loadTasks } from "./tasks-load.ts";
@@ -37,12 +38,20 @@ export async function loadCiRunsAt(db: Db, heads: readonly { repo: string; numbe
   const out = new Map<string, CiRunRow>();
   if (!heads.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(heads)) {
-    const want = kx.valuesTable(db, part.map((h) => ({ repo: h.repo, number: h.number, head: h.head })), { repo: "text", number: "bigint", head: "text" }, "w");
-    const rows = await q.all(q.k.selectFrom("ci_runs as c").innerJoin(want, (j) => j.onRef("w.repo", "=", "c.repo").onRef("w.number", "=", "c.number").onRef("w.head", "=", "c.head"))
-      .select(COLS.map((c) => `c.${c}` as const)), { label: "build.loadCiRunsAt" });
-    for (const r of rows) { const row = rowOf(r as Raw); out.set(ciRunKey(row), row); }
-  }
+  for (const part of kx.chunks(heads)) ciRunsAtFrom(await q.all(ciRunsAtQuery(db, part), { label: "build.loadCiRunsAt" }), out);
+  return out;
+}
+
+/** The runs at `heads` (loadCiRunsAt's statement). */
+export function ciRunsAtQuery(db: Db, heads: readonly { repo: string; number: number; head: string }[]) {
+  const want = kx.valuesTable(db, heads.map((h) => ({ repo: h.repo, number: h.number, head: h.head })), { repo: "text", number: "bigint", head: "text" }, "w");
+  return queryDb(db).k.selectFrom("ci_runs as c").innerJoin(want, (j) => j.onRef("w.repo", "=", "c.repo").onRef("w.number", "=", "c.number").onRef("w.head", "=", "c.head"))
+    .select(COLS.map((c) => `c.${c}` as const));
+}
+
+/** Adds ciRunsAtQuery's rows to `out`, keyed `repo#number@head`. */
+export function ciRunsAtFrom(rows: readonly unknown[], out = new Map<string, CiRunRow>()): Map<string, CiRunRow> {
+  for (const r of rows) { const row = rowOf(r as Raw); out.set(ciRunKey(row), row); }
   return out;
 }
 
@@ -145,11 +154,21 @@ export async function loadTaskLog(db: Db, taskId: number, maxBytes: number): Pro
 
 /**
  * What a comparison reads of the AutoCraft CI run behind a check (src/mainci/no-new.ts): the run whose check run is `checkId`, else
- * the newest ended run at the head. `stoppedAt`: the step its build stopped at, the first failed one in plan order or else the first
- * that has no result (no step after it, or after its parallel run, ran); `failed`: that failed step and the end of its log, at most `maxBytes`. Null when no ended run with
- * a build is known there. 3 statements.
+ * the newest ended run at the head.
+ *
+ * `stoppedAt`: where its build stopped. For a failure, the first failed step in plan order; when that step is in a parallel run
+ * (src/build/pods.ts parallelRuns), the run's last step instead, so the run has one stop whichever of its steps failed (the steps
+ * of a parallel run start together, so one that fails does not stop the others; nothing after the run runs). `stoppedRun`: that
+ * run's step names, absent outside one, so a stop stored under another step of the run still matches it. Both apply only when
+ * every step of the run has a result. When some never ran (a worker that stops at the first failed step, an evicted pod), the
+ * stop is the first failed step's own name and `stoppedRun` holds that step alone, so the stop matches no other step of the run.
+ * With no failure, `stoppedAt` is the first step that has no result.
+ *
+ * `failed`: every failed step (a non-zero or missing exit, a timeout or out of memory) in plan order, each with the end of its own
+ * log. The steps share `maxBytes`: once it is used up `cut` is set and no further step is read. Null when no ended run with a build
+ * is known there. 2 statements (3 when no run carries `checkId`), and 2 per failed step read.
  */
-export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; failed: { step: string; text: string; cut: boolean } | null } | null> {
+export async function loadCiStop(db: Db, o: { repo: string; head: string; checkId: string | null; maxBytes: number }): Promise<{ stoppedAt: string | null; stoppedRun?: string[]; failed: { step: string; text: string }[]; cut: boolean } | null> {
   const q = queryDb(db);
   const base = () => q.k.selectFrom("ci_runs").select(["task_id"]).where("repo", "=", o.repo).where("state", "=", "ended").where("task_id", "is not", null);
   const run = (o.checkId ? await q.get(base().where("check_id", "=", o.checkId)) : undefined)
@@ -158,12 +177,23 @@ export async function loadCiStop(db: Db, o: { repo: string; head: string; checkI
   const id = Number(run.task_id);
   const task = (await loadTasks(db, [id])).get(id);
   if (!task) return null;
-  const bad = task.results.find((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled);
+  const at = (step: string): number => { const i = task.plan.findIndex((p) => p.name === step); return i < 0 ? task.plan.length : i; };
+  const bad = task.results.filter((x) => x.exitCode !== 0 || x.timedOut || x.oomKilled).sort((a, b) => at(a.step) - at(b.step));
   const done = new Set(task.results.map((x) => x.step));
-  const stoppedAt = bad?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
-  if (!bad) return { stoppedAt, failed: null };
-  const text = (await loadLogTails(db, [{ id, step: bad.step }], { maxBytes: o.maxBytes })).get(id)?.text ?? "";
-  return { stoppedAt, failed: { step: bad.step, text, cut: Buffer.byteLength(text) >= o.maxBytes } };
+  const first = bad[0];
+  const runSteps = first ? parallelRuns(task.plan).find((r) => r.includes(at(first.step)))?.map((i) => task.plan[i]!.name) : undefined;
+  const stoppedRun = runSteps?.every((s) => done.has(s)) ? runSteps : first && runSteps ? [first.step] : undefined;
+  const stoppedAt = stoppedRun?.at(-1) ?? first?.step ?? task.plan.find((p) => !done.has(p.name))?.name ?? null;
+  const failed: { step: string; text: string }[] = [];
+  let left = o.maxBytes, cut = false;
+  for (const b of bad) {
+    const text = (await loadLogTails(db, [{ id, step: b.step }], { maxBytes: left })).get(id)?.text ?? "";
+    failed.push({ step: b.step, text });
+    const size = Buffer.byteLength(text);
+    if (size >= left) { cut = true; break; }
+    left -= size;
+  }
+  return { stoppedAt, ...(stoppedRun && { stoppedRun }), failed, cut };
 }
 
 /** Superseded runs (their head is not run any more) are kept this long after they ended. */

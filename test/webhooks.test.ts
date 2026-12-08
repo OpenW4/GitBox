@@ -9,7 +9,7 @@ import { redeliverWebhook } from "../src/github/write.ts";
 import { safeEqual } from "../src/dash/server/crypto.ts";
 import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } from "../src/github/deliveries.ts";
 import { drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
-import { loadSyncState, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
+import { CI_WAIT_CAP_MS, loadSyncState, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { pollReason, writeItemNode } from "../src/mirror.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
@@ -142,6 +142,16 @@ test("a request queued while the drain runs is read in the same drain, before ol
   await drainSyncRequests(db, r.c);
   assert.deepEqual(r.read, [1, 9, 2]);
   assert.deepEqual(await queued(db), []);
+});
+
+test("a CI row queued longer than the wait cap is read before newer person rows, a newer CI row still waits behind them", async () => {
+  const db = await scratch();
+  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "check_suite", requestedAt: ago(CI_WAIT_CAP_MS / 1000 + 60) }, { repo: "a", number: 2, event: "status", requestedAt: ago(60) }]);
+  await queueSyncRequests(db, [{ repo: "a", number: 3, event: "issues", requestedAt: ago(5) }, { repo: "a", number: 4, event: "issue_comment", requestedAt: ago(4) }], { replace: true });
+  const r = reader();
+  await drainSyncRequests(db, r.c, { limit: 3 });
+  assert.deepEqual(r.read, [1, 3, 4]);
+  assert.deepEqual((await queued(db)).map((x) => x.number), [2]);
 });
 
 test("a drain of the requests someone waits for leaves CI rows queued", async () => {

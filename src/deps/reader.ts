@@ -6,17 +6,19 @@ import { cargoReader } from "./cargo.ts";
  * One pin on a GitHub repository (`repo`: `owner/name`, lower case). `how`: what the manifest pins by (`default`: the
  * repository's default branch); `ref`: the rev, branch or tag as written (null for `default`); `commit`: the commit the
  * lockfile resolved it to, when it has one. `crates`: the dependency names that use the pin. `patch`: a [patch] entry
- * (it replaces a source for the whole build).
+ * (it replaces a source for the whole build). `patched`: the crates a [patch] entry on the pin names, when there are any.
  */
-export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean; onDefault?: OnDefault };
+export type DepPin = { repo: string; how: "rev" | "branch" | "tag" | "default"; ref: string | null; commit: string | null; crates: string[]; patch: boolean; patched?: string[]; onDefault?: OnDefault };
 
 /**
  * Whether a tracked repo's pinned commit (src/deps/on-default.ts pinCommit) is on one of that repo's integration branches, as read when its
  * default branch head was `main`; `upstream` is the tracked repo's name. Only on a PR head's pins of tracked repos; absent where nothing was checked.
- * `main` is the head GitHub compared the commit with ("" while it gave no answer). `on` null: GitHub gave no answer yet.
+ * `main` is the head GitHub compared the commit with. `on` null: GitHub gave no answer yet; `main` is then the head GitHub
+ * last named for the branch without comparing (or, where it named none, the mirror's head last counted as a move), else "".
  * `seen`: the mirror's head of that branch at the try, which may be behind `main`; the check is made again when the mirror's head
  * is neither. `fails`: tries in a row without an answer, the last at `at`. `moves`: how often the check after a move of the
- * default branch still found it off.
+ * default branch still found it off, plus, while GitHub gave no answer, the tries it was asked at that saw a move: GitHub's
+ * head differs from `main`, or, where it named none, the mirror's head differs from both `seen` and `main`.
  * `branch`: the integration branch other than the default branch that holds it (src/deps/on-default.ts integrationBranches);
  * `branches`: while it is off, the upstream's integration branches other than its default branch, as last read; `checkedAt`: the
  * last answer while it is off (OFF_DEFAULT_RECHECK_MS); `merged`: while it is off, the pull request holding it that merged into
@@ -37,9 +39,14 @@ export type DepReader = {
    * How a pin is moved, for the merge train's repin of a car: `manifest(path)` says whether a file is a manifest `setPin` edits
    * (anywhere in the tree), `setPin` gives its text with every commit pin on `slug` (`owner/name`) set to `commit` (pins by
    * branch or tag stay as they are), and `lockCommand` the command that rebuilds the lockfile for the moved dependencies after
-   * it, run in a build pod against the crate mirror. Absent: the ecosystem's pins are not moved by the train.
+   * it, run in a build pod against the crate mirror. `pins` gives the pins of files read at one commit, by path: the lockfile's
+   * and those of every manifest among them, the root's and any other, each with the commit the lockfile resolved it to.
+   * Absent: the ecosystem's pins are not moved by the train.
    */
-  repin?: { lock: string; manifest(path: string): boolean; setPin(text: string, slug: string, commit: string): string; lockCommand(names: readonly string[]): string[] };
+  repin?: {
+    lock: string; manifest(path: string): boolean; pins(files: ReadonlyMap<string, string>): DepPin[];
+    setPin(text: string, slug: string, commit: string): string; lockCommand(names: readonly string[]): string[];
+  };
 };
 
 export const READERS: readonly DepReader[] = [cargoReader];

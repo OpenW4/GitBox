@@ -19,7 +19,7 @@ Every item is sorted by the cheap stages below. The item work then carries each 
 | Duplicates | Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group. A duplicate is a signal on the items; it closes nothing and never holds a started item. | Jev, Haiku, Opus, Sonnet | no |
 | Label | Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed. | none | yes: automatic work on, or a person's start |
 | Item work | Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers. | Opus, Sonnet, Haiku, Jev | yes: hard blockers only: scope, author work nobody approved, a step failing twice |
-| Status comments | Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's effects step writes it. | none | no |
+| Status comments | Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's status step queues it and its effects step writes it. | none | no |
 | Nightly checks and self-evaluation | Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later. | Opus | no |
 <!-- stages:end stage-table -->
 
@@ -39,7 +39,7 @@ flowchart TD
   next -- "a decision only a person can make" --> ask["One question with one recommendation"]
   ask -- "answer in words" --> next
   next -- "ready" --> queue["Merge queue: direct when CI is fresh, one batch for stale PRs"]
-  queue --> merged[Merged] --> post["Follow-up issues; post-merge review if AutoCraft changed the code"]
+  queue --> merged[Merged] --> post["Follow-up issues; post-merge review if the merge landed more than the pre-merge review read"]
 ```
 
 ### Trust boundaries
@@ -155,7 +155,7 @@ autocraft-server dash serve
 Sign in at the base URL. Further users are added on the Access page or with `autocraft-server access add <login> [--maintainer]`. Then, on the dashboard:
 
 1. Repos page: approve each repo for the writes you want (labels, comments, fixing, pushing, merging) and switch its pipeline on.
-2. Run the runner: `autocraft-server runner serve`. It is the only process that runs steps.
+2. Run the runner: `autocraft-server runner serve`. It runs the pipeline steps, unless the setting `job_host` is `workers`: then it dispatches them to the job workers, which run them ([Job workers](docs/operations.md#job-workers)).
 3. Pipeline page: turn the pipeline on, or `autocraft-server pipeline on`. Set daily limits with `autocraft-server pipeline limit <step> --per-day N`.
 
 `AUTOCRAFT_DEV_AUTH=1 autocraft-server dash serve` starts a local server with a fake GitHub sign-in on `127.0.0.1:8994`, with no secrets file.

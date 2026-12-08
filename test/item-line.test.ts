@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import type { Question, Wait } from "../src/item/contract.ts";
-import { delayed, questionLine, waitLine } from "../src/item/line.ts";
+import type { ItemRow, Question, RunnerWhy, Wait } from "../src/item/contract.ts";
+import type { Task } from "../src/task/contract.ts";
+import { delayed, publicLine, questionLine, stateSaid, waitLine } from "../src/item/line.ts";
 
 const since = "2026-11-23T14:02:00.000Z";
 const waits: Wait[] = [
@@ -61,6 +62,52 @@ test("a runner wait held by slots that bound runs will take, or by a Task Runner
   const old = waitLine(runnerWait({ task: "fix", login: "mira", why: "version" }));
   assert.match(old, /too old for workspace sessions/);
   assert.match(old, /ends when a runner claims the fix task/);
+});
+
+test("the public form of a runner, pod or infra wait, a held call or running work names no login, runner state, pool or layer", () => {
+  const whys: (RunnerWhy | undefined)[] = [undefined, "offline", "busy", "at-limit", "reserved", "quota-held", "login-refresh", "not-ready", "no-model", "version", "not-opted-in", "manual-only"];
+  const runner = (detail: Extract<Wait, { kind: "runner" }>["detail"], ref: Extract<Wait, { kind: "runner" }>["ref"]): Wait => ({ kind: "runner", ref, since, detail });
+  const runnerWaits = whys.flatMap((why) => [
+    runner({ task: "review", login: "mira", offlineSince: since, ...(why && { why }) }, "login:mira"),
+    runner({ task: "review", login: "mira", shared: true, ...(why && { why }) }, "login:mira"),
+    runner({ task: "review", login: "mira", shared: true, sharedAtLimit: true, ...(why && { why }) }, "login:mira"),
+    runner({ task: "review", login: "mira", shared: true, sharedHeld: true, ...(why && { why }) }, "login:mira"),
+    runner({ task: "review", ...(why && { why }) }, "repo:secretrepo"),
+  ]);
+  const otherWaits: Wait[] = [
+    { kind: "pod", ref: "workspace:secretrepo", since, detail: { pool: "workspace" } },
+    { kind: "pod", ref: "build:secretrepo", since, detail: { pool: "build" } },
+    { kind: "pod", ref: "workspace:secretrepo", since, detail: { pool: "workspace", unhealthy: "rustenv" } },
+    { kind: "pod", ref: "workspace:secretrepo", since, detail: { pool: "workspace", volumes: "ebs-provisioner" } },
+    { kind: "infra", ref: "cluster", since, detail: { layer: "cluster", error: "node k3s-6 gone", ends: "check", until: since } },
+    { kind: "infra", ref: "runner", since, detail: { layer: "runner", volumes: "ebs-provisioner" } },
+    { kind: "backoff", ref: "task:1", since, until: since, detail: { taskId: 1, infraFailures: 2, layer: "cluster" } },
+  ] as Wait[];
+  const row = (r: Partial<ItemRow>): ItemRow => ({ state: "idle", goal: null, wait: null, parked: null, mergeStarted: null, ...r } as unknown as ItemRow);
+  const none = { question: null, task: null, runner: null };
+  const review = { kind: "review", scope: null } as unknown as Task;
+  const waiting = [...runnerWaits, ...otherWaits].map((wait) => stateSaid(row({ state: "waiting", wait }), none));
+  const working = [
+    stateSaid(row({ state: "working" }), { ...none, task: review, runner: "mira" }),
+    stateSaid(row({ state: "working" }), { ...none, task: review, runner: "mira", held: "Waiting for mira's Task Runner (login renews at 14:02 UTC)" }),
+    stateSaid(row({ state: "merged" }), { ...none, task: review, runner: "mira" }),
+  ];
+  const internal = /mira|Task Runner|runner|slot|offline|Max calls|login|reserve|quota|secretrepo|pod|rustenv|ebs-provisioner|volume|cluster|k3s|layer|refresh/i;
+  for (const s of [...waiting, ...working]) assert.doesNotMatch(publicLine(s), internal, s.line);
+  // Every runner wait reads only as waiting; the private line keeps its detail.
+  for (const s of waiting.slice(0, runnerWaits.length)) {
+    assert.match(publicLine(s), /^Waiting\b/, s.line);
+    assert.notEqual(publicLine(s), s.line);
+  }
+  assert.ok(waiting.slice(0, runnerWaits.length).some((s) => s.line.includes("mira")));
+  assert.match(working[0]!.line, /mira/);
+  // A task no Task Runner has claimed, or whose call is held, has not started: it reads as queued (the item is Working, so not as
+  // waiting), not as the work; an update has no runner and reads as its work.
+  const unclaimed = (kind: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: { kind, scope: null } as unknown as Task, runner: null }));
+  assert.equal(unclaimed("review"), "Queued to start.");
+  assert.equal(publicLine(working[1]!), unclaimed("review"));
+  assert.notEqual(unclaimed("update"), "Queued to start.");
+  assert.notEqual(publicLine(working[0]!), "Queued to start.");
 });
 
 test("an infra wait names its layer and ends when that layer answers again; AutoCraft's own fault ends at a deploy", () => {

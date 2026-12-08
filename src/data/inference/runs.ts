@@ -133,14 +133,15 @@ async function patchRuns(db: Db, rows: { id: number; value: string }[], col: "pr
 }
 
 /**
- * Fails running runs, except those of adoptable calls of resuming jobs (the runners fragment `keptRuns`): those of job `jobId`, or
- * every one but those of the jobs `exceptJobs` (jobs that still run under a live holder).
+ * Fails running runs, except those of adoptable calls of resuming jobs (the runners fragment `keptRuns`): those of job `jobId`, those
+ * of no job (`noJob`), or every one but those of the jobs `exceptJobs` (jobs that still run under a live holder).
  */
-export async function failRunning(db: Db, reason: string, scope?: { jobId: number } | { exceptJobs: readonly number[] }): Promise<number> {
+export async function failRunning(db: Db, reason: string, scope?: { jobId: number } | { exceptJobs: readonly number[] } | { noJob: true }): Promise<number> {
   const q = queryDb(db);
   const except = scope && "exceptJobs" in scope ? scope.exceptJobs : [];
   const r = await q.run(q.k.updateTable("main.agent_runs").set({ state: "failed", ended_at: now(), error: reason, summary: reason }).where("state", "=", "running")
     .$if(!!scope && "jobId" in scope, (b) => b.where("job_id", "=", (scope as { jobId: number }).jobId))
+    .$if(!!scope && "noJob" in scope, (b) => b.where("job_id", "is", null))
     .$if(except.length > 0, (b) => b.where((eb) => eb.or([eb("job_id", "is", null), kx.inList(db, "job_id", [...except], "bigint", true)])))
     .where("id", "not in", keptRuns(db)));
   return Number(r.changes);

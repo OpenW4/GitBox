@@ -15,7 +15,7 @@ import { ACTIVE_BATCH, type BatchState, type CloseReason, type RebuildReason } f
 
 const CAR_COLUMNS = [
   "b.id", "b.repo", "b.branch", "b.state", "b.base_sha", "b.commit_sha", "b.below_id", "b.root_sha", "b.burst_id", "b.split_of", "b.parent_id",
-  "b.pr_number", "b.pr_url", "b.fork", "b.pr_at", "b.run_ids", "b.first_failed_at", "b.failed_job", "b.ci_reruns", "b.ci_rerun_at", "b.culprit_call",
+  "b.pr_number", "b.pr_url", "b.fork", "b.pr_at", "b.run_ids", "b.first_failed_at", "b.failed_job", "b.ci_reruns", "b.ci_rerun_at", "b.rerun_refused_at", "b.culprit_call",
   "b.silent_rebuilt", "b.branch_gone", "b.task_id", "b.build_state", "b.merge_sha", "b.fix_at", "b.fix_task", "b.car_fixes", "b.moved", "b.summary", "b.alone", "b.created_at", "b.updated_at",
 ] as const;
 
@@ -30,7 +30,7 @@ type CarRaw = {
   id: number; repo: string; branch: string; state: string; base_sha: string; commit_sha: string; below_id: number | null; root_sha: string | null;
   burst_id: number | null; split_of: number | null; parent_id: number | null; pr_number: number | null; pr_url: string | null; fork: string | null;
   pr_at: string | null; run_ids: string | null; first_failed_at: string | null; failed_job: string | null; ci_reruns: number; ci_rerun_at: string | null;
-  culprit_call: number | null; silent_rebuilt: number; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
+  rerun_refused_at: string | null; culprit_call: number | null; silent_rebuilt: number; branch_gone: number; task_id: number | null; build_state: string | null; merge_sha: string | null;
   fix_at: string | null; fix_task: number | null; car_fixes: string | null; moved: number; summary: string | null; alone: string | null; created_at: string; updated_at: string; members: string | null;
 };
 
@@ -54,7 +54,7 @@ function toCar(raw: unknown): Car {
     root: r.root_sha ?? r.base_sha, members, burstId: numOrNull(r.burst_id), splitOf: numOrNull(r.split_of), parentId: numOrNull(r.parent_id),
     pr: r.pr_number !== null && r.pr_url !== null ? { number: Number(r.pr_number), url: r.pr_url } : null, fork: r.fork, prAt: r.pr_at,
     runIds: runIdsOf(r.run_ids), firstFailedAt: r.first_failed_at, failedJob: r.failed_job, ciReruns: Number(r.ci_reruns), ciRerunAt: r.ci_rerun_at,
-    culpritCall: numOrNull(r.culprit_call), silentRebuilt: !!Number(r.silent_rebuilt), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
+    rerunRefusedAt: r.rerun_refused_at, culpritCall: numOrNull(r.culprit_call), silentRebuilt: !!Number(r.silent_rebuilt), branchGone: !!Number(r.branch_gone), taskId: numOrNull(r.task_id),
     buildState: r.build_state as Car["buildState"], mergeSha: r.merge_sha, fixAt: r.fix_at, fixTask: numOrNull(r.fix_task), carFixes: r.car_fixes ? (JSON.parse(r.car_fixes) as number[]) : [], moved: !!Number(r.moved), summary: r.summary, alone: r.alone ?? null, createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
@@ -141,7 +141,7 @@ export async function openBurst(db: Db, cars: readonly NewCar[], at: string, run
 
 /** The fields of a car the train changes after it opens. */
 export type CarPatch = Partial<Pick<Car,
-  "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha" | "fixAt" | "fixTask">> & {
+  "state" | "tip" | "summary" | "pr" | "fork" | "prAt" | "runIds" | "firstFailedAt" | "failedJob" | "ciReruns" | "ciRerunAt" | "rerunRefusedAt" | "culpritCall" | "branchGone" | "taskId" | "buildState" | "mergeSha" | "fixAt" | "fixTask">> & {
   /** Set with `state: "superseded"` by a train rebuild: why it rebuilt the car. */
   rebuildReason?: RebuildReason | CloseReason;
 };
@@ -161,6 +161,7 @@ function columnsOf(p: CarPatch): Record<string, string | number | null> {
   if (p.failedJob !== undefined) out.failed_job = p.failedJob;
   if (p.ciReruns !== undefined) out.ci_reruns = p.ciReruns;
   if (p.ciRerunAt !== undefined) out.ci_rerun_at = p.ciRerunAt;
+  if (p.rerunRefusedAt !== undefined) out.rerun_refused_at = p.rerunRefusedAt;
   if (p.culpritCall !== undefined) out.culprit_call = p.culpritCall;
   if (p.branchGone !== undefined) out.branch_gone = p.branchGone ? 1 : 0;
   if (p.taskId !== undefined) out.task_id = p.taskId;
@@ -223,11 +224,28 @@ export async function recordCarLanded(db: Db, r: {
 /** merge_repo_state.batch_size stays NOT NULL until the column is dropped; the train does not read it. */
 const BATCH_SIZE_COLUMN = 20;
 
-/** Sets the default branch head the train accepted. 1 statement. */
+/** Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen). 1 statement. */
 export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])))), { locks: [mergeDomain(repo)] });
+}
+
+/** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
+export type OutsideSeen = { head: string; at: string; first: string };
+
+/** The repo's outside push waited on, or null. 1 statement. */
+export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first"]).where("repo", "=", repo));
+  return r?.outside_sha && r.outside_at && r.outside_first ? { head: r.outside_sha, at: r.outside_at, first: r.outside_first } : null;
+}
+
+/** Sets or clears (null) the repo's outside push waited on. 1 statement. */
+export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string): Promise<void> {
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
 /** Records the runs of car `car` (a run read again replaces its row). */
@@ -275,12 +293,19 @@ const REQUIRED_CARS = 10;
  */
 export async function loadRequiredCheckNames(db: Db, repo: string): Promise<Set<string>> {
   const q = queryDb(db);
+  return requiredCheckNamesFrom(await q.all(requiredCheckNamesQuery(db, repo), { label: "merge.requiredCheckNames" }));
+}
+
+/** loadRequiredCheckNames' statement. */
+export function requiredCheckNamesQuery(db: Db, repo: string) {
+  const q = queryDb(db);
   const cars = q.k.selectFrom("merge_car_checks").select("batch_id").distinct().where("repo", "=", repo).where("role", "=", "required")
     .orderBy("batch_id", "desc").limit(REQUIRED_CARS);
-  const rows = await q.all(q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required")
-    .where("batch_id", "in", cars), { label: "merge.requiredCheckNames" });
-  return new Set(rows.map((r) => r.name));
+  return q.k.selectFrom("merge_car_checks").select("name").distinct().where("repo", "=", repo).where("role", "=", "required").where("batch_id", "in", cars);
 }
+
+/** The names of requiredCheckNamesQuery's rows. */
+export const requiredCheckNamesFrom = (rows: readonly unknown[]): Set<string> => new Set((rows as { name: string }[]).map((r) => r.name));
 
 /** The stored checks of cars `ids`, by car, in name order. 1 statement. */
 export async function loadCarChecks(db: Db, ids: readonly number[]): Promise<Map<number, CarCheck[]>> {
@@ -423,10 +448,17 @@ export async function markCarBranchesGone(db: Db, repo: string, ids: readonly nu
 export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; number: number; head: string }[]): Promise<Map<string, Ejection & { car: number }>> {
   if (!heads.length) return new Map();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"])
-    .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head")], heads.map((h) => [h.repo, h.number, h.head]), ["text", "bigint", "text"]))
-    .where("batch_id", "is not", null).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "wrong")]))
-    .orderBy("at").orderBy("id"), { label: "merge.ejectionsAt" });
+  return ejectionsFrom(await q.all(ejectionsQuery(db).where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head")], heads.map((h) => [h.repo, h.number, h.head]), ["text", "bigint", "text"])),
+    { label: "merge.ejectionsAt" }));
+}
+
+/** loadEjectionsAt's statement before its choice of heads: the ejections with a car the train did not find wrong, oldest first. */
+export const ejectionsQuery = (db: Db) => queryDb(db).k.selectFrom("merge_ejections").select(["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"])
+  .where("batch_id", "is not", null).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "wrong")]))
+  .orderBy("at").orderBy("id");
+
+/** The rows of ejectionsQuery by `<repo>#<n>@<head>`: the newest at each head. */
+export function ejectionsFrom(rows: readonly { id: number; repo: string; number: number; head: string; batch_id: number | null; at: string; source: string; reason: string | null; outcome: string | null }[]): Map<string, Ejection & { car: number }> {
   const out = new Map<string, Ejection & { car: number }>();
   // Oldest first, so a newer ejection replaces an older one at the same head.
   for (const r of rows) {
@@ -441,11 +473,13 @@ export async function loadEjectionsAt(db: Db, heads: readonly { repo: string; nu
 /**
  * Sets aside the PR's ejection at `head` (car `car`): its CI fix found the failure is not the PR's, or a person said to put it in a
  * car again. Written as the `batch-again` audit row the item core reads for both cars and batch-era batches, under the item's and the
- * repo's merge domains. The item core's step, which holds only its item's domain, runs again under the writer lock to write it. 1 statement.
+ * repo's merge domains. The item core's step, which holds only its item's domain, runs again under the writer lock to write it. It
+ * is stamped `at` (now by default; the core's step passes its own time) and covers only the ejections at that head made at or before
+ * it: a later ejection at the same head holds the PR again. 1 statement.
  */
-export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string): Promise<void> {
+export async function releaseEjection(db: Db, by: string, key: { repo: string; number: number; head: string }, car: number, why: string, at = new Date().toISOString()): Promise<void> {
   db.requireWriter("the merge train's ejections");
-  await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at: new Date().toISOString(), details: { head: key.head, batch: car, summary: null, why } }]),
+  await db.write(() => addAudit(db, [{ login: by, action: "batch-again", target: refOf(key.repo, key.number), at, details: { head: key.head, batch: car, summary: null, why } }]),
     { locks: [itemDomain(key), mergeDomain(key.repo)] });
 }
 

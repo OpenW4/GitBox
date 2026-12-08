@@ -117,7 +117,7 @@ const isoS = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 const CORE_USER = "core";
 
 /**
- * A push to the default branch of a repo with a merge queue or cars in flight: an `effects` job now, so its merge pass sees the new
+ * A push to the default branch of a repo with a merge queue or cars in flight: a `merge` job now, so its merge pass sees the new
  * head (an outside push rebuilds the train on it, the train's own landing is confirmed) without waiting for the queue poll. A job
  * already queued takes it. A failure is logged; the queue poll is the backstop.
  */
@@ -125,7 +125,7 @@ async function wakeMergePass(db: Db, repo: string): Promise<void> {
   try {
     const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
     if (!queued.includes(repo) && !cars.includes(repo)) return;
-    await enqueueJobs(db, [{ step: "effects", params: {}, repo: null, by: CORE_USER }]);
+    await enqueueJobs(db, [{ step: "merge", params: {}, repo: null, by: CORE_USER }]);
   } catch (e) {
     console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
@@ -199,9 +199,11 @@ const ABANDON_MS = 6 * 3600_000;
 
 /**
  * Re-reads the queued items from GitHub with the writer the sync uses, one at a time: requests someone waits for (an item opened
- * or changed, a comment, a review, a read a person asked for) before CI events, oldest first within each (loadSyncRequests). The
- * next row is picked after each read, so one queued during the drain goes before older CI rows. Reads until `limit` rows,
- * `budgetMs` or an empty queue; with `only: "person"` CI rows are left for a later drain. A failed read leaves the request for the
+ * or changed, a comment, a review, a read a person asked for) before CI events, oldest first within each (loadSyncRequests); a CI
+ * event waits behind them only until CI_WAIT_CAP_MS after the item was first queued for CI, then is read in time order with them
+ * (by that first time). The next row is picked after
+ * each read, so one queued during the drain goes before CI rows still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or an empty queue;
+ * with `only: "person"` every CI row is left for a later drain. A failed read leaves the request for the
  * next drain until it is old; the regular poll covers it either way. Stops at the first rate-limit or transport failure.
  */
 export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
@@ -211,7 +213,7 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
   const handled = new Set<string>();
   let done = 0;
   for (let n = 0; n < limit && Date.now() < until; n++) {
-    const [r] = await loadSyncRequests(db, 1, opts.only ? { only: opts.only } : {});
+    const [r] = await loadSyncRequests(db, 1, { ...(opts.only ? { only: opts.only } : {}), now: opts.now ?? new Date() });
     if (!r) break;
     const key = `${r.repo}#${r.number}@${r.requested_at}`;
     if (handled.has(key)) break;

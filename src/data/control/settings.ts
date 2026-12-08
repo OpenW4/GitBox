@@ -17,6 +17,7 @@ import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
+import { SOURCE_MAX_MIB_DEFAULT } from "../../worker/tarball.ts";
 import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
@@ -38,6 +39,9 @@ const jsonOf = (raw: string | undefined): unknown => {
   try { return JSON.parse(raw) as unknown; } catch { return undefined; }
 };
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+
+/** The highest source size limit a setting takes, in MiB (`source_max_mib`). */
+export const SOURCE_MAX_MIB_MAX = 16_384;
 
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
@@ -91,8 +95,9 @@ export const SETTINGS = {
   workspaceToolHost: reg<"job" | "pool">("workspace_tool_host", "text", "job", { live: true, owner: "jobs", shown: false }, (r) => (r === "pool" ? "pool" : "job")),
   /**
    * Where jobs run: `runner`, the runner's own job host, or `workers`, the job worker processes (`autocraft-server jobworker
-   * serve`, src/jobworker/main.ts), which claim queued jobs only while it is `workers`. Read by the workers at every pass. Until the
-   * dispatch of issue 686 lands, the runner's own claim path ignores it and also claims every queued job under `workers`.
+   * serve`, src/jobworker/main.ts), which claim jobs only while it is `workers`. Under `workers` the runner starts nothing and
+   * dispatches the jobs it would start (src/data/jobs/queue.ts dispatchJobs); the workers claim only dispatched jobs. Read by the
+   * runner and the workers at every pass.
    */
   jobHost: reg<"runner" | "workers">("job_host", "text", "runner", { live: true, owner: "jobs", shown: false }, (r) => (r === "workers" ? "workers" : "runner")),
   writerLockDomains: reg("writer_lock_domains", "text", "none", { live: true, owner: "control", shown: false }, (r) => [...parseDomainClasses(r)].join(",") || "none"),
@@ -113,9 +118,10 @@ export const SETTINGS = {
    */
   callSteering: reg("call_steering", "bool", false, { live: true, owner: "jobs" }, (r) => r === "1"),
   /**
-   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and a
-   * Task Runner's room for its calls; `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active
-   * processes, with no room check. Read at every start pass.
+   * What admits a queued task job (src/runner/admission.ts): `jobs`, the job capacity's processes less the other-work share and,
+   * for a new task job, a Task Runner's room for its calls (a resumed one, woken after a park or a restart, starts without room);
+   * `inflight`, the number of task runs in flight (task_admission_limit) and a cap on active processes, with no room check. Read at
+   * every start pass.
    */
   taskAdmission: reg<"jobs" | "inflight">("task_admission", "text", "jobs", { live: true, owner: "jobs", shown: false }, (r) => (r === "inflight" ? "inflight" : "jobs")),
   /** With task_admission `inflight`: the most task runs in flight at once (running, parked, or woken to resume). */
@@ -136,17 +142,27 @@ export const SETTINGS = {
    * (src/build/agent-build-slots.ts); further ones wait in line. Not reserved: AutoCraft's own builds use the room agents leave.
    */
   agentBuildSlots: reg("agent_build_slots", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
-  /** Agent build pods one login runs at once, at most agent_build_slots. */
+  /**
+   * Agent build pods one login runs at once, at most agent_build_slots. The default for every login: an operator's limit for
+   * one login replaces it (access.agent_build_slots_max), still never above agent_build_slots (capOf in src/build/agent-build-slots.ts).
+   */
   agentBuildSlotsPerLogin: reg("agent_build_slots_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
   /**
+   * Live agent workspaces (opened through the MCP Connector) one login may hold, parked and requested ones counted
+   * (src/build/agent-workspaces.ts). Read at each workspace_open. The default for every login: an operator's limit for one
+   * login replaces it (access.agent_workspaces_max).
+   */
+  agentWorkspacesPerLogin: reg("agent_workspaces_per_login", "int", 8, { live: true, owner: "build" }, (r) => intIn(r, 1, 1000, 8)),
+  /**
    * Whether a build pod that cannot start on its workspace's node (Unschedulable for a minute, or the node cordoned or not ready)
-   * runs a command that only reads the tree on another node, from a snapshot of the working tree over that node's warm cache
-   * (src/build/workspace-move.ts). "off" keeps every such command waiting for the workspace's node. Read at each look.
+   * runs a cargo check, clippy, test or `fmt --check` on another node, from a snapshot of the working tree over that node's warm
+   * cache (src/build/workspace-move.ts, which also says what comes back of the files it writes into the tree). "off" keeps every such command waiting for the workspace's node. Read at each look.
    */
   workspaceBuildElsewhere: reg("workspace_build_elsewhere", "bool", true, { live: true, owner: "build", shown: false }, (r) => r !== "off"),
   /**
    * How long, in minutes, the head of the build queue (the first queued task that does not fit) waits before the pod launcher holds
    * room for it: until then smaller tasks behind it take any room that is free; after it, only those that fit beside the held room.
+   * When no schedulable node could take the head even when empty, no room is held and smaller tasks still take any free room.
    * 0 holds the room at once. Read at every launcher pass.
    */
   buildHeadReserveMinutes: reg("build_head_reserve_minutes", "int", 15, { live: true, owner: "build", shown: false }, (r) => intIn(r, 0, 24 * 60, 15)),
@@ -204,10 +220,22 @@ export const SETTINGS = {
   /** The gate's extra read-only checkouts (src/worker/ext-checkouts.ts); a stored value that does not check counts as none. */
   buildExtCheckouts: reg<ExtCheckout[]>("build_ext_checkouts", "json", [], { owner: "build" }, (r) => { try { return parseExtCheckouts(jsonOf(r ?? "[]")); } catch { return []; } }),
   prBuildsPerDay: reg("pr_builds_per_day", "int", 10, { owner: "build", shown: false }, (r) => intIn(r, 0, Infinity, 10)),
+  /**
+   * The largest source tree, in MiB, that a workspace is seeded with and a build pod unpacks, for repos without their own
+   * `source_max_mib:<repo>`. It measures the uncompressed tree as the workspace seed's archive counts it (src/build/workspace-launch.ts
+   * sourceBytes: a 512-byte header per entry and each file padded to 512 bytes). A source over it stops its task on a named
+   * wait (src/build/source-limit.ts); write it with `envs source-max`, which re-checks those waits.
+   */
+  sourceMaxMib: reg("source_max_mib", "int", SOURCE_MAX_MIB_DEFAULT, { owner: "build" }, (r) => intIn(r, 1, SOURCE_MAX_MIB_MAX, SOURCE_MAX_MIB_DEFAULT)),
   /** Whether AutoCraft starts implementing the follow-up issues of classed blocking post-merge findings (regression, off-purpose, security, data loss; src/effects/followups.ts): anything but "off" is on. */
   postmergeFollowupImplement: reg("postmerge_followup_implement", "bool", true, { owner: "review" }, (r) => r !== "off"),
   /** The most automatic follow-up fixes, of any class, one merged item starts (src/effects/followups.ts onPostMergeFinding); 0 starts none. */
   postmergeFollowupImplementMax: reg("postmerge_followup_implement_max", "int", 3, { owner: "review" }, (r) => intIn(r, 0, 50, 3)),
+  /**
+   * The most follow-up issues AutoCraft files in each repo per UTC day (src/effects/followups.ts followUpCapHold), higher severity
+   * first; the rest wait in the outbox for the next day. Classed blocking post-merge findings, which are fixed at once, are not counted.
+   */
+  followupDailyMax: reg("followup_daily_max", "int", 15, { owner: "review" }, (r) => intIn(r, 0, 1000, 15)),
   /** Reruns at one commit a red car or PR gets when its failure is only the repo's known flakes (src/merge/flakes.ts); 0: none. */
   flakeReruns: reg("flake_reruns", "int", 2, { owner: "merge" }, (r) => intIn(r, 0, 5, 2)),
   /** Days a known flake counts after it last flaked; then it is forgotten and a failure of it counts as real again. */
@@ -227,7 +255,8 @@ export const SETTINGS = {
   sessionCapMinutes: reg("session_cap_minutes", "int", SESSION_LIMIT_DEFAULTS.capMinutes, { owner: "core" }, (r) => intIn(r, 5, 12 * 60, SESSION_LIMIT_DEFAULTS.capMinutes)),
   /**
    * The full review's variant (src/task/review/variant.ts): `auto` (a plan by the diff's size, src/task/review/plan.ts), `baseline`
-   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval.
+   * (one review with task.review.full), a preset's name, or a JSON configuration, for the review eval. A value that names no
+   * variant (a typo, bad JSON) is logged and the full review runs `auto`.
    */
   reviewVariant: reg("review_variant", "text", "auto", { owner: "core" }, (r) => r?.trim() || "auto"),
   jevEnabled: reg("jev_enabled", "bool", true, { owner: "inference" }, (r) => r !== "no"),
@@ -271,6 +300,8 @@ export const REPO_SETTINGS = {
   ci: reg<"autocraft" | null>("ci", "text", null, { owner: "build", scope: "repo" }, (r) => (r === "autocraft" ? "autocraft" : null)),
   /** Extra package.json scripts AutoCraft CI runs after a Node repo's gate steps, as `name` or `name@postgres` in a comma list (src/autoci/scripts.ts). */
   ciScripts: reg<ExtraScript[]>("ci_scripts", "text", [], { owner: "build", scope: "repo" }, (r) => { const v = parseExtraScripts(r ?? ""); return Array.isArray(v) ? v : []; }),
+  /** The repo's own source size limit in MiB, measured as the instance's `source_max_mib`; null (unset): the instance value applies. */
+  sourceMaxMib: reg<number | null>("source_max_mib", "int", null, { owner: "build", scope: "repo" }, (r) => (r === undefined ? null : intIn(r, 1, SOURCE_MAX_MIB_MAX, 0) || null)),
 };
 
 /** Every declared key: instance keys by property, repo keys by property. */
@@ -326,6 +357,7 @@ function repoConfig(get: Get, repo: string): RepoConfig {
     get toolchain() { return at(REPO_SETTINGS.toolchain) as string | null; },
     get ci() { return at(REPO_SETTINGS.ci) as "autocraft" | null; },
     get ciScripts() { return at(REPO_SETTINGS.ciScripts) as ExtraScript[]; },
+    get sourceMaxMib() { return at(REPO_SETTINGS.sourceMaxMib) as number | null; },
     buildFeature: (feature: string) => at(REPO_SETTINGS.buildFeature, `${feature}:`) as boolean,
   };
 }
@@ -518,6 +550,19 @@ export async function loadControl(db: Db): Promise<ControlSnapshot> {
   const [settings, tracked, trips, limits] = await db.together(() => Promise.all([readSettingsSnapshot(db), loadTrackedRepos(db), loadTrips(db, { active: true }), loadStageLimits(db)]));
   return { settings, tracked, trips, limits };
 }
+
+/** The Config of stored settings rows, by stored key (repo keys as `<name>:<repo>`). */
+export const configOf = (rows: ReadonlyMap<string, string | null>): Config => makeConfig((k) => rows.get(k) ?? undefined);
+
+/**
+ * The settings snapshot's whole map of stored values (withSettingsSnapshot), as `setting` and `readConfig` read them inside one:
+ * the caller takes the `keys` it needs from it. Undefined outside a snapshot, where they read the table (settingsQuery), and when a
+ * key of `keys` is live (read from the table on every use, never from the snapshot).
+ */
+export const heldSettings = (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => snapshotOf(db, ...keys);
+
+/** The rows of `keys`, for a statement that reads them beside its own; configOf reads them. */
+export const settingsQuery = (db: Db, keys: readonly string[]) => queryDb(db).k.selectFrom("main.settings").select(["key", "value"]).where(kx.inList(db, "key", [...keys]));
 
 /** Bypasses the snapshot, for the checks that guard a GitHub write; `keys` are stored keys (repo keys as `<name>:<repo>`). */
 export async function freshConfig(db: Db, keys: readonly SettingKey[]): Promise<Config> {

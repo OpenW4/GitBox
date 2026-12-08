@@ -4,9 +4,11 @@
 // cost. So:
 // - small: at most SMALL_LINES changed lines in at most SMALL_FILES files with changed lines (a pure rename, a binary or a mode
 //   change counts for neither): one Opus review with task.review.full, as the baseline;
-// - normal: arm M's passes over the whole change;
+// - normal: arm M's passes over the whole change, with a second Sonnet correctness pass in place of its second lifecycle pass;
 // - large: the change split into areas of at most AREA_LINES lines each, arm M's passes per area, one integrator over all;
 //   past PASSES_MAX passes, areas lose their lowest-yield lenses first (LENS_KEEP).
+// Past the small tier the passes run under the minor floor and the integrator checks their candidates without a review of its
+// own (variant.ts AUTO).
 // Lockfiles, generated and vendored files count for neither size nor areas. The build lens runs only where build or CI files
 // changed, the specs lens only where documents or doc comments changed or the pull request's body has claims to check.
 import type { ReviewLens } from "../../prompts/tasks.ts";
@@ -26,10 +28,12 @@ export const LENSES_MIN = 2;
  * The order an area keeps its lenses in under the pass cap, from the review eval's per-lens yield (AUTO-178, Haiku passes over
  * 12 pull requests): correctness first (the Sonnet pass, which found most of what the Haiku passes missed); lifecycle (the most
  * real defects, 27, 2 of them found by no other pass); rules and specs (3 and 2 found by no other pass); errors (19, none only
- * its own); build (13, 1 only its own, and only where build files changed); contracts (16, none only its own); a second
- * lifecycle pass last.
+ * its own); build (13, 1 only its own, and only where build files changed); contracts (16, none only its own); the second
+ * correctness pass last. That pass, on Sonnet like the first and reading the files in another order, is there against run-to-run
+ * variance on correctness (two near-identical pull requests whose runs each missed defects the other raised); it is the first to
+ * go under the pass cap.
  */
-export const LENS_KEEP: readonly ReviewLens[] = ["correctness", "lifecycle", "rules", "specs", "errors", "build", "contracts", "lifecycle"];
+export const LENS_KEEP: readonly ReviewLens[] = ["correctness", "lifecycle", "rules", "specs", "errors", "build", "contracts", "correctness"];
 /** An area smaller than this merges with a neighbour, so a few lines past AREA_LINES do not get a full set of passes of their own. */
 export const AREA_MIN_LINES = 300;
 /** A pull request body at least this long has claims for the specs lens to check, even with no document changed. */
@@ -121,7 +125,7 @@ function keepLenses(lenses: readonly ReviewLens[], n: number): ReviewLens[] {
 }
 
 /**
- * The plan of a full review of `diff`. `lenses`: the specialist passes one area gets (arm M's, one per entry), before the build
+ * The plan of a full review of `diff`. `lenses`: the specialist passes one area gets (PLAN_LENSES, one per entry), before the build
  * and specs lenses are trimmed. `body`: the pull request's body. Groups are packed in path order into areas of at most
  * AREA_LINES lines, and an area under AREA_MIN_LINES merges with its smaller neighbour. While the passes come to more than
  * PASSES_MAX, the area with the most lenses loses its lowest in LENS_KEEP, down to LENSES_MIN each; when even that is over the

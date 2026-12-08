@@ -20,13 +20,17 @@ export type Identity = "app" | `user:${string}`;
 export type GithubIdentity = "box" | "app";
 export const GITHUB_IDENTITIES: readonly GithubIdentity[] = ["box", "app"];
 
-const KEY = "github_identity";
+/** The setting that holds the GitHub identity. */
+export const GITHUB_IDENTITY_KEY = "github_identity";
+const KEY = GITHUB_IDENTITY_KEY;
 
 /** The one instance-wide switch: whose account GitHub writes and dashboard sign-in use. Read at every use, never cached. */
 export async function githubIdentity(db: Db): Promise<GithubIdentity> {
-  const value = await control.setting(db, KEY);
-  return value === "app" ? "app" : "box";
+  return identityOf(await control.setting(db, KEY));
 }
+
+/** The GitHub identity of the stored GITHUB_IDENTITY_KEY value. */
+export const identityOf = (value: string | null | undefined): GithubIdentity => (value === "app" ? "app" : "box");
 
 /**
  * Why `actor` may not act on `repo` in the maintainer workflow (start, answer, approve a merge, stop), or null: an AutoCraft login with

@@ -13,6 +13,7 @@ import { setup } from "../src/dash/api/discord.ts";
 import { countOf, forgetAuthor, handleDispatch, linksOf } from "../src/discord/store.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { cols, excluded } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -39,6 +40,7 @@ describe("reference parser", () => {
 
 describe("event handler", () => {
   before(async () => {
+    await putRepos(db, { name: "photocraft" });
     await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
     await db.run(db.k.insertInto("discord_channels").values([
       { channel_id: "c1", guild_id: "g1", guild_name: "Guild", name: "dev", watched: 1 },

@@ -18,8 +18,9 @@ import { toolchainImage } from "./pods.ts";
 import { chooseTasks, claimConfigKeys, satisfies, type ChooseOptions, type Chosen, type ClaimFit, type FitTask } from "./choose.ts";
 import { knownOwners, slugOf } from "../owners.ts";
 import { checkoutsOf, NO_GATE, type GateConfig } from "../worker/ext-checkouts.ts";
-import { SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
+import { parseSourceOverLimit, SOURCE_MISSING, SOURCE_REFUSED } from "../worker/tarball.ts";
 import { gateConfig } from "./gate-settings.ts";
+import { sourceLimit, sourceLimits } from "./source-limit.ts";
 import { autocraftVersion, warmMinInterval, WARM_PRODUCER_REV } from "./warm-queue.ts";
 import type { Db } from "../db/index.ts";
 
@@ -219,7 +220,11 @@ export async function cloneTask(db: Db, id: number): Promise<number> {
   return (await cloneTasks(db, [id])).get(id)!;
 }
 
-export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
+/**
+ * `sourceMaxBytes`: the repo's source size limit (src/build/source-limit.ts), which the worker's unpack of the source keeps to;
+ * `sourceSetting`: the setting it comes from, which a refusal over it names.
+ */
+export type ClaimedTask = { id: number; repo: string; headSha: string; baseSha: string | null; requires: Requires; plan: TaskStep[]; sourceUrl: string; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; warm?: Warm };
 export type ClaimResult = { tasks: ClaimedTask[]; cancel: number[] };
 
 /**
@@ -236,19 +241,24 @@ const sourceUrl = (repo: string, head: string): string => `https://codeload.gith
 /**
  * A build task's source (the commit at `headSha`, which its patch is applied on) refused for good, and what the build layer said.
  * `missing`: the download found no such commit (SOURCE_MISSING), which a private repository's commits all are to an anonymous
- * download; otherwise the tree broke the unpack rules or limits.
+ * download; otherwise the tree broke the unpack rules or limits. `size`: the tree was over its unpack limit (sourceOverLimitText),
+ * with the lower bound of its size the unpack counted, the limit and the setting that gives it. `main`: the task's `baseSha`, the
+ * default branch's head when the task was queued.
  */
-export type SourceRefusal = { commit: string; detail: string; missing: boolean };
+export type SourceRefusal = { commit: string; detail: string; missing: boolean; size?: SourceOverLimitSize; main?: string };
+/** A tree over its unpack limit: more than `bytes` (always above `limitBytes`), against the limit `setting` gives. */
+export type SourceOverLimitSize = { bytes: number; limitBytes: number; setting: string };
 
 /**
  * Why the build layer refused a task's source for good (its summary begins SOURCE_REFUSED: GitHub has no such commit, or its tree
  * breaks the unpack rules), when the task ended before any step ran; null for any other end. A failed or cut-short download is
  * no refusal. The source is the commit alone: a patch the task could not apply is reported apart.
  */
-export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary">): SourceRefusal | null {
+export function sourceRefusalOf(t: Pick<TaskRecord, "headSha" | "results" | "summary"> & Partial<Pick<TaskRecord, "baseSha">>): SourceRefusal | null {
   if (t.results.length || !t.summary?.startsWith(SOURCE_REFUSED)) return null;
   const detail = t.summary.slice(SOURCE_REFUSED.length).trim();
-  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING) };
+  const size = parseSourceOverLimit(detail);
+  return { commit: t.headSha, detail, missing: detail.startsWith(SOURCE_MISSING), ...(size && { size }), ...(t.baseSha && { main: t.baseSha }) };
 }
 
 /**
@@ -290,22 +300,23 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
   const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
+  const limits = await sourceLimits(db, [...records.values()].map((t) => t.repo));
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
-      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+      id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, requires: t.requires, plan: t.plan, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limits.get(t.repo)!.bytes, sourceSetting: limits.get(t.repo)!.setting, owners: knownOwners(), gateConfig: gate,
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
   return { tasks, cancel: await cancelIds(db, envId) };
 }
 
-const removeFiles = (r: { files: number[] }): void => removeArtifactDirs(r.files);
+const removeFiles = async (r: { files: number[] }): Promise<void> => await removeArtifactDirs(r.files);
 
 /** Tasks without a heartbeat for LOST_AFTER_MS: requeued once, then failed; a cancelled one is just cancelled. Returns how many were handled. */
 export async function reapLost(db: Db, nowMs: number = Date.now(), seen?: number[]): Promise<number> {
   const r = await reapStaleTasks(db, nowMs, seen);
-  removeFiles(r);
+  await removeFiles(r);
   return r.lost;
 }
 
@@ -314,20 +325,24 @@ export async function reapLost(db: Db, nowMs: number = Date.now(), seen?: number
  * else failed with `reason` (or cancelled with `cancelled`). Its artifacts go; a requeued task also loses its log.
  */
 export async function loseTask(db: Db, id: number, reason: string, cancelled = "Cancelled; the worker stopped answering.", nowMs: number = Date.now()): Promise<void> {
-  removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
+  await removeFiles(await loseTasks(db, [{ id, reason, cancelled }], nowMs));
 }
 
-/** What a build pod's API containers need of their task: the source to fetch, the patch, and each step's name and artifact patterns. */
+/**
+ * What a build pod's API containers need of their task: the source to fetch and the largest tree it may unpack to (the repo's source
+ * size limit, src/build/source-limit.ts) with the setting it comes from, the patch, and each step's name and artifact patterns.
+ */
 export type PodTask = {
-  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
+  id: number; repo: string; headSha: string; baseSha: string | null; sourceUrl: string; sourceMaxBytes: number; sourceSetting: string; owners: Record<string, string>; gateConfig: GateConfig; patch?: string; steps: { name: string; artifacts: string[] }[];
   /** A warm producer's task (step `warm`): its source pod also reports the CI gate's warm-command. */
   warm?: true;
 };
 
 export async function podTask(db: Db, envId: string, id: number): Promise<PodTask> {
   const [t, gate] = await Promise.all([loadWorkerTask(db, envId, id, { patch: true }).catch(mapped), gateConfig(db)]);
+  const limit = await sourceLimit(db, t.repo);
   return {
-    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), owners: knownOwners(), gateConfig: gate,
+    id: t.id, repo: t.repo, headSha: t.headSha, baseSha: t.baseSha, sourceUrl: sourceUrl(t.repo, t.headSha), sourceMaxBytes: limit.bytes, sourceSetting: limit.setting, owners: knownOwners(), gateConfig: gate,
     ...(t.patch ? { patch: t.patch } : {}),
     steps: t.plan.map((s) => ({ name: s.name, artifacts: s.artifacts ?? [] })),
     ...(t.step === "warm" ? { warm: true as const } : {}),
@@ -472,7 +487,7 @@ export async function pruneTasks(db: Db, nowMs: number = Date.now()): Promise<nu
   let n = 0;
   for (;;) {
     const r = await pruneTaskBatch(db, { nowMs });
-    removeArtifactDirs(r.artifactIds);
+    await removeArtifactDirs(r.artifactIds);
     n += r.deleted.length;
     if (!r.artifactIds.length && !r.deleted.length) return n;
   }

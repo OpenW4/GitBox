@@ -22,7 +22,7 @@ export const ROUTES = {
   claim: "/api/remote/claim",
   /** Lease secret. Reply `TaskBundle`. */
   bundle: "/api/remote/bundle",
-  /** Runner credential. Body `HelperStatus`, reply `StatusReply`: the helper's readiness, sent on every change and at least every STATUS_EVERY_S while it runs. */
+  /** Runner credential. Body `HelperStatus`, reply `StatusReply`: the helper's readiness, sent on every change and at least every STATUS_EVERY_S while it runs. The reply carries the runner version the server serves, so a helper that holds back and claims nothing still learns of a newer one. */
   status: "/api/remote/status",
   /**
    * Lease secret. Body `Heartbeat`, reply `HeartbeatReply`, or 410 when the lease is gone (expired, cancelled, re-queued). Every lease
@@ -42,7 +42,7 @@ export const ROUTES = {
   tarball: "/api/remote/tarball",
   /** Lease secret. One tool call of a server the bundle lists, without MCP: `POST ${tool}/<server>/<tool>`, body the tool's arguments, reply `ToolReply`. A long call (`check`, the workspace tools) sends whitespace before the JSON while it runs. */
   tool: "/api/remote/tool",
-  /** Lease secret. Streamable HTTP MCP servers with only this call's tools, one per server name: `/mcp/task/<name>` (items, build, reference, workspace). */
+  /** Lease secret. Streamable HTTP MCP servers with only this call's tools, one per server name: `/mcp/task/<name>` (items, build, reference, consumers, workspace). */
   mcp: "/mcp/task",
   /** No credential. Body `LoginStart`, reply `LoginStartReply`: a Task Runner asks to have the credential it made approved by a signed-in user. */
   loginStart: "/api/remote/login/start",
@@ -113,7 +113,7 @@ export type Claim = {
   wait?: number;
   /**
    * Protocol 6 only: the helper can hand steer messages to a running call (TaskBundle.steer). The server makes a lease steerable
-   * only for a claude claim and a call whose `claude` hints stream JSON output.
+   * only for a claude claim from a helper of STEER_HELPER (calls.ts) or newer, and a call whose `claude` hints stream JSON output.
    */
   steer?: boolean;
 };
@@ -194,7 +194,7 @@ export type HelperStatus = {
   interactiveLane?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[] };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {
@@ -314,7 +314,7 @@ export type TaskBundle = {
   resume?: { parentCallId: number };
   /**
    * The lease can be steered (protocol 6): the helper runs `claude` with `--input-format stream-json`, writes `stdin` as the first
-   * user message and each steer message of the heartbeat replies as a further one, and closes stdin at the result.
+   * user message and each steer message of the heartbeat replies as a further one, and closes stdin at the end of the main session's turn or at the result.
    */
   steer?: true;
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */

@@ -10,7 +10,7 @@ import { forgetVerifyRows } from "../data/discord/index.ts";
 import { forgetLink, loginOf, mayCommand, redeemLinkCode } from "./links.ts";
 import { t } from "../i18n/index.ts";
 import type { ReadDeps } from "../commands/read.ts";
-import { settle } from "./context.ts";
+import { commandHead, settle } from "./context.ts";
 import { followOf, threadTarget } from "./threads.ts";
 import { prepareDo } from "./do.ts";
 import { discordRequest } from "./request-v2.ts";
@@ -71,8 +71,8 @@ export function doHelp(): string[] {
   ];
 }
 
-/** The runnable skills Help lists as command words; the weight has its own line. */
-const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight");
+/** The runnable skills Help lists as command words; the weight has its own line, and `after` is no command alone. */
+const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight" && s.id !== "after");
 
 /** Discord's longest option description. */
 const DESCRIPTION_MAX = 100;
@@ -239,7 +239,10 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
       if (settled.kind === "ask") return void (await call.edit({ content: settled.line }));
       d = settled.d;
     }
-    const shown = await discordRequest(db, { login, text: d.text, items: d.named.length ? [] : thread?.items ?? [], messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, replyLater: false, ...(deps.read ? { read: deps.read } : {}) });
+    const items = d.named.length ? [] : thread?.items ?? [];
+    // On one item the thread posted about, the head the mirror had when that post was written is the one the person is taken to have seen.
+    const head = await commandHead(db, thread, d.named.length ? d.named : items);
+    const shown = await discordRequest(db, { login, text: d.text, items, messageId: call.interaction.id, guildId: call.interaction.guild_id ?? null, channelId: channelId ?? null, replyLater: false, head, ...(deps.read ? { read: deps.read } : {}) });
     await call.edit({ content: shown.lines.join("\n").slice(0, 1990) || t("Nothing ran.") });
   });
   ix.command("autocraft help", null, async (call) => {

@@ -8,6 +8,10 @@ import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import type { RunEnd, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
+import { planPrompt } from "../src/task/kinds/plan.ts";
+import { implementPrompt } from "../src/task/kinds/implement.ts";
+import { recommendedImplement, withInstructions } from "../src/commands/apply.ts";
+import { COMMAND_TEXT_MAX } from "../src/commands/parsed.ts";
 import { DELTA_PATH } from "../src/task/review/prompts.ts";
 import type { Db } from "../src/db/index.ts";
 import { codeBody } from "../src/prompts/index.ts";
@@ -116,15 +120,96 @@ test("an issue review whose recommendation does not read fails the try instead o
   assert.ok(plain.end === "outcome" && plain.outcome === "replied");
   assert.deepEqual(plain.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
   const thenMerge = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document, then merge" }));
-  assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "failed", "an implement the parser cannot read runs the review again");
-  assert.match(thenMerge.end === "outcome" ? thenMerge.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
-  assert.equal(thenMerge.end === "outcome" && thenMerge.outcome === "failed" ? thenMerge.why : "", "an issue review gave no recommendation whose commands read: `implement: store it per document, then merge`");
+  assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "replied", "words after the colon are the instructions, however they read");
+  assert.deepEqual(thenMerge.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
+  const unread = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement it, maybe later" }));
+  assert.ok(unread.end === "outcome" && unread.outcome === "failed", "an implement the parser cannot read runs the review again");
+  assert.match(unread.end === "outcome" ? unread.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
+  assert.equal(unread.end === "outcome" && unread.outcome === "failed" ? unread.why : "", "an issue review gave no recommendation whose commands read: `implement it, maybe later`");
   const noText = reviewKind.end(issueTask, report({ commands: "implement" }));
   assert.ok(noText.end === "outcome" && noText.outcome === "failed", "a recommendation without text runs the review again");
   assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
   const none = reviewKind.end(issueTask, report());
   assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
-  // A pull request's full review without a recommendation still replies (it closes on the merge line).
-  const full = reviewKind.end({ ...task, scope: "full", trigger: {} }, report());
-  assert.ok(full.end === "outcome" && full.outcome === "replied");
+});
+
+test("a full review whose recommendation does not read fails the try instead of coming back as a plain merge", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const report = (o: Record<string, unknown>) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "One small finding.", ...o })) as SessionReport;
+  const at = (goal: "review" | "merge") => ({ standing: { goal, started: null, approved: null }, parts: [], ownerStatements: [] }) as unknown as SessionInput;
+  const end = (o: Record<string, unknown>, goal: "review" | "merge" = "review") => reviewKind.end(fullTask, report(o), at(goal));
+  const fix = end({ recommendation: { text: "Fix 1, then merge.", commands: "fix 1, then merge" } });
+  assert.ok(fix.end === "outcome" && fix.outcome === "replied");
+  assert.deepEqual(fix.result?.recommendation?.commands.map((c) => c.word), ["fix", "merge"]);
+  const none = end({});
+  assert.ok(none.end === "outcome" && none.outcome === "failed", "a full review with no recommendation runs again");
+  const approved = end({}, "merge");
+  assert.ok(approved.end === "outcome" && approved.outcome === "replied", "a merge goal asks nothing from the recommendation");
+  const clean = end({ outcome: "nothing-to-do" });
+  assert.ok(clean.end === "outcome" && clean.outcome === "replied", "a clean review may leave it out");
+  const unread = end({ recommendation: { text: "Fix it.", commands: "fix it, maybe later" } });
+  assert.ok(unread.end === "outcome" && unread.outcome === "failed");
+  assert.match(unread.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
+  const asks = end({ outcome: "needs-decision", question: { text: "Keep the new format?", options: [{ label: "Keep it", commands: "merge" }, { label: "Close", commands: "close" }] } });
+  assert.ok(asks.end === "outcome" && asks.outcome === "needs-decision", "a decision needs no recommendation");
+});
+
+test("an issue review's implement instructions longer than the display limits reach the plan and implement prompts whole", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const steps = Array.from({ length: 30 }, (_, i) => `(${i + 1}) in src/store/lease${i + 1}.ts read the lease row and store its cut in the new column`);
+  const long = `${steps.join(", ")}. Last of all, name the lease table in the operations guide.`;
+  assert.ok(long.length > 2000);
+  const words = `Implement the lease store. ${"Each step keeps the row it reads. ".repeat(25)}`;
+  assert.ok(words.length > 600);
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: words, commands: `implement: ${long}` } })) as SessionReport;
+  const end = reviewKind.end(issueTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const implement = end.result.recommendation?.commands.find((c) => c.word === "implement");
+  assert.equal(implement?.word === "implement" ? implement.instructions : undefined, long, "the instructions are not cut");
+
+  // The hand-off as src/commands/apply.ts makes it: the stored recommendation's implement gives the planned part.
+  const parts = withInstructions([], recommendedImplement(end.result.recommendation)?.instructions);
+  assert.equal(parts.filter((p) => p.state === "planned").length, 1, "the recommendation's implement gives one planned part");
+  const input = (kind: Task["kind"]): SessionInput => ({
+    task: { ...issueTask, id: 2, kind, scope: null }, item: { title: "Store the lease", body: "", comments: [] }, diff: null, ciLogs: [], instruction: "",
+    parts, ownerStatements: [], earlier: null, context: null,
+  });
+  for (const prompt of [planPrompt(input("plan")), implementPrompt(input("implement"))]) {
+    assert.ok(prompt.includes(long) && prompt.includes("name the lease table in the operations guide."), "the prompt holds the whole instructions");
+  }
+
+  const line = (end.result.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
+  assert.ok(line.endsWith("…"), "the posted review still shortens its recommendation");
+  assert.ok(!(end.result.reply ?? "").includes(words.trim()));
+});
+
+test("an issue review whose recommended commands are over the limit a command takes fails the try instead of passing on cut instructions", () => {
+  const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
+  const over = `implement: ${"Read the lease row and store its cut. ".repeat(200)}`;
+  assert.ok(over.length > COMMAND_TEXT_MAX);
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", recommendation: { text: "Implement it.", commands: over } })) as SessionReport;
+  const end = reviewKind.end(issueTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "failed");
+  assert.match(end.why, new RegExp(`longer than the ${COMMAND_TEXT_MAX} characters`));
+});
+
+test("a full review's breaks keep the listed consumers with a positive whole number of uses, once each", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const input: SessionInput = {
+    task: fullTask, item: { title: "Rename to_hex", body: "", comments: [] }, diff: "", ciLogs: [], instruction: "", parts: [], ownerStatements: [], earlier: null, context: null,
+    consumers: ["photocraft", "soundcraft"],
+  };
+  const report = (breaks?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "Renames to_hex.", recommendation: { text: "Merge.", commands: "merge" }, ...(breaks !== undefined && { breaks }) })) as SessionReport;
+  const end = reviewKind.end(fullTask, report([
+    { consumer: "Storytold/PhotoCraft", uses: 12 }, { consumer: "photocraft", uses: 3 }, { consumer: "unlisted-app", uses: 4 },
+    { consumer: "soundcraft", uses: 0 }, { consumer: "soundcraft", uses: -2 }, { consumer: "soundcraft", uses: 1.5 }, { consumer: "soundcraft", uses: "7" },
+  ]), input);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  assert.deepEqual(end.result?.breaks, [{ consumer: "photocraft", uses: 12 }], "the listed name, the first entry of each consumer; no unlisted consumer or unreadable count");
+  for (const none of [undefined, [], [{ consumer: "unlisted-app", uses: 4 }], "photocraft"]) {
+    const r = reviewKind.end(fullTask, report(none), input);
+    assert.ok(r.end === "outcome" && r.outcome === "replied" && !("breaks" in r.result), `no breaks from ${JSON.stringify(none)}`);
+  }
+  const unlisted = reviewKind.end(fullTask, report([{ consumer: "photocraft", uses: 12 }]), { ...input, consumers: undefined });
+  assert.ok(unlisted.end === "outcome" && unlisted.outcome === "replied" && !("breaks" in unlisted.result), "a task that listed no consumers keeps no breaks");
 });

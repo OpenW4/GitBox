@@ -7,13 +7,17 @@ import type { ItemKey, ItemResponse } from "../../../api/v2";
 import { useRequest } from "../../../lib/useRequest";
 import { Button } from "../../../ui/atoms/Button";
 import { Textarea } from "../../../ui/atoms/Textarea";
+import { ConfirmButton } from "../../../ui/molecules/ConfirmButton";
+import { openKey } from "./itemsUrl";
 
 /**
  * `head` is the pull request head the page showed and `questionId` the question it showed; the server refuses an answer to a question that has moved on.
- * `quick`: commands sent as they are with one press, each as { text, label }.
+ * `quick`: commands sent as they are, each as { text, label, confirm? }. One press sends an entry without `confirm`; an entry with it shows `confirm` on the first press
+ * and sends on a second one, and any change to `items` disarms it, so the label it showed matches what is sent.
  */
-export function RequestBox({ items, placeholder, label, head, questionId, quick, onDone }: { items: ItemKey[]; placeholder?: string; label?: string; head?: string | null; questionId?: number; quick?: { text: string; label: string }[]; onDone?: (view: ItemResponse | null) => void }) {
+export function RequestBox({ items, placeholder, label, head, questionId, quick, onDone }: { items: ItemKey[]; placeholder?: string; label?: string; head?: string | null; questionId?: number; quick?: { text: string; label: string; confirm?: string }[]; onDone?: (view: ItemResponse | null) => void }) {
   const id = useId();
+  const itemsKey = items.map(openKey).join(" ");
   const [text, setText] = useState("");
   const req = useRequest({ items, head, ...(questionId !== undefined ? { questionId } : {}) });
   const last = req.sent[req.sent.length - 1];
@@ -43,7 +47,9 @@ export function RequestBox({ items, placeholder, label, head, questionId, quick,
       </div>
       {quick && quick.length > 0 && (
         <div className="flex flex-wrap gap-2">
-          {quick.map((q) => <Button key={q.text} type="button" disabled={req.busy || items.length === 0} onClick={() => void press(q.text)}>{q.label}</Button>)}
+          {quick.map((q) => q.confirm
+            ? <ConfirmButton key={q.text} idle="secondary" size="md" label={q.label} confirmLabel={q.confirm} disabled={req.busy || items.length === 0} reset={itemsKey} onConfirm={() => void press(q.text)} />
+            : <Button key={q.text} type="button" className="max-md:h-11" disabled={req.busy || items.length === 0} onClick={() => void press(q.text)}>{q.label}</Button>)}
         </div>
       )}
       <div role="status" aria-live="polite" className={last?.ok ? "whitespace-pre-line text-sm text-ink/80" : "whitespace-pre-line text-sm text-warn"}>{last?.reply ?? ""}</div>

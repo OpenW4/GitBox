@@ -1,5 +1,5 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
-import { MERGE_CHECK_NAME } from "../item/contract.ts";
+import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
 import type { Querier } from "../mirror.ts";
@@ -10,8 +10,7 @@ import { learnFlakes, passedChecks, passedSince, testsOf } from "../merge/flakes
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
-/** PRs per query: 100 check contexts each keeps a query well under GitHub's node limit. */
-export const CHECKS_PER_QUERY = 40;
+export { CHECKS_PER_QUERY };
 /** Check contexts read per PR head: a reading with this many may lack some. */
 const CONTEXTS_READ = 100;
 
@@ -277,7 +276,8 @@ export async function checksOf(db: Db, repo: string, number: number): Promise<St
   return (await checksOfAll(db, [{ repo, number }])).get(`${repo}#${number}`);
 }
 
-export type StoredChecks = { head_oid: string; overall: Overall; mergeable: string | null; maintainer_can_modify: number | null };
+/** `failing`: the names of the checks stored as failed (none for an older row that kept no check names). */
+export type StoredChecks = { head_oid: string; overall: Overall; mergeable: string | null; maintainer_can_modify: number | null; failing: string[] };
 
 /** checksOf for many PRs, by `repo#number`, in two waves whatever their number; a PR without stored checks has no entry. */
 export async function checksOfAll(db: Db, refs: readonly { repo: string; number: number }[]): Promise<Map<string, StoredChecks>> {
@@ -285,5 +285,5 @@ export async function checksOfAll(db: Db, refs: readonly { repo: string; number:
   const rows = await loadChecks(db, [...refs]);
   const found = refs.flatMap((ref) => { const r = rows.get(`${ref.repo}#${ref.number}`); return r ? [{ ...ref, r }] : []; });
   const overall = await overallsAt(db, found.map(({ repo, number, r }) => ({ repo, number, head: r.head_oid, overall: r.overall })));
-  return new Map(found.map(({ repo, number, r }) => [`${repo}#${number}`, { head_oid: r.head_oid, overall: overall.get(`${repo}#${number}`) as Overall, mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify }]));
+  return new Map(found.map(({ repo, number, r }) => [`${repo}#${number}`, { head_oid: r.head_oid, overall: overall.get(`${repo}#${number}`) as Overall, mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify, failing: parseStored(r.checks).filter((c) => c.state === "failure").map((c) => c.name) }]));
 }

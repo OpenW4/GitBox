@@ -25,13 +25,16 @@ test("a status comment passes both switches off for a person's item and is refus
       const item = { repo: "app", number };
       const row = await ensureItemRow(db, item, "pr", AT);
       assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login, at: AT, via: "github" } }, row.version));
-      return { item, as: null, key: `status:${number}`, kind: "status-comment", line: "Working.", body: "Working." } as Extract<Effect, { kind: "status-comment" }>;
+      return { item, as: null, key: `status:${number}`, kind: "status-comment", line: "Working.", body: "Working.", person: login !== AUTO_RULE, final: false, issue: false };
     };
     const row = { id: 1 } as EffectRow;
     const exec = async () => ({ code: 0, stdout: "https://github.com/x/app/pull/1#issuecomment-5\n", stderr: "" });
     const o = { exec: exec as never, mint: async () => "token" };
     assert.deepEqual(await writeStatusComment(db, await start(1, "maint"), row, o), { commentId: "5" });
     await assert.rejects(writeStatusComment(db, await start(2, AUTO_RULE), row, o), /pipeline is off/);
+    // The flag the queue pass stored decides, not the item's row as it is at send time.
+    await assert.rejects(writeStatusComment(db, { ...(await start(3, "maint")), person: false }, row, o), /pipeline is off/);
+    assert.deepEqual(await writeStatusComment(db, { ...(await start(4, AUTO_RULE)), person: true }, row, o), { commentId: "5" });
   } finally {
     await t.close();
   }

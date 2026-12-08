@@ -12,14 +12,24 @@ const CHECK_COLUMNS = kx.cols("pr_checks", "pc");
 /** The stored checks row of each PR. With `checksOnlyIfNotGreen` the check list is read only where `overall` is "failure" or "pending", where optional checks can change the reading (null elsewhere). */
 export async function loadChecks(db: Db, keys: KeySource, o?: { checksOnlyIfNotGreen?: boolean }): Promise<Map<RefKey, PrChecksView>> {
   const q = queryDb(db);
-  const cols = (CHECK_COLUMNS as readonly string[]).filter((c) => c !== "pc.checks");
-  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(
-    (joinKeys(db, q.k.selectFrom("pr_checks as pc"), k, "pc") as AnyQ).select((eb: kx.AnyEb) => [
-      ...cols.map((c) => eb.ref(c).as(c.slice(3))),
-      (o?.checksOnlyIfNotGreen ? eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end() : eb.ref("pc.checks")).as("checks"),
-    ] as never), { label: "mirror.loadChecks" })));
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(checksQuery(db, k, o), { label: "mirror.loadChecks" })));
   const out = new Map<RefKey, PrChecksView>();
-  for (const rows of parts) for (const r of rows as PrChecksView[]) out.set(refKey(r.repo, r.number), r);
+  for (const rows of parts) checksFrom(rows, out);
+  return out;
+}
+
+/** loadChecks' statement for one chunk of keys. */
+export function checksQuery(db: Db, keys: KeySource, o?: { checksOnlyIfNotGreen?: boolean }): AnyQ {
+  const cols = (CHECK_COLUMNS as readonly string[]).filter((c) => c !== "pc.checks");
+  return (joinKeys(db, queryDb(db).k.selectFrom("pr_checks as pc"), keys, "pc") as AnyQ).select((eb: kx.AnyEb) => [
+    ...cols.map((c) => eb.ref(c).as(c.slice(3))),
+    (o?.checksOnlyIfNotGreen ? eb.case().when("pc.overall", "in", ["failure", "pending"]).then(eb.ref("pc.checks")).end() : eb.ref("pc.checks")).as("checks"),
+  ] as never);
+}
+
+/** Adds the rows of checksQuery to `out`, by ref. */
+export function checksFrom(rows: readonly unknown[], out = new Map<RefKey, PrChecksView>()): Map<RefKey, PrChecksView> {
+  for (const r of rows as PrChecksView[]) out.set(refKey(r.repo, Number(r.number)), r);
   return out;
 }
 
@@ -63,17 +73,26 @@ export async function loadRepoCiSignals(db: Db, repos?: string[]): Promise<Map<s
   const out = new Map<string, RepoCiSignals>();
   if (repos && !repos.length) return out;
   const q = queryDb(db);
-  const signals = (c: AnyQ) => (q.k.selectFrom(c.as("c") as never) as AnyQ).select((eb: kx.AnyEb) => ["c.repo", eb.fn.countAll<number>().as("rows"),
-    eb.fn.sum<number>(eb.case().when(eb.or([eb("c.overall", "is", null), eb("c.overall", "=", "none")])).then(eb.lit(0)).else(eb.lit(1)).end()).as("reported")]).groupBy("c.repo");
   // A named repo's newest rows through the index pr_checks_repo_fetched, one statement per repo (one wave inside `together`):
   // the repo's other PRs are not read.
   const parts = repos
-    ? await Promise.all(repos.map((repo) => q.all(signals(q.k.selectFrom("pr_checks").select(["repo", "overall"]).where("repo", "=", repo).orderBy("fetched_at", "desc").limit(NO_CI_SAMPLE) as AnyQ), { label: "mirror.loadRepoCiSignals" })))
-    : [await q.all(signals((q.k.selectFrom((eb) => eb.selectFrom("pr_checks").select(["repo", "overall", (e) => e.fn.agg<number>("row_number", []).over((o) => o.partitionBy("repo").orderBy("fetched_at", "desc")).as("n")]).as("r"))
+    ? await Promise.all(repos.map((repo) => q.all(repoCiSignalsQuery(db, repo), { label: "mirror.loadRepoCiSignals" })))
+    : [await q.all(signalsOf(db, (q.k.selectFrom((eb) => eb.selectFrom("pr_checks").select(["repo", "overall", (e) => e.fn.agg<number>("row_number", []).over((o) => o.partitionBy("repo").orderBy("fetched_at", "desc")).as("n")]).as("r"))
       .selectAll() as AnyQ).where("r.n", "<=", NO_CI_SAMPLE)), { label: "mirror.loadRepoCiSignals" })];
-  const rows = parts.flat() as { repo: string; rows: number; reported: number }[];
-  for (const r of rows) out.set(r.repo, { known: true, noCi: Number(r.reported) === 0 });
-  for (const repo of repos ?? []) if (!out.has(repo)) out.set(repo, { known: false, noCi: false });
+  return repoCiSignalsFrom(parts.flat(), repos ?? [], out);
+}
+
+const signalsOf = (db: Db, c: AnyQ) => (queryDb(db).k.selectFrom(c.as("c") as never) as AnyQ).select((eb: kx.AnyEb) => ["c.repo", eb.fn.countAll<number>().as("rows"),
+  eb.fn.sum<number>(eb.case().when(eb.or([eb("c.overall", "is", null), eb("c.overall", "=", "none")])).then(eb.lit(0)).else(eb.lit(1)).end()).as("reported")]).groupBy("c.repo");
+
+/** One named repo's signal (loadRepoCiSignals' statement per repo). */
+export const repoCiSignalsQuery = (db: Db, repo: string): AnyQ =>
+  signalsOf(db, queryDb(db).k.selectFrom("pr_checks").select(["repo", "overall"]).where("repo", "=", repo).orderBy("fetched_at", "desc").limit(NO_CI_SAMPLE) as AnyQ);
+
+/** The signals of repoCiSignalsQuery's rows; each of `repos` with no row is unknown. */
+export function repoCiSignalsFrom(rows: readonly unknown[], repos: readonly string[], out = new Map<string, RepoCiSignals>()): Map<string, RepoCiSignals> {
+  for (const r of rows as { repo: string; rows: number; reported: number }[]) out.set(r.repo, { known: true, noCi: Number(r.reported) === 0 });
+  for (const repo of repos) if (!out.has(repo)) out.set(repo, { known: false, noCi: false });
   return out;
 }
 
@@ -186,8 +205,17 @@ export async function removeDiffFacts(db: Db, heads: DiffFactsKey[]): Promise<vo
 export async function loadGates(db: Db, keys: KeySource): Promise<Map<RefKey, Gate>> {
   const q = queryDb(db);
   const out = new Map<RefKey, Gate>();
-  const parts = await Promise.all(keyChunks(keys).map((k) => q.all((joinKeys(db, q.k.selectFrom("review_gates as g"), k, "g") as AnyQ).select(GATE_COLUMNS.map((c) => `g.${c}`) as never), { label: "mirror.loadGates" })));
-  for (const rows of parts) for (const r of rows as Gate[]) out.set(refKey(r.repo, r.number), r);
+  const parts = await Promise.all(keyChunks(keys).map((k) => q.all(gatesQuery(db, k), { label: "mirror.loadGates" })));
+  for (const rows of parts) gatesFrom(rows, out);
+  return out;
+}
+
+/** loadGates' statement for one chunk of keys. */
+export const gatesQuery = (db: Db, keys: KeySource): AnyQ => (joinKeys(db, queryDb(db).k.selectFrom("review_gates as g"), keys, "g") as AnyQ).select(GATE_COLUMNS.map((c) => `g.${c}`) as never);
+
+/** Adds the rows of gatesQuery to `out`, by ref. */
+export function gatesFrom(rows: readonly unknown[], out = new Map<RefKey, Gate>()): Map<RefKey, Gate> {
+  for (const r of rows as Gate[]) out.set(refKey(r.repo, Number(r.number)), r);
   return out;
 }
 const GATE_COLUMNS = ["repo", "number", "blocked", "by_login", "reviews", "read_at", "failures", "failed_at"] as const;

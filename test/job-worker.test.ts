@@ -1,7 +1,9 @@
 // The job worker (src/jobworker/main.ts) on the parking tests' task fixtures (test/park-steps.ts), with in-process workers that
 // stand for two pods: they claim disjoint jobs, also when their claims run at once; a job whose lease ran out is taken back by
-// another worker as a crash resume, and the old holder's next renewal stops its run without recording an end; a stop parks or
-// resumes its jobs and gives their leases up; under job_host `runner` a worker claims nothing.
+// another worker as a crash resume, but a worker in the runner's process neither takes back nor claims a job the runner runs or has
+// not recorded the end of; the old holder's next renewal stops its run without recording an end; a stop parks or
+// resumes its jobs and gives their leases up; under job_host `runner` a worker claims nothing, and under `workers` it claims only
+// the jobs the runner dispatched.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -13,12 +15,13 @@ import { SCRATCH } from "./scratch.ts";
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./park-steps.ts", import.meta.url));
 const { insertRun, insertTask, loadRun, moveTask } = await import("../src/data/task/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
-const { loadJobWorkers } = await import("../src/data/jobs/index.ts");
+const { dispatchJobs, loadJobWorkers } = await import("../src/data/jobs/index.ts");
 const { allocation } = await import("../src/agents/call.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { JobWorker } = await import("../src/jobworker/main.ts");
+const { currentScope } = await import("../src/runner/job-scope.ts");
 const { HEAD, REPORT, item } = await import("./park-steps.ts");
 const { testDatabase } = await import("./test-db.ts");
 
@@ -46,8 +49,8 @@ async function world(o: { host?: "runner" | "workers" | null; park?: boolean } =
     ...(o.park ? [{ key: "runner_park", value: "1" }, { key: "workspace_tool_host", value: "pool" }] : [])], "test");
   const lines: string[] = [];
   const workers: Worker[] = [];
-  const worker = async (holder: string, room = 4): Promise<Worker> => {
-    const w = new JobWorker({ db: t.dialect === "postgres" ? await t.open({ app: true }) : db, dbTarget: t.target, logs: join(dir, "logs"), holder, room, killAfterMs: 5000, log: (l) => lines.push(`${holder} ${l}`) });
+  const worker = async (holder: string, room = 4, alsoMine?: (id: number) => boolean, times: { killAfterMs?: number; settleMs?: number; pollMs?: number } = {}): Promise<Worker> => {
+    const w = new JobWorker({ db: t.dialect === "postgres" ? await t.open({ app: true }) : db, dbTarget: t.target, logs: join(dir, "logs"), holder, room, killAfterMs: 5000, ...times, log: (l) => lines.push(`${holder} ${l}`), ...(alsoMine && { alsoMine }) });
     workers.push(w);
     return w;
   };
@@ -68,9 +71,16 @@ async function world(o: { host?: "runner" | "workers" | null; park?: boolean } =
   return { t, db, lines, worker, row, until, close };
 }
 
-/** A queued job of a step that returns at once, one per repo so their claims do not block each other. */
-async function queueIdle(db: Db, repo: string): Promise<number> {
-  return Number((await db.get(db.k.insertInto("jobs").values({ step: "read", params: "{}", repo, requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+/** Dispatches job `id` to the job workers, as the runner's start pass under job_host `workers` does. */
+async function dispatch(db: Db, id: number): Promise<number> {
+  await dispatchJobs(db, [{ id, rank: id }]);
+  return id;
+}
+
+/** A queued job of a step that returns at once, one per repo so their claims do not block each other; dispatched unless `dispatched` is false. */
+async function queueIdle(db: Db, repo: string, dispatched = true): Promise<number> {
+  const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "read", params: "{}", repo, requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+  return dispatched ? await dispatch(db, id) : id;
 }
 
 /** A running review task whose run a Task Runner of bob's claimed, and its queued task job (resumed: the run was claimed before it). */
@@ -80,7 +90,7 @@ async function taskJob(db: Db) {
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, CLAIMED);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: CLAIMED }));
   const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
-  const jobId = Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: task.id }), requested_by: "core", requested_at: new Date().toISOString(), state: "queued", resumes: 1 }).returning("id")))!.id);
+  const jobId = await dispatch(db, Number((await db.get(db.k.insertInto("jobs").values({ step: "task", params: JSON.stringify({ task: task.id }), requested_by: "core", requested_at: new Date().toISOString(), state: "queued", resumes: 1 }).returning("id")))!.id));
   const calls = async () => await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "consumed_at"]).where("job_id", "=", jobId).orderBy("id"));
   const lease = async () => (await claimCall(db, bob, { requestId: `c-${Math.random()}`, protocol: PROTOCOL_VERSION, helperVersion: "1.2.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } }, async () => true)).lease;
   const jobEnds = async () => Number((await db.get(db.k.selectFrom("task_runs").select("job_ends").where("id", "=", run.id)))!.job_ends);
@@ -145,11 +155,41 @@ test("a job whose holder is gone is taken back by another worker once its lease 
   }
 });
 
+test("a worker in the runner's process does not take back a job the runner runs whose lease ran out", async () => {
+  const w = await world({ host: "runner" });
+  try {
+    const id = await queueIdle(w.db, "r1");
+    await w.db.run(w.db.k.updateTable("jobs").set({ state: "running", held_by: "runner:1", held_until: "2000-01-01T00:00:00.000Z", hold_epoch: 1 }).where("id", "=", id));
+    await (await w.worker("runner:1", 4, (job) => job === id)).pass();
+    const r = await w.row(id);
+    assert.deepEqual([r.state, r.held_by, Number(r.crash_resumes)], ["running", "runner:1", 0]);
+  } finally {
+    await w.close();
+  }
+});
+
+test("a worker in the runner's process claims no woken job the runner has not recorded the end of", async () => {
+  const w = await world();
+  try {
+    const id = await queueIdle(w.db, "r1");
+    // The job parked in the runner and was woken before the runner recorded its end: alsoMine still counts it.
+    let theirs = true;
+    const a = await w.worker("runner:1", 4, (job) => theirs && job === id);
+    assert.deepEqual(await a.pass(), []);
+    const r = await w.row(id);
+    assert.deepEqual([r.state, r.held_by], ["queued", null]);
+    theirs = false;
+    assert.deepEqual(await a.pass(), [id], "once the runner recorded its end, the worker claims it");
+  } finally {
+    await w.close();
+  }
+});
+
 test("a worker whose job another worker took back stops its run at its next renewal and records no end", async () => {
   const w = await world();
   try {
     // A job that runs until it is stopped.
-    const id = Number((await w.db.get(w.db.k.insertInto("jobs").values({ step: "test-park-sibling", params: JSON.stringify({ job: 999_999 }), requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id);
+    const id = await dispatch(w.db, Number((await w.db.get(w.db.k.insertInto("jobs").values({ step: "test-park-sibling", params: JSON.stringify({ job: 999_999 }), requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id));
     const a = await w.worker("pod-a:1"), b = await w.worker("pod-b:1");
     assert.deepEqual(await a.pass(), [id]);
     // Pod a stalled past its lease; meanwhile pod b took the job back and claimed it.
@@ -167,6 +207,49 @@ test("a worker whose job another worker took back stops its run at its next rene
     assert.deepEqual([r.state, r.held_by, Number(r.hold_epoch), Number(r.crash_resumes)], ["running", "pod-b:1", 2, 1], "the old holder recorded no end");
     assert.ok(b.host.running.has(id), "the job runs on in the other worker");
   } finally {
+    await w.close();
+  }
+});
+
+test("an in-process job killed while its step never yields makes its worker stuck: it claims nothing more, and serve exits once its other jobs have ended", async () => {
+  const w = await world();
+  const ac = new AbortController();
+  try {
+    const held = await queueIdle(w.db, "r1");
+    // A job that runs until it is stopped.
+    const sibling = await dispatch(w.db, Number((await w.db.get(w.db.k.insertInto("jobs").values({ step: "test-park-sibling", params: JSON.stringify({ job: 999_999 }), requested_by: "boss", requested_at: new Date().toISOString(), state: "queued" }).returning("id")))!.id));
+    const a = await w.worker("pod-a:1", 4, undefined, { killAfterMs: 100, settleMs: 200, pollMs: 50 });
+    // The held job's opening load never returns: its stop waits for it forever, so its run's `done` never resolves.
+    const meter = a.db.meter.bind(a.db);
+    a.db.meter = <T>(fn: () => Promise<T>) => currentScope()?.jobId === held ? new Promise<never>(() => {}) : meter(fn);
+    assert.deepEqual((await a.pass()).sort((x, y) => x - y), [held, sibling]);
+    await w.db.run(w.db.k.updateTable("jobs").set({ cancel_requested_at: new Date().toISOString() }).where("id", "=", held));
+    // Stopped, then killed after its kill time: its end is recorded although its step still runs.
+    const end = Date.now() + 30_000;
+    while (!a.stuck) {
+      if (Date.now() > end) throw new Error(`the killed job never made its worker stuck; workers' log:\n${w.lines.join("\n")}`);
+      await a.pass();
+      await sleep(20);
+    }
+    assert.notEqual((await w.row(held)).state, "running", "the kill recorded the held job's end");
+    assert.ok(!a.host.running.has(held));
+    assert.ok(a.host.running.has(sibling), "the other job runs on");
+    const queued = await queueIdle(w.db, "r2");
+    assert.deepEqual(await a.pass(), [], "a stuck worker claims nothing");
+    assert.equal((await w.row(queued)).state, "queued");
+    assert.equal(Number((await w.row(held)).hold_epoch), 1, "the killed job was not claimed again beside its old run");
+
+    let served = false;
+    const serving = a.serve(ac.signal).then(() => { served = true; });
+    await sleep(300);
+    assert.equal(served, false, "serve goes on while another job runs");
+    await w.db.run(w.db.k.updateTable("jobs").set({ cancel_requested_at: new Date().toISOString() }).where("id", "=", sibling));
+    await Promise.race([serving, sleep(30_000).then(() => { throw new Error(`serve did not exit; workers' log:\n${w.lines.join("\n")}`); })]);
+    assert.equal(a.host.running.size, 0, "serve exited once the other job had ended");
+    assert.notEqual((await w.row(sibling)).state, "running");
+    assert.equal(Number((await w.row(held)).hold_epoch), 1, "nor claimed again while serve ran");
+  } finally {
+    ac.abort();
     await w.close();
   }
 });
@@ -216,3 +299,17 @@ for (const host of ["runner", null] as const) {
     }
   });
 }
+
+test("a worker claims only dispatched jobs: one the runner has not dispatched stays queued", async () => {
+  const w = await world();
+  try {
+    const held = await queueIdle(w.db, "r1", false);
+    const a = await w.worker("pod-a:1");
+    assert.deepEqual(await a.pass(), []);
+    assert.equal((await w.row(held)).state, "queued");
+    await dispatch(w.db, held);
+    assert.deepEqual(await a.pass(), [held], "dispatched, it is claimed");
+  } finally {
+    await w.close();
+  }
+});

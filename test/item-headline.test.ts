@@ -1,11 +1,11 @@
-// The headline the GitHub status comment shows is built from the state sentence's parts, never read back from its text. For every
-// state, wait and question it is the sentence's first clause without parenthesised details, so the comment is not edited when a
-// count, a runner or what ends a wait changes.
+// The headline (View.headline) is built from the state sentence's parts, never read back from its text. For every state, wait and
+// question it is the sentence's first clause without parenthesised details. The public form (View.public), which the status
+// comment, the merge check and Discord show, is built the same way and must not change with a count, a runner or what ends a wait.
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { ItemRow, Question, Wait } from "../src/item/contract.ts";
 import type { Task } from "../src/task/contract.ts";
-import { headline, stateSaid } from "../src/item/line.ts";
+import { headline, publicLine, stateSaid } from "../src/item/line.ts";
 
 const since = "2026-11-23T14:02:00.000Z";
 const until = "2026-11-23T15:00:00.000Z";
@@ -36,8 +36,11 @@ const waits: Wait[] = [
   { kind: "runner", ref: "any", since, detail: { task: "fix", why: "not-opted-in" } },
   { kind: "pod", ref: "workspace:r", since, detail: { pool: "workspace" } },
   { kind: "pod", ref: "workspace:r", since, detail: { pool: "workspace", unhealthy: "rust" } },
-  ...(["mergeable", "rate-limit", "log", "changes-requested", "mirror", "deps"] as const).map((what): Wait => ({ kind: "github", ref: "budget:merge", since, detail: { what, reason: "computing" } })),
+  ...(["mergeable", "rate-limit", "log", "changes-requested", "mirror", "ci-read", "deps"] as const).map((what): Wait => ({ kind: "github", ref: "budget:merge", since, detail: { what, reason: "computing" } })),
   { kind: "github", ref: "budget:merge", since, detail: { what: "budget" } },
+  { kind: "github", ref: "budget:merge", since, detail: { what: "mirror", reason: "computing", until } },
+  { kind: "github", ref: "budget:merge", since, detail: { what: "mirror", reason: "The diff at abcdef1 could not be read: GitHub 502; it is read again" } },
+  { kind: "github", ref: "item:r#2", since, detail: { what: "ci-read", head, reason: "CI at abcdef1 is not read yet", until } },
   ...(["merge", "fork-runs", "close", undefined]).map((subject): Wait => ({ kind: "github", ref: "item:r#2", since, detail: { what: "refused", reason: "a rule", subject } } as Wait)),
   { kind: "github", ref: "item:up#3", since, detail: { what: "upstream", item: { repo: "up", number: 3 }, branch: "main", reason: "not yet" } },
   { kind: "github", ref: "item:up#3", since, detail: { what: "upstream", item: { repo: "up", number: 3 } } },
@@ -70,7 +73,7 @@ const questions = [
 ];
 
 const task = (kind: Task["kind"], scope: string | null = null): Task => ({ kind, scope } as unknown as Task);
-const tasks = [task("review"), task("review", "delta"), task("review", "final"), task("review", "post-merge"), task("review", "issue"), task("fix"), task("ci-fix"),
+const tasks = [task("review"), task("review", "delta"), task("review", "final"), task("review", "post-merge"), task("review", "pre-merge"), task("review", "fix-check"), task("review", "issue"), task("fix"), task("ci-fix"),
   task("conflict"), task("update"), task("implement"), task("do", "push"), task("do", "read-only")];
 
 const row = (r: Partial<ItemRow>): ItemRow => ({ state: "idle", goal: null, wait: null, parked: null, mergeStarted: null, ...r } as unknown as ItemRow);
@@ -105,4 +108,26 @@ test("a changing count, runner or time leaves the headline as it is", () => {
   assert.equal(held("14:02"), held("15:30"));
   const working = (runner: string | null) => headline(stateSaid(row({ state: "working" }), { ...none, task: task("implement"), runner }));
   assert.equal(working("mira"), working(null));
+});
+
+test("a changing count, runner or time leaves the public form as it is", () => {
+  const ci = (running: number) => publicLine(stateSaid(row({ state: "waiting", wait: { kind: "ci", ref: "batch:4", since, detail: { head, running, total: 7, batch: 4 } } }), none));
+  assert.equal(ci(2), ci(5));
+  const held = (time: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: task("fix"), runner: "mira", held: `Waiting for mira's Task Runner (login renews at ${time} UTC)` }));
+  assert.equal(held("14:02"), held("15:30"));
+  const claimed = (runner: string) => publicLine(stateSaid(row({ state: "working" }), { ...none, task: task("implement"), runner }));
+  assert.equal(claimed("mira"), claimed("ann"));
+  // A retry that only moves its time edits neither the status comment nor the merge check; the item page still shows the time.
+  const retries: Record<string, (u: string) => Wait> = {
+    car: (u) => ({ kind: "ci", ref: "batch:4", since, detail: { head, running: 0, total: 0, batch: 4, held: "GitHub refused the push", until: u, car: { index: 2, of: 3, minutesLeft: 15 } } } as Wait),
+    merge: (u) => ({ kind: "backoff", ref: "item:r#2", since, until: u, detail: { merge: "GitHub said try later" } } as Wait),
+    ci: (u) => ({ kind: "backoff", ref: "item:r#2", since, until: u, detail: { ci: "The build could not run" } } as Wait),
+  };
+  const generic = publicLine(stateSaid(row({ state: "waiting", wait: { kind: "backoff", ref: "task:1", since, until, detail: { taskId: 1, infraFailures: 1 } } as Wait }), none));
+  for (const [name, wait] of Object.entries(retries)) {
+    const [before, after] = ["2026-11-23T15:00:00.000Z", "2026-11-23T15:10:00.000Z"].map((u) => stateSaid(row({ state: "waiting", wait: wait(u) }), none));
+    assert.equal(publicLine(before!), publicLine(after!), name);
+    assert.notEqual(headline(before!), headline(after!), name);
+    assert.notEqual(publicLine(before!), generic, name);
+  }
 });

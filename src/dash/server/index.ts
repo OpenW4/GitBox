@@ -36,7 +36,7 @@ import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
-import { appPermission } from "../../remote/permission.ts";
+import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
 import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
@@ -53,6 +53,7 @@ import { withdrawGoneCalls } from "../../data/runners/index.ts";
 import { ClaimWaits, heldMsOf } from "../../remote/claim-wait.ts";
 import { scaled, TIME_SCALE } from "../../remote/time-scale.ts";
 import { isBusy } from "../../db.ts";
+import { commandBusyLine, gaveUpOnContention } from "../../commands/request.ts";
 import { hasFreshRunner, parseStatus, storeStatus } from "../../remote/helpers.ts";
 import { addressKey, parseLoginStart, pollLogin, startLogin } from "../../remote/device-login.ts";
 import { ENCODINGS, LIVE_BATCH_MAX, ROUTES, toolContent, TRANSCRIPT_MAX, type ClaimReply, type LoginPollReply, type LoginStartReply, type StatusReply, type ToolReply } from "../../remote/protocol.ts";
@@ -749,10 +750,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const api = (req.url ?? "").startsWith("/api/");
       if (e instanceof HttpError) return send(res, nonce, api ? apiError(e.status, e.message) : errorPage(nonce, e.status, "Request refused", e.message));
       // The database stayed locked past the connection's busy timeout (the helper routes wait only briefly): try again shortly.
-      if (isBusy(e)) {
+      // A command's write can also give up on a deadlock or serialization failure.
+      const command = req.method === "POST" && (req.url ?? "").split("?")[0] === "/api/v2/request";
+      if (isBusy(e) || (command && gaveUpOnContention(e))) {
         if (res.headersSent) return void res.destroy();
         res.writeHead(503, secure({ "cache-control": "no-store", "content-type": "application/json; charset=utf-8", "retry-after": String(BUSY_RETRY_S) }, "default-src 'none'"));
-        return void res.end(JSON.stringify({ error: "the database is busy; try again shortly" }));
+        // A command's write rolled back after request()'s own retries: say what was recorded, so the person knows what to send again.
+        return void res.end(JSON.stringify({ error: command ? commandBusyLine(e) : "the database is busy; try again shortly" }));
       }
       console.error(`${req.method} ${(req.url ?? "").split("?")[0]}: ${(e as Error).stack ?? e}`);
       if (!res.headersSent) send(res, nonce, api ? apiError(500, "server error; it is logged") : errorPage(nonce, 500, "Something went wrong", "The error is logged on the server."));
@@ -876,7 +880,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         }
         if (await user.canWrite(repo)) return true;
         const why = await user.permissionError?.(repo);
-        if (!why) return false;
+        // A login with no live session that the app cannot read is passed over without holding the claim, as a no.
+        if (!why || why === unreadWhy(login, repo)) return false;
         if (await cachedWrite(rdb, login, repo, PERM_READ_TTL)) return true;
         errors.set(repo, why);
         return false;
@@ -945,14 +950,14 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const failed = errors as Map<string, string> | null;
         if (!out.lease && out.reason === undefined && failed?.size) out.reason = [...failed.values()][0];
         // How long the claim waited for a call, so a latency measurement can leave it out.
-        return reply(200, { ...out, encodings: [...ENCODINGS], ...(await servedHelperVersion().then((v) => v && { currentHelper: v }, () => undefined)) } satisfies ClaimReply, { "x-held-ms": String(heldMsOf(out)) });
+        return reply(200, { ...out, encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies ClaimReply, { "x-held-ms": String(heldMsOf(out)) });
       }
       if (path === ROUTES.status) {
         const caller = await runner();
         if (!caller) return;
         if (!remoteStatusLimit.allow(String(caller.tokenId))) return tooMany();
         await storeStatus(db, caller.tokenId, caller.login, parseStatus(await readRemoteJson(req)));
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS] } satisfies StatusReply);
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {
@@ -1083,6 +1088,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const { mtimeMs } = await stat(HELPER_FILE);
     if (helperVersionCache?.mtimeMs !== mtimeMs) helperVersionCache = { mtimeMs, version: /export const HELPER_VERSION = "([^"]+)"/.exec(await readFile(HELPER_FILE, "utf8"))?.[1] ?? null };
     return helperVersionCache.version;
+  }
+
+  /** The `currentHelper` field of the claim and status replies: the served runner version, or nothing when it cannot be read. */
+  async function currentHelperField(): Promise<{ currentHelper?: string }> {
+    const v = await servedHelperVersion().catch(() => null);
+    return v ? { currentHelper: v } : {};
   }
 
   /** GET or HEAD of the helper script. */

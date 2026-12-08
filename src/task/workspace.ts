@@ -11,9 +11,12 @@ import type { WorkspaceRow } from "../data/build/index.ts";
 import { updateSession } from "../data/task/index.ts";
 import { listEnvs, sessionEnvProblem } from "../build/envs.ts";
 import { guardedApi, inClusterApi, type KubeApi } from "../build/kube-api.ts";
-import { latestSeedFetch, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
+import { latestSeedFetch, recordNoFetch, recordNoMirror, seedFetchFailure, seedFetchIdle, seedFetchNeed, seedFetchSettled, startSeedFetch } from "../build/workspace-fetch.ts";
 import { availableToolchains, isNodeToolchain, repoToolchain } from "../build/toolchain-choice.ts";
-import { READY_LIMIT_MS, SEED_LIMIT_MS, sourceArchive } from "../build/workspace-launch.ts";
+import { READY_FALLBACK_MS, READY_LIMIT_MS, SEED_LIMIT_MS, sourceBytes, withArchive } from "../build/workspace-launch.ts";
+import { WakeWatch, wakeListening } from "../data/jobs/index.ts";
+import { CloneIncompleteError, isCloneIncompleteText, missingObjects, type RepairFetch } from "../build/clone-repair.ts";
+import { isSourceTooLargeText, sourceLimit, SourceTooLargeError } from "../build/source-limit.ts";
 import {
   createWorkspace, describeHeader, endWorkspace, execWs, getWorkspace, ITEM_SESSION_WORKSPACE_OWNER, LIVE_STATES, reseedWorkspace, RESUME_TRIES, resumeWorkspace,
   type WorkspaceStateName,
@@ -48,14 +51,24 @@ export type DependencyFetch = { state: "unchanged" } | { state: "no-mirror" } | 
  * for no longer runs (cancelled, superseded): the ready wait and the dependency fetch call it, so a stopped task gives back its
  * claimed run and its workspace slot at once.
  */
-export type WorkspaceEnv = { db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void> };
+export type WorkspaceEnv = {
+  db: Db; api: KubeApi; log: (line: string) => void; now?: () => number; pollMs?: number; stop?: () => Promise<void>;
+  /** The size of the source at a commit as the source size limit measures it (default: src/build/workspace-launch.ts sourceBytes). */
+  sourceBytes?: (repo: string, sha: string) => Promise<number>;
+  /** How a repair of AutoCraft's clone fetches a commit (src/build/clone-repair.ts; default from GitHub). */
+  repairFetch?: RepairFetch;
+};
 
 /**
  * A task run's own workspace across its job's ends: `own` is the workspace the run noted before (its job parked or restarted
  * before its first model call), which the run takes as made at its seed; `requested` notes a workspace on the run as soon as
  * it is requested, so the run's next job finds it while it starts.
  */
-export type RunWorkspace = { own?: string | null; requested?: (id: string) => Promise<void> };
+export type RunWorkspace = {
+  own?: string | null; requested?: (id: string) => Promise<void>;
+  /** The wake key of what the ready wait's `stop` checks (the task's stop, wakeKey.task): its wake ends the wait at once. */
+  stopKey?: string;
+};
 
 /** A session's pod lives this long from its start; the session sweep (src/task/session.ts sweepSessions) ends sessions of stopped items sooner. */
 export const SESSION_WORKSPACE_DEADLINE_SEC = 24 * 3600;
@@ -64,7 +77,6 @@ export const INPUT_DIR = "/work/inputs";
 const SRC = "/work/src";
 const SHA = /^[0-9a-f]{40}$/;
 const short = (s: string) => s.slice(0, 8);
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** The cluster API, guarded by the database fence; a box that is not in the cluster has none (infra, layer cluster). */
 export function clusterApi(db: Db): KubeApi {
@@ -87,10 +99,16 @@ export async function sessionEnv(db: Db): Promise<string> {
 /**
  * A workspace ready at `seed.ref` for the session, recorded on the session as its workspace and head. The session's live one is
  * resumed when parked and reseeded at the seed, so every task starts from a clean tree (follow-up turns of a task keep theirs,
- * as they call this once); the reseed first waits for a seed fetch still running on the workspace (seedFetchSettled). A lost
+ * as they call this once); the reseed first waits for a seed fetch still running on the workspace, except one whose job has
+ * exited, which it fails when it can release it (seedFetchSettled); otherwise it waits for that row too. A lost
  * one, or one whose reseed failed, is ended and made again once. A workspace that does not get
  * ready within the ready limit, or fails, is an infra failure of layer workspace. The run's `own` workspace (RunWorkspace), when it is
- * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet.
+ * the session's live one at this seed, is taken as made: never reseeded, since nothing ran in its tree yet; a run woken before its
+ * first call keeps the seed that workspace was requested at (requestedBase), which is what makes it this seed. A source over the repo's
+ * size limit (src/build/source-limit.ts) throws SourceTooLargeError before a workspace is made or reseeded, and when the seed
+ * refused it: no other workspace is made for it. So is a commit AutoCraft's clone lacks objects of that a repair of the clone did
+ * not bring (CloneIncompleteError, src/build/clone-repair.ts): thrown by the size measure before a workspace is made, by the
+ * reseed, and when the seed of a workspace made here failed on it and the clone still lacks them.
  */
 export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env?: WorkspaceEnv, run: RunWorkspace = {}): Promise<WorkspaceRef> {
   const at = seed.ref;
@@ -99,8 +117,26 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   const stop = e.stop ?? (async () => {});
   const now = e.now ?? Date.now;
   const repo = session.item.repo;
+  const repair = e.repairFetch ? { fetch: e.repairFetch } : {};
+  const measure = e.sourceBytes ?? ((r: string, sha: string) => sourceBytes(r, sha, repair));
+  // A source over the repo's limit gets no workspace: SourceTooLargeError, which the run ends on (src/task/session.ts runTask).
+  // A measure that fails leaves the check to the seed, which refuses the same source (src/build/workspace-launch.ts seed). A clone
+  // that lacks objects of the commit after the measure's repair gets no workspace either: CloneIncompleteError, the run's end too.
+  const sizeCheck = async (o: { failed?: true } = {}): Promise<void> => {
+    let bytes: number;
+    try {
+      bytes = await measure(repo, at);
+    } catch (err) {
+      if (err instanceof CloneIncompleteError) throw err;
+      e.log(`item session ${session.id}: the source at ${short(at)} could not be measured${o.failed ? "" : "; the seed checks it"}: ${(err as Error).message}`);
+      return;
+    }
+    const limit = await sourceLimit(db, repo);
+    if (bytes > limit.bytes) throw new SourceTooLargeError(repo, at, bytes, limit);
+  };
   let made = false;
   const make = async (why: string | null): Promise<number> => {
+    await sizeCheck();
     if (session.workspaceId !== null) await endWorkspace(db, Number(session.workspaceId), now());
     const envId = await sessionEnv(db);
     // Under the session's own domain, not the workspace slots' or the item's: the claim that started the run counted its slot as
@@ -121,28 +157,35 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   };
 
   const cur = session.workspaceId !== null ? await getWorkspace(db, Number(session.workspaceId)) : undefined;
-  // A workspace made in another toolchain than the repo's now (its image, its dependencies) is not taken again.
-  const toolchain = cur ? (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain : null;
-  const usable = !!cur && cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  const { usable, toolchain } = await takenAgain(db, repo, cur);
   let id = usable ? cur!.id : await make(!cur ? null : cur.toolchain !== toolchain && cur.repo === repo ? `workspace ${cur.id} was made in ${cur.toolchain}, the repo builds in ${toolchain}` : `workspace ${cur.id} was ${cur.state}`);
-  // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's.
+  // The run's own workspace: lost, a new one is made as for any session; ready, its tree is the seed's. A run woken before its
+  // first call asks for it at the commit it was requested at (src/task/session.ts pinnedSeed), so a default branch that moved
+  // meanwhile does not reseed its unused tree.
   let own = usable && run.own != null && run.own === String(cur!.id) && cur!.base_sha === at;
   if (own) {
     e.log(`item session ${session.id}: workspace ${cur!.id} goes on for the run that requested it (${cur!.state})`);
   }
   let seeded: { dependencies: DependencyFetch; upstreams?: UpstreamClones };
-  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree.
+  // A seed fetch an earlier task left running on the workspace, in this process or another, ends before the reseed swaps its tree;
+  // one whose job has exited loses its fetch pod and is failed instead.
   if (usable && !own) {
     await seedFetchSettled(db, id, {
-      stop, now, ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
+      api: e.api, stop, now, log: (line) => e.log(`item session ${session.id}: ${line}`), ...(e.pollMs !== undefined && { pollMs: e.pollMs }),
       onWait: () => e.log(`item session ${session.id}: workspace ${id} waits for its seed fetch to end before the reseed`),
     });
   }
   for (;;) {
-    const ready = await readyRow(e, id);
+    const ready = await readyRow(e, id, { ...(run.stopKey && { keys: [run.stopKey] }) });
     // A workspace a stop ended reads as lost: the stop, never a new workspace.
     await stop();
     if ("lost" in ready) {
+      // A seed refused for the source's size (the limit was lowered since the check, or the check could not measure): measured
+      // again, it is the size's end while the source is still over the limit.
+      if (made && isSourceTooLargeText(ready.lost)) await sizeCheck({ failed: true });
+      // A seed that failed on objects AutoCraft's clone lacks after its repair: while the clone still lacks them, the run ends on
+      // that, not on the workspace layer, and no other workspace is made for the same commit.
+      if (made && isCloneIncompleteText(ready.lost)) await stillIncomplete(repo, at);
       if (made) throw new InfraError("workspace", ready.lost);
       own = false;
       id = await make(ready.lost);
@@ -157,8 +200,12 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
     await seedFetchIdle(db, id, { ...(e.now && { now: e.now }), ...(e.pollMs !== undefined && { pollMs: e.pollMs }), stop });
     let r: Awaited<ReturnType<typeof reseedWorkspace>>;
     try {
-      r = await reseedWorkspace(db, e.api, id, at, await sourceArchive(repo, at), SEED_LIMIT_MS, now);
+      const reseed = (src: Parameters<typeof reseedWorkspace>[4]) => reseedWorkspace(db, e.api, id, at, src, SEED_LIMIT_MS, now);
+      r = await withArchive(repo, at, await sourceLimit(db, repo), reseed, repair);
     } catch (err) {
+      // A new workspace would refuse the same source, or fail on the same incomplete clone: the workspace stays as it is, and the
+      // run ends on the size or the clone.
+      if (err instanceof SourceTooLargeError || err instanceof CloneIncompleteError) throw err;
       r = { ok: false, outdated: false, reason: `ws reseed: ${(err as Error).message}` };
     }
     await stop();
@@ -175,6 +222,41 @@ export async function workspaceFor(db: Db, session: ItemSession, seed: Seed, env
   return { id: String(id), repo, head: at, dependencies: seeded.dependencies, ...(seeded.upstreams && { upstreams: seeded.upstreams }) };
 }
 
+/**
+ * Whether workspace row `cur` is taken again for a session of `repo`: the same repo, made in the toolchain the repo builds in now
+ * (its image, its dependencies), live, and not parked past its resume tries. `toolchain`: the repo's now, null with no row.
+ */
+async function takenAgain(db: Db, repo: string, cur: WorkspaceRow | undefined): Promise<{ usable: boolean; toolchain: string | null }> {
+  if (!cur) return { usable: false, toolchain: null };
+  const toolchain = (await repoToolchain(db, repo, await availableToolchains(db, cur.env_id))).toolchain;
+  const usable = cur.repo === repo && cur.toolchain === toolchain && LIVE_STATES.includes(cur.state as WorkspaceStateName) && !(cur.state === "parked" && cur.resume_tries >= RESUME_TRIES);
+  return { usable, toolchain };
+}
+
+/**
+ * The commit workspace `id` was requested at, when it is the session's workspace and workspaceFor would take it again: the base a
+ * run woken before its first call keeps (src/task/session.ts pinnedSeed). Null when it is another, lost, or holds no commit.
+ */
+export async function requestedBase(db: Db, session: ItemSession, id: string): Promise<string | null> {
+  if (session.workspaceId !== id) return null;
+  const cur = await getWorkspace(db, Number(id));
+  if (!cur || !(await takenAgain(db, session.item.repo, cur)).usable) return null;
+  return cur.base_sha && SHA.test(cur.base_sha) ? cur.base_sha : null;
+}
+
+/** Throws CloneIncompleteError while AutoCraft's clone of `repo` lacks objects of the tree of `sha`; nothing when it cannot tell. */
+async function stillIncomplete(repo: string, sha: string): Promise<void> {
+  let missing: string[];
+  try {
+    const g = new Git(exec, fixupDir(), repo);
+    await g.init();
+    missing = await missingObjects(g, sha);
+  } catch {
+    return;
+  }
+  if (missing.length) throw new CloneIncompleteError(repo, sha, missing);
+}
+
 /** What a seeded tree gets, side by side: its crates when its lockfiles changed, and the upstream clones when the seed asks. */
 async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams: boolean, asSeeded = false): Promise<{ dependencies: DependencyFetch; upstreams?: UpstreamClones }> {
   const [dependencies, clones] = await Promise.all([fetchIfNeeded(e, w, at, { asSeeded }), upstreams ? cloneUpstreams(e, w) : undefined]);
@@ -185,36 +267,48 @@ async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams
  * The session's workspace `id` as its tree is, with no reseed: a try a restart cut off goes on in the tree its model call works
  * in. Resumed when parked. Null when it is not the session's workspace, or it is lost or will not be ready in time.
  */
-export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv): Promise<WorkspaceRef | null> {
+export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv, row?: WorkspaceRow): Promise<WorkspaceRef | null> {
   if (session.workspaceId !== id || !session.head || !SHA.test(session.head)) return null;
-  const ready = await readyRow(env ?? { db, api: clusterApi(db), log: () => {} }, Number(id));
+  const e = env ?? { db, api: clusterApi(db), log: () => {} };
+  // A row read a moment ago (the run's wake, src/task/run-rows.ts) that is ready needs no second read.
+  if (row?.state === "ready" && Number(row.id) === Number(id)) return { id, repo: session.item.repo, head: session.head };
+  const ready = await readyRow(e, Number(id));
   return "lost" in ready ? null : { id, repo: session.item.repo, head: session.head };
 }
 
 /**
- * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each poll first calls the
- * env's stop check and logs a change of the workspace's state. While the pod starts, a task run's job may park (src/runner/park.ts):
+ * The ready row of workspace `id`, resuming it when parked; `lost` when it will not be ready in time. Each pass first calls the
+ * env's stop check and logs a change of the workspace's state. A pass waits for the workspace's wake (it left its start,
+ * src/data/build/workspaces.ts moveWorkspaces) or a wake of `keys` (the task's stop), with READY_FALLBACK_MS behind them; while
+ * wakes do not reach the process it polls every `pollMs`. While the pod starts, a task run's job may park (src/runner/park.ts):
  * the workspace leaving its start wakes it, and its resumed run finds the session's workspace here again.
  */
-async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean } = {}): Promise<WorkspaceRow | { lost: string }> {
+async function readyRow(e: WorkspaceEnv, id: number, o: { park?: boolean; keys?: readonly string[] } = {}): Promise<WorkspaceRow | { lost: string }> {
   const now = e.now ?? Date.now;
   const until = now() + READY_LIMIT_MS;
   const park = o.park === false ? null : parkPoint([wakeKey.workspace(id)]);
+  // Made before the first read, so a wake between a read and the next wait ends that wait at once.
+  const watch = new WakeWatch(e.db, [wakeKey.workspace(id), ...(o.keys ?? [])]);
   let seen: string | null = null;
-  for (;;) {
-    await e.stop?.();
-    const w = await getWorkspace(e.db, id);
-    if (!w) return { lost: `workspace ${id} is gone` };
-    if (w.state !== seen) {
-      if (seen !== null) e.log(`workspace ${id}: ${w.state}`);
-      seen = w.state;
+  try {
+    for (;;) {
+      await e.stop?.();
+      const w = await getWorkspace(e.db, id);
+      if (!w) return { lost: `workspace ${id} is gone` };
+      if (w.state !== seen) {
+        if (seen !== null) e.log(`workspace ${id}: ${w.state}`);
+        seen = w.state;
+      }
+      if (w.state === "ready") return w;
+      if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
+      if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
+      if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
+      await park?.(Math.min(until, now() + PARK_RECHECK_MS));
+      // Never past the limit: a workspace that sends no wake is found lost at READY_LIMIT_MS, not a fallback later.
+      await watch.wait(Math.min(wakeListening(e.db) ? READY_FALLBACK_MS : e.pollMs ?? 3000, until + 1 - now()));
     }
-    if (w.state === "ready") return w;
-    if (w.state === "parked" && !await resumeWorkspace(e.db, id, now())) return { lost: `workspace ${id} is parked and could not be resumed${w.error ? `: ${w.error}` : ""}` };
-    if (!LIVE_STATES.includes(w.state as WorkspaceStateName)) return { lost: `workspace ${id} is ${w.state}${w.error ? `: ${w.error}` : ""}` };
-    if (now() > until) return { lost: `workspace ${id} was not ready within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})` };
-    await park?.(Math.min(until, now() + PARK_RECHECK_MS));
-    await sleep(e.pollMs ?? 3000);
+  } finally {
+    watch.off();
   }
 }
 
@@ -238,7 +332,9 @@ async function usable(db: Db, api: KubeApi, id: number): Promise<void> {
  * those of the warm version the target or CARGO_HOME came from, through the environment's crate mirror; a Node tree always, as it
  * has no warm version. It runs beside the model call (startSeedFetch): the session's tools that need the dependencies wait for it,
  * and a fetch that fails does not fail the task: the tool call that waited returns the failure, and the gate's checks on a build
- * pod, which can fetch, stay the check.
+ * pod, which can fetch, stay the check. A tree that needs no fetch, or that cannot be fetched for want of a crate mirror, records a
+ * done or a failed no-mirror seed row (recordNoFetch, recordNoMirror), so the workspace's latest seed fetch row always follows the
+ * current tree: the tools' missing-crates note and a later `asSeeded` call read this tree's state, not an earlier one's.
  */
 export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: string, o: { asSeeded?: boolean } = {}): Promise<DependencyFetch> {
   const db = env.db;
@@ -250,7 +346,11 @@ export async function fetchIfNeeded(env: WorkspaceEnv, w: WorkspaceRow, at: stri
     return last.state === "failed" ? { state: "failed", note: seedFetchFailure(last.output, node) } : { state: "unchanged" };
   }
   const need = await seedFetchNeed(db, w, at);
-  if (need !== "fetch") return { state: need };
+  if (need !== "fetch") {
+    // The row says what this tree's crates are, so a row an earlier tree left (a no-mirror one) no longer speaks for it.
+    await (need === "no-mirror" ? recordNoMirror : recordNoFetch)(db, w.id, SRC, { ...(env.now && { now: env.now }) });
+    return { state: need };
+  }
   await env.stop?.();
   const row = await startSeedFetch(db, env.api, w, SRC, { ...(env.now && { now: env.now }), log: (line) => env.log(`${line} at ${short(at)}`) });
   return { state: "started", row, ...(node && { node: true }) };
@@ -428,7 +528,7 @@ export type WorkspaceDeps = {
   /** `stop` throws once the task no longer runs; the ready wait calls it on every poll. */
   workspaceFor(db: Db, session: ItemSession, seed: Seed, stop?: () => Promise<void>, run?: RunWorkspace): Promise<WorkspaceRef>;
   /** The session's workspace as its tree is (`workspaceAsIs`); a fake without it has none to go on in. */
-  workspaceAsIs?(db: Db, session: ItemSession, id: string): Promise<WorkspaceRef | null>;
+  workspaceAsIs?(db: Db, session: ItemSession, id: string, row?: WorkspaceRow): Promise<WorkspaceRef | null>;
   placeInputs(db: Db, ws: WorkspaceRef, input: SessionInput, files: InputFile[]): Promise<void>;
   /** The commit the pod's own git holds for the workspace's tree (its `base_commit`, not the repository sha it was archived from); throws an InfraError when there is none. A fake without it uses the seed's ref. */
   podCommit?(db: Db, ws: WorkspaceRef): Promise<string>;
@@ -441,7 +541,7 @@ export type WorkspaceDeps = {
 };
 export const workspaceDeps: WorkspaceDeps = {
   workspaceFor: (db, s, seed, stop, run) => workspaceFor(db, s, seed, { db, api: clusterApi(db), log: (line) => console.log(line), ...(stop && { stop }) }, run),
-  workspaceAsIs: (db, s, id) => workspaceAsIs(db, s, id),
+  workspaceAsIs: (db, s, id, row) => workspaceAsIs(db, s, id, undefined, row),
   placeInputs: (db, ws, input, files) => placeInputs(db, ws, input, files),
   podCommit: (db, ws) => podCommit(db, ws),
   restoreTree: (db, ws, base, changed) => restoreTree(db, ws, base, undefined, changed),

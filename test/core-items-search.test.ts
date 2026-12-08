@@ -1,7 +1,7 @@
 // The v2 Items search: pasted item references are a filter for those items; other text matches titles, whatever the case.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { PRESETS, parseItemQuery } from "../src/core/item-query.ts";
+import { PRESETS, parseItemQuery, withTerm } from "../src/core/item-query.ts";
 import { readSearch, searchOf } from "../src/dash/api/v2/items.ts";
 import { loadCoreList } from "../src/data/views/core-items.ts";
 import { countCorePresets } from "../src/data/views/core-query.ts";
@@ -83,4 +83,45 @@ test("wait: lists the items waiting on that kind; unmoved: the open items whose 
   assert.deepEqual(await numbers("wait:ci unmoved:2h"), [1]);
   assert.deepEqual(await numbers("unmoved:2h -autocraft:running"), [1, 3, 7]);
   assert.deepEqual(readSearch("wait:nothing unmoved:0h unmoved:999h", ["app"], null, false).unknown, ["wait:nothing", "unmoved:0h", "unmoved:999h"]);
+});
+
+test("updated: matches GitHub's last update by UTC day and sort:activity orders by it, while sort:updated keeps the state-change order", async () => {
+  const q = parseItemQuery("updated:>=2026-11-02 sort:activity");
+  assert.deepEqual(q.terms, [{ key: "updated", values: [">=2026-11-02"], not: false }]);
+  assert.deepEqual(q.sort, { by: "activity", asc: false, given: true });
+  assert.deepEqual(parseItemQuery("updated:2026-02-30 updated:>=yesterday -sort:activity").unknown, ["updated:2026-02-30", "updated:>=yesterday", "-sort:activity"]);
+  assert.equal(withTerm("is:open updated:<2026-01-01 crash", "updated", [">=2026-11-02"]), "is:open crash updated:>=2026-11-02");
+
+  const w = (current = await (await world()).repo());
+  // number, GitHub's last update, the state row's last change: the two orders disagree.
+  const rows: [number, string, string][] = [[1, "2026-11-03T08:00:00Z", "2026-11-05T01:00:00Z"], [2, "2026-11-01T23:59:59Z", "2026-11-05T03:00:00Z"], [3, "2026-11-02T00:00:00Z", "2026-11-05T02:00:00Z"]];
+  for (const [n, gh, state] of rows) {
+    await w.issue(n);
+    await w.db.prepare("UPDATE items SET updated_at = ? WHERE number = ?").run(gh, n);
+    await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', ?, 'issue', 'idle', ?)").run(n, state);
+  }
+  const page = async (text: string, limit = 50, cursor?: string) => {
+    const s = readSearch(text, ["app"], null, false);
+    assert.deepEqual(s.unknown, [], text);
+    const p = await loadCoreList(w.db, { repos: ["app"], limit, cursor, query: s.query, reader: { login: null, staff: false }, ...s.search });
+    return { numbers: p.items.map((i) => i.number), next: p.next };
+  };
+  const numbers = async (text: string) => (await page(text)).numbers.sort();
+  assert.deepEqual(await numbers("updated:>=2026-11-02"), [1, 3]);
+  assert.deepEqual(await numbers("updated:<2026-11-02"), [2]);
+  assert.deepEqual(await numbers("updated:2026-11-02"), [3]);
+  assert.deepEqual(await numbers("updated:>2026-11-02"), [1]);
+  assert.deepEqual(await numbers("updated:<=2026-11-02"), [2, 3]);
+  assert.deepEqual(await numbers("-updated:>=2026-11-02"), [2]);
+  // The last day a year of four digits holds: the day after it still bounds as text.
+  assert.deepEqual(await numbers("updated:<=9999-12-31"), [1, 2, 3]);
+  assert.deepEqual(await numbers("updated:>9999-12-31"), []);
+  assert.deepEqual((await page("sort:activity")).numbers, [1, 3, 2], "newest GitHub update first");
+  assert.deepEqual((await page("sort:activity-asc")).numbers, [2, 3, 1]);
+  assert.deepEqual((await page("sort:updated")).numbers, [2, 3, 1], "the state change order");
+  const first = await page("sort:activity", 2);
+  assert.ok(first.next);
+  const second = await page("sort:activity", 2, first.next);
+  assert.deepEqual([...first.numbers, ...second.numbers], [1, 3, 2], "offset pages do not overlap");
+  assert.equal(second.next, null);
 });

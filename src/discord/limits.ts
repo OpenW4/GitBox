@@ -12,3 +12,5 @@ export const MENTION_AUTHOR_ROWS = 40;
 export const MENTION_CHANNEL_ROWS = 150;
 /** Sliding window of the two row limits above. */
 export const MENTION_WINDOW_MS = 10 * 60_000;
+/** The sentence that ends the footer of an issue the GitHub App filed for a Discord reporter ("Submit for me"); the grooming (src/groom) leaves such issues alone, they are the reporter's. */
+export const BOT_FILED_MARK = "Filed by AutoCraft on their behalf.";

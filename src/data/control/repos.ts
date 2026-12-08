@@ -16,9 +16,18 @@ const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 /** All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). */
 export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<string, TrackedRepo>> {
   const q = queryDb(db);
-  let s = q.k.selectFrom("main.tracked_repos").select(["name", "pipeline", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
+  let s = trackedReposQuery(db);
   if (names) s = s.where(kx.inList(db, "name", names));
-  return new Map((await q.all(s)).map((r) => [r.name, { name: r.name, on: Number(r.pipeline) === 1, switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at }]));
+  return trackedReposOf(await q.all(s));
+}
+
+/** The tracked repos' rows, by name: loadTrackedRepos's statement, for a reader that runs it inside a larger one. */
+export const trackedReposQuery = (db: Db) =>
+  queryDb(db).k.selectFrom("main.tracked_repos").select(["name", "pipeline", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
+
+/** The tracked repos of trackedReposQuery's rows. */
+export function trackedReposOf(rows: readonly { name: string; pipeline: number | string; switched_by: string | null; switched_at: string | null; added_by: string | null; added_at: string | null }[]): Map<string, TrackedRepo> {
+  return new Map(rows.map((r) => [r.name, { name: r.name, on: Number(r.pipeline) === 1, switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at }]));
 }
 
 /** Names the dashboard hides from non-operators. */

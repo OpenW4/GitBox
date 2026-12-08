@@ -683,6 +683,52 @@ test("a steering run whose harness writes its result only once stdin ends gets s
   assert.ok(reply.ok, reply.error ?? "no reply");
 });
 
+test("a steering run whose harness gives no stop_reason and holds its result until stdin ends submits once its turn goes quiet", async () => {
+  const h = await scaledHelper("0.1");
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const began = Date.now();
+  const args = [FAKE_CLAUDE, ...h.withStreamInput(b.hints.claude!.args)];
+  // The turn's first text is followed by a tool call and a pause longer than the quiet window: the tool call must cancel it.
+  const env = { ...process.env, FAKE_CLAUDE_TURN_MS: String(h.STEER_TURN_QUIET_MS + 1000) } as Record<string, string>;
+  const r = await h.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, h.claudeAdapter, "", null, 30_000);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = h.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.equal((JSON.parse(reply.text) as { inputEndedEarly: boolean }).inputEndedEarly, false, "stdin stayed open while the turn still ran");
+});
+
+test("a later turn answering a steer message written before the quiet close is not cut off", async () => {
+  const h = await scaledHelper("0.1");
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const acks: number[] = [];
+  const beat = { ...quietBeat(), onSteer(fn: (m: H.SteerMessage) => void) { setTimeout(() => fn({ seq: 1, text: "one more thing", by: "bob" }), 100); return () => {}; }, ack(seq: number) { acks.push(seq); } };
+  const args = [FAKE_CLAUDE, ...h.withStreamInput(b.hints.claude!.args)];
+  const env = { ...process.env, FAKE_CLAUDE_LATER_TURN: String(h.STEER_EXIT_GRACE_MS * 3) } as Record<string, string>;
+  const r = await h.harness({ cmd: process.execPath, args, env }, b, beat, undefined, h.claudeAdapter, "", null, 30_000);
+  assert.equal(r.code, 0, r.stderr);
+  assert.deepEqual(acks, [1]);
+  const reply = h.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+  assert.deepEqual((JSON.parse(reply.text) as { steered?: string[] }).steered, ["one more thing"], "the later turn's result is the answer");
+});
+
+test("a quiet text of the main session may end a steering run's turn, and any assistant or user line shows it still at work", () => {
+  const line = (o: Record<string, unknown>, content: unknown[], stop: string | null = null) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content, stop_reason: stop } });
+  const text = [{ type: "text", text: "Done." }];
+  const toolResult = JSON.stringify({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } });
+  assert.ok(helper.claudeSteer.turnQuiet(line({ parent_tool_use_id: null }, text)));
+  assert.ok(!helper.claudeSteer.turnQuiet(line({ parent_tool_use_id: "toolu_1" }, text)), "a subagent's text");
+  assert.ok(!helper.claudeSteer.turnQuiet(line({ parent_tool_use_id: null }, [...text, { type: "tool_use", id: "toolu_2", name: "Read", input: {} }])), "a text with a tool call");
+  assert.ok(!helper.claudeSteer.turnQuiet(toolResult), "a tool result");
+  assert.ok(helper.claudeSteer.turnBusy(line({ parent_tool_use_id: null }, text)));
+  assert.ok(helper.claudeSteer.turnBusy(toolResult));
+  assert.ok(!helper.claudeSteer.turnBusy(JSON.stringify({ type: "system", subtype: "status" })), "a system notice");
+  assert.ok(!helper.claudeSteer.turnBusy(JSON.stringify({ type: "result", subtype: "success", result: "x" })), "a result");
+});
+
 test("only the main session's end_turn ends a steering run's turn", () => {
   const line = (o: Record<string, unknown>, stop: string) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
   assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "end_turn")));

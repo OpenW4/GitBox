@@ -8,7 +8,7 @@ import test from "node:test";
 import { assertValidGql } from "./gql.ts";
 import { COMMENTS, COMMON, itemsQuery, PR_EXTRA, PR_FULL } from "../src/mirror.ts";
 import { checksQuery } from "../src/github/pr-checks.ts";
-import { mainCiQuery } from "../src/mainci/index.ts";
+import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
@@ -18,6 +18,7 @@ import { lockField, visibilityField } from "../src/build/mirror-sources.ts";
 import { aliasedQuery } from "../src/github/aliased.ts";
 import { checksField } from "../src/item/ci-poll.ts";
 import { MERGED_PRS_FIELD } from "../src/deps/on-default.ts";
+import { timelineQuery } from "../src/groom/candidates.ts";
 
 const SRC = new URL("../src", import.meta.url).pathname;
 
@@ -94,10 +95,12 @@ const BUILT: Record<string, string[]> = {
   "labels/github.ts": [repoLabelsQuery(), nodeIdsQuery([1, 2])],
   "github/write.ts": [addLabelsMutation(3)],
   "dupes/compare.ts": [liveQuery([1, 2])],
+  "groom/candidates.ts": [timelineQuery([1, 2]), timelineQuery([1, 2], new Map([[2, "Y3Vyc29yOjEwMA"]]))],
   "author-ids.ts": [authorIdsQuery(1), authorIdsQuery(3)],
   "github/aliased.ts": [
     aliasedQuery([visibilityField("a/b"), visibilityField("c/d")]).query, aliasedQuery([lockField("a", "b", "0123abcd"), lockField("a", "c", "4567ef01")]).query,
     aliasedQuery([checksField("app", [1, 2], "a"), checksField("lib", [3], "a")]).query,
+    aliasedQuery([headField("a", "b", "0123abcd"), headField("a", "c", "4567ef01")]).query,
   ],
 };
 

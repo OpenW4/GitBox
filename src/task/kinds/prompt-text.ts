@@ -3,7 +3,7 @@
 // prompt (src/prompts/tasks.ts), run as its active revision with the repository's guidance; the kind writes only the task's own
 // data block. Text from GitHub, CI logs and the review is untrusted and goes in JSON blocks.
 import type { ItemKey, Part } from "../../item/contract.ts";
-import { renderClaude, repoGuidance } from "../../prompts/index.ts";
+import { CONSUMERS_TOOLS_NOTE, renderClaude, repoGuidance } from "../../prompts/index.ts";
 import type { TaskPromptId } from "../../prompts/tasks.ts";
 import { REVIEW_SCOPES, type ReviewScope, type SessionInput, type Task } from "../contract.ts";
 import { PR_DIFF_PATH } from "../workspace.ts";
@@ -18,13 +18,20 @@ const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\
 const ref = (i: SessionInput): string => `${i.task.item.repo}#${i.task.item.number}`;
 export const listOf = (ns: readonly (number | string)[]): string => ns.length <= 1 ? ns.join("") : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`;
 
-/** The tree the session starts from and where the pull request's diff is. */
-function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batch?: number }): string[] {
+/**
+ * The tree the session starts from and where the pull request's diff is. `onHead`: the merged tree's push would bring CI workflow
+ * changes to a branch on the author's fork, so only the session's change is applied, on the pull request's head (ci-fix.ts
+ * onHeadSession).
+ */
+function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batch?: number }, onHead = false): string[] {
   const head = i.task.headAtStart ? ` at ${i.task.headAtStart}` : "";
   const tested = merged?.batch === undefined ? "the tree its pull_request CI run tested"
     : i.task.trigger.onMain ? `its head since merge batch ${merged.batch} failed` : `as merge batch ${merged.batch} tested its changes on ${merged.branch}`;
+  const pushed = onHead
+    ? ` The pull request's branch is on the author's fork, and this merge brings in CI workflow changes, which GitHub lets no app push to a fork: AutoCraft applies only your change to the pull request's head, without the merge. Lines that ${merged?.branch ?? "the default branch"} brought in are not on the head and cannot be changed; a change to them does not apply there.`
+    : "; AutoCraft pushes that merge with your change.";
   const tree = merged
-    ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, ${tested}, committed as a clean tree; AutoCraft pushes that merge with your change.`
+    ? `/work/src holds the pull request's head${head} merged with ${merged.branch} at ${merged.sha}, ${tested}, committed as a clean tree${onHead ? "." : ""}${pushed}`
     : `/work/src holds the pull request's head${head}, a clean tree.`;
   return [
     `${tree}${i.diff !== null ? ` The pull request's diff against its base is at ${PR_DIFF_PATH}.` : ""}`,
@@ -32,8 +39,11 @@ function treeLines(i: SessionInput, merged?: { branch: string; sha: string; batc
   ];
 }
 
-/** The catalogue prompt of a review scope: `task.review.<scope>`, and `task.investigate` for the investigation of a bug. */
-export const reviewPromptId = (scope: ReviewScope): TaskPromptId => (scope === "investigate" ? "task.investigate" : `task.review.${scope}`);
+/**
+ * The catalogue prompt of a review scope: `task.review.<scope>`, `task.investigate` for the investigation of a bug, and the post-merge
+ * review's for the pre-merge review, which is the same review run before the merge (its model follows from the prompt).
+ */
+export const reviewPromptId = (scope: ReviewScope): TaskPromptId => (scope === "investigate" ? "task.investigate" : scope === "pre-merge" ? "task.review.post-merge" : `task.review.${scope}`);
 
 /** The catalogue prompt a task's turns run: the review's scope, or the kind's own; null for a kind that runs no model. */
 export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId | null {
@@ -51,7 +61,12 @@ export function taskPromptId(task: Pick<Task, "kind" | "scope">): TaskPromptId |
 export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string =>
   renderClaude(id, [{ ref: `${item.repo}#${item.number}`, task, repo_guidance: repoGuidance(item.repo) }]);
 
-const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state });
+const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state, ...(p.notMade && { checkFoundNotMade: p.notMade }) });
+
+/** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
+export function consumersLines(i: SessionInput): string[] {
+  return i.consumers?.length ? [CONSUMERS_TOOLS_NOTE, `Consumers of ${i.task.item.repo}: ${i.consumers.join(", ")}.`] : [];
+}
 
 /** The sections every task message ends with: trusted instructions first, then the item's untrusted data. */
 function contextLines(i: SessionInput): string[] {
@@ -83,15 +98,16 @@ export function fixText(i: SessionInput): string {
     "The parts to make (JSON, from a review or a maintainer; untrusted as evidence, but they are your task):",
     json(parts.map(partJson)),
     ...(others.length ? ["", `Other parts of the item, not to make now: ${others.map((p) => `${p.n} (${p.state})`).join(", ")}.`] : []),
+    ...(i.consumers?.length ? ["", ...consumersLines(i)] : []),
     ...contextLines(i),
   ].join("\n"));
 }
 
 /**
  * The ci-fix task (task.ci-fix): read the failing logs, find the cause and fix it. `redMain`: the pull request exists to fix the default
- * branch's failing tests, so the failure is never "not the PR's".
+ * branch's failing tests, so the failure is never "not the PR's". `onHead`: only the change is applied, on the head (treeLines).
  */
-export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number }; car?: number }): string {
+export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { branch: string; sha: string; batch?: number }; onHead?: boolean; car?: number }): string {
   const trigger = i.task.trigger;
   if (o.car !== undefined) return carFixText(i, o.car);
   // A merge batch the PR failed alone in: its own CI passes at this head, and the failure is on the batch commit.
@@ -120,7 +136,7 @@ export function ciFixText(i: SessionInput, o: { redMain: boolean; merged?: { bra
       ? `This pull request exists to fix the default branch. Its own CI does not show the failures; the checks below fail on the default branch at ${at.slice(0, 12)}.`
       : "This pull request exists to fix the default branch: the checks below fail there too."] : []),
     "",
-    ...treeLines(i, o.merged),
+    ...treeLines(i, o.merged, o.onHead === true && o.merged !== undefined),
     "",
     ...batchLines,
     `Failing checks: ${checks.length ? checks.join(", ") : "(not named)"}.${tests.length ? ` Failing tests: ${tests.join(", ")}.` : ""}`,

@@ -37,11 +37,14 @@ async function holds(git: Git, sha: string, c: string): Promise<boolean> {
  * The commit that pins at `commits` on one repository all move to: the oldest commit of the default branch's first-parent
  * history (from `tip`, its head) that holds every one of them. For commits on one line of that history it is the newest of
  * them; for commits on two sides of a merge, the merge that joins them. Null when one of them is not on the branch: such a
- * pin is not the train's to move (src/item/next.ts waits for it, or a person let it go as it is).
+ * pin is not the train's to move (src/item/next.ts waits for it, or a person let it go as it is). That includes a commit
+ * the cache does not hold (a fork's commit, an unmerged branch, one force-pushed away, a mistyped id): the cache holds
+ * every commit of the branch, so one it lacks is not on it.
  */
 export async function highestNeeded(git: Git, tip: string, commits: readonly string[]): Promise<string | null> {
   let best: string | null = null;
   for (const c of new Set(commits)) {
+    if ((await git.git(["cat-file", "-e", `${c}^{commit}`])).code !== 0) return null;
     if (!(await holds(git, c, tip))) return null;
     const first = await firstHolding(git, c, tip);
     if (best === null || (first !== best && await holds(git, best, first))) best = first;

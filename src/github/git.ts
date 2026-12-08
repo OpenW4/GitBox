@@ -2,7 +2,8 @@
 // checkout is untrusted: a bare repository only (no working tree, so no
 // filters, textconv drivers or hooks run), reached over HTTPS with the gh
 // credential helper, with every command given the same locked-down config.
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+// The clones are on a shared volume: every file system call here is asynchronous.
+import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { envVar } from "../env.ts";
@@ -13,9 +14,9 @@ export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./e
 import { failReason, type Exec, type ExecResult } from "./exec.ts";
 
 /** Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. */
-function warmClone(dir: string): boolean {
+async function warmClone(dir: string): Promise<boolean> {
   try {
-    return readdirSync(join(dir, "objects", "pack")).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
+    return (await readdir(join(dir, "objects", "pack"))).some((n) => n.endsWith(".pack") && !n.startsWith("tmp_"));
   } catch {
     return false;
   }
@@ -62,6 +63,17 @@ export const gitDirEnv = (dir: string): { GIT_DIR: string } => ({ GIT_DIR: resol
 export const NETWORK_GIT_TIMEOUT_MS = 30 * 60_000;
 const NETWORK = new Set(["fetch", "push", "ls-remote"]);
 
+/**
+ * A git command ended by a signal (its time limit sends SIGTERM): the clone or the host stalled, not the work. Named, so
+ * infraLayerOf (src/effects/infra.ts) reads it as the github layer's without loading this module.
+ */
+export class GitKilledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitKilledError";
+  }
+}
+
 export class Git {
   readonly dir: string;
   private run: Exec;
@@ -92,7 +104,7 @@ export class Git {
     let r = await go();
     for (let i = 1; i <= 4 && r.code !== 0 && /cannot lock ref|Unable to create '.*\.lock'/.test(r.stderr); i++) {
       const path = /Unable to create '([^']+\.lock)'/.exec(r.stderr)?.[1];
-      if (!path || !clearLeftoverLock(this.dir, path)) await new Promise((ok) => setTimeout(ok, 250 * i));
+      if (!path || !await clearLeftoverLock(this.dir, path)) await new Promise((ok) => setTimeout(ok, 250 * i));
       r = await go();
     }
     return r;
@@ -108,13 +120,13 @@ export class Git {
   private async fetchOnce(args: string[], go: () => Promise<ExecResult>): Promise<ExecResult> {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
     if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-    if (warmClone(this.dir)) return await go();
+    if (await warmClone(this.dir)) return await go();
     return withFileLock(join(this.dir, FETCH_LOCK), async () => {
-      if (fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-      sweepInterruptedFetch(this.dir);
+      if (await fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
+      await sweepInterruptedFetch(this.dir);
       const started = Date.now();
       const r = await go();
-      if (r.code === 0) noteFetched(record, key, started);
+      if (r.code === 0) await noteFetched(record, key, started);
       return r;
     });
   }
@@ -130,9 +142,10 @@ export class Git {
     return !m[3] || (await this.git(["update-ref", m[3], m[2]!])).code === 0;
   }
 
-  /** Like git(), failing on a non-zero exit. */
+  /** Like git(), failing on a non-zero exit; a command ended by a signal throws GitKilledError. */
   async must(args: string[], opts: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
     const r = await this.git(args, opts);
+    if (r.signal) throw new GitKilledError(`git ${args[0]} failed: ${failReason(r)}`);
     if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
     return r.stdout;
   }
@@ -143,7 +156,7 @@ export class Git {
    * repository is made under the fetch lock, so two processes never initialise one clone at once.
    */
   async init(): Promise<void> {
-    mkdirSync(this.dir, { recursive: true });
+    await mkdir(this.dir, { recursive: true });
     if (await this.made()) return;
     await withFileLock(join(this.dir, FETCH_LOCK), async () => {
       if (!(await this.made())) await this.must(["init", "--bare", "--quiet", "."]);
@@ -153,9 +166,9 @@ export class Git {
   /** Whether the directory holds a whole repository: GIT_DIR names it, so rev-parse succeeds only for one, and a whole init wrote `bare = true` beside HEAD. */
   private async made(): Promise<boolean> {
     if ((await this.git(["rev-parse", "--git-dir"])).code !== 0) return false;
-    if (!existsSync(join(this.dir, "HEAD"))) return true;
+    if (!await stat(join(this.dir, "HEAD")).then(() => true, () => false)) return true;
     try {
-      return /^\s*bare\s*=\s*true\s*$/m.test(readFileSync(join(this.dir, "config"), "utf8"));
+      return /^\s*bare\s*=\s*true\s*$/m.test(await readFile(join(this.dir, "config"), "utf8"));
     } catch {
       return false;
     }
@@ -236,6 +249,8 @@ export class Git {
    */
   async mergeTreeOf(head: string, base: string): Promise<{ clean: boolean; tree: string; conflicted: string[] }> {
     const r = await this.git(["-c", "merge.conflictStyle=merge", "merge-tree", "--write-tree", "--name-only", "-z", head, base]);
+    // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
+    if (r.signal) throw new GitKilledError(`git merge-tree failed: ${failReason(r)}`);
     if (r.code !== 0 && r.code !== 1) throw new Error(`git merge-tree failed: ${failReason(r)}`);
     const parts = r.stdout.split("\0");
     const tree = parts[0]!.trim();
@@ -257,6 +272,29 @@ export class Git {
       await this.must(["update-index", "--add", "--cacheinfo", `${f.mode},${oid},${f.path}`], { env });
     }
     return (await this.must(["write-tree"], { env })).trim();
+  }
+
+  /**
+   * The first-parent commits of `head` committed since `sinceIso`, newest first and at most `max`: each one's id, commit time,
+   * subject and the paths it changed against its first parent, as git has them (`-z`: never quoted or escaped).
+   */
+  async logSince(head: string, sinceIso: string, max: number): Promise<{ sha: string; at: string; subject: string; files: string[] }[]> {
+    const out = await this.must(["log", "-z", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x1e%H%x1f%cI%x1f%s", `--since=${sinceIso}`, "-n", String(max), head, "--"]);
+    const commits: { sha: string; at: string; subject: string; files: string[] }[] = [];
+    // NUL-ended fields: a commit's header (marked with \x1e), then its paths, the first one after a newline.
+    let first = false;
+    for (const field of out.split("\0")) {
+      const [sha = "", at = "", subject = ""] = field.startsWith("\x1e") ? field.slice(1).split("\x1f") : [];
+      const ms = Date.parse(at);
+      if (/^[0-9a-f]{40,64}$/.test(sha) && !Number.isNaN(ms)) {
+        commits.push({ sha, at: new Date(ms).toISOString(), subject, files: [] });
+        first = true;
+      } else if (field) {
+        commits.at(-1)?.files.push(first ? field.replace(/^\n/, "") : field);
+        first = false;
+      }
+    }
+    return commits;
   }
 
   /** The unified diff from commit `from` to commit `to`, without external diff drivers or text conversion. */

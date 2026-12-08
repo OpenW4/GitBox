@@ -24,7 +24,7 @@ export type WaitResource = (typeof WAIT_RESOURCES)[number];
 /**
  * What the dispatcher orders the queue by, as data. `route`: the scheduler's score the routing orders by (src/sched/score.ts,
  * absent from a pass that has none), with the claim class (core-route.ts claimClass) and item weight it comes from; `call`: the class the call ranks with (claim-class.ts), `gating` a running step waits
- * on it; `build`: the task's priority; `launch`: a requested workspace, item sessions' first, in id order, `leased` (with workspace_wait_park on, else null)
+ * on it; `build`: the task's priority; `launch`: a requested workspace, item sessions' first, in request order (state_at, then id), `leased` (with workspace_wait_park on, else null)
  * whether its call is leased, which starts first; `claim`: a freed workspace slot goes to the first item re-checked (repo, then number) that may take it; `github`: the next try.
  */
 export type WaitOrder =
@@ -99,7 +99,10 @@ export function callRecord(c: QueuedCall, room: WaitRoom | null, nowMs: number):
 /** The build slots of the environments that take builds: their slots and the tasks they run. */
 export type BuildRoom = { slots: number; running: number };
 
-/** An item's first queued build task (its PR's) in the build claim's order (byClaimOrder), against the environments' slots. */
+/**
+ * An item's first queued build task (its PR's) in the build claim's order (byClaimOrder), against the environments' slots. `tasks`:
+ * the queued tasks some environment would take (src/sched/wait-read.ts claimableBuilds), so place and total count only those.
+ */
 export function buildRecord(tasks: readonly WaitBuildTask[], item: ItemKey, room: BuildRoom | null): WaitRecord | null {
   const p = placeOf([...tasks].sort(byClaimOrder), sameItem(item));
   return p && {
@@ -112,12 +115,13 @@ export function buildRecord(tasks: readonly WaitBuildTask[], item: ItemKey, room
 export type LaunchRow = { id: number; state: string; stateAt: string; session: boolean };
 
 /**
- * A running task's requested workspace in the launcher's start order (launchOrder) among the requested rows of its environment.
+ * A running task's requested workspace in the launcher's start order (launchOrder) among the requested rows of its environment:
+ * item sessions' first, each group in request order (`stateAt`, then id).
  * `bound`: with workspace_wait_park on, each row's bound call state; null while it is off. `room`: the environment's workspace slots
  * and the rows holding a pod.
  */
 export function launchRecord(rows: readonly LaunchRow[], workspaceId: number, bound: ((w: LaunchRow) => "queued" | "leased" | null) | null, room: { busy: number; total: number } | null): WaitRecord | null {
-  const requested = launchOrder(rows, bound, (w) => w.session).filter((w) => w.state === "requested");
+  const requested = launchOrder(rows, (w) => w.stateAt, bound, (w) => w.session).filter((w) => w.state === "requested");
   const p = placeOf(requested, (w) => w.id === workspaceId);
   return p && { resource: "workspace", place: p.place, of: p.of, room, freesAt: null, since: msOf(p.at.stateAt), order: { kind: "launch", leased: bound ? bound(p.at) === "leased" : null } };
 }

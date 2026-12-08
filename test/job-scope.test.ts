@@ -3,7 +3,7 @@
 // worker restarted, and the other jobs of that worker resume.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, describe, test } from "node:test";
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import type { PoolEnd } from "../src/runner/pool.ts";
 
 process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", import.meta.url));
 
@@ -116,7 +117,7 @@ describe("worker pool", () => {
     await until(async () => (await job(spin)).state === "cancelled");
     assert.ok(lines.some((l) => /worker 0 .* restarts: job \d+ did not stop/.test(l)), lines.join("\n"));
     // The sibling resumed after the restart, under its id, in a new worker.
-    await until(async () => (await job(sibling)).state === "running" && await resumes(sibling) >= 1 && pidOf(sibling) !== undefined);
+    await until(async () => (await job(sibling)).state === "running" && await resumes(sibling) >= 1 && pidOf(sibling) !== undefined && pidOf(sibling) !== first);
     assert.notEqual(pidOf(sibling), first);
     await requestCancel(db, sibling, "boss");
     await until(async () => (await job(sibling)).state === "cancelled");
@@ -131,5 +132,72 @@ describe("worker pool", () => {
     pool.stop(1000);
     assert.deepEqual(ends, [{ code: 143, signal: null, spawnError: null, graceful: false }], "it ends as a stopped job, before its worker is ready");
     await pool.close();
+  });
+
+  /** A job of `step` set running as the runner's claim sets it, without a lease. */
+  const running = async (step: string, params: Record<string, unknown>): Promise<number> => {
+    const id = (await enqueue(db, step, params, "boss")).id;
+    await db.run(db.k.updateTable("jobs").set({ state: "running", started_at: new Date().toISOString() }).where("id", "=", id));
+    return id;
+  };
+  /** Starts job `id` on `pool`; resolves with its end. */
+  const ends = (pool: InstanceType<typeof WorkerPool>, logs: string, id: number, step: string): Promise<PoolEnd> => {
+    let end!: (e: PoolEnd) => void;
+    const ended = new Promise<PoolEnd>((r) => (end = r));
+    assert.ok(pool.start(id, join(logs, `job-${id}.log`), 0, end, step), `job ${id} got no worker`);
+    return ended;
+  };
+  const usageRow = async (agent: string) => await db.get(db.k.selectFrom("token_usage").select("agent").where("agent", "=", agent));
+
+  test("the after-commit work a pooled job leaves running still lands when its worker restarts after the job ended", async () => {
+    db ??= await connectDb(dbFile);
+    const logs = join(dir, "logs-settle");
+    mkdirSync(logs, { recursive: true });
+    const pool = new WorkerPool({ db, dbTarget: dbFile, logs, killAfterMs: 30_000, forward: false, log: () => {}, size: 1 });
+    const a = await running("test-after-commit", { mode: "lands" });
+    const b = await running("test-other", { ms: 600_000 });
+    const aEnd = ends(pool, logs, a, "test-after-commit");
+    const bEnd = ends(pool, logs, b, "test-other");
+    assert.equal((await aEnd).code, 0, "the job returned, its after-commit work still running");
+    // Its worker restarts: the other job stops, and the worker, with no job left, is stopped.
+    pool.kill(b);
+    await bEnd;
+    // Only now may the after-commit work write its row: a worker killed at once loses it.
+    const t = new Date().toISOString();
+    await db.run(db.k.insertInto("token_usage").values({ run_id: "test-run", agent: `go-${a}`, stage: "test", model: "fake", items: 1, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, started_at: t, ended_at: t, cost_usd: 0 }));
+    await pool.close();
+    assert.ok(await usageRow(`after-commit-${a}`), "the worker exited only once the after-commit work had written its row");
+  });
+
+  test("a restarted worker takes with it a child its job left running that ignores SIGTERM", async () => {
+    db ??= await connectDb(dbFile);
+    const logs = join(dir, "logs-stubborn");
+    mkdirSync(logs, { recursive: true });
+    const pool = new WorkerPool({ db, dbTarget: dbFile, logs, killAfterMs: 30_000, forward: false, log: () => {}, size: 1 });
+    const a = await running("test-stubborn", {});
+    const b = await running("test-other", { ms: 600_000 });
+    assert.equal((await ends(pool, logs, a, "test-stubborn")).code, 0);
+    const bEnd = ends(pool, logs, b, "test-other");
+    const pid = Number(/stubborn child (\d+)/.exec(readFileSync(join(logs, `job-${a}.log`), "utf8"))?.[1]);
+    assert.ok(pid > 0, "the step logged its child's pid");
+    const alive = (): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    assert.ok(alive(), "the child runs before the restart");
+    pool.kill(b);
+    await bEnd;
+    pool.check();
+    await pool.close();
+    for (let i = 0; i < 50 && alive(); i++) await sleep(100);
+    assert.equal(alive(), false, "the child that ignores SIGTERM is killed with its worker's process group");
+  });
+
+  test("a worker whose after-commit work never ends still exits at its stop", async () => {
+    db ??= await connectDb(dbFile);
+    const logs = join(dir, "logs-never");
+    mkdirSync(logs, { recursive: true });
+    const pool = new WorkerPool({ db, dbTarget: dbFile, logs, killAfterMs: 30_000, forward: false, log: () => {}, size: 1 });
+    const id = await running("test-after-commit", { mode: "never" });
+    assert.equal((await ends(pool, logs, id, "test-after-commit")).code, 0);
+    await pool.close();
+    assert.match(readFileSync(join(logs, "worker-0.log"), "utf8"), /after-commit work still runs .* after the jobs ended/);
   });
 });
