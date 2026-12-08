@@ -103,8 +103,9 @@ test("a broken connection is dropped; reads and work that never reached the serv
     // last message carries the COMMIT, which may have committed: that surfaces as a ConnectionLost.
     failures.push({ match: /^\/\* batch \*\/ BEGIN/, error: lost("ECONNRESET", "read ECONNRESET") });
     calls = 0;
-    await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("p"); }, { pipeline: true });
-    assert.equal(calls, 2);
+    let hooks = 0;
+    await db.write(async () => { calls++; db.afterCommit(() => { hooks++; }); await db.prepare("INSERT INTO t (v) VALUES (?)").run("p"); }, { pipeline: true });
+    assert.deepEqual({ calls, hooks }, { calls: 2, hooks: 1 }, "the lost try's afterCommit does not run");
     failures.push({ match: /^\/\* batch \*\/ COMMIT/, error: lost("ECONNRESET", "read ECONNRESET") });
     calls = 0;
     const atCommit = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("q"); }, { pipeline: true }).catch((e: unknown) => e);

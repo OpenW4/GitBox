@@ -791,6 +791,8 @@ export class Handle implements QueryDb {
     const name = `attempt_${tx.savepoints}`;
     await this.#engine.script(`SAVEPOINT ${name}`, tx);
     const undos = tx.afterRollback?.length ?? 0;
+    // A failure inside the savepoint aborts only what follows it: once rolled back to it, the transaction goes on as before.
+    const failedBefore = tx.pipeFailure;
     let r: T;
     // A deferred write would fail at the RELEASE, past the savepoint that is to catch it: inside an attempt every write goes at once.
     tx.attempts = (tx.attempts ?? 0) + 1;
@@ -799,6 +801,7 @@ export class Handle implements QueryDb {
     } catch (e) {
       tx.attempts--;
       await this.#engine.script(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`, tx);
+      tx.pipeFailure = failedBefore;
       // What the rolled-back part queued is undone now; the transaction goes on without it.
       if (tx.afterRollback && tx.afterRollback.length > undos) runAfterRollback(tx.afterRollback.splice(undos));
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
@@ -1018,6 +1021,14 @@ export class Handle implements QueryDb {
         this.#engine.configure(this.#engine.kysely.transaction(), mode).execute(async (trx) => {
           tx.trx = trx as unknown as Kysely<DB>;
           tx.state = "open";
+          // A try run again on a fresh connection (a lost first message, src/db/postgres.ts retryLost) starts from nothing: what
+          // the lost try queued to undo runs now, and none of its marks carry over.
+          if (tx.afterRollback?.length) runAfterRollback(tx.afterRollback.splice(0));
+          tx.afterCommit = [];
+          tx.conflict = tx.restart = tx.pipeFailure = undefined;
+          tx.rejoin = undefined;
+          tx.savepoints = tx.attempts = 0;
+          tx.committed = false;
           lockedAt = performance.now();
           try {
             const v = await fn();

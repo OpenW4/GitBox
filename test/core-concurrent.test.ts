@@ -600,6 +600,13 @@ test("pipelined item steps: one event sent on two connections at once applies on
       return wrote;
     }, { locks: [itemDomain(item)], pipeline: true });
     assert.deepEqual({ answer, tries, hooks }, { answer: false, tries: 2, hooks: 1 });
+    // A unique violation inside an attempt is rolled back to its savepoint, and the pipelined write goes on and commits.
+    const line = (key: string) => a.prepare("INSERT INTO item_events (repo, number, at, kind, event_key, state_after, line) VALUES (?, ?, ?, 'command', ?, 'idle', 'x')").run(item.repo, item.number, T0, key);
+    await a.write(async () => {
+      await a.attempt(() => line("comment:start")).catch(() => null);
+      await line("comment:after-attempt");
+    }, { locks: [itemDomain(item)], pipeline: true });
+    assert.equal(await lines("comment:after-attempt"), 1, "the write committed after the failed attempt");
     // A batch inside the pipelined write keeps one result per statement.
     const q = queryDb(a);
     const batched = await a.write(async () => {

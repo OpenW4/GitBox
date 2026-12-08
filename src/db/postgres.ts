@@ -235,6 +235,13 @@ export const LOST_RETRY_MS = [200, 500, 1_000];
 /** `s` as an SQL string literal (standard_conforming_strings, the default: only quotes are doubled). */
 const quoteLiteral = (s: string): string => `'${s.replaceAll("'", "''")}'`;
 
+/**
+ * The most statement timeouts a message's answer limit counts beyond its BEGIN's lock wait. The limit is there to find a dead
+ * connection, not to time statements (statement_timeout does that on the server): a BEGIN's waits end by lock_timeout, and the
+ * reads and writes sent after it are short, so a few statement timeouts leave them room while a dead connection is still found.
+ */
+const ANSWER_STATEMENTS_MAX = 3;
+
 /** The answer limit of a message in flight that replaces several round trips (boundAnswer), by the text sent. */
 const answerBounds = new Map<string, { ms: number; n: number }>();
 
@@ -508,7 +515,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
    * The answer limit of a message that replaces `trips` round trips (a BEGIN, statements, a COMMIT): the time they had, a
    * statement timeout each, which also bounds each statement's lock waits on the server, and one margin.
    */
-  const answerFor = (trips: number): number => (statementTimeout > 0 ? Math.max(1, trips) * statementTimeout + Math.min(ANSWER_MARGIN_MS, statementTimeout) : 0);
+  const answerFor = (trips: number): number => statementTimeout > 0
+    ? Math.min(Math.max(1, trips) * statementTimeout, lockTimeout(undefined) + ANSWER_STATEMENTS_MAX * statementTimeout) + Math.min(ANSWER_MARGIN_MS, statementTimeout)
+    : 0;
   const pool = new pg.Pool({
     connectionString: pgConnectionString(opts.scope ? scopedUrl(url, opts.scope) : url),
     max: POOL_MAX[opts.role],
@@ -820,9 +829,15 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         }
         // BEGIN's text holds several statements: the parts' results are counted from the end.
         const start = all.length - tail.length - parts.length;
-        if (begin !== null) tx.lockWaitMs = clockMs(all, start - 1);
-        else if (start !== 0) throw new Error(`db: a pipelined message answered ${all.length} results for ${parts.length + tail.length} statements`);
+        // The COMMIT's tag first: once it committed, a miscount is reported, not thrown, as the write is done.
         if (tail.length) committed(all[all.length - tail.length]);
+        try {
+          if (begin !== null) tx.lockWaitMs = clockMs(all, start - 1);
+          else if (start !== 0) throw new Error(`db: a pipelined message answered ${all.length} results for ${parts.length + tail.length} statements`);
+        } catch (e) {
+          if (!tail.length) throw e;
+          console.error(`${e instanceof Error ? e.message : String(e)} (committed)`);
+        }
         parts.forEach((p, i) => {
           const r = all[start + i]!;
           p.onRows?.((r.rows ?? []) as Row[]);
@@ -890,8 +905,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         done();
         unbound();
       }
-      tx.lockWaitMs = clockMs(all, all.length - tail.length - 2);
       committed(all[all.length - tail.length]);
+      try {
+        tx.lockWaitMs = clockMs(all, all.length - tail.length - 2);
+      } catch (e) {
+        console.error(`${e instanceof Error ? e.message : String(e)} (committed)`);
+      }
       tx.committed = true;
       if (unlock) holding.delete(tx);
       return resultOf(all[all.length - 1 - tail.length]!) as K.QueryResult<R>;
@@ -1126,7 +1145,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       // A script holds several statements: it goes by itself, after what a pipelined transaction holds.
       const pipe = tx ? pipes.get(tx) : undefined;
       if (!tx || !pipe) return await conn.executeQuery(raw(rewriteScriptForPostgres(text, opts.scope)));
-      await drainPipe(conn, tx, pipe);
+      // Rolling back to a savepoint after a failure: nothing can be sent before it, and what waits was issued in the aborted part.
+      if (tx.pipeFailure !== undefined && /^\s*rollback\s+to\b/i.test(text)) {
+        await pipe.sending;
+        for (const p of pipe.gather.splice(0)) p.reject?.(tx.pipeFailure);
+      } else await drainPipe(conn, tx, pipe);
       return await (rawRuns.get(conn) ?? conn.executeQuery.bind(conn))(raw(rewriteScriptForPostgres(text, opts.scope)));
     })),
     defer: (statement, tx, o) => {
@@ -1161,6 +1184,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         if (!tx.conn) throw new Error("db: transaction has no connection");
         const pipe = pipes.get(tx);
         if (pipe) await drainPipe(tx.conn, tx, pipe);
+        if (pipe && tx.pipeFailure !== undefined) throw tx.pipeFailure;
         // Session locks taken before BEGIN go with the COMMIT, in its round trip: no statement may follow it (lockWrites).
         const unlock = o.commit && holding.has(tx);
         const all = await send(tx.conn, o.commit ? [...body, "COMMIT", ...(unlock ? [UNLOCK] : [])] : body);
