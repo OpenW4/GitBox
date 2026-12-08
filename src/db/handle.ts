@@ -1,11 +1,11 @@
 // The Db handle over one backend engine: transaction routing through AsyncLocalStorage, the statement API and the
 // observers. Backend specifics (dialect, drivers, BEGIN forms, statement execution) live in the engine.
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, SelectQueryNode, TransactionBuilder } from "kysely";
+import type { Compilable, CompiledQuery, DatabaseConnection, Kysely, OperationNode, OperationNodeSource, QueryResult, SelectQueryNode, TransactionBuilder } from "kysely";
 import type { DatabaseSync } from "node:sqlite";
 import { bytesRead } from "./bytes-read.ts";
 import { classOf, domainLockSql, domainLocks, domainsCover, JOBS_DOMAIN, lockId, RestartUnderWriter, WORKSPACE_SLOTS } from "./domains.ts";
-import { isConflict } from "./errors.ts";
+import { isConflict, isDeferredMismatch } from "./errors.ts";
 import { noteDomainRestart, noteDomainRetry, noteRejoin, noteSerialFailure, noteSerialRetry, noteWriteLock, type LockKind } from "./lock-stats.ts";
 import { SERIAL_TRIES, serialBackoffMs, SerializationGaveUp } from "./write-mode.ts";
 import type { BatchResult, DB, DbEvent, DbStats, Dialect, ListenOptions, NamedParams, ObserveOpts, Param, QueryOpts, Row, RunResult, Statement, Subscription, WriteOptions } from "./index.ts";
@@ -64,6 +64,8 @@ export interface Tx {
   trx?: Kysely<DB>;
   /** Savepoints taken by `attempt`, for unique names. */
   savepoints?: number;
+  /** `attempt` calls under way: no write is deferred inside one. */
+  attempts?: number;
   /** What `afterCommit` queued, run once the transaction committed. */
   afterCommit?: (() => void | Promise<void>)[];
   /** What `afterRollback` queued, run if the transaction (or the savepoint of an `attempt` it was queued in) rolls back. */
@@ -74,6 +76,10 @@ export interface Tx {
   holdMs?: number;
   /** Set by Engine.batch once it sent the transaction's COMMIT with its last statements: nothing more runs in it. */
   committed?: boolean;
+  /** The write pipelines its statements (WriteOptions.pipeline). */
+  pipeline?: boolean;
+  /** A `rows` write that sends one statement (WriteOptions.lone): a write statement goes out with its BEGIN and COMMIT. */
+  lone?: boolean;
 }
 
 /** What a handle gives its engine. */
@@ -119,6 +125,8 @@ export interface Engine {
    * trip and times (Tx.lockWaitMs, Tx.holdMs). Absent where a statement costs no round trip (SQLite), which runs them in turn.
    */
   batch?(statements: readonly CompiledQuery[], tx: Tx, o: { commit: boolean }): Promise<BatchResult[]>;
+  /** Queues a deferred write in pipelined write transaction `tx` (WriteOptions.pipeline); `onRows` gets its rows once it was sent. */
+  defer?(statement: CompiledQuery, tx: Tx, o: { onRows?: (rows: Row[]) => void }): void;
   /** A new listener on a connection of its own; absent where the backend has no notifications (SQLite). */
   listener?(): Listener;
   /**
@@ -482,7 +490,17 @@ export class Handle implements QueryDb {
   async #execute(c: CompiledQuery<unknown>, k: Kysely<DB>): Promise<readonly unknown[]> {
     const read = this.#engine.read;
     if (read && k === this.#engine.kysely && c.query.kind === "SelectQueryNode") return await read(c.sql, c.parameters);
-    return (await k.executeQuery(c)).rows;
+    return (await this.#onTx(k, c)).rows;
+  }
+
+  /**
+   * Runs `c` on `k`. A pipelined transaction's statements go to its connection at once, past Kysely's one-at-a-time queue, so
+   * the engine can send those issued together in one message (WriteOptions.pipeline).
+   */
+  #onTx<R>(k: Kysely<DB>, c: CompiledQuery<R>): Promise<QueryResult<R>> {
+    const tx = this.#current();
+    if (tx?.pipeline && tx.conn && tx.state === "open" && tx.trx === k) return tx.conn.executeQuery(c);
+    return k.executeQuery(c);
   }
 
   /** Queues a read in the wave of `k`, which goes out at the end of this turn (or earlier, when a write flushes it). */
@@ -574,7 +592,7 @@ export class Handle implements QueryDb {
   async #fuseChunk(k: Kysely<DB>, chunk: readonly Member[][]): Promise<void> {
     let row: Row | undefined;
     try {
-      row = (await k.executeQuery(this.#engine.fuse!(k, chunk.map((same) => same[0]!.node)))).rows[0];
+      row = (await this.#onTx(k, this.#engine.fuse!(k, chunk.map((same) => same[0]!.node)))).rows[0];
     } catch (e) {
       // One statement: its error is every member's.
       for (const same of chunk) for (const m of same) m.reject(labelled(e, m.label));
@@ -737,7 +755,7 @@ export class Handle implements QueryDb {
     this.#refuseInRead(compiled.query.kind === "SelectQueryNode");
     const m = this.#meters.getStore();
     if (m) m.statements++;
-    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.k.executeQuery(compiled)));
+    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.#onTx(this.k, compiled)));
     const changes = Number(r.numAffectedRows ?? 0n);
     return this.dialect === "postgres" ? withoutInsertId(changes) : { changes, lastInsertRowid: Number(r.insertId ?? 0n) };
   }
@@ -772,15 +790,19 @@ export class Handle implements QueryDb {
     await this.#engine.script(`SAVEPOINT ${name}`, tx);
     const undos = tx.afterRollback?.length ?? 0;
     let r: T;
+    // A deferred write would fail at the RELEASE, past the savepoint that is to catch it: inside an attempt every write goes at once.
+    tx.attempts = (tx.attempts ?? 0) + 1;
     try {
       r = await fn();
     } catch (e) {
+      tx.attempts--;
       await this.#engine.script(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name}`, tx);
       // What the rolled-back part queued is undone now; the transaction goes on without it.
       if (tx.afterRollback && tx.afterRollback.length > undos) runAfterRollback(tx.afterRollback.splice(undos));
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
       throw e;
     }
+    tx.attempts--;
     await this.#engine.script(`RELEASE SAVEPOINT ${name}`, tx);
     return r;
   }
@@ -819,7 +841,31 @@ export class Handle implements QueryDb {
   }
 
   write<T>(fn: () => Promise<T>, opts: WriteOptions = {}): Promise<T> {
-    return this.#forgetting(() => this.#declaredWrite(fn, opts));
+    if (!opts.pipeline || this.#current() || !this.#engine.defer) return this.#forgetting(() => this.#declaredWrite(fn, { ...opts, pipeline: false }));
+    // A deferred write that did not do what it predicted aborted the transaction: it runs again with every statement sent in
+    // turn, which gives the answer the code would have had without the pipeline.
+    return this.#forgetting(async () => {
+      try {
+        return await this.#declaredWrite(fn, opts);
+      } catch (e) {
+        if (!isDeferredMismatch(e)) throw e;
+        console.warn(`db: a pipelined write ran again without its pipeline: ${e instanceof Error ? e.message : String(e)}`);
+        return await this.#declaredWrite(fn, { ...opts, pipeline: false });
+      }
+    });
+  }
+
+  defers(): boolean {
+    const tx = this.#current();
+    return tx?.mode === "write" && tx.state === "open" && !!tx.pipeline && !tx.committed && !tx.attempts;
+  }
+
+  defer(q: Compilable<unknown>, o: { onRows?: (rows: Row[]) => void } = {}): void {
+    const tx = this.#current();
+    if (!tx || !this.defers() || !this.#engine.defer) throw new Error("db.defer outside a pipelined write transaction");
+    const m = this.#meters.getStore();
+    if (m) m.statements++;
+    this.#engine.defer(q.compile(), tx, o);
   }
 
   requireWriter(why: string, keys?: readonly string[]): void {
@@ -955,6 +1001,8 @@ export class Handle implements QueryDb {
       mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock,
       ...(mode === "write" && opts.locks?.length ? { locks: opts.locks } : {}), ...(mode === "write" && opts.global ? { global: true } : {}),
       ...(site ? { site } : {}),
+      ...(mode === "write" && opts.pipeline && this.#engine.defer ? { pipeline: true } : {}),
+      ...(mode === "write" && opts.rows && opts.lone ? { lone: true } : {}),
     };
     opened?.(tx);
     const openedAt = performance.now();

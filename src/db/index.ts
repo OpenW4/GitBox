@@ -97,9 +97,18 @@ export interface WriteOptions {
   rows?: boolean;
   /**
    * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
-   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it.
+   * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it. Elsewhere on
+   * Postgres a write statement sent first goes out in one round trip with the transaction's BEGIN and COMMIT.
    */
   lone?: boolean;
+  /**
+   * Postgres: the transaction pipelines its statements. Its BEGIN goes out with its first statement; statements issued without
+   * awaiting each other go out in one message, a locking read before the plain reads issued with it; and the writes data
+   * functions defer (QueryDb.defer) return their predicted result at once and go out at the head of the next message or with
+   * the COMMIT. A deferred write that does not do what it predicted fails the transaction, and Db.write runs it again once
+   * without the pipeline. Inside an open transaction it changes nothing. SQLite ignores it.
+   */
+  pipeline?: boolean;
   /**
    * When the outermost write's `afterCommit` callbacks run. "await" (the default): in order, before `db.write` returns.
    * "background": `db.write` returns once committed, and the callbacks run in order after it, tracked by the handle
@@ -254,6 +263,8 @@ export interface Db {
   afterRollback(fn: () => void): void;
   /** Whether a transaction is open in the current async context; with `mode`, one of that kind (a read snapshot or a write). */
   inTransaction(mode?: "read" | "write"): boolean;
+  /** Whether the open transaction is a pipelined write (WriteOptions.pipeline) on Postgres: writes may be deferred, and reads issued together go in one message. */
+  defers(): boolean;
   /** The open transaction of the current async context, as a key for what belongs to it alone; undefined outside one. */
   transaction(): object | undefined;
   /**

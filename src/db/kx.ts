@@ -20,6 +20,7 @@ import { queryDb } from "./query-db.ts";
 import { fts5Query, tsQueryText, type Search } from "./search.ts";
 import { sql } from "./sql.ts";
 import { COLUMNS, type DB } from "./types.ts";
+import { DEFERRED_MARK } from "./errors.ts";
 
 type D = Dialect | { readonly dialect: Dialect };
 
@@ -705,3 +706,16 @@ export type Eb = AnyEb;
 
 /** `e` as an expression: a string is a column reference, a value goes in as `eb.val(v)`. For twins whose arguments are `Ex`. */
 export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
+
+/**
+ * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
+ * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
+ * cannot evaluate it ahead of the CASE.
+ */
+export function deferredCheck(cte: string, n: number, label: string): AliasedRawBuilder<number, "ok"> {
+  const count = sql`(select count(*) from ${sql.table(cte)})`;
+  return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(${sql.lit(`${DEFERRED_MARK} ${label}: `)}, ${count}) as integer) end`.as("ok");
+}
+
+/** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */
+export const pgNotify = (channel: string): RawBuilder<unknown> => sql<unknown>`pg_notify(${channel}, '')`;
