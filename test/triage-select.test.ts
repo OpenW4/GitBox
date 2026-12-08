@@ -140,7 +140,7 @@ test("a label a pass added and a person removed stays off, and a write whose pla
   assert.ok("refused" in await guardLabels(w.db, { repo: "app", number: 3 }, "pipeline", "r1", planned), "a planned type label that conflicts now is refused");
 });
 
-test("a priority label a person set on GitHub that the mirror does not show yet blocks the batch's priority label", async () => {
+test("a priority label a person set on GitHub that the mirror does not show keeps the batch's priority label off, and the item still gets its other labels", async () => {
   const w = await (await world()).repo();
   for (const n of [1, 2]) await w.pr(n);
   await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
@@ -175,5 +175,15 @@ test("a priority label a person set on GitHub that the mirror does not show yet 
 
   assert.ok(written.some((x) => x.number === 2 && x.labels.some((l) => names.includes(l))), "a PR without a live priority label still gets its own");
   assert.deepEqual(written.filter((x) => x.number === 1).flatMap((x) => x.labels).filter((l) => names.includes(l)), [], "no second priority label goes on 1");
-  assert.ok(res.skipped > 0 && logs.some((l) => l.startsWith("app#1: not labelled")), "the refusal is logged and counted");
+  const mineOn1 = written.filter((x) => x.number === 1).flatMap((x) => x.labels);
+  assert.ok(mineOn1.some((l) => planned.includes(l)), "1 still gets its other planned labels");
+  assert.ok(logs.some((l) => l.startsWith("app#1: priority not added")), "the dropped priority label is logged");
+  const notes = (await w.db.prepare("SELECT note FROM stages WHERE repo = 'app' AND number = 1 AND stage = 'labeled'").all()) as { note: string }[];
+  assert.ok(notes.length > 0 && notes.every((n) => !names.some((p) => n.note.toLowerCase().includes(p.toLowerCase()))), "the note records only what was written, not the dropped priority label");
+
+  // The next pass plans the priority label again and drops it again: nothing is left to write for 1, so it is skipped and counted.
+  const before = written.length;
+  const again = await applyLabels(w.db, gh, "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {}, log: (s) => logs.push(s) });
+  assert.equal(written.length, before, "a second pass writes nothing more");
+  assert.ok(again.skipped > res.skipped, "the item left with nothing to write is counted as skipped");
 });

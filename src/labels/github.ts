@@ -111,11 +111,18 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     await applyLocal(db, gone.map((r) => ({ kind: "state" as const, repo, number: r.number, state: live(r)!.state as "CLOSED" | "MERGED" })));
     for (const r of gone) log(`${repo}#${r.number}: skipped, now ${live(r)!.state} on GitHub`);
     res.skipped += gone.length;
-    // A priority label a person set on GitHub that the mirror does not show yet: the item is skipped, so the plan is made again from the caught-up mirror.
-    const prioritized = chunk.filter((r) => live(r)?.id && !gone.includes(r) && r.add.some(isPriority) && live(r)!.labels.some(isPriority));
-    for (const r of prioritized) log(`${repo}#${r.number}: not labelled: has ${live(r)!.labels.filter(isPriority).join(", ")} on GitHub`);
-    res.skipped += prioritized.length;
-    const writable = chunk.filter((r) => live(r)?.id && !gone.includes(r) && !prioritized.includes(r));
+    // A priority label a person set on GitHub that the mirror may never show (it reads only some labels): only the planned priority
+    // label is dropped, so the item still gets its other labels, and the stage note does not record the dropped one.
+    const writable: Todo[] = [];
+    for (const r of chunk) {
+      if (!live(r)?.id || gone.includes(r)) continue;
+      const theirs = live(r)!.labels.filter(isPriority);
+      if (!theirs.length || !r.add.some(isPriority)) { writable.push(r); continue; }
+      log(`${repo}#${r.number}: priority not added: has ${theirs.join(", ")} on GitHub`);
+      const add = r.add.filter((a) => !isPriority(a));
+      if (add.length) writable.push({ ...r, add });
+      else { log(`${repo}#${r.number}: not labelled: nothing else is due`); res.skipped++; }
+    }
     for (const r of chunk) if (!live(r)?.id) res.failed.push(r.number);
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
     // Each item of the batch is guarded just before the batch's write: its planned labels must still be due.
