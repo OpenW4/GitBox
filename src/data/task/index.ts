@@ -324,9 +324,10 @@ export async function runningTasksOf(db: Db, ids: number[]): Promise<number[]> {
 
 /**
  * Whether a task's end leaves what started it in place: a nothing-to-do, a pushing kind that only replied, or a delta review
- * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), found
- * that the branch cannot take the default branch's merge (`landing`: the PR goes to a merge batch), kept the head as it is
- * for a batch (`resolution`), or found that a car's base takes no resolution (`carBase`: the PR goes back to the merge queue).
+ * with no accepted verdict. A nothing-to-do moved the item on when it marked parts fixed (a fix that found them made), listed
+ * parts whose code is not in the PR's own diff (`notInPr`), found that the branch cannot take the default branch's merge
+ * (`landing`: the PR goes to a merge batch), kept the head as it is for a batch (`resolution`), or found that a car's base
+ * takes no resolution (`carBase`: the PR goes back to the merge queue).
  */
 /** The landing an older release kept in a task's result (`forkWorkflows`, `pushDenied`), which its tries still read as progress. */
 const legacyLanding = (result: TaskResult | null): boolean => {
@@ -335,7 +336,7 @@ const legacyLanding = (result: TaskResult | null): boolean => {
 };
 
 export function endsWithoutProgress(task: { kind: TaskKind; scope: Task["scope"]; pushes: boolean }, outcome: Task["outcome"], result: TaskResult | null): boolean {
-  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.landing && !result?.resolution && !result?.carBase && !result?.unclean && !legacyLanding(result);
+  if (outcome === "nothing-to-do") return !result?.fixedParts?.length && !result?.notInPr?.length && !result?.landing && !result?.resolution && !result?.carBase && !result?.unclean && !legacyLanding(result);
   if (outcome !== "replied") return false;
   if (task.pushes) return true;
   return task.kind === "review" && task.scope === "delta" && result?.accepted === undefined;

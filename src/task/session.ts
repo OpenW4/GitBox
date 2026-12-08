@@ -56,7 +56,8 @@ import {
 import { gate, gateDeps, mergeGate } from "./gate.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { callVersionOf, claudeParts, claudePromptOf, repoGuidance } from "../prompts/index.ts";
-import { taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
+import { listOf, taskPromptId, upstreamNote } from "./kinds/prompt-text.ts";
+import { inPrDiff, inReadDiff, notInPr, partsNaming } from "./pr-scope.ts";
 import type { TaskPromptId } from "../prompts/tasks.ts";
 import { ownerOf, slugOf } from "../owners.ts";
 import { endItemSessions, withdrawIfStopped } from "./stop.ts";
@@ -163,6 +164,8 @@ export type InputDeps = {
    */
   ciLogs(db: Db, task: Task): Promise<{ check: string; text: string; notYet?: true; unread?: true }[]>;
   ownerStatements(db: Db, item: ItemKey): Promise<string[]>;
+  /** The PR's diff at the head the review task `taskId` started at (the head a part it found was reviewed at); null when it cannot be read. */
+  reviewedDiff(db: Db, taskId: number): Promise<string | null>;
   /** The default branch head, for a seed at `default-head` that names no commit. */
   defaultHead(db: Db, repo: string): Promise<string>;
   /** Whether the item is a quiet security PR, whose pushes the gate checks for giveaway wording. */
@@ -328,6 +331,12 @@ export const inputDeps: InputDeps = {
   prDiff: async (_db, task) => !task.headAtStart ? null
     : task.kind === "review" ? await prDiffOrGit(task.item.repo, task.item.number, task.headAtStart)
     : await cachedDiff(task.item.repo, task.item.number, task.headAtStart, ghDiff),
+  async reviewedDiff(db, taskId) {
+    const review = await loadTask(db, taskId);
+    if (!review || review.kind !== "review" || !review.headAtStart) return null;
+    const r = await inputDeps.prDiff(db, review);
+    return r?.ok ? r.text : null;
+  },
   async ciLogs(db, task) {
     // A repo with no CI: the failure is AutoCraft's build and test, whose log the build task holds.
     if (task.trigger.buildTask !== undefined) {
@@ -1310,6 +1319,36 @@ export function lintMessage(problems: TextProblem[], o: { fresh?: boolean } = {}
   return `AutoCraft posts parts of your report, and these texts cannot be posted as they are:\n${lines.join("\n")}\n\nDo not use tools. Reply with the whole JSON report again, with those texts changed as each line asks and nothing else changed.`;
 }
 
+/**
+ * A fix's last gate refusal that would end the try as failed, when every problem is the push check's `out-of-scope` refusal of a
+ * named file outside the PR's own diff (the placed diff at the task's head): the parts of the fix that name those files, whose own
+ * file is outside that diff, and whose file was in the PR's diff at the head their review covered (`reviewedDiff`) are code the PR
+ * carried and no longer does (a stacked PR's base PR merged). The try ends as a nothing-to-do naming them (TaskResult.notInPr),
+ * which the reducer lists as follow-ups and counts as no try. A part whose file was never in the PR's diff (a caller the PR breaks
+ * without touching it), or one with no readable reviewed diff, is the PR's own concern and is never listed.
+ * Null otherwise (no placed diff, a file of the diff, another problem, or no such part): the try fails as before.
+ */
+export async function outsideRefusal(task: Task, input: Pick<SessionInput, "diff" | "parts">, problems: readonly GateProblem[], reviewedDiff: (taskId: number) => Promise<string | null>): Promise<OutcomeEnd | null> {
+  if (task.kind !== "fix" || input.diff === null || !problems.length) return null;
+  if (!problems.every((p) => p.step === "push-check" && p.code === "out-of-scope" && p.path !== undefined && p.path.trim() !== "")) return null;
+  const paths = [...new Set(problems.map((p) => p.path!))];
+  if (paths.some((p) => inPrDiff(input.diff!, p))) return null;
+  const scope = task.trigger.parts ?? [];
+  const placed = new Set(notInPr(input.parts, scope, input.diff));
+  const parts: number[] = [];
+  const read = new Map<number, string | null>();
+  for (const n of partsNaming(input.parts, scope, paths).filter((x) => placed.has(x))) {
+    const part = input.parts.find((x) => x.n === n)!;
+    if (part.taskId === undefined) continue;
+    if (!read.has(part.taskId)) read.set(part.taskId, await reviewedDiff(part.taskId));
+    const before = read.get(part.taskId);
+    if (before && inReadDiff(before, part.file!)) parts.push(n);
+  }
+  if (!parts.length) return null;
+  const summary = `The push check refused changes to ${listOf(paths)}, which ${paths.length > 1 ? "are" : "is"} not in the pull request's own diff: part${parts.length > 1 ? "s" : ""} ${listOf(parts)} point${parts.length > 1 ? "" : "s"} to code that was in its diff when the review read it and is not now, so ${parts.length > 1 ? "they are" : "it is"} listed as a follow-up instead of fixed here. Nothing was pushed.`;
+  return { end: "outcome", outcome: "nothing-to-do", result: { summary, notInPr: parts } };
+}
+
 async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   const { task, run, kind, session, ws } = c;
   const readOnly = !task.pushes;
@@ -1393,6 +1432,8 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     }
     const why = g.problems.map((p) => `${p.path ? `${p.path}: ` : ""}${p.detail}`).join("; ");
     if (refusals >= GATE_REFUSALS_MAX) {
+      const outside = await outsideRefusal(task, c.input, g.problems, (id) => (c.deps.inputs?.reviewedDiff ?? inputDeps.reviewedDiff)(db, id));
+      if (outside) return outside;
       const prot = g.problems.find((p) => p.code === "protected-path");
       return failed(`the gate refused the change ${refusals + 1} times: ${why}`, prot ? { rule: "protected-file", detail: prot.path ?? prot.detail } : undefined);
     }
