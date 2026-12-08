@@ -5,7 +5,7 @@ import type { Command, ReadRecord } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
-import type { CloseWait } from "../merge/train/types.ts";
+import type { QueueWait } from "../merge/train/types.ts";
 
 /** What the merge train tells the item core (src/merge/train/events.ts). */
 export type MergeEvent = TrainEvent;
@@ -228,7 +228,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  */
 export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; spent?: true; build?: true;
-  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
+  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: QueueWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
  * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
@@ -1666,8 +1666,10 @@ export type View = {
    */
   queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
   /**
-   * The waiting task's place in the queue of the resource it waits for (src/sched/wait-line.ts), read only when views() is asked
-   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line`,
+   * What the item's work waits on now (src/sched/wait-line.ts), read only when views() is asked (ViewOptions.waits), else null: the
+   * waiting task's place in the queue of the resource it waits for, a build task no environment takes and why (no place), or a
+   * running task's activity (what runs for it, or that nothing live does; no queue, so `order` is empty). `text` for every reader,
+   * `order` the dispatcher's order key for staff. Never part of `line`,
    * `headline` or `public`, which the status comment shows: it would be edited at every move of the queue.
    */
   wait: { resource: "runner" | "call" | "build" | "workspace" | "github"; text: string; order: string } | null;

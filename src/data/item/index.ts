@@ -503,8 +503,8 @@ export async function workspaceSlotWaiters(db: Db): Promise<number> {
   }).length;
 }
 
-/** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */
-export async function itemsOfLogin(db: Db, login: string, states: readonly State[], limit: number): Promise<ItemKey[]> {
+/** Items in any of the states that `login` started, approved or put on hold (with `requested`, or has a live task they asked for), most recently changed first. 1 statement. */
+export async function itemsOfLogin(db: Db, login: string, states: readonly State[], limit: number, o: { requested?: boolean } = {}): Promise<ItemKey[]> {
   if (!states.length) return [];
   const q = queryDb(db);
   const who = login.toLowerCase();
@@ -512,6 +512,9 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
     .where((eb) => eb.or([
       eb(eb.fn("lower", ["started_by"]), "=", who), eb(eb.fn("lower", ["approved_by"]), "=", who),
       eb.and([eb("parked_kind", "=", "hold"), eb(eb.fn("lower", ["parked_by"]), "=", who)]),
+      // With `requested`: also the items with a live task `login` asked for.
+      ...(o.requested ? [eb.exists(eb.selectFrom("tasks as k").select(eb.lit(1).as("one")).whereRef("k.repo", "=", "item_state.repo").whereRef("k.number", "=", "item_state.number")
+        .where("k.state", "in", ["queued", "running"]).where((k) => k(k.fn("lower", ["k.requested_by"]), "=", who)))] : []),
     ]))
     .orderBy("updated_at", "desc").orderBy("repo").orderBy("number", "desc").limit(limit);
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));

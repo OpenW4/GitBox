@@ -66,7 +66,7 @@ import * as v2Github from "../api/v2/github.ts";
 import * as v2Home from "../api/v2/home.ts";
 import * as v2Overview from "../api/v2/overview.ts";
 import * as v2Monitor from "../api/v2/monitor.ts";
-import { monitorLines } from "../../eval/monitor.ts";
+import { monitorLines, roomLines } from "../../eval/monitor.ts";
 import * as v2Stats from "../api/v2/stats.ts";
 import * as tokenApi from "../api/mcp.ts";
 import * as pipelineApi from "../api/pipeline.ts";
@@ -95,6 +95,8 @@ export type McpEnv = {
   token?: { id: number; expiresAt: string };
   /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
+  /** Spends `n` from the login's command-item budget (command and run_skill, dry runs too; shared with the dashboard's selected rows); the number of seconds to wait when it has too few left, else 0. */
+  commandItems: (n: number) => number;
   /** One of the login's Task Runners reports in: the task tools are offered. `canWrite` reads the user's live write permission on a repo. */
   run?: { canWrite: (repo: string) => Promise<boolean> };
   /** Set for a tools/call: the workspace tools, read_item's refresh and get_item's read of a missing item wait with it. */
@@ -236,7 +238,7 @@ const reqOf = (user: User, o: { method?: Req["method"]; params?: Record<string, 
 
 const ITEM_HELP = "The item: a GitHub URL, repo#number or owner/repo#number.";
 const HEAD_HELP = "With item, on a pull request: the head get_item gave, the one your user saw. A start or merge approval accepts that head, and commits pushed after it are reviewed first. Without it, the head AutoCraft has now.";
-const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line.`;
+const ITEMS_HELP = `Instead of item, up to ${ITEMS_MAX} items to send it to at once, each as item takes it: the same as selecting them on the Items page. Each item gets its own reply line. Each item counts against the login's limit of about 120 command items a minute.`;
 /** The longest read_item waits for a read from GitHub it asked for. */
 const REFRESH_WAIT_MAX = 30;
 /** search_items: the Items page's views, the GitHub states and AutoCraft states it filters by, and the steps. */
@@ -281,7 +283,7 @@ export const TOOLS = [
   },
   {
     name: "monitor",
-    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours) and, for staff, the capacity line (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
+    description: "What is wrong right now and where, across the repositories you can see, from the same detectors as the hourly self-evaluation (no model call), in a compact text: each current problem ranked by impact (the items it blocks times how long), with its key, impact, how many items it blocks and which, how long and how often it was seen, each distinct evidence note once with its count and items, and the problems it causes folded under it as one line each with their key and counts (items behind a stalled merge car, questions after a failing step). Detectors: stalled items, tasks, jobs, model calls and landing queue cars past a bound from history (waits on people left out), rate drops of model calls, tasks and jobs, repeated and flip-flopping questions, stale CI waits, infrastructure retries and merge droughts, beside the eval's own. Also each landing queue's line (last landing, open cars, oldest red car, ejections in 24 hours); your work: up to 15 of your open items (working, waiting or asking) that you started, approved or hold or that have a live task you asked for, with what it waits on now (a model call queued or running, a build task queued with its place or why no environment takes it, a question, CI, or nothing live) and since when; the Task Runner line for every reader: how many other people's runners take your work now, their free call slots, whether one is near its plan limit, and your own runners, which you need only when no shared runner takes your work; and, for staff, the capacity of all of AutoCraft (Task Runners, call slots, calls waiting and the oldest, build and workspace pods). Use it to answer whether your work is moving and why not. One stuck item is not AutoCraft stalled: a stall of AutoCraft as a whole shows as its own problem. Problems tied to no repository are staff only. Format json gives the full report instead: every problem's rule, evidence with times and dashboard links, first and last seen.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
@@ -333,13 +335,13 @@ export const TOOLS = [
 export const WORKFLOW_READ_TOOLS = [
   {
     name: "get_item",
-    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task, its place in the merge queue, a linked item, the last 10 history entries, and a pull request's head (null for an issue), to send as head of command or run_skill. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
+    description: "One item as every surface shows it: its state and state line, the goal, whether a full review applies, its weight, who started, approved and holds it, the open question (id, kind, text, what a yes runs, and the options), the plan's parts, the current task (its runner is the Task Runner that claimed the run, which may hold nothing now), what the work waits on now (wait: a queue place, a build task no environment takes and why, what runs for a running task, or nothing live), its place in the merge queue, a linked item, the last 10 history entries, and a pull request's head (null for an issue), to send as head of command or run_skill. Operators and maintainers also get the current task's tries, each with the link to its transcript (the running try's live). A viewer sees a quiet item's state only.",
     inputSchema: { type: "object", additionalProperties: false, required: ["item"], properties: { item: { type: "string", description: ITEM_HELP } } },
     annotations: { readOnlyHint: true },
   },
   {
     name: "my_items",
-    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight.",
+    description: "Your user's items, as Home lists them. mine: their open items that they started, approved or hold (up to 25, with mineTotal); askedOfYou: every item whose open question is addressed to them. Each row has the item, its title, state, state line and weight. monitor says what up to 15 of the working, waiting and asking ones wait on now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -567,7 +569,7 @@ export const WORK_READ_TOOLS = [
 export const RUNNER_TOOLS = [
   {
     name: "list_runners",
-    description: "Your user's Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry.",
+    description: "Your user's own Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry. Work you start runs on other people's shared runners first, so none of your own is needed while one of them takes it and has a free slot: monitor's Task Runner line says which can take your work now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -958,6 +960,12 @@ const spend = (env: McpEnv): void => {
   if (wait) throw new HttpError(429, `too many list calls; wait ${wait} seconds`);
 };
 
+/** Charges a command batch's items before any of them is read or applied. */
+const spendItems = (env: McpEnv, n: number): void => {
+  const wait = env.commandItems(n);
+  if (wait) throw new HttpError(429, t("Too many command items for this login; wait {wait} seconds.", { wait }));
+};
+
 /** A BuildError as the tool's error. */
 async function asHttp<T>(f: () => Promise<T>): Promise<T> {
   try { return await f(); } catch (e) {
@@ -1240,7 +1248,10 @@ async function sendCommand(env: McpEnv, raw: unknown): Promise<ToolResult> {
   if (user.role !== "operator" && user.role !== "maintainer") throw new HttpError(403, `only operators and maintainers send commands; ${user.login} is a ${user.role}`);
   const q = a.asked === undefined ? undefined : Number(a.asked);
   if (q !== undefined && !Number.isInteger(q)) throw new BadArgs(`"asked" must be the question id get_item gave`);
-  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) });
+  spendItems(env, items.length);
+  const text = await sendCommandV2(env.db, user, { items, text: a.text as string, ...(q !== undefined ? { question: q } : {}), ...(a.head !== undefined ? { head: a.head as string } : {}), ...(a.dry_run === true ? { dryRun: true } : {}) },
+    // Items the text lists replace the given ones; the ones beyond what was charged are charged when the request reads them.
+    { itemBudget: { charged: items.length, max: ITEMS_MAX, spend: (n) => spendItems(env, n) } });
   return { text: WRITE_REFUSAL.test(text) ? text + PERMISSION_HINT : text };
 }
 
@@ -1288,6 +1299,7 @@ async function runSkill(env: McpEnv, raw: unknown): Promise<ToolResult> {
     if (list === null) throw new HttpError(404, t("{ref} is not an item AutoCraft has read.", { ref: refText(r) }));
     return { text: list };
   }
+  spendItems(env, items.length);
   const res = await runSkillV2(env.db, user, {
     items, skill: a.skill as string,
     ...(a.instructions !== undefined ? { instructions: a.instructions as string } : {}),
@@ -1761,10 +1773,17 @@ async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const nowMs = Date.parse(m.now);
   const header = `${m.findings.length} problem${m.findings.length === 1 ? "" : "s"}${m.repo ? ` on ${m.repo}` : ""}${m.since ? ` last seen since ${m.since}` : ""}${top ? `; the top one: ${top.key}, ${top.blockedCount} blocked for ${Math.round(top.ageMs / 60_000)} min` : ""}.`;
   const lines = monitorLines(m, nowMs);
-  // The evidence notes carry text from items and logs: they stay inside the frame, as untrusted text.
-  return { text: [header, ...(lines.length ? [frame("monitor", lines.join("\n"))] : []),
-    ...(m.capacity ? [`capacity: ${m.capacity.runners} Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : [])].join("\n") };
+  // The evidence notes and the items' state sentences carry text from items and logs: they stay inside the frame, as untrusted text.
+  return { text: [header, MONITOR_LEGEND, ...(lines.length ? [frame("monitor", lines.join("\n"))] : []),
+    ...(m.you.room ? roomLines(m.you.room) : ["Task Runners for your work: not read."]),
+    ...(m.capacity ? [`capacity of all of AutoCraft: ${m.capacity.runners} connected Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : [])].join("\n") };
 }
+
+/** How to read the monitor's text, ahead of it. */
+const MONITOR_LEGEND = [
+  "How to read it: each problem line gives its key, impact (items blocked times hours), how many items it blocks, how long since its oldest evidence and how many pieces of evidence were seen; problems it causes are folded under it.",
+  "A problem on some items is not a stall of AutoCraft: a stall of AutoCraft as a whole shows as its own problem (a stalled job; staff also see a health: key and a rate drop). \"your work\" says what each of your items waits on now; the Task Runner line says who can take your work.",
+].join("\n");
 
 // ---- repository settings ------------------------------------------------------------
 

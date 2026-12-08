@@ -22,6 +22,8 @@ import { LocalInputError } from "./kube-api.ts";
 
 /** Rounds of listing and copying one repair makes at most: a missing tree hides what is under it until it is copied. */
 export const REPAIR_ROUNDS = 3;
+/** Rounds a repair that also restores lost history makes at most (`history`): each fetches and copies the commits lost so far, one generation further down. */
+export const REPAIR_HISTORY_ROUNDS = 20;
 /** Missing object ids an error text names at most; a stored end and a wait keep no more than these. */
 export const NAMED_MISSING = 3;
 
@@ -86,6 +88,15 @@ export async function missingObjects(g: Pick<Git, "must">, sha: string): Promise
   return out.split("\n").filter((l) => l.startsWith("?")).map((l) => l.slice(1).trim()).filter(Boolean);
 }
 
+/**
+ * The commits reachable from `sha` that the clone lacks (`rev-list --missing=print`, commits only, the whole history), a parent a
+ * fetch cut off partway never wrote. Throws when git cannot list them.
+ */
+export async function missingCommits(g: Pick<Git, "must">, sha: string): Promise<string[]> {
+  const out = await g.must(["rev-list", "--missing=print", sha]);
+  return out.split("\n").filter((l) => l.startsWith("?")).map((l) => l.slice(1).trim()).filter(Boolean);
+}
+
 /** Repairs running in this process, per clone and commit: a second caller waits for the first one's answer. */
 const running = new Map<string, Promise<RepairResult>>();
 
@@ -98,12 +109,16 @@ export type RepairResult = { restored: number; missing: string[] };
  * copies them across, until none are missing or a round restores nothing new (at most REPAIR_ROUNDS). A clone that lacks nothing
  * fetches nothing. A failed fetch throws (a network failure is the network's, not the clone's); a fetch that does not bring the
  * objects leaves them in `missing`. The temporary repository is removed afterwards.
+ *
+ * `history`: the commits behind `sha` that the clone lacks are restored too (each fetched alone, with its tree, one round per
+ * generation of lost parents, at most REPAIR_HISTORY_ROUNDS) and named in `missing` when they stay lost: a merge of the commit
+ * reads its ancestors.
  */
-export async function repairClone(g: Git, repo: string, sha: string, o: { fetch?: RepairFetch } = {}): Promise<RepairResult> {
-  const key = `${g.dir}\0${sha}`;
+export async function repairClone(g: Git, repo: string, sha: string, o: { fetch?: RepairFetch; history?: boolean } = {}): Promise<RepairResult> {
+  const key = `${g.dir}\0${sha}\0${o.history ? "history" : ""}`;
   const known = running.get(key);
   if (known) return await known;
-  const p = repair(g, repo, sha, o.fetch ?? githubRepairFetch);
+  const p = repair(g, repo, sha, o.fetch ?? githubRepairFetch, !!o.history);
   running.set(key, p);
   try {
     return await p;
@@ -112,9 +127,10 @@ export async function repairClone(g: Git, repo: string, sha: string, o: { fetch?
   }
 }
 
-async function repair(g: Git, repo: string, sha: string, fetch: RepairFetch): Promise<RepairResult> {
+async function repair(g: Git, repo: string, sha: string, fetch: RepairFetch, history: boolean): Promise<RepairResult> {
   await sweepLooseLeftovers(g.dir, NETWORK_GIT_TIMEOUT_MS);
-  let missing = await missingObjects(g, sha);
+  const lostOf = async (): Promise<string[]> => history ? await missingCommits(g, sha) : [];
+  let missing = [...await missingObjects(g, sha), ...await lostOf()];
   if (!missing.length) return { restored: 0, missing };
   const root = await mkdtemp(join(tmpdir(), "clone-repair-"));
   const dir = join(root, "repo.git");
@@ -122,11 +138,15 @@ async function repair(g: Git, repo: string, sha: string, fetch: RepairFetch): Pr
   try {
     await mkdir(dir);
     await new Git(exec, root, "repo.git").must(["init", "--bare", "--quiet", "."]);
-    await fetch(dir, repo, sha);
     const tried = new Set<string>();
-    for (let round = 0; round < REPAIR_ROUNDS && missing.some((m) => !tried.has(m)); round++) {
+    let head = false;
+    for (let round = 0; round < (history ? REPAIR_HISTORY_ROUNDS : REPAIR_ROUNDS) && missing.some((m) => !tried.has(m)); round++) {
       const want = missing.filter((m) => !tried.has(m));
       for (const m of want) tried.add(m);
+      // The head's own objects come with a fetch of the head; a lost commit is fetched by its id.
+      const lost = history ? new Set(await lostOf()) : new Set<string>();
+      if (!head && want.some((m) => !lost.has(m))) { await fetch(dir, repo, sha); head = true; }
+      for (const m of want) if (lost.has(m)) await fetch(dir, repo, m);
       // The missing objects the fetched repository has, each with everything under it.
       const have = await gitIn(dir, ["cat-file", "--batch-check=%(objectname) %(objecttype)"], want.join("\n") + "\n");
       if (have.code !== 0) throw new Error(`git cat-file failed in the repair's fetch: ${lastLine(have.err) || `exit ${have.code}`}`);
@@ -137,7 +157,7 @@ async function repair(g: Git, repo: string, sha: string, fetch: RepairFetch): Pr
       const ids = [...new Set(list.out.split("\n").map((l) => l.split(" ")[0]!).filter((id) => /^[0-9a-f]{40,64}$/.test(id)))];
       await copyObjects(dir, g.dir, ids);
       restored += ids.length;
-      missing = await missingObjects(g, sha);
+      missing = [...await missingObjects(g, sha), ...await lostOf()];
     }
   } finally {
     // A snapshot of the commit stays in the temp directory when this fails: the operator is told where.

@@ -2,7 +2,7 @@
 // writes item state. The batch-era events `held`, `behind-car` and `failed-alone` are gone: there is no direct merge to hold, a
 // stacked car does not wait behind the one below, and a culprit is `ejected`.
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
-import type { CloseWait, EjectSource } from "./types.ts";
+import type { EjectSource, QueueWait } from "./types.ts";
 
 /** The runner job a merge pass runs in: its id and resume count (jobs.resumes) at the pass. */
 export type MergeJob = { id: number; resumes: number };
@@ -18,7 +18,7 @@ export type MergeCall = { by: "job"; job: MergeJob } | { by: "batch"; batch: num
  * the bottom, with about `minutesLeft` of CI left (rounded to 5; null before its CI started).
  */
 export type CarPlace =
-  | { in: "queue"; wait: CloseWait }
+  | { in: "queue"; wait: QueueWait }
   | { in: "car"; car: number; index: number; of: number; minutesLeft: number | null };
 
 export type MergeEvent =

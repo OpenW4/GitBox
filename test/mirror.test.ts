@@ -31,7 +31,7 @@ import { setHomeOwner } from "../src/repos.ts";
 import { itemText, textHash } from "../src/embed/text.ts";
 import { inputHash } from "../src/runner/classify.ts";
 import { SCRATCH } from "./scratch.ts";
-import { saveSyncState, loadSyncState } from "../src/data/mirror/index.ts";
+import { saveSyncState, loadSyncState, queueSyncRequests } from "../src/data/mirror/index.ts";
 
 const node = (repo: string, number: number, state = "OPEN", updatedAt = "2026-11-02T10:00:00Z") => ({
   __typename: "Issue", repository: { name: repo }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
@@ -78,6 +78,19 @@ test("search mode writes tracked results, ignores untracked, advances the high w
   assert.equal(await hw(db), "2026-11-02T10:00:00Z", "the high water is the newest updatedAt, not the start time");
   const at = (await db.all(db.k.selectFrom("repos").select(["name", "synced_at"]).orderBy("name"))).map((x) => ({ ...x }));
   assert.deepEqual(at, [{ name: "a", synced_at: "2026-11-02T10:05:00Z" }, { name: "b", synced_at: "2026-11-02T10:05:00Z" }], "every tracked repo counts as synced");
+});
+
+test("a poll page drops a queued re-read only after it stored the item's edited comment, though the item row is unchanged", async () => {
+  const { db } = await scratch();
+  const withComment = (body: string) => ({ ...node("a", 1), comments: { nodes: [{ id: "c1", author: { login: "x", __typename: "User" }, authorAssociation: "NONE", createdAt: "2026-11-02T09:59:00Z", body, url: "u" }] } });
+  await runSync(db, fakeClient([withComment("first")]), opts, new Date("2026-11-02T10:05:00Z"));
+  const bodies = async () => (await db.all(db.k.selectFrom("comments").select("body").where("repo", "=", "a").where("number", "=", 1))).map((r) => r.body);
+  assert.deepEqual(await bodies(), ["first"]);
+  // The edit leaves the item's updatedAt as it was; the delivery queued a re-read before this run started.
+  await queueSyncRequests(db, [{ repo: "a", number: 1, event: "issue_comment", requestedAt: "2026-11-02T10:01:00Z" }]);
+  await runSync(db, fakeClient([withComment("edited")]), opts, new Date("2026-11-02T10:06:00Z"));
+  assert.deepEqual(await bodies(), ["edited"]);
+  assert.deepEqual(await db.all(db.k.selectFrom("sync_requests").select("number")), [], "the request was dropped");
 });
 
 // A fake search over `all`: honours `updated:A..B` and the updatedAt sort on the index time (`indexedAt`, else
