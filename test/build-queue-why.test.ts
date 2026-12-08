@@ -6,7 +6,7 @@ import { claimable, claimRefusal, refusalText } from "../src/build/choose.ts";
 import { computeChecks, queueWhyText } from "../src/health-checks.ts";
 import { queueWhy, sortQueued } from "../src/sched/build-queue-why.ts";
 import { noBuildEnv, takesBuilds } from "../src/sched/wait-read.ts";
-import type { ClaimInputs, EnvRecord, TaskRecord } from "../src/data/build/index.ts";
+import { WARM_STEP, type ClaimInputs, type EnvRecord, type TaskRecord } from "../src/data/build/index.ts";
 import type { Config } from "../src/data/control/index.ts";
 import { world, type World } from "./world-db.ts";
 
@@ -105,4 +105,20 @@ test("free build slots count only environments that take the waiting tasks: a fr
   await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at, env_id, claimed_at, started_at) VALUES ('smoke-test', 'app', NULL, 'h', 'b', '{}', 0, '[]', 'running', ?, 'go', ?, ?)", ago(5), ago(4), ago(4));
   const busy = await queueWhy(w.db, { nowMs: now, olderThan: ago(10), excludePrivate: false, n: 1 });
   assert.deepEqual([busy.claimable, busy.claimFree, busy.freeSlots], [1, 0, 0], "the only environment that takes it is full: capacity, whatever the other has free");
+});
+
+test("a warm build waits for the warm producer, not for a build environment: it is capacity or a claim, not a configuration fault", async () => {
+  const w = (current = await (await world()).repo());
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, settings, last_seen_at, created_at) VALUES ('warm', 'Warm', 'kubernetes', 1, 1, 'k', ?, ?, ?, ?)", JSON.stringify(caps), JSON.stringify({ warmWriter: true }), ago(0), ago(9000));
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES (?, 'app', NULL, 'h', 'b', '{}', 0, '[]', 'queued', ?)", WARM_STEP, ago(30));
+  const free = await queueWhy(w.db, { nowMs: now, olderThan: ago(10), excludePrivate: false, n: 1 });
+  assert.deepEqual([free.refused.size, free.claimable, free.claimFree, free.freeSlots], [0, 1, 1, 1], "the producer takes it and has a free slot");
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at, env_id, claimed_at, started_at) VALUES (?, 'app', NULL, 'h', 'b', '{}', 0, '[]', 'running', ?, 'warm', ?, ?)", WARM_STEP, ago(5), ago(4), ago(4));
+  const busy = await queueWhy(w.db, { nowMs: now, olderThan: ago(10), excludePrivate: false, n: 1 });
+  assert.deepEqual([busy.refused.size, busy.claimable, busy.claimFree], [0, 1, 0], "its only slot is busy: capacity");
+  await run("UPDATE build_envs SET enabled = 0 WHERE id = 'warm'");
+  const off = await queueWhy(w.db, { nowMs: now, olderThan: ago(10), excludePrivate: false, n: 1 });
+  assert.match([...off.refused.keys()].join(), /no warm producer/, "with no producer enabled the reason says so, not that no build environment reports");
 });

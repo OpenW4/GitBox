@@ -139,6 +139,9 @@ async function routingPass(db: Db, nowMs: number): Promise<AheadView> {
 /** The environments that take builds: enabled, online (called recently), not paused, with reported capabilities, and not the warm producer. */
 export const takesBuilds = (e: EnvRecord): boolean => e.enabled && e.online && !e.pausedReason && !!e.capabilities && !(e.kind === "kubernetes" && envSettings(e).warmWriter);
 
+/** The warm producers: enabled, online, unpaused, with reported capabilities, and a kubernetes environment set as the warm writer; the only environments that claim warm builds. */
+export const takesWarm = (e: EnvRecord): boolean => e.enabled && e.online && !e.pausedReason && !!e.capabilities && e.kind === "kubernetes" && envSettings(e).warmWriter;
+
 /**
  * The claim's candidates (`inputs.candidates`, the queued tasks in claim order) that at least one environment taking builds would
  * take by the claim's per-task rules (src/build/choose.ts claimable): the tasks the wait line counts. Pure.
