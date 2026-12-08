@@ -6,7 +6,7 @@ import { setTimeout as sleepMs } from "node:timers/promises";
 import { addLabels, createLabel, WritePacedError, type Writer } from "../github/write.ts";
 import { Transient, type Querier } from "../mirror.ts";
 import { runnable, triageDue } from "../triage/select.ts";
-import { ALL_LABELS, type LabelDef } from "./set.ts";
+import { ALL_LABELS, PRIORITY_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf } from "../owners.ts";
 import { applyLocal } from "../data/mirror/index.ts";
@@ -16,6 +16,8 @@ import type { Db } from "../db/index.ts";
 export const BATCH = 10;          // mutations per request
 export const WRITES_PER_MIN = 40; // below GitHub's content-creating limit, leaving the write pacing budget room for other writes
 const NODE_LOOKUP = 25;
+const PRIORITY_SET = new Set(PRIORITY_LABELS.map((l) => l.name.toLowerCase()));
+const isPriority = (name: string): boolean => PRIORITY_SET.has(name.toLowerCase());
 
 export class LabelsError extends Error {}
 
@@ -109,7 +111,11 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     await applyLocal(db, gone.map((r) => ({ kind: "state" as const, repo, number: r.number, state: live(r)!.state as "CLOSED" | "MERGED" })));
     for (const r of gone) log(`${repo}#${r.number}: skipped, now ${live(r)!.state} on GitHub`);
     res.skipped += gone.length;
-    const writable = chunk.filter((r) => live(r)?.id && !gone.includes(r));
+    // A priority label a person set on GitHub that the mirror does not show yet: the item is skipped, so the plan is made again from the caught-up mirror.
+    const prioritized = chunk.filter((r) => live(r)?.id && !gone.includes(r) && r.add.some(isPriority) && live(r)!.labels.some(isPriority));
+    for (const r of prioritized) log(`${repo}#${r.number}: not labelled: has ${live(r)!.labels.filter(isPriority).join(", ")} on GitHub`);
+    res.skipped += prioritized.length;
+    const writable = chunk.filter((r) => live(r)?.id && !gone.includes(r) && !prioritized.includes(r));
     for (const r of chunk) if (!live(r)?.id) res.failed.push(r.number);
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
     // Each item of the batch is guarded just before the batch's write: its planned labels must still be due.
@@ -146,12 +152,12 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
   return res;
 }
 
-type Live = { id: string | null; state: string | null };
+type Live = { id: string | null; state: string | null; labels: string[] };
 
 export const nodeIdsQuery = (numbers: number[]): string => `query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {
-      ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ... on Issue { id state } ... on PullRequest { id state } }`).join("\n")} } }`;
+      ${numbers.map((n) => `n${n}: issueOrPullRequest(number: ${n}) { ... on Issue { id state labels(first: 100) { nodes { name } } } ... on PullRequest { id state labels(first: 100) { nodes { name } } } }`).join("\n")} } }`;
 
-// One batched read per chunk: the node id to write to and the live state, which can be ahead of the mirror.
+// One batched read per chunk: the node id to write to, the live state and the live labels, which can be ahead of the mirror.
 async function nodeIds(client: Querier, repo: string, numbers: number[], wait: Wait): Promise<Map<number, Live>> {
   const out = new Map<number, Live>();
   for (let i = 0; i < numbers.length; i += NODE_LOOKUP) {
@@ -159,7 +165,7 @@ async function nodeIds(client: Querier, repo: string, numbers: number[], wait: W
     const d = await retrying(() => client.query(nodeIdsQuery(part), { owner: ownerOf(repo), name: repo }), wait);
     for (const n of part) {
       const node = d.repository?.[`n${n}`];
-      out.set(n, { id: node?.id ?? null, state: node?.state ?? null });
+      out.set(n, { id: node?.id ?? null, state: node?.state ?? null, labels: (node?.labels?.nodes ?? []).map((l: { name: string }) => l.name) });
     }
   }
   return out;

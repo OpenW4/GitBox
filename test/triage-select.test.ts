@@ -4,9 +4,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { SCHEME_ID } from "../src/itemhash.ts";
-import { PRIORITY_LABELS } from "../src/labels/set.ts";
+import { ALL_LABELS, PRIORITY_LABELS } from "../src/labels/set.ts";
 import { addStageEvents } from "../src/data/stages/index.ts";
 import { guardLabels } from "../src/github/guard.ts";
+import { applyLabels } from "../src/labels/github.ts";
+import type { Querier } from "../src/mirror.ts";
+import { validating } from "./gql.ts";
 import { loadTriage, triageDue, triageRefusal } from "../src/triage/select.ts";
 import type { Db } from "./helpers/raw-db.ts";
 import { T0, T1, world } from "./world-db.ts";
@@ -135,4 +138,42 @@ test("a label a pass added and a person removed stays off, and a write whose pla
   assert.ok(!("refused" in await guardLabels(w.db, { repo: "app", number: 3 }, "pipeline", "r1", planned)), "the plan still holds");
   await w.db.prepare(`UPDATE items SET labels = '["infra"]' WHERE repo = 'app' AND number = 3`).run();
   assert.ok("refused" in await guardLabels(w.db, { repo: "app", number: 3 }, "pipeline", "r1", planned), "a planned type label that conflicts now is refused");
+});
+
+test("a priority label a person set on GitHub that the mirror does not show yet blocks the batch's priority label", async () => {
+  const w = await (await world()).repo();
+  for (const n of [1, 2]) await w.pr(n);
+  await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
+  for (const n of [1, 2]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  const names = PRIORITY_LABELS.map((l) => l.name);
+  const planned = ((await loadTriage(w.db, { refs: ["app#1"], run: "r1" }))[0]?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
+  const mine = planned.find((l) => names.includes(l));
+  assert.ok(mine, "the mirror shows no priority label, so one is planned");
+  // A maintainer set another priority on 1 on GitHub; the mirror has not caught up.
+  const theirs = names.find((l) => l !== mine)!;
+  const written: { number: number; labels: string[] }[] = [];
+  const gh: Querier = validating({
+    spent: 0, remaining: 5000,
+    async query(query: string, vars: Record<string, unknown>) {
+      if (query.startsWith("mutation")) {
+        const out: Record<string, unknown> = {};
+        for (let k = 0; `i${k}` in vars; k++) {
+          written.push({ number: Number(String(vars[`i${k}`]).slice(1)), labels: (vars[`l${k}`] as string[]).map((id) => id.slice(2)) });
+          out[`m${k}`] = { clientMutationId: null };
+        }
+        return out;
+      }
+      if (query.includes("issueOrPullRequest")) {
+        const nums = [...query.matchAll(/n(\d+): issueOrPullRequest/g)].map((m) => Number(m[1]));
+        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", labels: { nodes: n === 1 ? [{ name: theirs }] : [] } }])) };
+      }
+      return { repository: { id: "R", ...Object.fromEntries(ALL_LABELS.map((l, i) => [`l${i}`, { id: `L:${l.name}`, name: l.name }])) } };
+    },
+  });
+  const logs: string[] = [];
+  const res = await applyLabels(w.db, gh, "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {}, log: (s) => logs.push(s) });
+
+  assert.ok(written.some((x) => x.number === 2 && x.labels.some((l) => names.includes(l))), "a PR without a live priority label still gets its own");
+  assert.deepEqual(written.filter((x) => x.number === 1).flatMap((x) => x.labels).filter((l) => names.includes(l)), [], "no second priority label goes on 1");
+  assert.ok(res.skipped > 0 && logs.some((l) => l.startsWith("app#1: not labelled")), "the refusal is logged and counted");
 });
