@@ -753,6 +753,15 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     tx.pipeFailure ??= err;
     return err;
   };
+  /**
+   * The ms of the BATCH_CLOCK result at `i` of a message's results: the BEGIN text holds several statements, so the clock marks
+   * where they end; a result there that is not the clock means the message's statements were miscounted.
+   */
+  const clockMs = (all: readonly Pg.QueryResult[], i: number): number => {
+    const ms = (all[i]?.rows?.[0] as { ms?: unknown } | undefined)?.ms;
+    if (i < 0 || ms === undefined) throw new Error(`db: a pipelined message's results do not line up with its statements (${all.length} results)`);
+    return Number(ms);
+  };
   /** A COMMIT the server answered with another tag (ROLLBACK: the transaction had failed) committed nothing. */
   const committed = (r: Pg.QueryResult | undefined): void => {
     if (r?.command !== "COMMIT") throw new Error(`db: the transaction did not commit (the server answered ${r?.command ?? "nothing"} to its COMMIT)`);
@@ -777,10 +786,12 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     try { for (const p of parts) texts.push(inlineParams(p.sql, p.params)); } catch { texts = null; }
     try {
       if (texts) {
-        const body = [...(begin !== null ? [begin] : []), ...texts, ...tail];
+        // The clock after BEGIN tells how long its locks took (Tx.lockWaitMs), and marks where the parts' results start.
+        const head = begin !== null ? [begin, BATCH_CLOCK] : [];
+        const body = [...head, ...texts, ...tail];
         if (!body.length) return;
         const text = BATCH_MARK + body.join(";\n");
-        const done = showBatchAs(text, BATCH_MARK + [...(begin !== null ? [begin] : []), ...parts.map((p) => p.sql), ...tail].join(";\n"));
+        const done = showBatchAs(text, BATCH_MARK + [...head, ...parts.map((p) => p.sql), ...tail].join(";\n"));
         let all: Pg.QueryResult[];
         try {
           all = (await run(raw(text))).rows as unknown as Pg.QueryResult[];
@@ -789,6 +800,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         }
         // BEGIN's text holds several statements: the parts' results are counted from the end.
         const start = all.length - tail.length - parts.length;
+        if (begin !== null) tx.lockWaitMs = clockMs(all, start - 1);
+        else if (start !== 0) throw new Error(`db: a pipelined message answered ${all.length} results for ${parts.length + tail.length} statements`);
         if (tail.length) committed(all[all.length - tail.length]);
         parts.forEach((p, i) => {
           const r = all[start + i]!;
@@ -797,7 +810,11 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         });
         return;
       }
-      if (begin !== null) await run(raw(begin));
+      if (begin !== null) {
+        const sent = performance.now();
+        await run(raw(begin));
+        tx.lockWaitMs = performance.now() - sent;
+      }
       for (const p of parts) {
         const r = await run(raw(p.sql, [...p.params]));
         p.onRows?.([...r.rows] as Row[]);
@@ -831,7 +848,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       const run = rawRuns.get(conn) ?? conn.executeQuery.bind(conn);
       if (text === null || !writesRows(q.sql)) {
         try {
+          const at = performance.now();
           await run(raw(begin));
+          tx.lockWaitMs = performance.now() - at;
         } catch (e) {
           throw pipeError(tx, e, true);
         }
@@ -839,8 +858,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
       const unlock = holding.has(tx);
       const tail = unlock ? ["COMMIT", UNLOCK] : ["COMMIT"];
-      const sent = BATCH_MARK + [begin, text, ...tail].join(";\n");
-      const done = showBatchAs(sent, BATCH_MARK + [begin, q.sql, ...tail].join(";\n"));
+      const sent = BATCH_MARK + [begin, BATCH_CLOCK, text, ...tail].join(";\n");
+      const done = showBatchAs(sent, BATCH_MARK + [begin, BATCH_CLOCK, q.sql, ...tail].join(";\n"));
       let all: Pg.QueryResult[];
       try {
         all = (await run(raw(sent))).rows as unknown as Pg.QueryResult[];
@@ -849,6 +868,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       } finally {
         done();
       }
+      tx.lockWaitMs = clockMs(all, all.length - tail.length - 2);
       committed(all[all.length - tail.length]);
       tx.committed = true;
       if (unlock) holding.delete(tx);
