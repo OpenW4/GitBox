@@ -264,7 +264,9 @@ test("AutoCraft's own label write is not read again by its delivery or the poll,
 
   // With a re-read queued for the item (a comment edit leaves its row as it was), the page writes it and drops the request.
   await w.db.prepare("INSERT INTO sync_requests (repo, number, event, requested_at) VALUES ('app', 1, 'issue_comment', '2020-01-01T00:00:00Z')").run();
-  await syncBySearch(w.db, search, ["app"], before, new Date().toISOString().replace(/\.\d+Z$/, "Z"), []);
+  // A node written to the mirror is a full read, which carries the column (Postgres refuses the NaN of a missing one).
+  const full: Querier = validating({ spent: 0, remaining: 5000, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ ...node, maintainerCanModify: false }] } }; } });
+  await syncBySearch(w.db, full, ["app"], before, new Date().toISOString().replace(/\.\d+Z$/, "Z"), []);
   assert.equal(((await w.db.prepare("SELECT title FROM items WHERE repo = 'app' AND number = 1").get()) as { title: string }).title, "retitled", "an item with a queued re-read is written");
   assert.equal(((await w.db.prepare("SELECT count(*) AS n FROM sync_requests").get()) as { n: number }).n, 0, "and its request is dropped");
 });
