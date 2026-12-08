@@ -1617,8 +1617,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const factsAhead = ahead ? d.loadFacts(db, item, at, { ...factsDeps, readLater: (k: string, read: () => Promise<unknown>) => { if (!laterAhead.has(k)) laterAhead.set(k, read); } }) : null;
     const runsAhead = ahead && runEvent ? d.loadTaskRuns(db, runEvent.taskId) : null;
     const settled = async (): Promise<void> => { await Promise.allSettled([factsAhead, runsAhead]); };
-    factsAhead?.catch(() => undefined);
-    runsAhead?.catch(() => undefined);
+    void factsAhead?.catch(() => undefined);
+    void runsAhead?.catch(() => undefined);
     const locked = await lockRead.catch(async (e: unknown) => { await settled(); throw e; });
     let row = locked.row;
     let created = false;

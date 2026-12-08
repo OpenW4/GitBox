@@ -1222,16 +1222,18 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         if (pipe && tx.pipeFailure !== undefined) throw tx.pipeFailure;
         // Session locks taken before BEGIN go with the COMMIT, in its round trip: no statement may follow it (lockWrites).
         const unlock = o.commit && holding.has(tx);
-        // Marked before it is sent: a statement or deferred write issued while the message is in flight is refused, not queued
-        // behind the COMMIT.
-        if (o.commit) tx.committed = true;
+        // In a pipelined transaction (its message goes past lockWrites' guard) marked before it is sent: a statement or deferred
+        // write issued while the message is in flight is refused, not queued behind the COMMIT.
+        const early = !!o.commit && !!pipe;
+        if (early) tx.committed = true;
         let all: Pg.QueryResult[];
         try {
           all = await send(tx.conn, o.commit ? [...body, "COMMIT", ...(unlock ? [UNLOCK] : [])] : body);
         } catch (e) {
-          if (o.commit) tx.committed = false;
+          if (early) tx.committed = false;
           throw e;
         }
+        if (o.commit) tx.committed = true;
         if (unlock) holding.delete(tx);
         return all.slice(0, statements.length).map(batchResult);
       }
