@@ -1,7 +1,7 @@
 // The reducer (design 2.6): for one item, in one transaction, lock the row, load its facts, apply the event, call next(),
 // write the state, the event line and the effects. Idempotent. T1.3.
 import type { Db } from "../db/index.ts";
-import { AUTO_RULE, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
+import { AUTO_RULE, askedByPerson, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
 import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd } from "../task/contract.ts";
@@ -14,7 +14,7 @@ import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
 import { droppedPushes, headAccepted, loadFacts, preloadFacts, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder, type Preload } from "./facts.ts";
 import { readWaitState, waitHolds } from "./wait-check.ts";
-import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, next } from "./next.ts";
+import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
@@ -1312,6 +1312,8 @@ function addFindings(row: ItemRow, task: Task, result: TaskResult, rec?: TaskRes
  * names no part is a defect of the fix-up's own diff: a new blocking part, planned (addFindings), which counts one more `checkFailed`
  * than the parts the check targeted, so a chain of such parts stops at the second link. The finding's text is kept with the part
  * (`notMade`) for the fix-up that makes it again.
+ * The check of a push `do` that answered a recommendation (TaskTrigger.doHead) marks each part it targeted that no finding names
+ * fixed at the `do`'s push; a part a finding names keeps its state, with `notMade`, and counts no `checkFailed`.
  */
 function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const row = it.row;
@@ -1337,12 +1339,23 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   // What the check found missing is kept with the part, so the fix-up that makes it again reads it.
   const reasons = new Map<number, string>();
   for (const f of findings) if (f.part !== undefined) reasons.set(f.part, [reasons.get(f.part), f.detail ? `${f.title}: ${f.detail}` : f.title].filter(Boolean).join("\n"));
-  row.parts = row.parts.map((p) => {
-    if (!reasons.has(p.n) || p.state === "dropped") return p;
-    const failed = (p.checkFailed ?? 0) + 1;
-    if (failed >= 2) twice.push(p.n);
-    return { ...p, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
-  });
+  const doHead = task.trigger.doHead;
+  if (doHead !== undefined) {
+    // The check of a `do` that answered a recommendation: the parts it made are fixed at its push. One it did not make keeps its
+    // state, with what the check found: the person's instruction may have left it out on purpose, so it is not made again unasked.
+    row.parts = row.parts.map((p) => {
+      if (!targeted.has(p.n) || p.state === "dropped" || p.state === "fixed") return p;
+      const notMade = reasons.get(p.n);
+      return notMade !== undefined ? { ...p, notMade } : { ...p, state: "fixed", fixedAt: doHead };
+    });
+  } else {
+    row.parts = row.parts.map((p) => {
+      if (!reasons.has(p.n) || p.state === "dropped") return p;
+      const failed = (p.checkFailed ?? 0) + 1;
+      if (failed >= 2) twice.push(p.n);
+      return { ...p, state: "planned", checkFailed: failed, notMade: reasons.get(p.n) };
+    });
+  }
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
 }
 
@@ -1813,8 +1826,23 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // A task's second failed try asks failed-twice, in the try's own words. A conflict resolved for a merge batch is the exception:
     // next() routes it to the PR's author or the maintainers (check 13), unless AutoCraft's own fault failed it.
     const routed = task?.kind === "conflict" && task.trigger.batchResolve === true && !it.failedTwice?.own;
+    // While a person's pushing task is live the item works or waits beside its open question (next.ts besideQuestion): the
+    // question is asked and next()'s result stands, so the item is not stored as asking until a later step corrects it.
+    const runsBeside = !!facts.live.pushing && askedByPerson(facts.live.pushing.task) && (n.type === "start-task" || n.type === "wait" || (n.type === "done" && n.state === "working"));
+    let askedBeside = false;
     if (it.failedTwice && !routed && it.merged === null && !(n.type === "done" && ["merged", "closed", "parked"].includes(n.state))) {
-      n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+      if (runsBeside) {
+        const open = facts.question && facts.question.state === "open" ? facts.question : null;
+        if (open && sameQuestion(open, it.failedTwice.ask)) {
+          notes.push(`question ${open.id} stays open: asked again unchanged`);
+        } else {
+          if (open) await d.withdraw(db, open, "a newer question replaces it", at);
+          asked = await d.ask(db, item, it.failedTwice.ask, at);
+        }
+        askedBeside = true;
+      } else {
+        n = { type: "ask", ask: it.failedTwice.ask, why: "two tries failed at this head" };
+      }
     }
 
     // 4. The result's writes.
@@ -1869,8 +1897,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
       }
       case "ask": {
         const open = facts.question && facts.question.state === "open" ? facts.question : null;
-        // next() asks the open question again only when causeHolds read its cause as gone: the open one stays, so a disagreement
-        // between the two cannot withdraw and re-ask it on every pass.
+        // next() asks the open question again either unchanged (the open one stays, so a disagreement between it and causeHolds
+        // cannot withdraw and re-ask it on every pass) or, after a person's push while its cause holds (pushedAgain), with a
+        // new first sentence, which is a different question: the open one is withdrawn and asked again.
         if (open && sameQuestion(open, n.ask)) {
           notes.push(`question ${open.id} stays open: asked again unchanged`);
           queued = null;
@@ -1903,11 +1932,15 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const { state, wait } = stateOf(n, { ...row2, wait: original.wait });
     // A proposal stays open beside the workflow while its cause holds.
     const offered = !!proposalOf(facts.question) && causeHolds(facts.question!, facts);
-    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered) {
+    // A person's pushing work runs beside an open question whose cause holds: the question stays while it runs (next.ts keptBeside).
+    const beside = keptBeside(facts, n);
+    if (facts.question && facts.question.state === "open" && n.type !== "ask" && state !== "asking" && !offered && !beside && !askedBeside) {
       // New code released its own faults after the question was asked (Facts.released): the tries it named no longer count.
+      // A person's push since it was asked moved the head it was asked at (ReviewFacts.personPush): a new head arrived.
       const q = facts.question;
+      const pushed = facts.kind === "pr" && facts.review.personPush !== undefined && facts.review.personPush.at > q.askedAt;
       const why = q.kind === "failed-twice" && facts.released !== undefined && facts.released > q.askedAt ? `new AutoCraft code tries again what failed for its own fault (${n.why})`
-        : proposalOf(q) ? goneWhy(q, facts) : n.why;
+        : proposalOf(q) || pushed ? goneWhy(q, facts) : n.why;
       await d.withdraw(db, facts.question, why, at);
       notes.push(`question withdrawn: ${why}`);
     }
@@ -1951,8 +1984,8 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     // The pipeline's account follows whether AutoCraft works the item or it waits on a person.
     const assign = assignmentEffect(item, created ? null : { state: original.state, wait: original.wait, goal: original.goal }, { state, wait, goal: row2.goal }, at);
     if (assign) effects.push(assign);
-    // I4: no merge is requested while a question is open.
-    const send = state === "asking" ? effects.filter((e) => e.kind !== "request-merge") : effects;
+    // I4: no merge is requested while a question is open, also while a person's work runs beside it.
+    const send = state === "asking" || beside ? effects.filter((e) => e.kind !== "request-merge") : effects;
     // Effect keys are unique across items: a key that does not name its item would drop the same write on every other item.
     const unnamed = send.find((e) => e.key !== null && !e.key.includes(itemId(e.item)));
     if (unnamed) throw new Error(`effect key ${unnamed.key} does not name its item ${itemId(unnamed.item)}`);

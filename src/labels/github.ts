@@ -71,11 +71,11 @@ export async function ensureLabels(client: Querier, repo: string, apply: boolean
 
 /**
  * The labels that may still be written this clock hour on items no person started (registry LABEL_AUTO_PER_HOUR, "Label pacing"),
- * and when the next hour starts (ms). One count of the hour's label writes.
+ * and when the next hour starts (ms). One count of the hour's label writes, those that failed left out (writes in flight count).
  */
 export async function labelRoom(db: Db, now: number = Date.now()): Promise<{ room: number; next: number }> {
   const hour = Math.floor(now / 3_600_000) * 3_600_000;
-  const used = await countAudit(db, { action: "labels-apply", since: new Date(hour).toISOString() });
+  const used = await countAudit(db, { action: "labels-apply", since: new Date(hour).toISOString(), not: { state: "failed" } });
   return { room: Math.max(0, LABEL_AUTO_PER_HOUR - used), next: hour + 3_600_000 };
 }
 
@@ -100,17 +100,15 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
   let todo: Todo[] = may.map((p) => ({ number: p.facts.number, add: p.action.params!.add as string[] }));
   // Items a person started come first (triageDue) and are never held; the rest share the hour's room.
   let capped: ApplyResult["capped"];
-  if (o.apply) {
-    const person = new Set(may.filter((p) => p.facts.person).map((p) => p.facts.number));
-    const { room, next } = await labelRoom(db);
-    let auto = 0;
-    const now = todo.filter((r) => person.has(r.number) || auto++ < room);
-    if (now.length < todo.length) {
-      capped = { waiting: todo.length - now.length, until: new Date(next).toISOString() };
-      log(`${repo}: ${capped.waiting} items wait for the hourly label cap (${LABEL_AUTO_PER_HOUR} an hour) until ${capped.until.slice(11, 16)} UTC`);
-    }
-    todo = now;
+  const person = new Set(may.filter((p) => p.facts.person).map((p) => p.facts.number));
+  const { room, next } = await labelRoom(db);
+  let auto = 0;
+  const now = todo.filter((r) => person.has(r.number) || auto++ < room);
+  if (now.length < todo.length) {
+    capped = { waiting: todo.length - now.length, until: new Date(next).toISOString() };
+    log(`${repo}: ${capped.waiting} items wait for the hourly label cap (${LABEL_AUTO_PER_HOUR} an hour) until ${capped.until.slice(11, 16)} UTC`);
   }
+  todo = now;
   if (o.limit !== undefined) todo = todo.slice(0, o.limit);
   const res: ApplyResult = { planned: todo.length, labeled: 0, failed: [], skipped: 0, batches: 0, dryRun: !o.apply, held, ...(capped ? { capped } : {}) };
   if (!o.apply) for (const r of todo) log(`${repo}#${r.number}: would add ${r.add.join(", ")}`);
@@ -128,7 +126,18 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
 
   for (let i = 0; i < todo.length; i += BATCH) {
     if (o.stopAt !== undefined && Date.now() >= o.stopAt) { res.stopped = true; break; }
-    const chunk = todo.slice(i, i + BATCH);
+    let chunk = todo.slice(i, i + BATCH);
+    // The hour's room is read again before each batch: the job may run past the hour's end, and jobs of other repos spend it too.
+    const left = await labelRoom(db);
+    let spend = 0;
+    const fit = chunk.filter((r) => person.has(r.number) || spend++ < left.room);
+    if (fit.length < chunk.length) {
+      const waiting = (res.capped?.waiting ?? 0) + chunk.length - fit.length;
+      res.capped = { waiting, until: new Date(left.next).toISOString() };
+      log(`${repo}: ${chunk.length - fit.length} more items wait for the hourly label cap (${LABEL_AUTO_PER_HOUR} an hour) until ${res.capped.until.slice(11, 16)} UTC`);
+      chunk = fit;
+      if (!chunk.length) continue;
+    }
     const started = Date.now();
     const ids = await nodeIds(client, repo, chunk.map((r) => r.number), wait);
     const live = (r: Todo) => ids.get(r.number);
@@ -161,6 +170,9 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
       if ("refused" in g) { log(`${repo}#${r.number}: not labelled: ${g.refused}`); res.skipped++; } else grants.set(r.number, g);
     }
     const guarded = writable.filter((r) => grants.has(r.number));
+    // The update time just before the write is read again right before it: a change between this read and the write is the only one
+    // the mirror marks as stored without having read it.
+    const right = guarded.length ? await nodeIds(client, repo, guarded.map((r) => r.number), wait) : new Map<number, Live>();
     const applied = new Map<number, LabelApplied>();
     try {
       if (guarded.length) for (const a of await mutate(w, client, repo, guarded, idMap, have, wait, o.runId, grants)) applied.set(a.number, a);
@@ -179,8 +191,8 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
       // update time is taken only when the labels the write left are the live ones plus ours: others' label changes between the
       // live read and the write show as a difference, and then the item keeps its update time, so the poll reads it again.
       await applyLocal(db, ok.map((r): LocalPatch => {
-        const a = applied.get(r.number)!, before = live(r)?.updatedAt ?? null;
-        const expected = new Set([...live(r)!.labels, ...r.add].map((l) => l.toLowerCase()));
+        const a = applied.get(r.number)!, before = right.get(r.number)?.updatedAt ?? null;
+        const expected = new Set([...(right.get(r.number)?.labels ?? live(r)!.labels), ...r.add].map((l) => l.toLowerCase()));
         const only = a.labels !== null && a.labels.length === expected.size && a.labels.every((l) => expected.has(l.toLowerCase()));
         return {
           kind: "labels", repo, number: r.number, labels: a.labels ?? [...new Set([...live(r)!.labels, ...r.add])],

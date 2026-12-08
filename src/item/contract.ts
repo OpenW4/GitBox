@@ -1067,7 +1067,10 @@ export type ReviewFacts = {
   recommendation: Recommendation | null;
   /** The full review `recommendation` comes from; null with it. */
   recommendationTaskId: number | null;
-  /** A fix after that review made parts, so its words describe code that changed since. */
+  /**
+   * A fix after that review made parts, or a push `do` that answered its recommendation was checked (fixCheck), so its words
+   * describe code that changed since.
+   */
   fixedSince?: true;
   /** The newest review is a delta review after that one: others' commits followed the code it judged. */
   pushedSince?: true;
@@ -1089,8 +1092,18 @@ export type ReviewFacts = {
    * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts).
    */
   preMerge?: { due: boolean; covered: boolean };
-  /** AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks it. */
-  fixCheck?: { fixTask: number; parts: number[] };
+  /**
+   * AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks
+   * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
+   * parts it answered.
+   */
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string };
+  /**
+   * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
+   * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
+   * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
+   */
+  personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
 };
 
 /**
@@ -1224,6 +1237,12 @@ export function personOf(row: Pick<ItemRow, "approved" | "started">): string | n
 
 /** Whether a person (not the automatic merge rule) started or approved the item. */
 export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boolean => personOf(row) !== null;
+
+/**
+ * Whether a person asked for a task or request (requestedBy other than the automatic merge rule). A person's pushing work runs
+ * beside an open question (next() common, src/task/gate.ts itemLease); AutoCraft's own waits for the answer.
+ */
+export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
 
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };

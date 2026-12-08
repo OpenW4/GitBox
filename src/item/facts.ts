@@ -7,7 +7,7 @@ import { MERGE_LIMIT_DEFAULTS } from "../merge/day-limit.ts";
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "../db/index.ts";
 import {
-  AUTO_RULE, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
+  AUTO_RULE, askedByPerson, automatic, changedSinceApproval, startedByPerson, BUILD_CHECK_NAME, ciSettleBoundMs, forkApprovalKey, fruitlessRestart, isStuckRestartKey, itemId, noCheckReported, refs, runsAs, type AfterUpdate, type BuildCheck, type MergeStarted, type CiFacts, type CiState, type EventLine, type FailingTest, type Facts, type IssueFacts, type ItemKey, type ItemRow,
   type Ignored, type Landing, type LinkFacts, type OffDefaultPin, type WaitLink, type LiveTasks, type MergeFacts, type Pause, type PodFacts, type PrFacts, type RepinFacts, type ReviewFacts, type RunnerFacts, type CloseRefused, type PacedEffect, type Question, type UnbuildableBase, type Wait,
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
@@ -585,17 +585,24 @@ function pusherOf(tasks: readonly Task[], e: OwnEdge): Task | undefined {
 /**
  * AutoCraft's own fix-up that a fix-check reads before the merge (the issue's change to the 11-26 rule): a fix of parts started
  * after the item's approval. Its push keeps an earlier review's cover only once a fix-check of it ended with a reading.
+ * So does a push `do` that answered a review's recommendation in its place (answerDo), on goal review as on goal merge: its check
+ * marks the parts it made fixed, so the next question asks from them instead of the review's words.
  */
 const owesCheck = (row: ItemRow, t: Task): boolean =>
-  t.kind === "fix" && !!t.trigger.parts?.length && row.approved !== null && Date.parse(t.createdAt) >= Date.parse(row.approved.at);
+  (t.kind === "fix" && !!t.trigger.parts?.length && row.approved !== null && Date.parse(t.createdAt) >= Date.parse(row.approved.at)) || answerDo(row, t);
+
+/** A push `do` that answered a recommendation of a review since the goal started (TaskTrigger.questionId and its parts). */
+const answerDo = (row: ItemRow, t: Task): boolean =>
+  t.kind === "do" && t.scope === "push" && t.trigger.questionId !== undefined && !!t.trigger.parts?.length && (row.goal === "review" || row.goal === "merge")
+  && (row.started === null || Date.parse(t.createdAt) >= Date.parse(row.started.at));
 
 /** The fix tasks a fix-check read (one that ended with a reading: its findings, if any, are parts now). */
 const fixesChecked = (tasks: readonly Task[]): Set<number> =>
   new Set(tasks.flatMap((t) => (readCode(t) && t.scope === "fix-check" && t.trigger.fixTask !== undefined ? [t.trigger.fixTask] : [])));
 
 /**
- * Whether `head` is reached from `from` through AutoCraft's own pushes, each of AutoCraft's fix-ups that owes a check (owesCheck)
- * among them checked by a fix-check; other own pushes pass as they are.
+ * Whether `head` is reached from `from` through AutoCraft's own pushes, each push that owes a check (owesCheck: a fix-up after the
+ * approval, or a `do` that answered a recommendation) among them checked by a fix-check; other own pushes pass as they are.
  */
 export function checkedOwnPath(row: ItemRow, edges: readonly OwnEdge[], tasks: readonly Task[], from: string, head: string): boolean {
   const checked = fixesChecked(tasks);
@@ -619,17 +626,27 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
 }
 
 /**
- * ReviewFacts.fixCheck: on a PR approved for merge, the oldest of AutoCraft's fix-ups that owes a check (owesCheck) that no fix-check
- * read yet, while its push still holds: one of its parts is still fixed at the head it pushed. Someone else's push on top of it
- * leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts droppedPushes).
+ * ReviewFacts.fixCheck: the oldest of AutoCraft's pushes that owes a check (owesCheck) that no fix-check read yet, while its push
+ * still holds. A fix-up, on a PR approved for merge: one of its parts is still fixed at the head it pushed. Someone else's push on
+ * top of it leaves that so, and the check reads the fix-up's own diff; a push taken away planned its parts again (src/item/reduce.ts
+ * droppedPushes). A `do` that answered a recommendation (answerDo), on goal review or merge: its push is not taken away (the
+ * accepted head is not under it: the branch went back, and the accepted head with it; nor did a delta review start from a head under
+ * it, which only a branch gone back leaves behind once the accepted head has moved on from there), and no full or final review that read code
+ * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
+ * the commits after the `do`, so it does not). `doHead` is its push.
  */
-function fixCheckOf(row: ItemRow, tasks: readonly Task[]): ReviewFacts["fixCheck"] {
-  if (row.goal !== "merge" || row.approved === null) return undefined;
+function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
   const checked = fixesChecked(tasks);
-  const holds = (t: Task): boolean => row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
+  const merging = row.goal === "merge" && row.approved !== null;
+  const holds = (t: Task): boolean => t.kind === "do"
+    ? !(row.acceptedHead !== null && row.acceptedHead !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, row.acceptedHead, t.pushedHead))
+      && !tasks.some((r) => r.id > t.id && r.scope === "delta" && readCode(r) && !!r.trigger.from && r.trigger.from !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, r.trigger.from, t.pushedHead))
+      && !tasks.some((r) => r.id > t.id && readCode(r) && (r.scope === "full" || r.scope === "final"))
+    : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
   const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && holds(t))
     .sort((a, b) => a.id - b.id)[0];
-  return due ? { fixTask: due.id, parts: [...(due.trigger.parts ?? [])] } : undefined;
+  if (!due) return undefined;
+  return { fixTask: due.id, parts: [...(due.trigger.parts ?? [])], ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
 }
 
 /**
@@ -654,12 +671,17 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
   // A reply without a recommendation supersedes an older review's.
   const answered = full.find((t) => t.outcome === "replied" || t.result?.recommendation);
   const recommended = answered?.result?.recommendation ? answered : undefined;
-  const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length);
+  // A `do` that answered the recommendation counts once its fix-check judged its parts (fixCheckOf; src/item/reduce.ts fixCheckEnds).
+  const doChecked = fixesChecked(tasks);
+  const madeParts = (t: Task) => (t.outcome === "pushed" && t.kind === "fix") || ((t.outcome === "pushed" || t.outcome === "nothing-to-do") && !!t.result?.fixedParts?.length)
+    || (t.outcome === "pushed" && answerDo(row, t) && doChecked.has(t.id));
   const preMerge = preMergeOf(row, head, tasks, edges, quiet);
-  const fixCheck = fixCheckOf(row, tasks);
+  const fixCheck = fixCheckOf(row, tasks, edges);
+  const personPush = personPushOf(tasks, edges, head);
   return {
     ...(preMerge && { preMerge }),
     ...(fixCheck && { fixCheck }),
+    ...(personPush && { personPush }),
     headAccepted: acceptedBy(edges, row.acceptedHead, head, readAt),
     aheadOfMirror: aheadOfMirror(edges, row.acceptedHead, head, readAt),
     ownPushUndone: ownPushUndone(edges, row.acceptedHead, head, readAt),
@@ -675,6 +697,16 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
   };
+}
+
+/**
+ * ReviewFacts.personPush: of the pushes of tasks a person asked for, the newest one the head is reached from through AutoCraft's
+ * own pushes alone; undefined when there is none, or the mirror does not show its pushed head yet.
+ */
+function personPushOf(tasks: readonly Task[], edges: readonly OwnEdge[], head: string): ReviewFacts["personPush"] {
+  const pushed = tasks.filter((t) => t.outcome === "pushed" && askedByPerson(t) && t.pushedHead !== null && t.headAtStart !== null && t.endedAt !== null && reachedByOwn(edges, t.pushedHead, head))
+    .sort((a, b) => (a.endedAt === b.endedAt ? b.id - a.id : a.endedAt! < b.endedAt! ? 1 : -1))[0];
+  return pushed ? { taskId: pushed.id, login: pushed.requestedBy!.login, kind: pushed.kind, from: pushed.headAtStart!, to: pushed.pushedHead!, at: pushed.endedAt! } : undefined;
 }
 
 /** Issue path check 3: the issue review since the goal started gave its recommendation. */

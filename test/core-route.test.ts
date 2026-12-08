@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { aheadOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, readerRoom, nearQuota, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
+import { aheadOf, queuedCandsOf, claimClass, claimOrder, ownRunner, type AheadView, passRouter, placeIn, slotBudgetOf, type SlotBudget, pendingOf, reasonText, routeOn, routeRunnable, runnerReasons, viewFor, routeTasks, runnerRoute, talkOf, readerRoom, nearQuota, type LiveRunLane, type RouteCand, type RouteView } from "../src/runner/core-route.ts";
 import { waitLine } from "../src/item/line.ts";
 import { takesEverything } from "../src/remote/interactive-slots.ts";
 import { rng, type Rng } from "./sim/generate.ts";
@@ -756,4 +756,16 @@ test("a runner is near its plan limit when a window is within a margin of the re
   assert.equal(nearQuota({ usage: null, reserve: null }, keep), false, "no usage reported");
   assert.equal(nearQuota({ ...used(75), reserve: { fiveHour: 0, weekly: 0 } }, keep), false, "the runner's own reserve counts, not the user's default");
   assert.equal(nearQuota({ ...used(75), reserve: { fiveHour: 40, weekly: 40 } }, keep), true);
+});
+
+test("on an item that asks, a person's pushing task routes and AutoCraft's own waits for the answer", () => {
+  const asking = { state: "asking" as const };
+  const person = { task: task(1, "conflict", { requestedBy: by("mira"), trigger: { update: "github:mira:1" } as Task["trigger"] }), row: row(1, asking), sched: { rank: null, kept: false } };
+  const own = { task: task(2, "conflict"), row: row(2, asking), sched: { rank: null, kept: false } };
+  const rule = { task: task(3, "conflict", { requestedBy: by(AUTO_RULE) }), row: row(3, asking), sched: { rank: null, kept: false } };
+  const cands = queuedCandsOf([person, own, rule], T, new Map([["app", { on: true }]]), true, new Set());
+  assert.deepEqual(cands.map((c) => c.task.id), [1]);
+  const a = aheadOf(view([runner("mira")]), [person, own, rule]);
+  assert.deepEqual(a.order.map((e) => e.item), ["app#1"]);
+  assert.ok(a.order[0]!.route, "the person's task is bound to a runner");
 });

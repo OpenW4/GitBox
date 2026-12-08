@@ -441,10 +441,13 @@ test("a weight keeps the tries window, and a task queued before a reset still re
     assert.equal((await triesAt(db, key(1), "h1", at(3)))[`do:${second.id}`]?.work ?? 0, 0, "the new do starts with no tries");
 
     // The first do was queued before the reset: its second failure still asks.
-    assert.equal((await fail(first.id, 4)).after, "asking");
+    // The question is asked at the run end, and mira's queued pushing do goes on beside it: the item is stored as waiting at once.
+    assert.equal((await fail(first.id, 4)).after, "waiting");
     const q = await openQuestion(db, key(1));
     assert.equal(q?.kind, "failed-twice");
-    assert.equal((await recheckItem(db, key(1), at(5), "sweep", { deps })).after, "asking", "the question's cause still holds after the task ended");
+    // The question's cause still holds after the task ended: it stays open, while mira's pushing do runs beside it.
+    assert.equal((await recheckItem(db, key(1), at(5), "sweep", { deps })).after, "waiting", "the person's do waits for its runner beside the question");
+    assert.equal((await openQuestion(db, key(1)))?.id, q?.id, "the question's cause still holds after the task ended");
   } finally {
     await db.close();
   }
@@ -974,6 +977,35 @@ test("a yes on an issue review that recommends implementing starts the implement
   assert.notEqual(yes.cancel, "all", "nothing started is cancelled");
   assert.match(yes.line, /Implementation started/);
   assert.doesNotMatch(yes.line, /Closing/);
+});
+
+test("a push do that answers a review's recommendation records the question and the open parts it names", () => {
+  const by = { login: "mira", at: at(2), via: "github" as const };
+  const live = { pushing: null, readOnly: [] };
+  const parts: ItemRow["parts"] = [
+    { n: 1, title: "Misnamed flag", source: "review", blocking: false, state: "listed" },
+    { n: 2, title: "Old helper", source: "review", blocking: false, state: "fixed" },
+    { n: 3, title: "Drops the last row", source: "review", blocking: true, state: "listed" },
+    { n: 4, title: "No test", source: "review", blocking: false, state: "planned" },
+  ];
+  const r = rowOf(1, { state: "asking", goal: "review", started: { ...by, at: T0 }, acceptedHead: "h1", parts });
+  const question = (recommendation: Command[], proposal = false): Question => ({
+    id: 6, item: key(1), kind: "recommendation", text: "Fix them, then merge.", options: [], recommendation, askedAt: T0, inbox: ["mira"], state: "open", taskId: 5,
+    cause: { kind: "recommendation", head: "h1", taskId: 5, ...(proposal && { proposal: { from: "lee" } }) },
+  });
+  const answer = (commands: Command[], q: Question) => applyCommands(r, commands, by, { question: q, head: "h1", live }).tasks.find((t) => t.kind === "do")?.trigger;
+  const named = question([{ word: "fix", parts: [1, 2, 3] }, { word: "merge", fullReview: false }]);
+  const doIt: Command[] = [{ word: "do", instructions: "rename it and keep the row", form: "push" }];
+  assert.deepEqual([answer(doIt, named)?.questionId, answer(doIt, named)?.parts], [6, [1, 3]], "the part fixed already is left out");
+  const words = answer([{ word: "answer", instructions: "rename it and keep the row" }], named);
+  assert.deepEqual([words?.questionId, words?.parts], [6, [1, 3]], "free words that become a do record the same");
+  const fixUp = answer(doIt, question([{ word: "fix", parts: null }]));
+  assert.deepEqual(fixUp?.parts, [1, 3, 4], "a fix-up's recommendation names every listed and planned part");
+  // An answer that runs a fix of its own, or a proposal of a person's own words, records none.
+  const withFix = answer([...doIt, { word: "fix", parts: [3] }], named);
+  assert.deepEqual([withFix?.questionId, withFix?.parts], [undefined, undefined]);
+  const proposal = answer(doIt, question([{ word: "fix", parts: [1] }], true));
+  assert.deepEqual([proposal?.questionId, proposal?.parts], [undefined, undefined]);
 });
 
 test("a fix-up or a review and implement on an item whose review has ended acts on it at once, with no new review", () => {
@@ -1518,6 +1550,44 @@ test("on the real tables a dry re-check reads a few statements, and a writing st
     assert.equal(tasks.length, 1, "the queued task is not queued twice");
     assert.notEqual(done.after, "idle", "next() sees the queued task");
     assert.ok(done.next.type === "wait" && "taskId" in done.next.wait.detail && done.next.wait.detail.taskId === tasks[0]!.id, `the wait names the task: ${JSON.stringify(done.next)}`);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a person's update beside an open question is queued plainly and starts with the question kept; the automatic rule's waits for the answer", async () => {
+  const mira = { login: "mira", at: T0, via: "github" as const };
+  const question: Question = { id: 3, item: key(1), kind: "decision", text: "Keep the second change?", recommendation: [], options: [], cause: { kind: "decision", head: null, taskId: 40 }, taskId: 40, askedAt: T0, inbox: ["mira"], state: "open" };
+  const asking = rowOf(1, { state: "asking", goal: "merge", approved: mira, started: mira, acceptedHead: "h1" });
+  const o = { question, head: "h1", live: { pushing: null, readOnly: [] } };
+  const person = applyCommands(asking, [{ word: "update" }], mira, o);
+  assert.equal(person.tasks[0]?.kind, "conflict");
+  assert.match(person.line, /Queued: /);
+  assert.doesNotMatch(person.line, /until question/);
+  const rule = applyCommands(asking, [{ word: "update" }], { ...mira, login: AUTO_RULE }, o);
+  assert.match(rule.line, /Queued until question 3 is answered/);
+
+  // The reducer starts the person's request beside the question, which stays open.
+  const db = await testDb();
+  try {
+    const spec = person.tasks[0]!;
+    const { s, deps } = world([{ ...asking, requests: [spec] }], next);
+    let open: Question | null = question;
+    let withdrawals = 0;
+    const load = deps.loadFacts!;
+    deps.loadFacts = async (...args) => {
+      const f = await load(...args);
+      return f && ({ ...f, question: open && structuredClone(open) } as Facts);
+    };
+    deps.withdraw = async () => { withdrawals++; open = null; };
+    await recheckItem(db, key(1), at(1), "sweep", { deps });
+    const started = [...s.tasks.values()];
+    assert.equal(started.length, 1);
+    assert.equal(started[0]!.requestedBy?.login, "mira");
+    assert.equal(withdrawals, 0, "the question stays open beside the person's work");
+    const r = s.rows.get(itemId(key(1)))!;
+    assert.notEqual(r.state, "asking");
+    assert.deepEqual(r.requests, []);
   } finally {
     await db.close();
   }
