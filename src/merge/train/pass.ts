@@ -114,20 +114,18 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
   // The series of outside pushes the train waits on is stored (merge_repo_state): each merge job may run in a process of its own.
   const seen = dryRun ? null : await loadOutsideSeen(db, repo);
-  let series = seen;
   if (await isOutsidePush(ctx, train, mainHead)) {
     if (!dryRun && stackOf(train).length) {
       const settle = outsideSettle(seen, mainHead, now);
-      series = settle.seen;
-      if (series !== seen) await saveOutsideSeen(db, repo, series, now.toISOString());
+      if (settle.seen !== seen) await saveOutsideSeen(db, repo, settle.seen, now.toISOString());
       if (settle.until) {
         log(`merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${settle.until.slice(11, 16)} UTC at the latest`);
         return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
       }
     }
+    // The rebuild's saveMainMark ends the series in the write that accepts the head; one that could not run keeps it, so the next
+    // pass tries again at once.
     train = await handleOutside(ctx, train, mainHead, rebuild);
-    // The series ends once the rebuild recorded the head; a rebuild that could not run keeps it, so the next pass tries again at once.
-    if (series && train.main?.sha === mainHead) await saveOutsideSeen(db, repo, null, now.toISOString());
   } else {
     // The default branch is back at the head the train accepted (or at one of its own landings): the series waited on ends.
     if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());

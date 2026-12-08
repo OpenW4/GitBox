@@ -224,11 +224,11 @@ export async function recordCarLanded(db: Db, r: {
 /** merge_repo_state.batch_size stays NOT NULL until the column is dropped; the train does not read it. */
 const BATCH_SIZE_COLUMN = 20;
 
-/** Sets the default branch head the train accepted. 1 statement. */
+/** Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen). 1 statement. */
 export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at"])))), { locks: [mergeDomain(repo)] });
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])))), { locks: [mergeDomain(repo)] });
 }
 
 /** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
