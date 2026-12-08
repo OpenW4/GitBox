@@ -32,3 +32,18 @@ export function withLocalNotify<T extends Db>(db: T): T {
     },
   });
 }
+
+/**
+ * The handle as a process whose wakes do not reach it (its own `listen` returns null, as on SQLite, or a Postgres connection that
+ * is down): its waits poll every allocation.pollMs. For a test of that path, or one that moves the clock by hand, which a wait on
+ * wakes (read at its fallback) does not follow.
+ */
+export function withoutListen<T extends Db>(db: T): T {
+  return new Proxy(db, {
+    get: (t, k) => {
+      if (k === "listen") return () => null;
+      const v = Reflect.get(t, k) as unknown;
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+    },
+  });
+}

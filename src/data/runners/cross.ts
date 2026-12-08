@@ -6,6 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { DEFAULT_MAX_CALLS, callRepos, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
@@ -151,6 +152,8 @@ export async function heartbeatLease(db: Db, secret: string, h: { progress: stri
     return null;
   }
   if (h.progress !== null && r.run_id !== null) await setRunProgress(db, [{ id: r.run_id, line: h.progress }]);
+  // A waiting caller reads a call's progress when it reads the call, which on its wakes is at a wake or its fallback: a new line wakes it.
+  if (h.progress !== null) await wakeJobs(db, [wakeKey.call(Number(r.id))]);
   return { id: Number(r.id), runId: r.run_id, steer: Number(r.steer) === 1, hash };
 }
 
