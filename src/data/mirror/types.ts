@@ -109,7 +109,22 @@ export type ItemRowInput = ItemFull;
 export type HashFields = Pick<ItemFull, "repo" | "number" | "kind" | "title" | "body" | "additions" | "deletions" | "changed_files" | "author_association">;
 export type ItemHashes = { embed_hash: string | null; class_hash: string | null; class_scheme: string | null };
 export type ItemEntry = { repo: string; kind: ItemKind; detail: "full" | "light"; row: ItemRowInput; comments: CommentInsert[]; readAt?: string };
-export type SaveItemsOptions = { readAt: string; force?: boolean; advanceOrgHighWater?: string };
+/** `gates`: readings of PRs' writer opinions to store with the items (saveGates' rule). */
+export type SaveItemsOptions = { readAt: string; force?: boolean; advanceOrgHighWater?: string; gates?: readonly GateRead[] };
+/** What saveItems changed, for the item core (src/mirror-events.ts) and the author bindings after it (bindAuthors). */
+export type SavedItems = {
+  stored: number;
+  /** Each page item's stored row before the write; absent when the mirror did not hold it. */
+  before: Map<RefKey, Record<string, unknown>>;
+  /** Each page item's stored row after the write: the row written, or the stored one when nothing was written. */
+  after: Map<RefKey, Record<string, unknown>>;
+  /** Items written with their comments: the comment ids stored before, and the comments stored after. */
+  comments: Map<RefKey, { before: string[]; after: { id: string; author: string | null; created_at: string | null }[] }>;
+  /** Each PR given a reading of its writer opinions: the stored reading before and after. */
+  gates: Map<RefKey, { before: Gate | null; after: Gate | null }>;
+  /** The logins of the written rows with their account ids, for bindAuthors. */
+  authors: Map<string, number>;
+};
 
 /** One head of a poll with its state classified by the caller; `failing` and `checks` are JSON text. */
 export type MainHead = { repo: string; sha: string; branch: string; state: string; failing: string; checks: string; committed_at: string | null; headline: string | null };

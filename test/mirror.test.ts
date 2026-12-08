@@ -625,6 +625,39 @@ test("a PR whose writer opinions did not fit the page is read once on its own, a
   assert.equal(await held(), "", "the complete reading clears the hold");
 });
 
+test("a page of 20 changed PRs is stored in a few statements, and the item core hears each change once", async () => {
+  const { writeItemNodes } = await import("../src/mirror.ts");
+  const { saveSettings, SETTINGS } = await import("../src/data/control/index.ts");
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "page-")), "m.db"));
+  await putRepos(db, { name: "a" });
+  await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+  const comment = (n: number, i: number) => ({ id: `C${n}-${i}`, author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", body: `Note ${i}.`, url: `https://github.com/storytold/a/pull/${n}#c${i}` });
+  const pr = (n: number, comments: number, updatedAt: string) => ({
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: n, title: `Change ${n}`, body: "", url: `https://github.com/storytold/a/pull/${n}`,
+    author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt, closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: comments }, comments: { nodes: Array.from({ length: comments }, (_, i) => comment(n, i)) }, reviews: { nodes: [] },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: `b${n}`, headRefOid: "h1", headRepository: { nameWithOwner: "storytold/a" },
+    baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
+    latestOpinionatedReviews: { totalCount: 0, nodes: [] },
+  });
+  const page = (comments: number, at: string) => Array.from({ length: 20 }, (_, i) => ({ repo: "a", n: pr(i + 1, comments, at), readAt: new Date(at) }));
+  /** Writes a page; returns its statements and the events it stored for the item core (the inbox rows), once the core applied them. */
+  const write = async (comments: number, at: string) => {
+    const { stats } = await db.meter(() => writeItemNodes(db, page(comments, at), { background: true }));
+    await db.settled();
+    const events = [...stats.sites].filter(([site]) => site.includes("inbox.ts")).reduce((n, [, s]) => n + s.rows, 0);
+    return { statements: stats.statements, events };
+  };
+  await write(3, "2026-11-02T10:00:00Z");
+  // Each PR gains one comment.
+  const changed = await write(4, "2026-11-02T10:05:00Z");
+  assert.ok(changed.statements <= 14, `a page of 20 changed PRs: ${changed.statements} statements`);
+  assert.equal(changed.events, 20, "one event per changed PR");
+  assert.equal(Number((await db.get(db.k.selectFrom("item_event_inbox").select((eb) => eb.fn.countAll().as("n"))))!.n), 0, "the core applied them");
+  // The same items read again (a poll after the webhook's re-read): nothing to hear twice.
+  assert.equal((await write(4, "2026-11-02T10:06:00Z")).events, 0);
+});
+
 test("a search page moves the mark although index lag puts neighbours slightly out of order, but not when the sort is not applied", () => {
   const o = { to: "2026-06-01T12:00:00Z", done: false, sliceNewest: null, settledBefore: "2026-06-01T11:00:00Z", prev: null };
   const lagged = pageMark(page("2026-06-01T10:00:00Z", "2026-06-01T10:05:00Z", "2026-06-01T10:02:00Z"), o);

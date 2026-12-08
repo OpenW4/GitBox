@@ -973,7 +973,7 @@ test("item domain: a sync write of an item runs beside another item's held write
   }
 });
 
-test("item domain: a sync write that binds a new author id runs again under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
+test("item domain: a sync write binds a new author id in a write of its own under the writer lock exclusive, after another item's held write", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   const holds: { release: () => void }[] = [];
   try {

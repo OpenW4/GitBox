@@ -262,7 +262,7 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
       const read = reads.filter((x) => x !== null);
       gone.push(...read.map((x) => x.r));
       try {
-        done += (await writeItemNodes(db, read)).length;
+        done += (await writeItemNodes(db, read, { background: true })).length;
       } catch (e) {
         if (isFenced(e)) throw e;
         // writeEach stored every item it could; the rest are left to the poll.

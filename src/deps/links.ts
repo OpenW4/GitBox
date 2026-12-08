@@ -5,6 +5,8 @@
 // reducer only reads what is stored. A manifest link is made only to an open PR, and kept while the head still pins that
 // commit or branch, whatever the other PR's state since: next() repins it once that PR merged, or asks once it closed.
 import type { Db } from "../db/index.ts";
+import { domainWrite } from "../db/domain-write.ts";
+import { itemDomain } from "../db/domains.ts";
 import { nextTurn } from "../loop-sections.ts";
 import { failPrDeps, findCycle, itemsAfter, loadLinks, loadPrDeps, loadRepoDeps, loadWaitGraph, openItemsNaming, openPrsWithGoal, prsOnOwnBranch, prsPinning, prsTouching, prsWithCommit, replaceLinks, savePrDeps, type StoredLink } from "../data/deps/index.ts";
 import { freshConfig, loadTrackedRepos, setting, SETTINGS, writeSetting } from "../data/control/index.ts";
@@ -168,8 +170,8 @@ export async function relinkPinners(db: Db, commits: readonly { repo: string; oi
  * link), and the open items whose text states a dependency on one (holdRefs, `#n` included), find their links again, since a
  * text link is made only to an item the mirror has.
  */
-export async function relinkNamers(db: Db, seen: readonly ItemKey[], at: string): Promise<void> {
-  if (!seen.length) return;
+async function namersOf(db: Db, seen: readonly ItemKey[]): Promise<ItemKey[]> {
+  if (!seen.length) return [];
   const repos = new Map<string, string[]>();
   for (const k of seen) repos.set(String(k.number), [...(repos.get(String(k.number)) ?? []), k.repo.toLowerCase()]);
   const seenKeys = new Set(seen.map(keyOf));
@@ -185,7 +187,48 @@ export async function relinkNamers(db: Db, seen: readonly ItemKey[], at: string)
     tracked ??= [...(await loadTrackedRepos(db)).keys()];
     if (holdRefs(x.body, x.item, tracked).some((k) => seenKeys.has(keyOf(k)))) namers.push(x.item);
   }
-  await relink(db, namers, at, `named:${at}`);
+  return namers;
+}
+
+/** What a mirror write changed that moves dependency links (src/mirror-events.ts). */
+export type LinkChanges = {
+  /** Open items whose text changed or that opened, with text that states or names a dependency. */
+  relinked: ItemKey[];
+  /** Items seen for the first time: the items whose text names them find their links again (namersOf). */
+  firstSeen: ItemKey[];
+  /** New PR heads: the open PRs that pin one find their links again. */
+  heads: { repo: string; oid: string }[];
+  /** PRs closed without a merge: the items with a manifest link to one find theirs again. */
+  unmerged: ItemKey[];
+  /** Items whose state or close reason changed, with the change for the event key: their dependants hear it (tellDependants). */
+  moved: { item: ItemKey; why: string }[];
+};
+
+export const noLinkChanges = (c: LinkChanges): boolean => !c.relinked.length && !c.firstSeen.length && !c.heads.length && !c.unmerged.length && !c.moved.length;
+
+/**
+ * After a mirror write committed: the links it moved found again, each item's in a write under its own item domain, so it never
+ * reaches another item's rows (tellLinks only sends events), and the dependants of items whose state changed told. The reads that
+ * find the items to relink run outside any write. Not in the mirror's own write: these reads span every open item, and the
+ * writes reach items outside its page.
+ */
+export async function relinkAfterMirror(db: Db, c: LinkChanges, at: string): Promise<void> {
+  const each = async (items: readonly ItemKey[], why: string): Promise<void> => {
+    for (const k of new Map(items.map((x) => [keyOf(x), x])).values()) {
+      await domainWrite(db, [itemDomain(k)], "another item's dependency links", async () => {
+        const changed = await computeLinks(db, k, at);
+        if (changed.length) await tellLinks(db, k, changed, at, why);
+      });
+    }
+  };
+  await each(c.relinked, `mirror:${at}`);
+  await each(await namersOf(db, c.firstSeen), `named:${at}`);
+  if (c.heads.length) await each(await prsPinning(db, [...new Set(c.heads.map((h) => h.repo))], [...new Set(c.heads.map((h) => h.oid))]), `commits:${at}`);
+  if (c.unmerged.length) {
+    const { to } = await loadLinks(db, c.unmerged);
+    await each([...to.values()].flat().filter((l) => l.source === "manifest").map((l) => l.item), `closed:${at}`);
+  }
+  await tellDependants(db, c.moved, at);
 }
 
 /** Open PR texts read between two turns of the event loop. */
@@ -211,14 +254,6 @@ function namesSeen(body: string, repos: ReadonlyMap<string, readonly string[]>):
     }
   }
   return false;
-}
-
-/** These PRs closed without a merge: the items with a manifest link to one find theirs again, which may move to another PR. */
-export async function relinkDependants(db: Db, closed: readonly ItemKey[], at: string): Promise<void> {
-  if (!closed.length) return;
-  const { to } = await loadLinks(db, closed);
-  const dependants = [...to.values()].flat().filter((l) => l.source === "manifest").map((l) => l.item);
-  await relink(db, dependants, at, `closed:${at}`);
 }
 
 /**
@@ -379,8 +414,9 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
       read++;
       const r = reads[j];
       const pins = r ? withOnDefault(r.pins, x.item.repo, upstreams!, onDefault, heard, at) : [];
-      // The read, the links it finds and the events that tell the items commit together: the events go through the inbox.
-      await db.write(async () => {
+      // The read, the links it finds and the events that tell the items commit together: the events go through the inbox. The
+      // write holds the PR's item domain: the links are its rows, and the other items only hear events.
+      await domainWrite(db, [itemDomain(x.item)], "another item's dependency links", async () => {
         if (r) {
           await savePrDeps(db, x.item, { head: x.head, ecosystems: r.ecosystems, pins, readAt: at });
           const changed = await computeLinks(db, x.item, at);
@@ -498,7 +534,7 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
       if (view(next) !== view(d)) changed = true;
       return { ...p, onDefault: next };
     });
-    await db.write(async () => {
+    await domainWrite(db, [itemDomain(x.item)], "another item's dependency links", async () => {
       await savePrDeps(db, x.item, { head: x.head, ecosystems: x.ecosystems, pins, readAt: x.readAt });
       if (changed) await tellLinks(db, x.item, [], at, `default:${x.head}:${at}`);
     });
