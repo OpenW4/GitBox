@@ -156,8 +156,8 @@ const ITEM_UPSERT = ITEM_COLUMNS.filter((c) => c !== "repo" && c !== "number" &&
 const same = (a: unknown, b: unknown): boolean => (a ?? null) === (b ?? null) || (a != null && b != null && String(a) === String(b));
 
 /**
- * The sync writer: one `db.write`; per chunk of 500 entries one read of the stored rows, read times, comments of the items read
- * with them and writer opinions given, then an upsert of the changed items, the text refs of changed pull requests, the comments
+ * The sync writer: one `db.write`; per chunk of 500 entries one read of the stored rows, read times and writer opinions given, then one of the comments
+ * of the changed items written with theirs, then an upsert of the changed items, the text refs of changed pull requests, the comments
  * that changed or left (an identical comment writes nothing), the writer opinions that replace the stored ones (gateReplaces), and
  * `item_reads`. The org high water is advanced last, in the same transaction, so what the sync records commits with the items or not at
  * all. An item given twice keeps its last entry. A read never replaces what a later-started read stored; a row equal to the stored
@@ -182,14 +182,11 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
     // Items this write moves from open to merged or closed: their queued model calls are withdrawn with it.
     const ended: { repo: string; number: number }[] = [];
     for (const chunk of kx.batches(page)) {
-      const full = chunk.filter((e) => e.detail === "full");
       const given = chunk.filter((e) => reads.has(ref(e)));
-      const [rows, stored, gates] = await db.together(() => allOf([
+      const [rows, gates] = await db.together(() => allOf([
         q.all((q.k.selectFrom("main.items as i").leftJoin("main.item_reads as r", (j) => j.onRef("r.repo", "=", "i.repo").onRef("r.number", "=", "i.number"))
           .select([...ITEM_COLUMNS.map((c) => `i.${c}`), "r.synced_at as read_synced_at"] as never) as any)
           .where(kx.tupleIn(db, ["i.repo", "i.number"], refsOf(chunk), ["text", "bigint"])), { label: "mirror.saveItems" }) as Promise<Record<string, unknown>[]>,
-        full.length ? q.all(q.k.selectFrom("main.comments").select(COMMENT_COLUMNS as never)
-          .where(kx.tupleIn(db, ["repo", "number"], refsOf(full), ["text", "bigint"])), { label: "mirror.saveItems" }) as Promise<Record<string, unknown>[]> : Promise.resolve([]),
         given.length ? q.all(gatesQuery(db, given.map((e) => ({ repo: e.repo, number: e.row.number }))), { label: "mirror.saveItems" }) : Promise.resolve([]),
       ] as const));
       const old = new Map(rows.map((r) => [refKey(String(r.repo), Number(r.number)), r]));
@@ -202,6 +199,10 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         const s = old.get(ref(e));
         return !s || !ITEM_COLUMNS.every((c) => same(s[c], (e.row as Record<string, unknown>)[c]));
       });
+      // The stored comments of the changed items written with theirs only: the rest of the page's are not read.
+      const withComments = changed.filter((e) => e.detail === "full");
+      const stored = withComments.length ? await q.all(q.k.selectFrom("main.comments").select(COMMENT_COLUMNS as never)
+        .where(kx.tupleIn(db, ["repo", "number"], refsOf(withComments), ["text", "bigint"])), { label: "mirror.saveItems" }) as Record<string, unknown>[] : [];
       const written = new Map<RefKey, string | null>();
       if (changed.length) {
         // The stored mergeable comes back: a known value at the same head is kept over an unknown one (keepKnownMergeableExpr).
@@ -232,7 +233,7 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
       for (const c of stored) (byItem.get(refKey(String(c.repo), Number(c.number))) ?? byItem.set(refKey(String(c.repo), Number(c.number)), []).get(refKey(String(c.repo), Number(c.number)))!).push(c);
       const gone: (readonly [string, number, string])[] = [];
       const upserts = new Map<string, CommentInsert>();
-      for (const e of changed.filter((x) => x.detail === "full")) {
+      for (const e of withComments) {
         const had = byItem.get(ref(e)) ?? [];
         const now = [...new Map(e.comments.map((c) => [c.id, c])).values()];
         const ids = new Set(now.map((c) => c.id));

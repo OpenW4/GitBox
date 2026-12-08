@@ -10,7 +10,7 @@ import { safeEqual } from "../src/dash/server/crypto.ts";
 import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } from "../src/github/deliveries.ts";
 import { DRAIN_BATCH, drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
 import { CI_WAIT_CAP_MS, loadSyncState, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
-import { writeSetting } from "../src/data/control/index.ts";
+import { saveSettings, SETTINGS, writeSetting } from "../src/data/control/index.ts";
 import { pollReason, queueNewItems, syncBySearch, writeItemNode } from "../src/mirror.ts";
 import { setHomeOwner } from "../src/repos.ts";
 import type { AppSecrets } from "../src/dash/server/config.ts";
@@ -73,6 +73,21 @@ test("the drain re-reads a queued item, sets synced_at and clears the request", 
   assert.equal(row.title, "t");
   assert.match(row.synced_at!, /^\d{4}-\d\d-\d\dT/);
   assert.deepEqual(await queued(db), []);
+});
+
+test("when the drain returns, the item core has created the row of a new item it read, so a command on it is not refused as unknown", async () => {
+  const db = await scratch();
+  await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+  await deliver(db, "issues", { repository: { full_name: "storytold/a", name: "a" }, issue: { number: 5 } });
+  const node = {
+    __typename: "Issue", repository: { name: "a", owner: { login: "storytold" } }, number: 5, title: "t", body: "", url: "u", author: { login: "x" },
+    authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
+  };
+  const c = validating({ spent: 0, remaining: 4000 as number | null, async query() { return { repository: { issueOrPullRequest: node } }; } });
+  assert.equal(await drainSyncRequests(db, c), 1);
+  const core = await db.get(db.k.selectFrom("item_state").select("number").where("repo", "=", "a").where("number", "=", 5));
+  assert.ok(core, "the core's row exists without waiting for the background application");
 });
 
 test("synced_at is when the re-read was sent, not when its answer was written", async () => {

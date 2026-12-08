@@ -7,7 +7,7 @@
 import { createHmac } from "node:crypto";
 import { installationEvent } from "./allowed-owners.ts";
 import { queueCommand } from "./commands.ts";
-import { ONE_QUERY, Transient, writeItemNodes, type Querier } from "../mirror.ts";
+import { ONE_QUERY, Transient, backgroundWritesApplied, writeItemNodes, type Querier } from "../mirror.ts";
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
 import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
@@ -285,5 +285,8 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
     await removeSyncRequests(db, gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at })));
     if (low || transient) break;
   }
+  // The last batch's events (an `opened` creates the item's core row) are applied in the background: wait, so the commands the
+  // runner takes next find the rows of the items just read.
+  await backgroundWritesApplied(db);
   return done;
 }

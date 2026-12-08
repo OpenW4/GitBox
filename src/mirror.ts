@@ -409,6 +409,11 @@ function writeNodes(...args: Parameters<typeof writeNodesNow>): Promise<void> {
 /** Per handle: the application of the background writes' events so far, which the next one waits for (WriteOpts.background). */
 const applying = new WeakMap<Db, Promise<void>>();
 
+/** Resolves once the item core has applied the events of every background write made so far on this handle. */
+export async function backgroundWritesApplied(db: Db): Promise<void> {
+  await applying.get(db);
+}
+
 async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpts = {}): Promise<void> {
   const readAt = opts.readAt ?? iso(new Date());
   const live = appSlug();
@@ -416,7 +421,9 @@ async function writeNodesNow(db: Db, nodes: readonly NodeWrite[], opts: WriteOpt
   const background = !!opts.background && !db.inTransaction("write");
   if (background) await applying.get(db);
   // With the names a comment addresses the pipeline by, the core's rows of these items, read before the write: read in it, every
-  // item-core step on them would conflict with it.
+  // item-core step on them would conflict with it. So a step that commits between this read and the write is not seen by the
+  // events it hands over (whether the core holds an item, has it closed, or pushed a head itself: mirror-events.ts `changes`);
+  // that is the cost of a write that never conflicts with the item core's steps, taken on purpose.
   const items = [...new Map(nodes.map((w) => [`${w.repo}#${w.n.number}`, w])).values()];
   const [own, core] = await db.together(() => Promise.all([mentionNames(db, live),
     coreView(db, items.map((w) => ({ repo: w.repo, number: w.n.number })), items.filter((w) => w.kind === "pr").map((w) => ({ repo: w.repo, number: w.n.number })))]));
@@ -817,9 +824,11 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
     const queued = (w: NodeWrite): boolean => !!stored.get(`${w.repo}#${w.n.number}`)?.queued;
     const held = new Set(items.filter((w) => !queued(w) && holds(stored.get(`${w.repo}#${w.n.number}`), w)));
     const fresh = items.filter((w) => !held.has(w)).map((w) => (queued(w) ? { ...w, force: true } : w));
+    // The held items' read times first: the progress mark commits with the fresh items' write, and a stop after it must not leave
+    // these items' reads unrecorded behind a mark that moved past them.
+    await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     if (fresh.length) await writeEach(db, fresh, { readAt: startedAt, inside, client, background: true });
     else if (inside) await db.write(inside);
-    await noteItemsRead(db, [...held].map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     // The page read these items after the deliveries queued before the run started: their re-reads would read them again.
     await dropSyncRequestsReadBy(db, items.filter(queued).map((w) => ({ repo: w.repo, number: w.n.number })), startedAt);
     out.count += items.length;

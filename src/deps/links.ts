@@ -273,10 +273,13 @@ export async function relinkRequested(db: Db, c: LinkChanges, at: string, ids: r
 
 /** Age past which a relink request counts as left by a process that stopped between a mirror write's commit and its relink. */
 export const RELINK_LEFT_MS = 2 * 60_000;
+/** Age past which a relink request whose relink still fails is dropped, so one that always fails does not keep filling the drain's window. */
+export const RELINK_GIVE_UP_MS = 24 * 3_600_000;
 
 /**
  * The relink requests older than RELINK_LEFT_MS (a process stopped between a mirror write's commit and its relink): their links
- * found again, write by write, and the requests deleted. A write whose relink fails keeps its requests for the next pass. Returns
+ * found again, write by write, and the requests deleted. A write whose relink fails keeps its requests for the next pass, until
+ * they are older than RELINK_GIVE_UP_MS: then they are deleted, as the next recompute of the item's links covers them. Returns
  * the requests done. The relinks chore runs it each sync pass.
  */
 export async function drainRelinkRequests(db: Db, now: number = Date.now(), limit = 500): Promise<number> {
@@ -289,7 +292,9 @@ export async function drainRelinkRequests(db: Db, now: number = Date.now(), limi
       await relinkRequested(db, changesOf(part), at, part.map((r) => r.id));
       done += part.length;
     } catch (e) {
-      console.warn(`relinks: the links of the mirror write at ${at} not found again: ${(e as Error)?.message ?? e}`);
+      const giveUp = now - Date.parse(at) > RELINK_GIVE_UP_MS;
+      console.warn(`relinks: the links of the mirror write at ${at} not found again${giveUp ? ", given up" : ""}: ${(e as Error)?.message ?? e}`);
+      if (giveUp) await removeRelinkRequests(db, part.map((r) => r.id));
     }
   }
   return done;

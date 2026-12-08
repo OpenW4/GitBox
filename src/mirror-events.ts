@@ -2,7 +2,9 @@
 // reducer applies. The sync's writer (saveItems) reports each page item's stored row, comments and writer opinions before and
 // after the write, and `emitSaved` stores the events of the difference in the same write transaction, so they commit with it
 // (src/item/events.ts): inserts only. The core's own rows of the items and the heads AutoCraft pushed (coreView) are read
-// before that write, so the write reads only the page's mirror rows and the item core's steps never conflict with it.
+// before that write, so the write reads only the page's mirror rows and the item core's steps never conflict with it. The cost,
+// taken on purpose: a step of the core that commits between that read and the write is not seen by `changes` (`known`, `reopened`
+// and `own` below read the core's rows and pushes as they were).
 // A hand-made mirror write reads what it changes (`mirrorBefore`) and compares it with what it stored (`emitMirrorChanges`).
 // A PR's dependency links are found again when its text changes, it opens, a head or commit it shows may be pinned by an open PR,
 // or it closes unmerged, and an issue's when its text changes or it opens (src/deps/links.ts); those send `links-changed`. An

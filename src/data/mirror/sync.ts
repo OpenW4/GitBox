@@ -226,9 +226,11 @@ export type StoredUpdate = { mirrored: boolean; updatedAt: string | null; queued
  * (never back). One statement per batch of refs, a row write.
  */
 export async function noteItemsRead(db: Db, refs: { repo: string; number: number }[], readAt: string): Promise<void> {
-  if (!refs.length) return;
+  // One statement that names a key twice fails on Postgres (ON CONFLICT DO UPDATE affects a row once): one entry per ref.
+  const once = [...new Map(refs.map((r) => [refKey(r.repo, r.number), r])).values()];
+  if (!once.length) return;
   const q = queryDb(db);
-  const parts = kx.batches(refs);
+  const parts = kx.batches(once);
   await retryRows(db, () => atomically(db, parts.length, async () => {
     for (const part of parts) {
       await q.run(q.k.insertInto("main.item_reads").values(part.map((r) => ({ repo: r.repo, number: r.number, synced_at: readAt })))
