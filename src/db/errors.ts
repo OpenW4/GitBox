@@ -31,7 +31,7 @@ export function isStatementTimeout(e: unknown): boolean {
  */
 export class DeferredMismatch extends Error {}
 
-/** The text a deferred write's check raises with (src/db/postgres.ts), inside Postgres's invalid-integer error (22P02). */
+/** The text a deferred write's check raises with (kx.deferredCheck, src/db/kx.ts; src/db/postgres.ts matches it), inside Postgres's invalid-integer error (22P02). */
 export const DEFERRED_MARK = "ac-deferred:";
 
 /** Whether `e`, or an error it was caused by, is a DeferredMismatch. */

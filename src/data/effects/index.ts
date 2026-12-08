@@ -18,10 +18,11 @@ const ONE_PENDING: readonly Effect["kind"][] = ["status-comment", "merge-check"]
 
 /**
  * Inserts the effects as pending, in their order (ids grow with it), and returns the ids of those added; an effect whose key
- * exists already is skipped (id 0 is never returned). One status comment and one merge check per item: an older one still
+ * exists already is skipped (id 0 is never returned). Deferred in a pipelined write, the returned array is empty at first and
+ * filled once the write was sent (after the commit when it travels with it): read it in afterCommit. One status comment and one merge check per item: an older one still
  * waiting would overwrite the new state with a stale one, so it is settled as superseded, unless a run has claimed it (it is being
  * sent; the new one is held back until it settles). A merge check takes the tries and wait of the unclaimed ones it replaces. 2 statements
- * per 1,000 effects, 3 with a merge check.
+ * per 1,000 effects, 3 with a merge check (one deferred statement in the case above).
  */
 export async function insertEffects(db: Db, effects: Effect[], at: string): Promise<number[]> {
   if (!effects.length) return [];

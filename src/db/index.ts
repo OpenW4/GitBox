@@ -98,14 +98,15 @@ export interface WriteOptions {
   /**
    * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
    * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it. Elsewhere on
-   * Postgres a write statement sent first goes out in one round trip with the transaction's BEGIN and COMMIT.
+   * Postgres a write statement sent first goes out in one round trip with the transaction's BEGIN and COMMIT, unless its
+   * parameters cannot be inlined into the text (a Date): then the BEGIN goes alone and the statement after it.
    */
   lone?: boolean;
   /**
    * Postgres: the transaction pipelines its statements. Its BEGIN goes out with its first statement; statements issued without
    * awaiting each other go out in one message, a locking read before the plain reads issued with it; and the writes data
-   * functions defer (QueryDb.defer) return their predicted result at once and go out at the head of the next message or with
-   * the COMMIT. A deferred write that does not do what it predicted fails the transaction, and Db.write runs it again once
+   * functions defer (QueryDb.defer) return their predicted result at once and go out with the next message, after the
+   * statements already gathered for it, or with the COMMIT. A deferred write that does not do what it predicted fails the transaction, and Db.write runs it again once
    * without the pipeline. Inside an open transaction it changes nothing. SQLite ignores it.
    */
   pipeline?: boolean;

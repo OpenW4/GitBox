@@ -564,8 +564,6 @@ test("random histories on 4 connections keep the item invariants under item doma
   }
 });
 
-// A person's command (request(), src/commands/request.ts) sent while the pipeline writes the same item: its write declares the
-// item's domain, so it waits for the item's other writers instead of failing on conflicts with them, and is recorded.
 test("pipelined item steps: one event sent on two connections at once applies once; a deferred write that predicted wrong runs again without the pipeline; a lost fence writes nothing", { skip: needsPg, timeout: 60_000 }, async () => {
   const t = await testDatabase();
   try {
@@ -603,7 +601,8 @@ test("pipelined item steps: one event sent on two connections at once applies on
     // A unique violation inside an attempt is rolled back to its savepoint, and the pipelined write goes on and commits.
     const line = (key: string) => a.prepare("INSERT INTO item_events (repo, number, at, kind, event_key, state_after, line) VALUES (?, ?, ?, 'command', ?, 'idle', 'x')").run(item.repo, item.number, T0, key);
     await a.write(async () => {
-      await a.attempt(() => line("comment:start")).catch(() => null);
+      const dup = await a.attempt(() => line("comment:start")).then(() => null, (e: unknown) => e);
+      assert.deepEqual({ code: (dup as { code?: string } | null)?.code, index: (dup as { constraint?: string } | null)?.constraint }, { code: "23505", index: "item_events_key" });
       await line("comment:after-attempt");
     }, { locks: [itemDomain(item)], pipeline: true });
     assert.equal(await lines("comment:after-attempt"), 1, "the write committed after the failed attempt");
@@ -626,6 +625,8 @@ test("pipelined item steps: one event sent on two connections at once applies on
   }
 });
 
+// A person's command (request(), src/commands/request.ts) sent while the pipeline writes the same item: its write declares the
+// item's domain, so it waits for the item's other writers instead of failing on conflicts with them, and is recorded.
 test("serializable mode, item domain: commands sent while 3 connections write the same item are all recorded", { skip: needsPg, timeout: 120_000 }, async () => {
   const t = await testDatabase();
   try {

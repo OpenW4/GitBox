@@ -710,11 +710,12 @@ export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
 /**
  * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
  * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
- * cannot evaluate it ahead of the CASE.
+ * cannot evaluate it ahead of the CASE. The label is a parameter, so the statement's text does not change with it (the call-site
+ * counts of src/db/handle.ts textSite are keyed by text).
  */
 export function deferredCheck(cte: string, n: number, label: string): AliasedRawBuilder<number, "ok"> {
   const count = sql`(select count(*) from ${sql.table(cte)})`;
-  return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(${sql.lit(`${DEFERRED_MARK} ${label}: `)}, ${count}) as integer) end`.as("ok");
+  return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(cast(${`${DEFERRED_MARK} ${label}: `} as text), ${count}) as integer) end`.as("ok");
 }
 
 /** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */

@@ -1606,7 +1606,9 @@ async function stepNow(db: Db, item: ItemKey, at: string, event: ItemEvent | nul
     const key = event ? eventKeyOf(event) : null;
     // In a pipelined write the row lock, the facts and a run's task with its runs are read in one message, the lock first
     // (WriteOptions.pipeline): the facts and the runs are read under the lock, as they would be one after another. A read the
-    // step does not use (the event was applied before) is dropped, with what its facts load asked to read later. Only where the
+    // step does not use (the event was applied before) is dropped, with what its facts load asked to read later; its result is
+    // dropped, not its failure: a failed statement aborts the server's transaction, so the write fails as it would on any
+    // other statement's error (src/db/handle.ts #transaction). Only where the
     // load before the transaction found the item's row (Preload.g): a step that creates the row reads its facts after.
     const runEvent = event?.kind === "run-ended" || event?.kind === "run-lost" || event?.kind === "task-stranded" ? event : null;
     const ahead = db.defers() && !!pre?.g;

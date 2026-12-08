@@ -106,6 +106,8 @@ export interface EngineContext {
   meterSite(text: string): DbSiteStats | undefined;
   /** The site observers see for a statement `together` sends for several callers (their labels or call sites). */
   site(): string | undefined;
+  /** Runs `fn` with `site` as the site observers see for the statements it sends (a message sent from a timer, where no caller's frames are left). */
+  withSite<T>(site: string | undefined, fn: () => T): T;
 }
 
 export interface Engine {
@@ -478,6 +480,7 @@ export class Handle implements QueryDb {
         return siteStats(m, this.#tripSite.getStore() ?? (tx?.site ? this.#txKey(tx) : textHead(text)));
       },
       site: () => this.#site.getStore(),
+      withSite: (site, fn) => (site === undefined ? fn() : this.#site.run(site, fn)),
     });
     this.dialect = this.#engine.dialect;
     this.sync = this.#engine.sync;
@@ -1135,6 +1138,7 @@ export class Handle implements QueryDb {
           tx.rejoin = undefined;
           tx.savepoints = tx.attempts = 0;
           tx.committed = false;
+          failure = undefined;
           lockedAt = performance.now();
           try {
             const v = await fn();
@@ -1147,8 +1151,10 @@ export class Handle implements QueryDb {
             if (tx.pipeFailure !== undefined) throw tx.pipeFailure;
             return v;
           } catch (e) {
-            failure = e;
-            throw e;
+            // A deferred write's mismatch the body caught and then failed on its own error: the write still runs again (Db.write).
+            const err = tx.pipeFailure !== undefined && isDeferredMismatch(tx.pipeFailure) && !isDeferredMismatch(e) ? tx.pipeFailure : e;
+            failure = err;
+            throw err;
           } finally {
             tx.state = "closed";
           }
@@ -1164,7 +1170,12 @@ export class Handle implements QueryDb {
       tx.state = "closed";
       if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
       // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
-      if (site && lockedAt !== undefined) this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, performance.now() - lockedAt);
+      if (site && lockedAt !== undefined) {
+        // A pipelined or lone write's BEGIN and its lock waits go out after the callback started (src/db/postgres.ts beginTransaction):
+        // the wait the server measured lies inside the time since lockedAt, and is not hold time.
+        const late = tx.pipeline || tx.lone ? tx.lockWaitMs ?? 0 : 0;
+        this.#noteLock(tx, site, tx.lockWaitMs ?? lockedAt - openedAt, Math.max(0, performance.now() - lockedAt - late));
+      }
     }
     // Committed: outside the transaction and its lock now. Only the outermost write gets here, so its mode is the transaction's.
     const hooks = tx.afterCommit ?? [];

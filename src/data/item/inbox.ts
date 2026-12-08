@@ -9,7 +9,7 @@ export type InboxRow = { id: number; event: Event; tries: number; nextAt: string
 
 /**
  * Stores events; returns their ids in order. Call inside the emitter's write transaction. Inside a pipelined write the insert is
- * deferred: the ids are filled once it was sent, before the commit.
+ * deferred: the ids are filled once it was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
  */
 export async function addInbox(db: Db, events: readonly Event[], at: string, nextAt: string): Promise<number[]> {
   if (!events.length) return [];
