@@ -10,6 +10,7 @@ import { postgresEngine } from "../src/db/postgres.ts";
 import { ConnectionLost } from "../src/db/errors.ts";
 import { DB_LOST_EXIT, exitCodeOf } from "../src/runner/lifecycle.ts";
 
+const BATCH = "/* batch */ ";
 const lost = (code: string, message: string) => Object.assign(new Error(message), { code });
 
 /** A pg stand-in: each statement is logged with its client's number; the first statement matching a `failures` entry fails with its error. */
@@ -29,9 +30,13 @@ function fakePg() {
         this.broken = true;
         throw failures.splice(i, 1)[0]!.error;
       }
-      log.push(`${this.n} ${text.split(/[ ;(]/)[0]}`);
-      const command = text.split(" ")[0]!.toUpperCase();
-      return { command, rowCount: command === "INSERT" ? 1 : 0, rows: command === "SELECT" ? [{ n: this.n }] : [] };
+      // A message of several statements (a batch, a pipelined write) answers with one result per statement.
+      const one = (stmt: string) => {
+        log.push(`${this.n} ${stmt.split(/[ ;(]/)[0]}`);
+        const command = stmt.split(" ")[0]!.toUpperCase();
+        return { command, rowCount: command === "INSERT" ? 1 : 0, rows: command === "SELECT" ? [{ n: this.n, ms: 0 }] : [] };
+      };
+      return text.startsWith(BATCH) ? text.slice(BATCH.length).split(";\n").map(one) as never : one(text);
     }
     async end(): Promise<void> { this.ended = true; }
   }
@@ -92,6 +97,18 @@ test("a broken connection is dropped; reads and work that never reached the serv
     calls = 0;
     const ended = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("w"); }).catch((e: unknown) => e);
     assert.ok(ended instanceof ConnectionLost, String(ended));
+    assert.equal(calls, 1);
+
+    // A pipelined write's first message carries its BEGIN: lost before any COMMIT, it runs again on a fresh connection; its
+    // last message carries the COMMIT, which may have committed: that surfaces as a ConnectionLost.
+    failures.push({ match: /^\/\* batch \*\/ BEGIN/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("p"); }, { pipeline: true });
+    assert.equal(calls, 2);
+    failures.push({ match: /^\/\* batch \*\/ COMMIT/, error: lost("ECONNRESET", "read ECONNRESET") });
+    calls = 0;
+    const atCommit = await db.write(async () => { calls++; await db.prepare("INSERT INTO t (v) VALUES (?)").run("q"); }, { pipeline: true }).catch((e: unknown) => e);
+    assert.ok(atCommit instanceof ConnectionLost, String(atCommit));
     assert.equal(calls, 1);
 
     // Another network client's failure with the same socket code is the caller's own error, not a lost database connection.

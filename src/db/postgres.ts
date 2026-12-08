@@ -743,8 +743,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
     return c === "INSERT" || c === "UPDATE" || c === "DELETE" || c === "MERGE" ? { rows: r.rows ?? [], numAffectedRows: BigInt(r.rowCount ?? 0) } : { rows: r.rows ?? [] };
   };
   /** A failure of a pipelined message as the caller sees it: a deferred write's check as a DeferredMismatch. */
-  const pipeError = (tx: Tx, e: unknown): unknown => {
+  const pipeError = (tx: Tx, e: unknown, safe: boolean): unknown => {
     markBroken(e);
+    safeIf(e, safe);
     if (isConflict(e) && tx.conflict === undefined) tx.conflict = e;
     const m = e instanceof Error ? e.message : "";
     const err = (e as { code?: unknown } | null)?.code === "22P02" && m.includes(DEFERRED_MARK) ? new DeferredMismatch(`db: a deferred write did not do what it predicted (${m})`, { cause: e }) : e;
@@ -804,7 +805,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       }
       if (tail.length) committed(((await run(raw(BATCH_MARK + tail.join(";\n")))).rows as unknown as Pg.QueryResult[])[0]);
     } catch (e) {
-      const err = pipeError(tx, e);
+      // As at a BEGIN of its own: a lost connection before any COMMIT went out committed nothing, and the transaction may run
+      // again on a fresh one; with the COMMIT in the message, only one the driver never sent.
+      const err = pipeError(tx, e, tail.length ? neverSent(e) : begin !== null);
       for (const p of gather) p.reject?.(err);
       throw err;
     }
@@ -830,7 +833,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
         try {
           await run(raw(begin));
         } catch (e) {
-          throw pipeError(tx, e);
+          throw pipeError(tx, e, true);
         }
         return SENT_IN_TURN;
       }
@@ -842,7 +845,7 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       try {
         all = (await run(raw(sent))).rows as unknown as Pg.QueryResult[];
       } catch (e) {
-        throw pipeError(tx, e);
+        throw pipeError(tx, e, neverSent(e));
       } finally {
         done();
       }
@@ -940,6 +943,8 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       const text = settings.accessMode === "read only" ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : sessionFirst(tx) + beginWrite(tx, gate);
       // A pipelined write, and a `rows` write of one statement, send their BEGIN with their first statement.
       if (tx?.mode === "write" && settings.accessMode !== "read only" && (tx.pipeline || tx.lone)) {
+        // A transaction run again on a fresh connection (retryLost) starts with no failure.
+        tx.pipeFailure = undefined;
         pipes.set(tx, { begin: text, deferred: [], gather: [], scheduled: false, issued: 0, sending: Promise.resolve() });
         return;
       }
@@ -986,8 +991,9 @@ export function postgresEngine(k: typeof K, pg: typeof Pg.default, url: string, 
       if (tx && pipe) {
         pipes.delete(tx);
         await pipe.sending;
-        // Its BEGIN was never sent: there is nothing to roll back on the server.
-        if (pipe.begin !== null) {
+        // Its BEGIN was never sent, or a message broke its connection (the server ended the session and what it held): there is
+        // nothing to roll back on the server.
+        if (pipe.begin !== null || fromBrokenConnection(tx.pipeFailure)) {
           holding.delete(tx);
           inTransaction.delete(conn);
           return;
