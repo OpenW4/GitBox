@@ -9,7 +9,7 @@ import { runnable, triageDue } from "../triage/select.ts";
 import { ALL_LABELS, PRIORITY_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
 import { ownerOf } from "../owners.ts";
-import { applyLocal } from "../data/mirror/index.ts";
+import { applyLocal, type LocalPatch } from "../data/mirror/index.ts";
 import { addStageEvents } from "../data/stages/index.ts";
 import type { Db } from "../db/index.ts";
 
@@ -112,17 +112,21 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     for (const r of gone) log(`${repo}#${r.number}: skipped, now ${live(r)!.state} on GitHub`);
     res.skipped += gone.length;
     // A priority label a person set on GitHub that the mirror may never show (it reads only some labels): only the planned priority
-    // label is dropped, so the item still gets its other labels, and the stage note does not record the dropped one.
+    // label is dropped, so the item still gets its other labels, and the stage note does not record the dropped one. Its mirror row
+    // takes the live labels, so the planner sees that priority label and does not plan one again.
     const writable: Todo[] = [];
+    const seen: LocalPatch[] = [];
     for (const r of chunk) {
       if (!live(r)?.id || gone.includes(r)) continue;
       const theirs = live(r)!.labels.filter(isPriority);
       if (!theirs.length || !r.add.some(isPriority)) { writable.push(r); continue; }
       log(`${repo}#${r.number}: priority not added: has ${theirs.join(", ")} on GitHub`);
+      seen.push({ kind: "labels", repo, number: r.number, labels: live(r)!.labels });
       const add = r.add.filter((a) => !isPriority(a));
       if (add.length) writable.push({ ...r, add });
       else { log(`${repo}#${r.number}: not labelled: nothing else is due`); res.skipped++; }
     }
+    await applyLocal(db, seen);
     for (const r of chunk) if (!live(r)?.id) res.failed.push(r.number);
     const idMap = new Map([...ids].map(([n, v]) => [n, v.id] as [number, string | null]));
     // Each item of the batch is guarded just before the batch's write: its planned labels must still be due.

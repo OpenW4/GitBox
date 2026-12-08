@@ -142,14 +142,20 @@ test("a label a pass added and a person removed stays off, and a write whose pla
 
 test("a priority label a person set on GitHub that the mirror does not show keeps the batch's priority label off, and the item still gets its other labels", async () => {
   const w = await (await world()).repo();
-  for (const n of [1, 2]) await w.pr(n);
+  for (const n of [1, 2, 3]) await w.pr(n);
   await w.db.prepare("UPDATE items SET embed_hash = 'h' WHERE repo = 'app'").run();
-  for (const n of [1, 2]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
+  for (const n of [1, 2, 3]) await w.db.prepare("INSERT INTO item_priority (repo, number, text_hash, impact, score, model, at) VALUES ('app', ?, 'h', 'P2', 0, 'jev', ?)").run(n, T0);
   const names = PRIORITY_LABELS.map((l) => l.name);
-  const planned = ((await loadTriage(w.db, { refs: ["app#1"], run: "r1" }))[0]?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
+  const plan = async (n: number): Promise<string[]> =>
+    ((await loadTriage(w.db, { refs: [`app#${n}`], run: "r1" }))[0]?.actions.find((a) => a.kind === "label")?.params?.add as string[] | undefined) ?? [];
+  const planned = await plan(1);
   const mine = planned.find((l) => names.includes(l));
   assert.ok(mine, "the mirror shows no priority label, so one is planned");
-  // A maintainer set another priority on 1 on GitHub; the mirror has not caught up.
+  // 3 already has its other labels, so only a priority label is due.
+  const others = planned.filter((l) => !names.includes(l));
+  await w.db.prepare("UPDATE items SET labels = ? WHERE repo = 'app' AND number = 3").run(JSON.stringify(others));
+  assert.ok((await plan(3)).length > 0 && (await plan(3)).every((l) => names.includes(l)), "3 is due for its priority label alone");
+  // A maintainer set another priority on 1 and 3 on GitHub; the mirror has not caught up.
   const theirs = names.find((l) => l !== mine)!;
   const written: { number: number; labels: string[] }[] = [];
   const gh: Querier = validating({
@@ -166,7 +172,7 @@ test("a priority label a person set on GitHub that the mirror does not show keep
       if (query.includes("issueOrPullRequest")) {
         const nums = [...query.matchAll(/n(\d+): issueOrPullRequest/g)].map((m) => Number(m[1]));
         // GitHub's connection nodes are nullable: a null entry is passed over.
-        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", labels: { nodes: n === 1 ? [null, { name: theirs }] : [null] } }])) };
+        return { repository: Object.fromEntries(nums.map((n) => [`n${n}`, { id: `P${n}`, state: "OPEN", labels: { nodes: n === 2 ? [null] : [null, { name: theirs }, ...(n === 3 ? others.map((name) => ({ name })) : [])] } }])) };
       }
       return { repository: { id: "R", ...Object.fromEntries(ALL_LABELS.map((l, i) => [`l${i}`, { id: `L:${l.name}`, name: l.name }])) } };
     },
@@ -182,9 +188,13 @@ test("a priority label a person set on GitHub that the mirror does not show keep
   const notes = (await w.db.prepare("SELECT note FROM stages WHERE repo = 'app' AND number = 1 AND stage = 'labeled'").all()) as { note: string }[];
   assert.ok(notes.length > 0 && notes.every((n) => !names.some((p) => n.note.toLowerCase().includes(p.toLowerCase()))), "the note records only what was written, not the dropped priority label");
 
-  // The next pass plans the priority label again and drops it again: nothing is left to write for 1, so it is skipped and counted.
+  assert.ok(!written.some((x) => x.number === 3), "3, with nothing else due, gets no write");
+  assert.ok(logs.some((l) => l.startsWith("app#3: not labelled: nothing else is due")) && res.skipped > 0, "3 is skipped and counted");
+
+  // The mirror rows took the live labels: the next pass plans no priority label for 1 or 3, so neither takes a batch slot again.
+  for (const n of [1, 3]) assert.ok(!(await plan(n)).some((l) => names.includes(l)), `no priority label is planned again for ${n}`);
   const before = written.length;
   const again = await applyLabels(w.db, gh, "app", { runId: "r1", apply: true, by: "pipeline", wait: async () => {}, log: (s) => logs.push(s) });
   assert.equal(written.length, before, "a second pass writes nothing more");
-  assert.ok(again.skipped > res.skipped, "the item left with nothing to write is counted as skipped");
+  assert.ok(again.planned < res.planned && again.skipped < res.skipped, "the second pass neither plans nor skips them again");
 });
