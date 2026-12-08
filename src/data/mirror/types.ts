@@ -96,9 +96,11 @@ export type LocalPatch =
   /**
    * `updatedAt`: GitHub's update time of the item before (`before`, read live just before the write) and after (`after`, from the
    * write's answer) AutoCraft's own label write. The mirror takes `after` only when it already held the item at `before` or later,
-   * so a change by someone else before the live read that the mirror had not stored is not marked as stored. A change in the
-   * window between the live read and the write cannot be told from our own: `after` covers it, and that person's own webhook
-   * delivery (not skipped as the app's own change) or the next reconcile stores it.
+   * so a change by someone else before the live read that the mirror had not stored is not marked as stored. The caller gives it
+   * only when the write's answer shows no change of the labels but ours (src/labels/github.ts): a label change by someone else
+   * between the live read and the write leaves the item's update time, so the next poll reads it. Another kind of change in that
+   * window (a comment, an edit) cannot be told from ours: `after` covers it, and that person's own webhook delivery or the next
+   * reconcile stores it.
    */
   | { kind: "labels"; repo: string; number: number; labels: string[]; stage?: { at: string; actor: string | null; note: string | null }; updatedAt?: { before: string; after: string } }
   | { kind: "base"; repo: string; number: number; baseRef: string; by?: string; head: string; keepDiff?: boolean }

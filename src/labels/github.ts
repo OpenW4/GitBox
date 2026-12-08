@@ -175,13 +175,17 @@ export async function applyLabels(db: Db, client: Querier, repo: string, o: Appl
     if (ok.length) {
       const at = new Date().toISOString();
       // The mirror takes the labels and the update time the write produced, so neither the write's webhook delivery nor the next
-      // poll reads the item again for it (applyLocal: only where the mirror held the item as it was just before the write).
+      // poll reads the item again for it (applyLocal: only where the mirror held the item as it was just before the write). The
+      // update time is taken only when the labels the write left are the live ones plus ours: others' label changes between the
+      // live read and the write show as a difference, and then the item keeps its update time, so the poll reads it again.
       await applyLocal(db, ok.map((r): LocalPatch => {
         const a = applied.get(r.number)!, before = live(r)?.updatedAt ?? null;
+        const expected = new Set([...live(r)!.labels, ...r.add].map((l) => l.toLowerCase()));
+        const only = a.labels !== null && a.labels.length === expected.size && a.labels.every((l) => expected.has(l.toLowerCase()));
         return {
           kind: "labels", repo, number: r.number, labels: a.labels ?? [...new Set([...live(r)!.labels, ...r.add])],
           stage: { at, actor: "labels", note: `added: ${r.add.join(", ")}` },
-          ...(before && a.updatedAt ? { updatedAt: { before, after: a.updatedAt } } : {}),
+          ...(before && a.updatedAt && only ? { updatedAt: { before, after: a.updatedAt } } : {}),
         };
       }));
       for (const r of ok) await jobItem(db, repo, r.number, `labelled ${r.add.join(", ")}`, log);
