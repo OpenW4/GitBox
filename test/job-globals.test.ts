@@ -185,7 +185,6 @@ const ALLOWED: Record<string, string> = {
   "merge/train/pass.ts:placeTold": PROCESS,
   "merge/train/pass.ts:placeFrom": PROCESS,
   "merge/train/pass.ts:dryTold": PROCESS,
-  "merge/train/outside.ts:outsideSeen": PROCESS,
   "merge/train/repin.ts:repinEnvs": KEYED,
   "merge/train/risk.ts:staleMemo": CACHE,
   "mirror.ts:pollSeen": PROCESS,

@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCarRepin, loadCars, loadPublishFailures, loadTrain, openBurst, updateCars } from "../../data/merge/index.ts";
+import { loadCarRepin, loadCars, loadOutsideSeen, loadPublishFailures, loadTrain, openBurst, saveOutsideSeen, updateCars } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import type { Db } from "../../db/index.ts";
 import { exec } from "../../github/exec.ts";
@@ -24,7 +24,7 @@ import type { CarChange, CarPlace, MergeEvent, TrainPassResult } from "./events.
 import { handleFailures, holdsNewCarsOff, rebuildWithTriageFix, waitsForTriage, type FailureOptions } from "./failure.ts";
 import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
-import { forgetOutside, handleOutside, isOutsidePush, outsideSettles, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
+import { handleOutside, isOutsidePush, outsideSettle, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
@@ -112,14 +112,25 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there once the
   // default branch settled. While it settles nothing lands or starts: every car stands on the old head; their CI runs on.
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
+  // The series of outside pushes the train waits on is stored (merge_repo_state): each merge job may run in a process of its own.
+  const seen = dryRun ? null : await loadOutsideSeen(db, repo);
+  let series = seen;
   if (await isOutsidePush(ctx, train, mainHead)) {
-    const until = !dryRun && stackOf(train).length ? outsideSettles(repo, mainHead, now) : null;
-    if (until) {
-      log(`merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${until.slice(11, 16)} UTC at the latest`);
-      return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+    if (!dryRun && stackOf(train).length) {
+      const settle = outsideSettle(seen, mainHead, now);
+      series = settle.seen;
+      if (series !== seen) await saveOutsideSeen(db, repo, series, now.toISOString());
+      if (settle.until) {
+        log(`merge ${repo}: the default branch moved to ${short(mainHead)} outside the merge queue; the train is rebuilt on it once it stays there, at ${settle.until.slice(11, 16)} UTC at the latest`);
+        return { events, cars: await carChanges(db, repo, before, await loadTrain(db, repo)) };
+      }
     }
     train = await handleOutside(ctx, train, mainHead, rebuild);
+    // The series ends once the rebuild recorded the head; a rebuild that could not run keeps it, so the next pass tries again at once.
+    if (series && train.main?.sha === mainHead) await saveOutsideSeen(db, repo, null, now.toISOString());
   } else {
+    // The default branch is back at the head the train accepted (or at one of its own landings): the series waited on ends.
+    if (seen) await saveOutsideSeen(db, repo, null, now.toISOString());
     if (!train.main) train = { ...train, main: { sha: mainHead, by: "outside", at: now.toISOString() } };
     // Cars on a head the default branch is not at, with the mark already on the new head: rebuilt as for an outside push.
     if (stranded(train, mainHead)) {
@@ -735,5 +746,4 @@ export function forgetTold(): void {
   dryTold.clear();
   singleTried.clear();
   forgetStale();
-  forgetOutside();
 }

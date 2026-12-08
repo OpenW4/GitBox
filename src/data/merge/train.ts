@@ -231,6 +231,23 @@ export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promis
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
+/** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
+export type OutsideSeen = { head: string; at: string; first: string };
+
+/** The repo's outside push waited on, or null. 1 statement. */
+export async function loadOutsideSeen(db: Db, repo: string): Promise<OutsideSeen | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["outside_sha", "outside_at", "outside_first"]).where("repo", "=", repo));
+  return r?.outside_sha && r.outside_at && r.outside_first ? { head: r.outside_sha, at: r.outside_at, first: r.outside_first } : null;
+}
+
+/** Sets or clears (null) the repo's outside push waited on. 1 statement. */
+export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | null, at: string): Promise<void> {
+  const q = queryDb(db);
+  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, outside_sha: seen?.head ?? null, outside_at: seen?.at ?? null, outside_first: seen?.first ?? null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
+}
+
 /** Records the runs of car `car` (a run read again replaces its row). */
 export async function recordCarRuns(db: Db, repo: string, car: number, runs: readonly CarRun[]): Promise<void> {
   if (!runs.length) return;

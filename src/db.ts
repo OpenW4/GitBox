@@ -210,6 +210,11 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_repo_state", "main_sha", "TEXT"],
   ["merge_repo_state", "main_by", "TEXT"],
   ["merge_repo_state", "main_at", "TEXT"],
+  // An outside push the train waits on to settle (src/merge/train/outside.ts outsideSettles): the head, since when it is the head,
+  // and when the series of outside pushes began.
+  ["merge_repo_state", "outside_sha", "TEXT"],
+  ["merge_repo_state", "outside_at", "TEXT"],
+  ["merge_repo_state", "outside_first", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],

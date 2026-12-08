@@ -1,5 +1,5 @@
 // A default branch head the train did not put there invalidates every car built on the old one: once the branch settles
-// (`outsideSettles`), cancel the runs, close the integration PRs and rebuild the whole train on the new head as one layered batch,
+// (`outsideSettle`), cancel the runs, close the integration PRs and rebuild the whole train on the new head as one layered batch,
 // started at once. `rebuildFrom` is that rebuild
 // from any car of the stack upward (pass.ts uses it when a member left the queue, and for the ejections of a red car);
 // `rebuildUnder` is that rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
@@ -19,6 +19,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
+import type { OutsideSeen } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -40,30 +41,21 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
   return !stackOf(train).some((c) => c.tip === mainHead);
 }
 
-/** Per repo, the outside head the train waits on, since when it is the head, and when the series of outside pushes began. */
-const outsideSeen = new Map<string, { head: string; at: number; first: number }>();
-
 /**
- * Whether the train rebuilds on the outside push `head` now (null), or waits for the default branch to settle (the time it rebuilds
- * at the latest): a burst of pushes outside the queue, such as PRs merged on GitHub in a row, is rebuilt on once, on its last head,
- * instead of once per push. The train rebuilds once the head has not moved for OUTSIDE_SETTLE_MS, or OUTSIDE_SETTLE_MAX_MS after the
- * first push of the series. Kept in this process: after a restart the series starts again at the head the pass sees.
+ * Whether the train rebuilds on the outside push `head` now (`until` null), or waits for the default branch to settle (`until`: the
+ * time it rebuilds at the latest), from the series stored so far (`seen`, merge_repo_state): a burst of pushes outside the queue,
+ * such as PRs merged on GitHub in a row, is rebuilt on once, on its last head, instead of once per push. The train rebuilds once the
+ * head has not moved for OUTSIDE_SETTLE_MS, or OUTSIDE_SETTLE_MAX_MS after the first push of the series. `seen` is the series to
+ * store: the pass keeps it until the rebuild on `head` is done, so a rebuild that could not run is tried again with no new wait.
  */
-export function outsideSettles(repo: string, head: string, now: Date): string | null {
+export function outsideSettle(seen: OutsideSeen | null, head: string, now: Date): { until: string | null; seen: OutsideSeen } {
   const t = now.getTime();
-  const seen = outsideSeen.get(repo);
-  // A series last seen long ago (the head went back, or the train rebuilt by another way) starts again.
-  const series = seen && t - seen.at <= OUTSIDE_SETTLE_MAX_MS ? seen : null;
-  const cur = series && series.head === head ? series : { head, at: t, first: series?.first ?? t };
-  outsideSeen.set(repo, cur);
-  const until = Math.min(cur.at + OUTSIDE_SETTLE_MS, cur.first + OUTSIDE_SETTLE_MAX_MS);
-  if (t < until) return new Date(until).toISOString();
-  outsideSeen.delete(repo);
-  return null;
+  // A new head starts its quiet time; the series goes on unless its last head is older than the bound (a series long ended).
+  const cur: OutsideSeen = seen && seen.head === head ? seen
+    : { head, at: now.toISOString(), first: seen && t - Date.parse(seen.at) <= OUTSIDE_SETTLE_MAX_MS ? seen.first : now.toISOString() };
+  const until = Math.min(Date.parse(cur.at) + OUTSIDE_SETTLE_MS, Date.parse(cur.first) + OUTSIDE_SETTLE_MAX_MS);
+  return { until: t < until ? new Date(until).toISOString() : null, seen: cur };
 }
-
-/** Forgets the outside heads waited on (tests and the simulator run several worlds in one process). */
-export const forgetOutside = (): void => outsideSeen.clear();
 
 /**
  * Whether the train's cars stand on a head that is not the default branch's: the bottom car is not built on `mainHead`, and

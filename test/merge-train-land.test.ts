@@ -10,11 +10,11 @@ import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
-import { loadTrain, openBurst, recordEjections, saveMainMark, updateCars } from "../src/data/merge/train.ts";
+import { loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
-import { forgetOutside, handleOutside, isOutsidePush, outsideSettles, stranded } from "../src/merge/train/outside.ts";
+import { handleOutside, isOutsidePush, outsideSettle, stranded } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending } from "../src/merge/train/pass.ts";
 import { CAR_FIX_NOTE, TIP_MISSING } from "../src/merge/train/ci.ts";
@@ -1029,24 +1029,35 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   await w.db.close();
 });
 
-test("a burst of outside pushes is rebuilt on once, after the default branch stops moving, and a steady stream at the latest after the bound", () => {
-  forgetOutside();
+test("a burst of outside pushes is rebuilt on once, after the default branch stops moving, and a steady stream at the latest after the bound", async () => {
   const at = (ms: number) => new Date(Date.parse(T0) + ms);
   const min = 60_000;
+  // Each pass runs in a job of its own: the series goes through merge_repo_state between them.
+  const w = await world();
+  const pass = async (head: string, t: number): Promise<string | null> => {
+    const r = outsideSettle(await loadOutsideSeen(w.db, REPO), head, at(t));
+    await saveOutsideSeen(w.db, REPO, r.seen, at(t).toISOString());
+    return r.until;
+  };
   // Three PRs merged on GitHub a minute apart: the train waits while the head keeps moving.
-  assert.ok(outsideSettles(REPO, "a", at(0)), "the first push waits");
-  assert.ok(outsideSettles(REPO, "b", at(1 * min)), "a second push starts the wait again");
-  assert.ok(outsideSettles(REPO, "c", at(2 * min)));
-  assert.ok(outsideSettles(REPO, "c", at(2 * min + OUTSIDE_SETTLE_MS - 1)), "still within the settle time of the last push");
-  assert.equal(outsideSettles(REPO, "c", at(2 * min + OUTSIDE_SETTLE_MS)), null, "rebuilt once, on the last head");
-  // A push every two minutes never settles; the rebuild comes at the bound after the series' first push.
+  assert.ok(await pass("a", 0), "the first push waits");
+  assert.ok(await pass("b", 1 * min), "a second push starts the wait again");
+  assert.ok(await pass("c", 2 * min));
+  assert.ok(await pass("c", 2 * min + OUTSIDE_SETTLE_MS - 1), "still within the settle time of the last push");
+  assert.equal(await pass("c", 2 * min + OUTSIDE_SETTLE_MS), null, "rebuilt once, on the last head");
+  // A rebuild that could not run keeps the series: the next pass tries again without a new wait.
+  assert.equal(await pass("c", 2 * min + OUTSIDE_SETTLE_MS + 2 * min), null, "tried again at once");
+  // The pass clears the series once the rebuild recorded the head; a stream of pushes every two minutes never settles, and is
+  // rebuilt on at the first pass past the bound after its first push.
+  await saveOutsideSeen(w.db, REPO, null, at(30 * min).toISOString());
+  assert.equal(await loadOutsideSeen(w.db, REPO), null);
   const start = 60 * min;
   let rebuiltAt: number | null = null;
   for (let t = start; t <= start + 2 * OUTSIDE_SETTLE_MAX_MS && rebuiltAt === null; t += 2 * min) {
-    if (outsideSettles(REPO, `s${t}`, at(t)) === null) rebuiltAt = t;
+    if (await pass(`s${t}`, t) === null) rebuiltAt = t;
   }
-  assert.ok(rebuiltAt !== null && rebuiltAt - start <= OUTSIDE_SETTLE_MAX_MS + 2 * min, "a stream of pushes is rebuilt on at the first pass past the bound");
-  forgetOutside();
+  assert.ok(rebuiltAt !== null && rebuiltAt - start <= OUTSIDE_SETTLE_MAX_MS + 2 * min, "a stream of pushes is not waited on much past the bound");
+  await w.db.close();
 });
 
 test("a failure two cars with different PRs share, or that no PR of its car explains, points at the default branch", () => {
