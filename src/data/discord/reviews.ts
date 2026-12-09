@@ -13,17 +13,16 @@ export async function addReviewStart(db: Db, row: { author: string; repo: string
 }
 
 /**
- * The reviews `author` started within the day before `now`, and the time of the oldest of them (null with none). Rows of every
- * poster older than the day are removed first; one write.
+ * The times of the reviews `author` started within the day before `now`, oldest first. Rows of every poster older than the day are
+ * removed first; one write.
  */
-export async function reviewStartsSince(db: Db, author: string, now: string): Promise<{ count: number; oldest: string | null }> {
+export async function reviewStartsSince(db: Db, author: string, now: string): Promise<string[]> {
   const q = queryDb(db);
   const since = new Date(Date.parse(now) - REVIEW_WINDOW_MS).toISOString();
   return await db.write(async () => {
     await q.run(q.k.deleteFrom("main.discord_review_starts").where("at", "<=", since));
-    const r = await q.get(q.k.selectFrom("main.discord_review_starts").select((eb) => [eb.fn.countAll<number | string>().as("n"), eb.fn.min("at").as("oldest")])
-      .where("author", "=", author).where("at", ">", since), { label: "discord.reviewStartsSince" });
-    return { count: Number(r?.n ?? 0), oldest: (r?.oldest as string | null | undefined) ?? null };
+    const rows = await q.all(q.k.selectFrom("main.discord_review_starts").select("at").where("author", "=", author).where("at", ">", since).orderBy("at"), { label: "discord.reviewStartsSince" });
+    return rows.map((r) => r.at);
   });
 }
 

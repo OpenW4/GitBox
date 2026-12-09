@@ -150,8 +150,9 @@ export type RequestOptions = {
   itemBudget?: { charged: number; max: number; spend: (n: number) => void };
   /**
    * A review the surface checked itself (a Discord review channel, src/discord/review-channel.ts): the request must be structured
-   * with one plain `review` as its only command, which needs neither write access nor an AutoCraft login of the sender; anything
-   * else is refused as not applicable. It approves no merge.
+   * with one plain `review` as its only command, which needs no write access (an AutoCraft login of the sender is still needed: the request
+   * is made as that login, and one without it is refused as not signed in); anything else is refused as not applicable. It approves
+   * no merge.
    */
   reviewOnly?: boolean;
 };

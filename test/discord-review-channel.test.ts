@@ -8,7 +8,7 @@ import { AtCommands } from "../src/discord/at-commands.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { createLinkCode, redeemLinkCode } from "../src/discord/links.ts";
 import { Pings } from "../src/discord/pings.ts";
-import { ReviewChannel } from "../src/discord/review-channel.ts";
+import { ReviewChannel, fitLines } from "../src/discord/review-channel.ts";
 import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
 import type { Search } from "../src/discord/search.ts";
 import { handleDispatch } from "../src/discord/store.ts";
@@ -66,9 +66,14 @@ before(async () => {
     { channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev-testing", watched: 1, review: 1, parent_id: null },
     { channel_id: "th1", guild_id: "g1", guild_name: "G", name: "a thread", watched: 0, review: 0, parent_id: "c1" },
     { channel_id: "c2", guild_id: "g1", guild_name: "G", name: "general", watched: 1, review: 0, parent_id: null },
+    // A review channel that is not watched, with a thread: only the review channel's own parent lookup reaches the thread's parent.
+    { channel_id: "c3", guild_id: "g1", guild_name: "G", name: "reviews", watched: 0, review: 1, parent_id: null },
+    { channel_id: "th3", guild_id: "g1", guild_name: "G", name: "a thread", watched: 0, review: 0, parent_id: "c3" },
   ]));
   const items: [string, number, string][] = [["photocraft", 4, "Olli"], ["photocraft", 5, "olli"], ["photocraft", 6, "someone"], ["hidden", 3, "olli"], ["photocraft", 8, "olli"], ["photocraft", 9, "nora"]];
   for (let n = 20; n < 23; n++) items.push(["photocraft", n, "pia"]);
+  items.push(["photocraft", 10, "olli"]);
+  for (let n = 30; n < 34; n++) items.push(["photocraft", n, "quin"]);
   for (const [repo, number, author] of items) {
     await db.run(db.k.insertInto("items").values({ repo, number, kind: "pr", state: "OPEN", title: `Fix ${number}`, body: "", author, head_oid: `sha${number}`, url: url(repo, number) }));
   }
@@ -76,6 +81,7 @@ before(async () => {
   // The outsiders: verified through the /verify pages only (no dashboard login, no access row, no write access).
   await linkProven(db, keys.hash("author", "u50"), "olli", new Date().toISOString());
   await linkProven(db, keys.hash("author", "u51"), "pia", new Date().toISOString());
+  await linkProven(db, keys.hash("author", "u52"), "quin", new Date().toISOString());
   // The maintainer: a dashboard code link, an access row and write access.
   await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
@@ -105,6 +111,14 @@ test("a post in a thread of a review channel is reviewed and answered in that th
   assert.equal(await reviews("photocraft", 5), 1);
   assert.equal(rest.threads.length, before, "no thread is started inside a thread");
   assert.equal(rest.sent.at(-1)!.channelId, "th1");
+});
+
+test("a post in a thread of a review channel that is not watched is answered in that thread", async () => {
+  const before = rest.threads.length;
+  await say("u50", "photocraft#10", "th3");
+  assert.equal(await reviews("photocraft", 10), 1);
+  assert.equal(rest.threads.length, before, "no thread is started inside a thread");
+  assert.equal(rest.sent.at(-1)!.channelId, "th3");
 });
 
 test("merge, other commands and free text from the poster run nothing", async () => {
@@ -150,9 +164,49 @@ test("a poster's reviews stop at the daily limit and the reply says when the nex
   assert.equal(await reviews("photocraft", 20), 1);
   const over = await say("u51", "photocraft#21");
   assert.equal(await reviews("photocraft", 21), 0);
-  assert.match(over, /20 reviews/);
-  assert.match(over, /<t:\d+:R>/);
+  const next = Number(/<t:(\d+):R>/.exec(over)?.[1]);
+  assert.ok(next > Date.now() / 1000, "the next possible time is in the future");
   // Another channel is not a review channel: nothing is started there.
   await say("u51", "photocraft#22", "c2");
   assert.equal(await reviews("photocraft", 22), 0);
+});
+
+test("posts sent at the same time do not start more reviews than the daily limit allows", async () => {
+  const author = keys.hash("author", "u52");
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+  for (let i = 0; i < 19; i++) await addReviewStart(db, { author, repo: "photocraft", number: 200 + i, head: null, at });
+  await Promise.all([say("u52", "photocraft#30"), say("u52", "photocraft#31")]);
+  assert.equal(await reviews("photocraft", 30) + await reviews("photocraft", 31), 1);
+});
+
+test("a limit of 0 starts nothing and the reply names no time", async () => {
+  await db.run(db.k.insertInto("main.settings").values({ key: "discord_reviews_per_day", value: "0" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "0" })));
+  try {
+    const said = await say("u52", "photocraft#32");
+    assert.equal(await reviews("photocraft", 32), 0);
+    assert.doesNotMatch(said, /<t:\d+:R>/);
+  } finally {
+    await db.run(db.k.deleteFrom("main.settings").where("key", "=", "discord_reviews_per_day"));
+  }
+});
+
+test("a message naming too many items, or only items of a private repo, starts nothing", async () => {
+  const many = Array.from({ length: 25 }, (_, i) => `photocraft#${300 + i}`).join(" ");
+  const said = await say("u52", many);
+  assert.match(said, /at most/);
+  const hidden = await say("u99", "hidden#3");
+  assert.doesNotMatch(hidden, /private/);
+});
+
+test("a reply that is too long keeps the started reviews' lines whole and says lines were left out", () => {
+  const lines = [
+    ...Array.from({ length: 30 }, (_, i) => ({ line: `photocraft#${i} 😀 ${"x".repeat(80)}`, first: false })),
+    { line: "photocraft#99 is being reviewed", first: true },
+  ];
+  const out = fitLines(lines);
+  assert.ok(out.length <= 1990);
+  assert.ok(out.includes("photocraft#99 is being reviewed"));
+  assert.ok(out.split("\n").length < lines.length + 1);
+  assert.doesNotMatch(out, /[\ud800-\udbff](?![\udc00-\udfff])/);
+  assert.equal(fitLines([{ line: "a", first: false }]), "a");
 });
