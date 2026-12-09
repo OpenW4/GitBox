@@ -11,7 +11,8 @@ import type { ItemEvent } from "../src/item/contract.ts";
 import { installFactsDeps, loadFacts, preloadFactsMany, shadowFacts } from "../src/item/facts.ts";
 import { emitOn } from "../src/item/events.ts";
 import { reduceBatch, type ReduceDeps } from "../src/item/reduce.ts";
-import { T0, T1, world, type World } from "./world-db.ts";
+import { addPr, comments, item, range, setup } from "./helpers/core-cost.ts";
+import { T1, type World } from "./world-db.ts";
 
 /**
  * Statements per item of a page whose steps change nothing (one facts load for the page, read every item's applied events and
@@ -28,32 +29,8 @@ const LOCKED = { loaders: 8, one: 8 } as const;
 // The budgets count one way's statements: the shadow check loads the facts both ways and is left off here.
 shadowFacts(null);
 
-let current: World[] = [];
-afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
+afterEach(() => { installFactsDeps({}); });
 
-type Way = "loaders" | "one";
-
-/** Tracked repo "app" with the item core on and open PRs 1..n against the default branch, each with an idle core row. */
-async function setup(n: number, way: Way): Promise<World> {
-  const w = await (await world()).repo();
-  current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: way === "one" });
-  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
-  for (let i = 1; i <= n; i++) await addPr(w, i, true);
-  return w;
-}
-
-async function addPr(w: World, i: number, row: boolean): Promise<void> {
-  await w.pr(i, { head: `${i}`.padEnd(40, "a"), author: `dev${i}` });
-  await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(i);
-  if (row) await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, updated_at) VALUES ('app', ?, 'pr', 'idle', ?)").run(i, T0);
-}
-
-const range = (from: number, n: number): number[] => Array.from({ length: n }, (_, i) => from + i);
-const item = (number: number) => ({ repo: "app", number });
-/** `per` comments on each PR from someone it waits on for nothing. */
-const comments = (nums: number[], per: number, round: string): ItemEvent[] =>
-  nums.flatMap((n) => range(1, per).map((j): ItemEvent => ({ item: item(n), at: T1, kind: "comment", author: "someone", commentId: `C-${round}-${n}-${j}` })));
 /** `per` of AutoCraft's own pushes on each PR: each keeps a history line, so each item takes the locked step. */
 const pushes = (nums: number[], per: number, round: string): ItemEvent[] =>
   nums.flatMap((n) => range(1, per).map((j): ItemEvent => ({ item: item(n), at: T1, kind: "head-moved", head: `${round}${n}x${j}`.padEnd(40, "b"), own: true, pusher: null })));
