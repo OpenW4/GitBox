@@ -207,12 +207,16 @@ const PLAIN_DECISIONS: Record<"issue" | "full", readonly [label: string, command
 
 /**
  * The question a full or issue review comes back with when its recommendation has text but its commands do not read: the text and
- * the commands as written (quoted as unreadCommands quotes them), with the scope's plain decisions as options, read as a person's
- * commands are. A yes runs nothing.
+ * the commands as written (quoted as unreadCommands quotes them), with the scope's plain decisions as options, read with the same
+ * reader as a model's commands (commandsFrom). A yes runs nothing.
  */
 function unreadQuestion(scope: "issue" | "full", repo: string, words: string, recommendation: unknown): NonNullable<TaskResult["question"]> {
   const quoted = unreadCommands(recommendation);
-  const said = quoted ? t("Its commands did not read as commands{commands}.", { commands: quoted }) : t("It gave no commands.");
+  const o = recommendation as Record<string, unknown> | null;
+  const given = o && typeof o === "object" ? o.commands ?? o.command : undefined;
+  // Commands given as objects, or a list with any, have nothing to quote but were still given.
+  const gave = Array.isArray(given) ? given.length > 0 : typeof given === "string" ? given.trim() !== "" : given != null;
+  const said = quoted || gave ? t("Its commands did not read as commands{commands}.", { commands: quoted }) : t("It gave no commands.");
   const options = PLAIN_DECISIONS[scope].flatMap(([label, written]) => {
     const commands = commandsFrom(written, repo);
     return commands ? [{ label: t(label), commands }] : [];

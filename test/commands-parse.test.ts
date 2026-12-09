@@ -104,6 +104,11 @@ test("ask author keeps the person's words for the author, unless they speak abou
     const r = parse(`ask author ${words}`, { titles: true, repo: "org/app" });
     assert.deepEqual(r.kind === "commands" && r.parts, [{ word: "ask-author", args: words }], words);
   }
+  // A command after a model's words, or on a later addressed line after a person's colon, is not part of the author's message.
+  for (const text of ["ask author Which version do you run?, close", "ask author, then merge", "ask author Which?, implement"]) {
+    assert.equal(parse(text, { titles: true, repo: "org/app" }).kind, "ambiguous", text);
+  }
+  assert.equal(parseComment("@app ask author: rebase please\n@app merge", "app", { repo: "org/app" })?.kind, "ambiguous");
   // A person's colon form: the words after the colon are the author's, unscanned.
   const colon = parse("ask the author: once #12 merges, rebase, maybe?");
   assert.deepEqual(colon.kind === "commands" && colon.parts, [{ word: "ask-author", args: "once #12 merges, rebase, maybe?" }]);

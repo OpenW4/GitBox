@@ -12,8 +12,10 @@
 //   yes / lgtm / go                   runs the open recommendation (alone, or with a weight)
 //   yes but drop 3                    a yes, then the commands that change it
 //   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate (dupe, dup) of an item
-//   ask author [<words>]              the person's words for the author run to the end; after `ask author:`, or in a model's
-//                                     recommendation (`titles`), they are taken as written and never scanned
+//   ask author [<words>]              the person's words for the author run to the end; after `ask author:` they are taken as
+//                                     written and never scanned (a later addressed line of the comment is the router's). In a
+//                                     model's recommendation (`titles`) they are trimmed like a person's, kept whatever they say,
+//                                     unless a command follows them (`, close`, `, then merge`, a new line)
 //   autorepin <pr> [via <branch>], ignore <pr> | [owner/]<repo>@<commit>
 //   implement and merge after #443    goal work that waits until the items named after `after` (`#n` or `owner/repo#n`, joined by
 //                                     commas or `and`) have landed; only at the end of the commands, beside goal work
@@ -175,6 +177,17 @@ function instructionTail(words: string): boolean {
   return !(CONDITION.test(first) || GUARD.test(first) || REFUSES.test(first) || holds || YES_WORDS.includes(rest) || LEADING_CONDITION.test(rest));
 }
 
+/**
+ * Whether any clause of a model's words for the author (split at commas, semicolons, line ends and a following `and` or `then`) is
+ * itself a command in the registry's words ("Which version do you run?, close", "then merge").
+ */
+function followedByCommand(words: string, repo: string | undefined): boolean {
+  return words.split(/[,;\n]+|\s+(?=(?:and|then)\s)/i).some((clause) => {
+    const c = clause.trim().replace(/^(?:(?:and|then)\s+)+/i, "");
+    return c !== "" && list(c, repo === undefined ? {} : { repo }).kind === "commands";
+  });
+}
+
 /** Reads text written to AutoCraft: commands in the registry's words, or `ambiguous` for the router. */
 export function parse(text: string, opts: ParseOptions = {}): Parsed {
   let s = text.trim().replace(/[‘’]/g, "'");
@@ -190,8 +203,11 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
     const words = colonWords ? colonWords[1]!.trim().slice(0, COMMAND_TEXT_MAX)
       : author[1]!.replace(/^[\s,:]+/, "").replace(/^(?:to|for|that)\s+/i, "").replace(/[\s,;.!]+$/, "").trim();
     // In a person's words without the colon, words that doubt the command, or speak about the process ("then merge when they
-    // push"), are for the router. A model's recommendation (`titles`) means its words for the author as written.
-    if (words && !opts.titles && !colonWords && (HEDGE.test(words) || /^(?:or|if|unless|probably|possibly)(?![\w-])/i.test(words) || colonEnd(words) !== null)) return ambiguous("ask-author", words);
+    // push"), are for the router. A model's recommendation (`titles`) may carry conditions and questions for the author, but a
+    // command after them (`, close`, `, then merge`, a line of a list) is for the router too.
+    if (words && !colonWords && (opts.titles
+      ? followedByCommand(words, opts.repo)
+      : HEDGE.test(words) || /^(?:or|if|unless|probably|possibly)(?![\w-])/i.test(words) || colonEnd(words) !== null)) return ambiguous("ask-author", words);
     return { kind: "commands", items: [], parts: [{ word: "ask-author", ...(words ? { args: words } : {}) }] };
   }
   // "yes but drop 3", "ok but skip 2": a yes, then the commands that change it.
@@ -553,6 +569,10 @@ export function parseComment(body: unknown, slug: string | readonly string[], op
   if (!a) return null;
   const p = parse(a.texts.join("\n"), opts);
   if (p.kind === "commands" && p.parts.every((x) => x.word === "hold")) return p;
+  // An `ask author:` line is verbatim words for the author; a later addressed line is a command of its own, not part of them.
+  if (a.texts.length > 1 && !opts.titles && /^\s*ask\s+(?:the\s+)?author(?![\w-])\s*:/i.test(a.texts[0]!.trim().replace(/[‘’]/g, "'"))) {
+    return ambiguous("ask-author", a.texts.join("\n"));
+  }
   if (a.condition === null) return p;
   if (p.kind === "ambiguous") return { ...p, rest: [p.rest, a.condition].filter(Boolean).join(", ") };
   return ambiguous(p.kind === "yes" ? "yes" : describe(p.parts, p.items), a.condition);
