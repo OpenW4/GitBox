@@ -57,7 +57,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger, o: { parts?: Part[]; ow
   };
   const deps: Partial<ReduceDeps> = {
     lockItemRow: async () => structuredClone(s.row),
-    lockItemRowApplied: async () => ({ row: structuredClone(s.row), applied: false }),
+    lockItemRowApplied: async () => ({ row: structuredClone(s.row), applied: new Set<string>() }),
     writeItemRow: async (_db, r, version) => {
       if (s.row.version !== version) return false;
       s.row = structuredClone({ ...r, version: version + 1 });

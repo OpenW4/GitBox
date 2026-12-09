@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
-import type { ItemKey, ItemRow } from "../src/item/contract.ts";
+import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
 import { effectsOf, ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { addInbox } from "../src/data/item/inbox.ts";
@@ -83,6 +83,81 @@ test("an event stored with its write is applied after the commit, and one whose 
     assert.equal(await drainInbox(db, at(8)), 1);
     assert.equal((await loadItemRow(db, key(2)))?.state, "closed");
     assert.equal(await stored(), 0);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a page's events are applied once: a stop before its inbox rows are deleted leaves them to the item step, which applies none again, and an item that fails keeps its rows for a retry while the others apply", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} }, 2: { github: "OPEN", row: {} }, 3: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const inbox = async () => (await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "tries", "event"]).orderBy("id"))).map((r) => ({ tries: Number(r.tries), item: (JSON.parse(r.event) as { item: ItemKey }).item.number }));
+    const lines = async (n: number) => (await q.all(q.k.selectFrom("main.item_events").select(["event_key", "line"]).where("repo", "=", "app").where("number", "=", n).orderBy("id"))).map((r) => `${r.event_key}: ${r.line}`);
+    const page = (n: number, round: string): ItemEvent[] => [
+      { item: key(n), at: at(1), kind: "comment", author: "someone", commentId: `${round}-${n}` },
+      { item: key(n), at: at(1), kind: "head-moved", head: `${round}${n}`.padEnd(40, "c"), own: true, pusher: null },
+    ];
+
+    // The page was stored with its write, and its process stopped after the steps committed, before the rows were deleted.
+    const events = [...page(1, "a"), ...page(2, "a")];
+    await db.write(() => addInbox(db, events, at(1), at(6)));
+    const applied = await reduceBatch(db, [{ item: key(1), events: page(1, "a") }, { item: key(2), events: page(2, "a") }]);
+    assert.deepEqual([...applied.values()], [null, null], "both items applied");
+    const recorded = { 1: await lines(1), 2: await lines(2) };
+    assert.ok(recorded[1].some((l) => l.startsWith("head:")) && recorded[2].some((l) => l.startsWith("head:")), `each push is recorded: ${recorded[1].join(", ")}`);
+    assert.equal((await inbox()).length, 4, "the rows are left");
+    assert.equal(await drainInbox(db, at(7)), 4, "the item step takes them once their lease ran out");
+    assert.deepEqual({ 1: await lines(1), 2: await lines(2) }, recorded, "and applies none of them again");
+    assert.deepEqual(await inbox(), [], "and deletes them");
+
+    // A page where one item's step fails: its rows wait on the retry series, the other items' are applied and deleted.
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("CREATE TRIGGER fail_3 BEFORE INSERT ON item_events WHEN NEW.number = 3 BEGIN SELECT RAISE(ABORT, 'item 3 refuses its lines'); END");
+    await db.write(() => emit(db, ...page(1, "b"), ...page(3, "b")));
+    assert.deepEqual(await inbox(), [{ tries: 1, item: 3 }, { tries: 1, item: 3 }], "the failed item's rows are kept, each with its try counted");
+    assert.ok((await lines(1)).length > recorded[1].length, "the other item's events were applied");
+    assert.deepEqual(await lines(3), [], "the failed item's none");
+    raw.exec("DROP TRIGGER fail_3");
+    raw.close();
+    // Retries are timed from the clock.
+    assert.equal(await drainInbox(db, new Date(Date.now() + 86_400_000).toISOString()), 2, "the retry applies them");
+    assert.ok((await lines(3)).some((l) => l.startsWith("head:")));
+    assert.deepEqual(await inbox(), []);
+  } finally {
+    await t.close();
+  }
+});
+
+test("a page that fails for a new item leaves no row of it, so its retry still tells it as new", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, { 1: { github: "OPEN", row: {} } });
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const { reduceBatch } = await import("../src/item/reduce.ts");
+    const q = queryDb(db);
+    const rowCount = async () => (await q.all(q.k.selectFrom("main.item_state").select("number").where("number", "=", 1))).length;
+    const raw = new DatabaseSync(t.file!, { timeout: 5000 });
+    raw.exec("DELETE FROM item_state WHERE number = 1");
+    const opened: ItemEvent[] = [{ item: key(1), at: at(1), kind: "opened", itemKind: "pr" }];
+
+    // The step fails: the row the page made is taken back with it.
+    raw.exec("CREATE TRIGGER fail_1 BEFORE INSERT ON item_events WHEN NEW.number = 1 BEGIN SELECT RAISE(ABORT, 'item 1 refuses its lines'); END");
+    const failed = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.ok(failed.get("app#1") instanceof Error, "the item failed");
+    assert.equal(await rowCount(), 0, "its row was taken back");
+
+    // The retry makes the row itself, and its first line starts from no state.
+    raw.exec("DROP TRIGGER fail_1");
+    raw.close();
+    const retried = await reduceBatch(db, [{ item: key(1), events: opened }]);
+    assert.equal(retried.get("app#1"), null);
+    const first = await q.get(q.k.selectFrom("main.item_events").select(["state_before", "kind"]).where("number", "=", 1).orderBy("id").limit(1));
+    assert.equal(first?.state_before, null, "the first line starts from no state");
+    assert.equal(first?.kind, "opened");
   } finally {
     await t.close();
   }

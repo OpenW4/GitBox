@@ -30,6 +30,7 @@ import { linksOnRowsSqlite } from "./db/links-on-rows.ts";
 import { weightAutoSqlite } from "./db/weight-auto.ts";
 import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { passRecordsEndedSqlite } from "./db/pass-records-ended.ts";
+import { inboxKeysSqlite } from "./db/inbox-keys.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -766,6 +767,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // When a merge train car's first refused rerun of its failed jobs was taken back (src/merge/train/ci.ts rerunFailed): the
   // refusal bound counts from it. NULL: none refused, or a rerun started or counts as used since.
   ["merge_batches", "rerun_refused_at", "TEXT"],
+  // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
+  // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
+  ["item_event_inbox", "event_key", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -801,6 +805,8 @@ const STATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.jobs_dispatched ON jobs(dispatch_rank, id) WHERE state = 'queued' AND dispatched_at IS NOT NULL",
   // The tasks finished in the last day (the Overview count): the finished ones are a small part of the table.
   "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
+  // One inbox row per event (src/data/item/inbox.ts addInbox inserts or finds it by its key).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.
@@ -826,7 +832,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 37;
+const MIGRATION_VERSION = 38;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -877,6 +883,7 @@ function backfill(db: DatabaseSync): void {
   weightAutoSqlite(db);
   workspacesOffSqlite(db);
   passRecordsEndedSqlite(db);
+  inboxKeysSqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);
