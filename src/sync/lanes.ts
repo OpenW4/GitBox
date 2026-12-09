@@ -3,8 +3,8 @@
 //  - re-read: every REREAD_EVERY_MS the items webhook deliveries named are read again (src/github/webhooks.ts drainSyncRequests),
 //    and every NEW_ITEMS_EVERY_MS the new items the mirror lacks are queued first (mirror.ts queueNewItems); the drain reads
 //    items the mirror does not have yet first. It reads down to SYNC_RESERVE.
-//  - bulk: the poll (search pages and the hourly catch-up, under the incremental sync's lock), then the daily reconcile of one
-//    repo when one is due, then REST_MS of rest. Its requests stop at BULK_RESERVE, so the re-read lane keeps REREAD_SHARE points
+//  - bulk: the poll (search pages and the hourly catch-up, under the incremental sync's lock), then REST_MS of rest; beside it, in a
+//    loop of its own, the daily reconcile of one repo when one is due (every RECONCILE_CHECK_MS), which gives way to the poll. Its requests stop at BULK_RESERVE, so the re-read lane keeps REREAD_SHARE points
 //    the bulk work cannot spend, and pause while the re-read lane is behind (rereadBehind): the oldest request the drain takes
 //    first is older than REREAD_TARGET_MS. They go on once it caught up.
 //  - chores: the chores after the old sync run (mirror.ts syncChores) with the default-branch CI poll on its own 30 s timer, every
@@ -238,11 +238,13 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
     const behind = rereadBehind(db, () => (lanes.has("reread") ? reread : null), { signal, cacheMs: every.behindCache, log });
     const pollMs = every.behindPoll ?? BEHIND_POLL_MS;
     const poller = lowPriority(c, { busy: behind, minRemaining: BULK_RESERVE, pollMs });
-    // The reconcile also gives way to a sync run by hand and to a full re-sync, as it always did.
-    const reconciler = lowPriority(c, { busy: async () => lockHeld(lockPath()) || lockHeld(fullLockPath()) || await behind(), minRemaining: BULK_RESERVE, pollMs });
+    // The reconcile runs beside the poll in a loop of its own, so a long one never holds the next poll back. It gives way to the
+    // poll while that holds the sync lock, to a sync run by hand and to a full re-sync, as it always did, with a client of its own:
+    // a client's rate figures follow one request at a time.
+    const rc = o.clients?.bulk ?? new Client(BULK_RESERVE);
+    const reconciler = lowPriority(rc, { busy: async () => lockHeld(lockPath()) || lockHeld(fullLockPath()) || await behind(), minRemaining: BULK_RESERVE, pollMs });
     let started: number | null = null;
-    let reconcileAt = 0;
-    await loop("bulk", signal, log, async () => {
+    const polling = loop("bulk", signal, log, async () => {
       await seedRate(db, c);
       await metered(db, lanePath("bulk"), async () => {
         const t = Date.now();
@@ -261,12 +263,14 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
             release();
           }
         }
-        if (!signal.aborted && Date.now() - reconcileAt >= RECONCILE_CHECK_MS) {
-          reconcileAt = Date.now();
-          await reconcileNext(db, reconciler, new Date(), log);
-        }
       });
     }, () => every.rest ?? REST_MS);
+    // Every RECONCILE_CHECK_MS the repo due for its daily reconcile, if any.
+    const reconciling = loop("reconcile", signal, log, async () => {
+      await seedRate(db, rc);
+      await reconcileNext(db, reconciler, new Date(), log);
+    }, () => RECONCILE_CHECK_MS);
+    await Promise.all([polling, reconciling]);
   };
 
   const choresLane = async (): Promise<void> => {

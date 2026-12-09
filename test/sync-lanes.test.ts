@@ -55,7 +55,7 @@ async function until(what: string, ok: () => boolean | Promise<boolean>, ms = 15
  * that is given), the new-items check finds nothing, and a reconcile lists `a`'s
  * open items (none). A wait for the rate limit's reset is logged and resets the client once `o.reset` holds.
  */
-function github(order: string[], o: { page1?: Promise<void>; reread?: Promise<void> | (() => Promise<void>); hang?: number; remaining?: number; reset?: () => boolean } = {}) {
+function github(order: string[], o: { page1?: Promise<void>; reread?: Promise<void> | (() => Promise<void>); hang?: number; reconcile?: Promise<void>; remaining?: number; reset?: () => boolean } = {}) {
   const client = (lane: "reread" | "bulk") => {
     const c = validating({
       spent: 0, remaining: (o.remaining ?? 4000) as number | null, resetAt: null as Date | null,
@@ -82,6 +82,7 @@ function github(order: string[], o: { page1?: Promise<void>; reread?: Promise<vo
         }
         if (query.includes("repositoryOwner")) return { repositoryOwner: {} };
         order.push(`${lane} other`);
+        await o.reconcile;
         const none = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
         return { repository: { items: none, issues: none, pullRequests: none } };
       },
@@ -186,6 +187,23 @@ test("the bulk lane reconciles a repo whose reconcile is due", async () => {
 });
 
 // The loops rest for a minute between rounds: a stop that did not cut the rests short would hold the test to its timeout.
+test("a reconcile that is still reading does not hold the next poll back", async () => {
+  const db = await world("2026-01-01T00:00:00Z");
+  const order: string[] = [];
+  const reconcile = gate();
+  // The reconcile's listing never answers until the gate opens; the poll runs every 50 ms of rest meanwhile.
+  const run = lanes(db, github(order, { reconcile: reconcile.wait }), { every: { reread: 200, rest: 50, behindCache: 0, behindPoll: 10 } });
+  try {
+    await until("the reconcile's listing", () => order.includes("bulk other"));
+    const before = order.filter((l) => l === "poll page 1").length;
+    await until("another poll while the reconcile reads", () => order.filter((l) => l === "poll page 1").length > before);
+  } finally {
+    reconcile.open();
+    await run.stop();
+    await db.close();
+  }
+});
+
 test("a stop ends every lane's loop, though each rests for a minute between rounds", { timeout: 30_000 }, async () => {
   const db = await world(iso(Date.now()));
   const order: string[] = [];
