@@ -679,6 +679,11 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // it above. A running task with such an end is left to the stranded-task sweep.
       if (end.end === "cancelled") break;
       if (leftHead(it, f, task, end, event.at)) break;
+      // A review that ran on its starter's restricted Task Runner decides nothing (restrictedEnds).
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, end, triesOf(f, task), event.at, fns, ctx.stops ?? NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f), f?.kind === "pr" && f.github.ownPr === true);
       // A review that was kept through someone else's push ends at its start head while the PR is already at a newer one: its
       // question is asked at the head the PR has now, or the same step would withdraw it (causeHolds). The delta review of the
@@ -704,6 +709,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!task || !endsTry(task, event.runId, ctx.newest)) break;
       const end: InfraEnd = { end: "infra", layer: event.layer, error: event.error, ...(event.movedTo !== undefined && { movedTo: event.movedTo }) };
       if (leftHead(it, f, task, end, event.at)) break;
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, end, triesOf(f, task), event.at, fns, ctx.stops ?? NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
@@ -713,6 +722,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const newest = ctx.newest ?? null;
       if (!task || task.state !== "running" || newest?.open || (newest?.id ?? null) !== event.runId) break;
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
       onRunEnd(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, false, NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
@@ -1322,6 +1335,70 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
     it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
   }
+}
+
+/**
+ * The end of a review that ran on its starter's restricted Task Runner (src/remote/restricted.ts): the machine that ran it is its
+ * author's own, so nothing it says is used for a decision. A review that ended with its reply (`reviewEnd` and the review's lint
+ * passed: replied, nothing to do or a decision) is done as `replied` with only its summary and its posted text kept, no finding,
+ * recommendation, question or acceptance; its text is posted on the item as its author (postOwnReview), and the poster's review goal
+ * ends (endsOwnReview) instead of coming back to a maintainer. A failed end posts nothing: the retry rule tries again where it
+ * would, and where it would stop and ask (failed twice, a blocker, repeated infra failures) the task ends with no question, the goal
+ * ends, and the poster gets one line where they asked. Any other end (infra, a stop) goes by the retry rule as for any task.
+ */
+function restrictedEnds(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null, author: string | null): void {
+  if (end.end === "outcome" && (end.outcome === "replied" || end.outcome === "nothing-to-do" || end.outcome === "needs-decision")) {
+    const r = end.result;
+    const result: TaskResult = { summary: r.summary, ...(r.model !== undefined && { model: r.model }), ...(r.steeredTo !== undefined && { steeredTo: r.steeredTo }), ...(r.reply && { reply: r.reply }) };
+    it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "replied", result } });
+    // Its author ran it, and only their own item is reviewed on their restricted Task Runner (src/remote/restricted.ts).
+    if (r.reply && author) postOwnReview(it, task, result, r.reply, author);
+    endsOwnReview(it.row);
+    return;
+  }
+  const stopsHere = (): boolean => {
+    if (end.end === "outcome" && (end.outcome === "pushed" || (end.outcome === "failed" && end.cannot))) return true;
+    if (end.end === "outcome" && end.outcome !== "failed") return false;
+    const d = fns.retryRule(tries, end as Parameters<PureFns["retryRule"]>[1], at, stops.wentOn, task.id);
+    return d.type === "failed-twice" || d.type === "cannot";
+  };
+  if (!stopsHere()) return retry(it, task, end as Parameters<typeof retry>[2], tries, at, fns, stops, liveHead);
+  const why = end.end === "outcome" ? (end.outcome === "failed" ? end.why : t("a review reported a push")) : "error" in end ? end.error : t("the review did not finish");
+  it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: why }, tries: task.tries + (end.end === "outcome" ? 1 : 0) } });
+  endsOwnReview(it.row);
+  const to = task.trigger.replyTo;
+  if (to?.via === "discord") {
+    const body = t("The review of {ref} on your own Task Runner did not finish, so nothing was posted. Post the link again to try once more.", { ref: itemId(it.row.item) });
+    it.effects.push({ item: it.row.item, as: null, key: `own-review-failed:${itemId(it.row.item)}:${task.id}`, kind: "reply", via: "discord", ref: to.ref ?? null, body });
+  }
+}
+
+/**
+ * Ends the poster's review goal after their own Task Runner's review (restrictedEnds): a goal review its author started, with no
+ * approval, comes to rest with nothing started, so next() starts no other review and asks nobody. A goal a maintainer started or
+ * approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing.
+ */
+function endsOwnReview(row: ItemRow): void {
+  if (row.goal !== "review" || row.approved !== null || !row.started || row.started.login === AUTO_RULE) return;
+  row.goal = null;
+  row.started = null;
+  row.afterReview = null;
+  row.fullReview = false;
+}
+
+/**
+ * Posts a restricted review's text on the item as its author (Effect `comment` with `own`, src/effects/writers.ts ownReview), never
+ * as AutoCraft; a Discord request gets the text where it was asked too. Without the author's posting authorization the writer posts
+ * nothing and sends `own.authorize` to the poster, with the way to authorize.
+ */
+function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string, author: string): void {
+  const item = it.row.item;
+  const to = task.trigger.replyTo;
+  it.effects.push({
+    item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null },
+    own: { replyRef: to?.via === "discord" ? to.ref ?? null : null },
+  });
+  if (to?.via === "discord") it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: "discord", ref: to.ref ?? null, body });
 }
 
 /**

@@ -15,7 +15,8 @@
 // mirror has not read yet. Not started
 // again when a review of it is queued or running, or one ended at its current head (data/task reviewAtHead): the reply links it.
 // Each sender starts at most `discord_reviews_per_day` reviews in 24 hours (`discord_review_starts`, keyed by the sender's keyed
-// hash, counted and its starts reserved one sender at a time); past it the reply says when the next one is possible. A message
+// hash, counted and its starts reserved one sender at a time); past it the reply says when the next one is possible. A sender whose
+// own restricted Task Runner is connected and ready (src/remote/restricted.ts) has no limit: those reviews run there. A message
 // that started nothing gets its refusal lines for at most ITEM_REFUSAL_MESSAGES messages per sender per REFUSAL_GAP_MS. A review starts as request() with one structured `review` and
 // `reviewOnly` (no write check, no merge approval; refused on an item whose work or question a maintainer looks after), by the
 // linked login, from Discord, and runs on shared Task Runners like any review a person asked for.
@@ -43,6 +44,7 @@ import { publicShown, replyRef, shownOf } from "./request-v2.ts";
 import { itemViews } from "./results.ts";
 import { trackedRepos } from "./store.ts";
 import { answerAndFollow, type ThreadRest } from "./threads.ts";
+import { restrictedRunnerReady } from "../remote/restricted.ts";
 import { WindowLimits } from "./window-limit.ts";
 
 const THREAD_PERMS = CREATE_PUBLIC_THREADS | SEND_MESSAGES_IN_THREADS | READ_MESSAGE_HISTORY;
@@ -203,11 +205,13 @@ export class ReviewChannel {
       }
       eligible.push({ item, head });
     }
-    // The daily limit: the reviews this sender started in the last 24 hours, then the ones this message would start. The sender's
-    // jobs run one at a time (#serial), so what is counted here is written before the next message counts.
+    // The daily limit: the reviews this sender started on shared Task Runners in the last 24 hours, then the ones this message would
+    // start. The sender's jobs run one at a time (#serial), so what is counted here is written before the next message counts. Reviews
+    // that go to the sender's own restricted Task Runner (connected, fresh, ready and with room now: src/remote/restricted.ts) have no limit.
+    const own = eligible.length > 0 && await restrictedRunnerReady(db, login, nowMs);
     const max = SETTINGS.discordReviewsPerDay.read(await setting(db, SETTINGS.discordReviewsPerDay.name));
-    const times = eligible.length ? await dc.reviewStartsSince(db, author, now) : [];
-    const room = Math.max(0, max - times.length);
+    const times = eligible.length && !own ? await dc.reviewStartsSince(db, author, now) : [];
+    const room = own ? eligible.length : Math.max(0, max - times.length);
     const start = eligible.slice(0, room);
     if (eligible.length > room) {
       // The start that frees a slot for the next review: with this message's starts counted, the one `max` places from the newest.
@@ -223,7 +227,8 @@ export class ReviewChannel {
     const ran: ItemKey[] = [];
     if (start.length) {
       const result = await request(db, {
-        actor: { login, githubId: null }, on: null, items: start.map((x) => x.item), text: "review", commands: [{ word: "review" }], via: "discord",
+        // Stamped with this message's time, which the items' review-channel marks carry too (restrictedStarter compares them).
+        actor: { login, githubId: null }, on: null, items: start.map((x) => x.item), text: "review", commands: [{ word: "review" }], via: "discord", at: now,
         replyTo: replyRef({ guildId: m.guild_id ?? where.guildId, channelId: m.channel_id, messageId: m.id }), replyAuthor: author,
         ...(start.length === 1 && start[0]!.head ? { head: start[0]!.head } : {}),
       }, { reviewOnly: true, readers: false });
@@ -239,7 +244,8 @@ export class ReviewChannel {
         const x = start.find((e) => e.item.repo === s.repo && e.item.number === s.number);
         if (s.outcome !== "run" || !x) continue;
         await db.write(async () => {
-          await dc.addReviewStart(db, { author, repo: x.item.repo, number: x.item.number, head: x.head, at: now });
+          // The item's review-channel mark: a review of it runs on the sender's restricted Task Runner only while this start holds.
+          await dc.addReviewStart(db, { author, repo: x.item.repo, number: x.item.number, head: x.head, at: now, shared: !own, login });
           await audit(db, login, "discord-review", refOf(x.item), { head: x.head });
         });
         ran.push(x.item);

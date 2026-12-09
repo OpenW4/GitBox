@@ -298,8 +298,8 @@ function classWord(c: FindingClass): string {
 }
 
 /**
- * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product and
- * ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
+ * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product (but the label
+ * line of a review run on its author's own Task Runner, restrictedLabel) and ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
  */
 export function reviewPost(task: Task, r: TaskResult): string {
   const scope = scopeOf(task);
@@ -330,7 +330,15 @@ export function reviewPost(task: Task, r: TaskResult): string {
     kept.push(l);
     used += l.length + 1;
   }
-  return [head, summary, kept.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+  return [restrictedLabel(task), head, summary, kept.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+}
+
+/**
+ * The first line of a review that ran on its author's own restricted Task Runner (src/remote/restricted.ts): what it is, so nobody
+ * takes it for AutoCraft's own review; empty for any other.
+ */
+export function restrictedLabel(task: Pick<Task, "restricted">): string {
+  return task.restricted ? t("_Automated AutoCraft review, run on the author's own Task Runner. AutoCraft does not use it for any decision; a maintainer's review runs on AutoCraft's own Task Runners._") : "";
 }
 
 /**

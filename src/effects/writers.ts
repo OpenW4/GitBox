@@ -13,7 +13,8 @@ import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
@@ -60,7 +61,60 @@ export type WriterDeps = {
   labelled: () => Set<string>;
   /** The repos whose follow-up label the job could not make: it is not tried again. */
   unlabelled: () => Set<string>;
+  /**
+   * The transport of a login's own GitHub App user token (src/github/user-lane.ts), for a review posted as its author (ownReview):
+   * null without a usable authorization, "transient" when the vault could not refresh it now. Tests replace it.
+   */
+  userLane?: (db: Db, login: string) => Promise<{ exec: Exec } | null | "transient">;
 };
+
+/** The author's user transport from the vault (WriterDeps.userLane). */
+async function vaultLane(db: Db, login: string): Promise<{ exec: Exec } | null | "transient"> {
+  const deps = await defaultLaneDeps(db);
+  if (!deps.vault) return null;
+  const t = await deps.vault.userToken(login);
+  if (!t.ok) return t.needsSignIn ? null : "transient";
+  return laneOf(deps, login, t.access);
+}
+
+/** The line a poster gets when their review was not posted for want of their posting authorization. */
+const authorizeLine = (ref: string): string => {
+  const base = envVar("BASE_URL")?.replace(/\/+$/, "");
+  const url = base ? `${base}/verify/runner` : "AutoCraft's /verify/runner page";
+  return `The review of ${ref} on your own Task Runner was not posted: AutoCraft has no authorization to post it as you. Authorize it at ${url}; your next reviews are then posted as you.`;
+};
+
+/**
+ * A review that ran on its author's own restricted Task Runner (Effect `comment` with `own`, src/remote/restricted.ts), posted as that
+ * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft. With no usable token,
+ * or one GitHub refuses, nothing is posted, the poster is told how to authorize where they asked (`own.replyRef`, once), and the
+ * effect ends: the next review after an authorization is posted.
+ */
+async function ownReview(db: Db, d: WriterDeps, e: Of<"comment">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const reads = readsOf(db, batch);
+  const g = await grants(db, e, reads);
+  if (!e.as) throw new Error(`${itemId(e.item)}: a review run on its author's Task Runner names no author`);
+  if (mayHaveSent(row)) {
+    const found = await postedComment(d, e.item, row);
+    if (found) return found;
+  }
+  const unauthorized = async (): Promise<unknown> => {
+    if (e.own?.replyRef && row.tries === 0) {
+      await reply(db, d, { item: e.item, as: null, key: null, kind: "reply", via: "discord", ref: e.own.replyRef, body: authorizeLine(itemId(e.item)) }, row, batch)
+        .catch((x: unknown) => console.error(`effects: the authorize line for ${itemId(e.item)} was not sent: ${x instanceof Error ? x.message : String(x)}`));
+    }
+    return { posted: false, as: e.as, why: "no posting authorization" };
+  };
+  const lane = await (d.userLane ?? vaultLane)(db, e.as);
+  if (lane === "transient") throw new InfraError("github", `${itemId(e.item)}: ${e.as}'s posting authorization could not be refreshed now`);
+  if (!lane) return await unauthorized();
+  const r = await ghOwnReview({ db, login: ACTOR }, g.item, lane.exec, "core-own-review", { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, noteOf(e), e.body, { effect: row.id });
+  if (r.code !== 0) {
+    if (authFailure(new Error(`${r.stderr} ${r.stdout}`)) === "waiting-token") return await unauthorized();
+    throw failed(`${itemId(e.item)}: the review was not posted as ${e.as}`, r);
+  }
+  return { url: r.stdout.trim().split("\n").pop() ?? null, as: e.as };
+}
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
@@ -411,6 +465,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     followUpJudge: deps?.followUpJudge ?? modelFollowUpDupeJudge,
     labelled: deps?.labelled ?? labelledRepos,
     unlabelled: deps?.unlabelled ?? unlabelledRepos,
+    ...(deps?.userLane && { userLane: deps.userLane }),
     notice: deps?.notice ?? (() => {
       if (notice) return notice;
       const k = d.discordKeys();
@@ -419,7 +474,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
   };
   return {
-    comment: (db, e, row, batch) => comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch)),
+    comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch) : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch))),
     "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
     "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),

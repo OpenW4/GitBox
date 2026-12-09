@@ -666,13 +666,26 @@ export const ACCESS_LIMIT_TOOLS = [
 export const DISCORD_TOOLS = [
   {
     name: "set_discord_channel",
-    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands) and review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them). A thread or forum post counts under its parent channel. Audited, with via mcp.",
+    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands), review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them) and runner (members with an allowed role connect their own restricted Task Runner there with /autocraft runner; see set_discord_runner_roles). A thread or forum post counts under its parent channel. Audited, with via mcp.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["channel_id"],
       properties: {
         channel_id: { type: "string", description: "The Discord channel id, as `autocraft-server discord channels` or the Discord page lists it." },
         watched: { type: "boolean", description: "Watch the channel (true) or stop (false); left out, it stays." },
         review: { type: "boolean", description: "Make it a review channel (true) or not (false); left out, it stays." },
+        runner: { type: "boolean", description: "Allow connecting restricted Task Runners there (true) or not (false); left out, it stays." },
+      },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "set_discord_runner_roles",
+    description: "Operators only. Sets the Discord roles of a server that allow connecting a restricted Task Runner (a member's own Task Runner, which reviews only the pull requests and issues they post in a review channel), as the Discord page does: exactly the roles given; an empty list allows nobody. A member also needs to run the command in a runner channel (set_discord_channel runner) and a verified GitHub login. Audited, with via mcp.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["guild_id", "role_ids"],
+      properties: {
+        guild_id: { type: "string", description: "The Discord server id." },
+        role_ids: { type: "array", items: { type: "string" }, maxItems: 50, description: "The role ids that allow it (`autocraft-server discord roles` lists them by name)." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -2167,16 +2180,31 @@ async function setAgentLimitsTool(env: McpEnv, raw: unknown): Promise<ToolResult
 /** set_discord_channel: PUT /api/admin/discord/channel, audited with via mcp. */
 async function setDiscordChannel(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const o = objectArgs(raw, ["channel_id", "watched", "review"]);
+  const o = objectArgs(raw, ["channel_id", "watched", "review", "runner"]);
   if (typeof o.channel_id !== "string" || !o.channel_id.trim()) throw new BadArgs(`missing argument "channel_id"`);
-  if (o.watched === undefined && o.review === undefined) throw new BadArgs(`give watched or review`);
-  for (const k of ["watched", "review"] as const) if (o[k] !== undefined && typeof o[k] !== "boolean") throw new BadArgs(`${k} must be true or false`);
+  if (o.watched === undefined && o.review === undefined && o.runner === undefined) throw new BadArgs(`give watched, review or runner`);
+  for (const k of ["watched", "review", "runner"] as const) if (o[k] !== undefined && typeof o[k] !== "boolean") throw new BadArgs(`${k} must be true or false`);
   const user = await env.user(true);
   if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
   const id = o.channel_id.trim();
-  const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }) } }), { via: "mcp" });
+  const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }), ...(o.runner !== undefined && { runner: o.runner }) } }), { via: "mcp" });
   const c = setup.channels.find((x) => x.channelId === id);
-  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}.` : `Set: ${id}.` };
+  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}, ${c.runner ? "Task Runners may be connected" : "no Task Runner may be connected"}.` : `Set: ${id}.` };
+}
+
+/** set_discord_runner_roles: PUT /api/admin/discord/runner-roles, audited with via mcp. */
+async function setDiscordRunnerRoles(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, ["guild_id", "role_ids"]);
+  if (typeof o.guild_id !== "string" || !o.guild_id.trim()) throw new BadArgs(`missing argument "guild_id"`);
+  if (!Array.isArray(o.role_ids) || !o.role_ids.every((r) => typeof r === "string")) throw new BadArgs(`role_ids must be a list of role ids`);
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
+  const guildId = o.guild_id.trim();
+  const setup = await discordApi.putRunnerRoles(env.db, reqOf(user, { method: "PUT", json: { guildId, roleIds: (o.role_ids as string[]).map((r) => r.trim()) } }), { via: "mcp" });
+  const g = setup.runnerRoles.find((x) => x.guildId === guildId);
+  const names = (g?.allowed ?? []).map((id) => g?.roles.find((r) => r.id === id)?.name ?? id);
+  return { text: names.length ? `Roles that allow connecting a Task Runner in ${guildId}: ${names.join(", ")}.` : `No role allows connecting a Task Runner in ${guildId}: nobody there can connect one.` };
 }
 
 /** check_prompt: POST /api/prompts/:id/check, or POST /api/repos/:repo/guidance/check with repo. */
@@ -2265,6 +2293,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "list_agent_limits": return await listAgentLimits(env, raw);
       case "set_agent_limits": return await setAgentLimitsTool(env, raw);
       case "set_discord_channel": return await setDiscordChannel(env, raw);
+      case "set_discord_runner_roles": return await setDiscordRunnerRoles(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
         if (tool) return await workspaceToolCall(env, tool, raw);
@@ -2332,7 +2361,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "set_discord_channel"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "set_discord_channel", "set_discord_runner_roles"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2393,6 +2422,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   revoke_runner: ["POST /api/runners/revoke"],
   set_agent_limits: ["POST /api/access/limits"],
   set_discord_channel: ["PUT /api/admin/discord/channel"],
+  set_discord_runner_roles: ["PUT /api/admin/discord/runner-roles"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
   unpick_model_call: ["POST /api/model-queue/:id/unpick"],

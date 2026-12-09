@@ -30,6 +30,8 @@ export type NewCall = {
   workspaceId?: number;
   /** The repos a Task Runner's user needs write permission on, stored for the call (remote_calls.repos); absent: its items' repos and its job's repo. */
   repos?: string[];
+  /** With forLogin: a restricted review's call, which that user's restricted Task Runner may lease (src/remote/restricted.ts); a follow-up keeps its parent's. */
+  restricted?: boolean;
 };
 /**
  * What a follow-up turn's resume reads of its parent call: its end, its harness session id, the Task Runner login and credential
@@ -56,6 +58,8 @@ export type QueuedCall = {
   workspace?: boolean;
   /** A turn of an item session (`remote_calls.item_session`), which the no-taker sweep keeps for its runner's known hold; absent where it was not read. */
   itemSession?: boolean;
+  /** A call of a restricted review's run (`remote_calls.restricted`), the only kind a restricted Task Runner leases (src/remote/restricted.ts). */
+  restricted?: true;
 };
 /** `calls` holds the follow-ups first (oldest first), then the other calls oldest first; the pure `sortQueue` of feature code puts them in claim order. */
 export type QueueSnapshot = { signature: string; calls: QueuedCall[]; running: { repoN: Map<string, number>; stepN: Map<string, number> } };
@@ -93,6 +97,11 @@ export type RunnerRow = {
   /** Leases outside the own lane. */
   leased: number; ownLaneLeased: number; beatAt: number | null;
   /**
+   * A restricted Task Runner's credential (src/remote/restricted.ts): its `role` is null whatever its login's access row says, so it
+   * takes no call by any rule but its own, and the snapshot keeps it apart (RunnerSnapshot.restricted).
+   */
+  restricted?: true;
+  /**
    * Of `leased`, those of background calls: bound to nobody (no for_login, no fallback_login) and off the Interactive slots, such
    * as classify, duplicates and the self-eval. A person's queued core task is bound past them: its call then ranks ahead of every
    * such call at the runner's next claim (src/remote/calls.ts claimOrder), so a stream of short background calls cannot hold the slot.
@@ -116,6 +125,11 @@ export type RunnerSnapshot = {
   denied: ReadonlySet<string>;
   /** Leases by user outside the own lane (`leased`), of them those of calls bound to the user (`bound`: NewCall.forLogin), and own-lane interactive ones. */
   leasedByLogin: Map<LowerLogin, LoginLeases>; started: StartedWork;
+  /**
+   * The restricted Task Runners (src/remote/restricted.ts), apart from `runners`, so no routing, room or listing of shared runners sees
+   * them; absent: none read. `reviewMarks`: the review-channel mark of each item whose review a review channel started, by `repo#number`.
+   */
+  restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, { login: string; at: string }>;
 };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;
@@ -157,6 +171,8 @@ export type LeaseRequest = {
   caps: { perRunner: number | null; interactive: number | null };
   /** The call is for work the caller started or approved: checked in the lease statement; else the Manual only rules apply. */
   started: boolean;
+  /** A restricted Task Runner's lease (src/remote/restricted.ts): only a call marked restricted, and bound to the caller, is taken. */
+  restricted?: boolean;
   /** With `started`, or for a call bound to another person: the runner credentials whose reported model serves the call's tier. */
   tierTokens?: readonly number[];
   clearIdle: boolean; source: LeaseSource;

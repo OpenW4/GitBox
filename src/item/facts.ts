@@ -582,7 +582,11 @@ export function workflowDiffChanged(before: string, after: string): boolean {
 export const coveredHead = (t: Pick<Task, "headAtStart" | "result">): string | null => t.result?.steeredTo ?? t.headAtStart;
 
 /** A review task that ended with a reading of the code (not failed, not cancelled). */
-const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
+/**
+ * A review that read the code and counts for the item's decisions. One that ran on its author's restricted Task Runner never does
+ * (src/remote/restricted.ts): the facts read it as no review, so a maintainer's start or approval reviews the item on a trusted runner.
+ */
+const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && !t.restricted && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
 
 /** Whether `head` is `base` or is reached from it through those of AutoCraft's own pushes that `keeps` lets through. */
 function reachedThrough(edges: readonly OwnEdge[], base: string, head: string, keeps: (e: OwnEdge) => boolean): boolean {

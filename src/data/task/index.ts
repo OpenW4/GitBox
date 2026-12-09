@@ -32,7 +32,7 @@ type TaskDbRow = {
   id: number | string; repo: string; number: number | string; kind: string; scope: string | null; pushes: number | string; instruction: string | null;
   trigger: string | null; requested_by: string | null; requested_via: string | null; head_at_start: string | null; state: string; outcome: string | null;
   result: string | null; pushed_head: string | null; tries: number | string; infra_failures: number | string; not_before: string | null;
-  session_id: number | string | null; created_at: string; ended_at: string | null;
+  session_id: number | string | null; created_at: string; ended_at: string | null; restricted?: number | string | null;
 };
 const TASK_COLS = kx.cols("tasks");
 
@@ -44,6 +44,7 @@ const taskOf = (r: TaskDbRow): Task => ({
   headAtStart: r.head_at_start, state: r.state as TaskState, outcome: r.outcome as Task["outcome"], result: parse<TaskResult | null>(r.result, null),
   pushedHead: r.pushed_head, tries: Number(r.tries), infraFailures: Number(r.infra_failures), notBefore: r.not_before,
   sessionId: r.session_id === null ? null : Number(r.session_id), createdAt: r.created_at, endedAt: r.ended_at,
+  ...(Number(r.restricted ?? 0) === 1 && { restricted: true as const }),
 });
 
 /**
@@ -200,7 +201,7 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
   for (const part of kx.chunks(heads.map((h): [string, number, string] => [h.repo, h.number, h.head]))) {
     const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
       .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
-      .where("kind", "=", "review").where("state", "=", "done").where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
+      .where("kind", "=", "review").where("state", "=", "done").where("restricted", "=", 0).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
       .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
     // Oldest first: the newest of each PR stays.
     for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
@@ -239,7 +240,7 @@ export async function latestBreaksOf(db: Db, prs: readonly ItemKey[]): Promise<M
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
     const newest = q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
       .select((eb) => eb.fn.max("t.id").as("id")).where(kx.refIn(db, "t", part))
-      .where("t.kind", "=", "review").where("t.state", "=", "done").where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
+      .where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0).where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
       .where((eb) => eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")])).whereRef("t.head_at_start", "=", "i.head_oid").groupBy(["t.repo", "t.number"]);
     const rows = await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "result"]).where("id", "in", newest), { label: "task.latestBreaks" });
     for (const r of rows) {
@@ -910,6 +911,15 @@ export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" |
       ])).returning(RUN_COLS));
     return r ? runOf(r as RunDbRow) : null;
   });
+}
+
+/**
+ * Marks a task as run on its starter's restricted Task Runner, or not (src/remote/restricted.ts): each claim sets it by the route it
+ * took, so a try a trusted runner takes after a restricted one is trusted again. Joins the caller's write.
+ */
+export async function setTaskRestricted(db: Db, taskId: number, restricted: boolean): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("main.tasks").set({ restricted: restricted ? 1 : 0 }).where("id", "=", taskId).where("restricted", "<>", restricted ? 1 : 0));
 }
 
 /** Ends a live run once; false when it had ended. */

@@ -507,6 +507,11 @@ export type Task = {
   sessionId: number | null;
   createdAt: string;
   endedAt: string | null;
+  /**
+   * A review that runs, or ran, on its starter's restricted Task Runner (src/remote/restricted.ts; tasks.restricted): set at each claim
+   * by the route it took. Its result is used for no decision (src/item/facts.ts readCode, src/item/reduce.ts restrictedEnds).
+   */
+  restricted?: true;
 };
 
 // ---- runs and their end (3.4, 3.5) ----------------------------------------------------------------------------------------

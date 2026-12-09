@@ -779,6 +779,21 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
+  // Restricted Task Runners (src/remote/restricted.ts): a runner credential a Discord member connected from an allowed channel, with
+  // no agent, answering or command scope, that leases only the reviews its owner started from a review channel. `discord_user` is the
+  // keyed hash of the Discord user who connected it.
+  ["mcp_tokens", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  ["mcp_tokens", "discord_user", "TEXT"],
+  // A channel where `/autocraft runner connect` and `setup` are allowed (a thread counts under its parent's).
+  ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
+  // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
+  ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // A call of a restricted review's run: only then may a restricted Task Runner lease it.
+  ["remote_calls", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // 0 for a review-channel review that went to the poster's own restricted Task Runner: not counted against the daily limit.
+  ["discord_review_starts", "shared", "INTEGER NOT NULL DEFAULT 1"],
+  // What a /verify flow is for: 'runner', a restricted Task Runner's posting authorization (/verify/runner); NULL: the contributor role.
+  ["discord_verify_flows", "purpose", "TEXT"],
 ];
 
 const STATE_INDEXES = [

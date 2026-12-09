@@ -4,7 +4,7 @@ import type { DiscordAccount, DiscordFilingAdded, DiscordLinkCode, DiscordInfo, 
 import { envVar } from "../../env.ts";
 import { listLinks as loadLinks } from "../../data/access/index.ts";
 import { setting, settings, writeSetting } from "../../data/control/index.ts";
-import { loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, markReview, markWatched, offeredRepos, setDefaultRepo, type MentionRow } from "../../data/discord/index.ts";
+import { listGuildRoles, loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, loadRunnerRoles, markReview, markRunner, markWatched, offeredRepos, setDefaultRepo, setRunnerRoles, type MentionRow } from "../../data/discord/index.ts";
 import { loadPromptSpend } from "../../data/inference/index.ts";
 import { loadReleaseAppNames } from "../../data/mirror/index.ts";
 import { readsUseApp } from "../../data/access/index.ts";
@@ -96,10 +96,10 @@ function usageFrom(o: { data: SetupFacts; prompts: Awaited<ReturnType<typeof loa
 const PLACEHOLDER_NAME = /^_+hidden_+$/i;
 
 async function setupOf(db: Db, now: number = Date.now()): Promise<DiscordSetup> {
-  const [data, publicNames, tracked, stored, links, prompts, capacity, app, posted] = await db.together(() => Promise.all([
+  const [data, publicNames, tracked, stored, links, prompts, capacity, app, posted, guildRoles, allowedRoles] = await db.together(() => Promise.all([
     loadDiscordSetup(db, { nowMs: now }), publicRepoNames(db), trackedRepos(db), settings(db, ["discord_contact", "discord_react", "discord_react_emoji", ROLE_CHANNEL_KEY, ROLE_ID_KEY]),
     loadLinks(db), loadPromptSpend(db, "discord.", new Date(now - DAY_MS).toISOString(), new Date(now - 7 * DAY_MS).toISOString()), interactiveTakers(db, now), readsUseApp(db),
-    rolePanelState(db),
+    rolePanelState(db), listGuildRoles(db), loadRunnerRoles(db),
   ]));
   const [labels, filingRepos] = await Promise.all([loadReleaseAppNames(db, publicNames), modesOf(data.filing, app)]);
   const filingOwner = new Map(offeredRepos({ tracked, publicNames, hidden: data.hidden, filing: data.filing }).filter((r) => r.filingOnly).map((r) => [r.name, r.owner]));
@@ -107,7 +107,7 @@ async function setupOf(db: Db, now: number = Date.now()): Promise<DiscordSetup> 
   const emoji = stored.get("discord_react_emoji");
   return {
     state: (st?.state ?? "off") as DiscordSetup["state"], detail: st?.detail ?? null, at: st?.at ?? null,
-    channels: data.channels.filter((c) => c.watched || c.review || !PLACEHOLDER_NAME.test(c.name ?? "")),
+    channels: data.channels.filter((c) => c.watched || c.review || c.runner || !PLACEHOLDER_NAME.test(c.name ?? "")),
     repos: publicNames,
     filingRepos,
     offer: offerOf({ filing: data.filing, hidden: data.hidden, publicNames, tracked, labels }),
@@ -115,7 +115,18 @@ async function setupOf(db: Db, now: number = Date.now()): Promise<DiscordSetup> 
     privacyPath: PRIVACY_PATH, links: links.map((l) => ({ id: l.user_hash, login: l.login, linkedAt: l.linked_at })),
     usage: usageFrom({ data, prompts, capacity, filingOwner }),
     rolePanel: rolePanelOf(data.channels, stored.get(ROLE_CHANNEL_KEY) ?? null, stored.get(ROLE_ID_KEY) ?? null, posted),
+    runnerRoles: runnerRolesOf(data.channels, guildRoles, allowedRoles),
   };
+}
+
+/** Each guild of the channels or the stored roles, with its roles by name and the allowed ones. */
+function runnerRolesOf(channels: readonly { guildId: string }[], roles: readonly { guildId: string; roleId: string; name: string }[], allowed: readonly { guildId: string; roleId: string }[]): DiscordSetup["runnerRoles"] {
+  const guilds = [...new Set([...channels.map((c) => c.guildId), ...roles.map((r) => r.guildId), ...allowed.map((r) => r.guildId)])].sort();
+  return guilds.map((guildId) => ({
+    guildId,
+    roles: roles.filter((r) => r.guildId === guildId).map((r) => ({ id: r.roleId, name: r.name })),
+    allowed: allowed.filter((r) => r.guildId === guildId).map((r) => r.roleId),
+  }));
 }
 
 /** The settings with the channel's guild; `posted` only when it is about the configured channel. */
@@ -134,14 +145,15 @@ export async function setup(db: Db, req: Req): Promise<DiscordSetup> {
 }
 
 /**
- * Sets a channel's Watch switch (`watched`) and/or whether it is a review channel (`review`), each audited. `via`: the surface,
- * recorded in the audit details when it is not the dashboard (the MCP tool set_discord_channel).
+ * Sets a channel's Watch switch (`watched`), whether it is a review channel (`review`) and whether restricted Task Runners may be
+ * connected there (`runner`), each audited. `via`: the surface, recorded in the audit details when it is not the dashboard (the MCP
+ * tool set_discord_channel).
  */
 export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Promise<DiscordSetup> {
   operator(req);
-  const { channelId: id, watched, review } = body(req);
-  if (typeof id !== "string" || (watched === undefined && review === undefined)) throw new HttpError(400, "channelId and watched or review are required");
-  if ((watched !== undefined && typeof watched !== "boolean") || (review !== undefined && typeof review !== "boolean")) throw new HttpError(400, "watched and review must be true or false");
+  const { channelId: id, watched, review, runner } = body(req);
+  if (typeof id !== "string" || (watched === undefined && review === undefined && runner === undefined)) throw new HttpError(400, "channelId and watched, review or runner are required");
+  if ([watched, review, runner].some((v) => v !== undefined && typeof v !== "boolean")) throw new HttpError(400, "watched, review and runner must be true or false");
   const details = o.via ? { via: o.via } : undefined;
   await db.write(async () => {
     if (typeof watched === "boolean") {
@@ -152,6 +164,29 @@ export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Pr
       if (!await markReview(db, id, review)) throw new HttpError(404, "the bot has not reported that channel");
       await audit(db, req.user.login, review ? "discord-review-channel" : "discord-unreview-channel", id, details);
     }
+    if (typeof runner === "boolean") {
+      if (!await markRunner(db, id, runner)) throw new HttpError(404, "the bot has not reported that channel");
+      await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, details);
+    }
+  });
+  return await setupOf(db);
+}
+
+const SNOWFLAKE = /^\d{15,22}$/;
+
+/**
+ * Sets the roles of a guild that allow connecting a restricted Task Runner (src/discord/runner-connect.ts) to exactly `roleIds`
+ * (none: nobody in that guild can connect one), audited with the roles before and after. Operators only. `via` as putChannel's.
+ */
+export async function putRunnerRoles(db: Db, req: Req, o: { via?: string } = {}): Promise<DiscordSetup> {
+  operator(req);
+  const { guildId, roleIds } = body(req);
+  if (typeof guildId !== "string" || !SNOWFLAKE.test(guildId)) throw new HttpError(400, "guildId must be a Discord server id");
+  if (!Array.isArray(roleIds) || roleIds.length > 50 || !roleIds.every((r) => typeof r === "string" && SNOWFLAKE.test(r))) throw new HttpError(400, "roleIds must be a list of at most 50 Discord role ids");
+  const ids = [...new Set(roleIds as string[])].sort();
+  await db.write(async () => {
+    const before = await setRunnerRoles(db, guildId, ids);
+    if (before.join(",") !== ids.join(",")) await audit(db, req.user.login, "discord-runner-roles", guildId, { before, after: ids, ...(o.via ? { via: o.via } : {}) });
   });
   return await setupOf(db);
 }

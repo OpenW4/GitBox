@@ -21,13 +21,14 @@ import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { queuedRouteCands, runLanesOf, type QueuedRouteCand } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { configOf, heldSettings, loadTrackedRepos, readConfig } from "../data/control/index.ts";
+import { configOf, heldSettings, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
 import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
 import type { Tier } from "../remote/protocol.ts";
 import { canWriteOf, freeSlotsOf, freshReady, heldUntil, isActive, settingsOf, slotsLimitOf, takesCalls, tiersOf, tooOldForWorkspaces } from "../remote/view.ts";
 import { t } from "../i18n/index.ts";
+import { restrictedCapOf, restrictedStarter } from "../remote/restricted.ts";
 import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
@@ -47,7 +48,11 @@ const firstLogin = (row: Pick<ItemRow, "approved" | "started">): string | null =
  * call without a lease yet, in its slots (`pending`) and on its Interactive slots (`interactivePending`: other people's questions).
  * `score`: what the scheduler's score reads beside the task (src/sched/score.ts), which orders the claims; absent: its defaults.
  */
-export type RouteView = { snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number; score?: ScoreCtx };
+export type RouteView = {
+  snapshot: RunnerSnapshot; accepted: Record<Tier, string[]>; pending: Map<string, number>; interactivePending: Map<string, number>; now: number; score?: ScoreCtx;
+  /** The most calls a restricted Task Runner holds at once (setting restricted_runner_max_calls); absent: its default. */
+  restrictedCap?: number;
+};
 
 /**
  * The runners, the accepted models and the runs about to take a slot of each login: a live run whose current call is queued and not
@@ -67,15 +72,15 @@ export async function loadRouteView(db: Db, nowMs: number, o: RouteViewOpts = {}
 export type RouteViewOpts = { placed?: { taskId: number; calls: ReadonlyMap<string, number> } };
 
 /** What a route view read at `nowMs` reads beside its fixed queries (RouteNeeds), with the settings a settings snapshot holds. */
-export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined };
+export type RouteReadNeeds = RouteNeeds & { prompts?: PromptsRead; models: Map<string, string | null> | undefined; sched: Map<string, string | null> | undefined; restricted?: Map<string, string | null> | undefined };
 
 /** The needs of a route view read at `nowMs`: what the settings snapshot and the caches of the prompts and the score do not hold. */
 export async function routeNeeds(db: Db, nowMs: number): Promise<RouteReadNeeds> {
-  const [models, sched] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS)]);
+  const [models, sched, restricted] = await Promise.all([heldSettings(db, REMOTE_MODELS_KEY), heldSettings(db, ...SCORE_SETTING_KEYS), heldSettings(db, RESTRICTED_CAP_KEY)]);
   const prompts = promptsRead(db);
   return {
-    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS)], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
-    models, sched,
+    settings: [...(models ? [] : [REMOTE_MODELS_KEY]), ...(sched ? [] : SCORE_SETTING_KEYS), ...(restricted ? [] : [RESTRICTED_CAP_KEY])], ...(prompts ? { prompts } : {}), ...scoreReads(db, nowMs),
+    models, sched, restricted,
   };
 }
 
@@ -95,12 +100,13 @@ export async function routeViewFrom(db: Db, nowMs: number, needs: RouteReadNeeds
       ...(rows.envs ? { envs: envsOf(rows.envs, all("envTasks"), all("envLogSteps"), nowMs) } : {}), cfg: configOf(needs.sched ?? stored),
     }),
   ]);
-  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")));
+  const snapshot = snapshotFrom({ creds: all("creds"), userSettings: all("userSettings"), cooled: all("cooled"), leases: all("leases"), marks: all("marks") }, nowMs, { live: [], prs: [] }, runnerDenialsOf(all("denials")));
   const accepted = modelsOf((needs.models ?? stored).get(REMOTE_MODELS_KEY) ?? undefined).accepted;
+  const restrictedCap = SETTINGS.restrictedRunnerMaxCalls.read((needs.restricted ?? stored).get(RESTRICTED_CAP_KEY) ?? undefined);
   const runs = runLanesOf(all("lanes"), all("queued"), nowMs);
   const counted = pendingOf(runs);
   if (o.placed) addPlaced(counted.pending, runs.filter((r) => r.taskId === o.placed!.taskId), o.placed.calls);
-  return { snapshot, accepted, ...counted, now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs) };
+  return { snapshot, accepted, ...counted, now: nowMs, score: withRunnerUnits(db, score, snapshot, nowMs), restrictedCap };
 }
 
 /**
@@ -549,8 +555,11 @@ function slotsOf(v: RouteView, login: string, repo: string, tiers: readonly Tier
 
 // ---- which runner claims a run ------------------------------------------------------------------------------------------------
 
-/** `interactive`: another person's question, on the login's Interactive slots. */
-export type Route = { login: string; ownLane: boolean; interactive?: true };
+/**
+ * `interactive`: another person's question, on the login's Interactive slots. `restricted`: a review on its starter's restricted Task
+ * Runner (src/remote/restricted.ts): its run is restricted, and so are its calls.
+ */
+export type Route = { login: string; ownLane: boolean; interactive?: true; restricted?: true };
 
 /** Counts a claim on `login`, so one pass does not over-fill its runners. */
 const take = (v: RouteView, login: string, ownLane: boolean): Route => {
@@ -561,6 +570,31 @@ const takeInteractive = (v: RouteView, login: string): Route => {
   v.interactivePending.set(lower(login), (v.interactivePending.get(lower(login)) ?? 0) + 1);
   return { login, ownLane: false, interactive: true };
 };
+
+const RESTRICTED_CAP_KEY = SETTINGS.restrictedRunnerMaxCalls.name;
+
+/**
+ * The view of `login`'s restricted Task Runners as its only runners (src/remote/restricted.ts), so the room, readiness and give-back
+ * rules of a login apply to them: each counts as a runner that takes calls, with its Max calls at once at most the restricted cap, and
+ * no write permission is asked (it reviews its owner's item in a public repo). The pending counts are the view's own maps. Pure.
+ */
+export function restrictedView(v: RouteView, login: string): RouteView {
+  const cap = v.restrictedCap ?? SETTINGS.restrictedRunnerMaxCalls.read(undefined);
+  const runners = (v.snapshot.restricted ?? []).filter((r) => lower(r.login) === lower(login)).map((r) => ({ ...r, role: "maintainer" as const, maxCalls: restrictedCapOf(r, cap) }));
+  return { ...v, snapshot: { ...v.snapshot, runners, denied: new Set() } };
+}
+
+/**
+ * A review whose start is its starter's from a review channel (restrictedStarter) goes first to the starter's restricted Task Runner,
+ * when it is fresh, ready, claiming and has room under the restricted cap (restrictedView); null otherwise, and the task goes by
+ * the other routes (shared runners first). Counts the claim in `v`.
+ */
+function restrictedRoute(v: RouteView, task: Task, row: RouteRow): Route | null {
+  const starter = restrictedStarter(task, row, v.snapshot.reviewMarks?.get(itemId(task.item)));
+  if (!starter || !v.snapshot.restricted?.length) return null;
+  if (!loginState(restrictedView(v, starter), starter, task.item.repo, tiersFor(task.kind, task.scope), "slots", true).ok) return null;
+  return { ...take(v, starter, false), restricted: true };
+}
 
 /**
  * The person whose runner a task falls back to when no shared runner has room: who asked for it, else the approver or starter,
@@ -667,7 +701,7 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
   for (const { task, row, quiet } of claimOrder(tasks, v.score, v.now)) {
     const own = doRoute(v, task, row, quiet ?? false);
     if (own === "none") continue;
-    const r = own ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
+    const r = own ?? restrictedRoute(v, task, row) ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
     if (r) out.set(task.id, r);
   }
   return out;
@@ -704,6 +738,9 @@ export function routeOn(v: RouteView, c: RouteCand, login: string): Route | null
     snapshot: { ...v.snapshot, runners: v.snapshot.runners.filter((r) => keep(r.login)) },
   });
   const mine = (l: string) => lower(l) === lower(login), quiet = c.quiet ?? false;
+  // A review its starter's restricted Task Runner takes now goes there, and to no other login.
+  const restricted = restrictedRoute({ ...v, pending: new Map(v.pending), interactivePending: new Map(v.interactivePending) }, c.task, c.row);
+  if (restricted) return mine(restricted.login) ? restricted : null;
   const route = routeTasks(view(mine), [c]).get(c.task.id);
   if (!route) return null;
   if (sharedRoute(view(mine), c.task, c.row, quiet)) return route;
@@ -1111,10 +1148,12 @@ const TIERS_UP: readonly Tier[] = ["small", "mid", "top"];
  * refreshing, no model of the tier), or with no `own`: no pass is queued for a runner that would give it back.
  * `row` null (an item with no row) routes every pass to `own` on the same terms.
  */
-export function passRouter(v: RouteView, task: Task, row: ItemRow | null, own: string | null): (tier: Tier) => PassPlace | null {
+export function passRouter(v0: RouteView, task: Task, row: ItemRow | null, own: string | null): (tier: Tier) => PassPlace | null {
+  // A restricted review's passes stay on its own restricted Task Runner: none goes to a shared runner, or any other.
+  const v = task.restricted && own ? restrictedView(v0, own) : v0;
   const ownTiers = new Set(own ? v.snapshot.runners.filter((r) => lower(r.login) === lower(own) && takesCalls(r) && r.harness === "claude").flatMap((r) => [...tiersOf(r.models, v.accepted)]) : []);
   return (tier) => {
-    if (row) {
+    if (row && !task.restricted) {
       const r = optedInRoute(v, task, row, [tier]) ?? (personsTask(task, row) ? ownRoute(v, task, row, [tier]) : null);
       if (r) return { login: r.login, tier };
     }
@@ -1173,7 +1212,7 @@ const GIVE_BACK_CHECK_MS = 15_000;
  * quota-held, not claiming; not a missing model or a login refresh) toward their cool-off (noteDrops), so a runner that keeps
  * giving calls back stops being bound new ones.
  */
-export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0): GiveBack {
+export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, lane: ReturnType<typeof runLane> = "slots", holdMs = 0, restricted = false): GiveBack {
   // `since`: when the runner's inability began that the GIVE_BACK_AFTER_MS wait counts from; `ended`: the end of the last hold the
   // call was kept for, until the runner takes calls again; `kept`: that end while the last check kept the call.
   // `allFull` and `last`: whether every look found the login full (a slot lane's slots all in use or at its Max calls at once), and
@@ -1185,7 +1224,9 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
   const look = async (nowMs: number) => {
     checked = nowMs;
     const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
-    const st = loginState({ snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs }, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
+    // A restricted review's turn waits for its starter's restricted Task Runner (restrictedView), the only runner that takes it.
+    const seen: RouteView = { snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs };
+    const st = loginState(restricted ? restrictedView(seen, login) : seen, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
     const slotsFull = !st.ok && full(st.why);
     const fullNow = slotsFull && lane !== "own";
     allFull = allFull && fullNow;
