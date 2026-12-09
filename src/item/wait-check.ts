@@ -210,17 +210,20 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
   }
 }
 
-/** Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size or an incomplete clone, or either is unknown: a tripped surge (who is outside is not read). */
+/**
+ * Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size, an incomplete clone or packages its
+ * toolchain image lacks, or either is unknown: a tripped surge (who is outside is not read).
+ */
 function pausedOrHeld(row: ItemRow, task: Task, h: Holds): boolean {
   if (h.trips.has(OUTSIDE_SURGE_KEY)) return true;
   if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, outside: false, trips: h.trips, mergeLimit: null })[task.kind]) return true;
-  return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone));
+  return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone || t.lastPackages));
 }
 
 /**
  * Whether none of the holds next() (queuedHold) checks before the pod applies to the queued `task`, as far as `h` tells: no pause,
- * source size or incomplete clone (pausedOrHeld), no infra failure or AutoCraft's own fault in its tries, no backoff, and no
- * upstream pull request of an autorepin.
+ * source size, incomplete clone or missing packages (pausedOrHeld), no infra failure or AutoCraft's own fault in its tries, no
+ * backoff, and no upstream pull request of an autorepin.
  */
 function nothingEarlierHolds(row: ItemRow, task: Task, h: Holds, now: string): boolean {
   if (pausedOrHeld(row, task, h)) return false;

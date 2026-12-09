@@ -9,7 +9,7 @@ import { boundCallsOf, boundCallsQuery, envsColumns, envsOf, envWorkspacesQuery,
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -630,8 +630,9 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
     const unread = r.end_kind === "infra" && r.layer === UNREAD_LAYER;
     // A source over its size limit is no try and no infra failure; only the newest end's reading holds the item (lastSource).
-    // So is a commit AutoCraft's clone lacks objects of after a repair, which holds it as lastClone; both count as `sourceSize` here.
-    const sourceSize = r.end_kind === "infra" && (r.layer === SOURCE_SIZE_LAYER || r.layer === CLONE_INCOMPLETE_LAYER);
+    // So is a commit AutoCraft's clone lacks objects of after a repair, which holds it as lastClone, and a toolchain image that
+    // lacks packages the CI gate installs, which holds it as lastPackages; all count as `sourceSize` here.
+    const sourceSize = r.end_kind === "infra" && (r.layer === SOURCE_SIZE_LAYER || r.layer === CLONE_INCOMPLETE_LAYER || r.layer === PACKAGES_LAYER);
     // A run whose task stopped running while it ran (CancelledEnd, and old runner-layer ends of such a stop) is no try, no infra
     // failure and no end of the task's that decides a hold: it counts toward nothing, as a call given back does not.
     const cancelled = cancelledRun(r.end_kind as string | null, r.layer as string | null, r.error as string | null);
@@ -688,8 +689,14 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       delete e.lastUnread;
       delete e.lastSource;
       delete e.lastClone;
+      delete e.lastPackages;
       if (r.end_kind === "infra" && own) e.lastFault = true;
       else if (unread) e.lastUnread = (r.error as string | null) ?? "";
+      else if (sourceSize && r.layer === PACKAGES_LAYER) {
+        const d = parse<Partial<PackagesMissingData>>(r.end_data as string | null, {});
+        const packages = Array.isArray(d.packages) ? d.packages.filter((p): p is string => typeof p === "string") : [];
+        if (typeof d.toolchain === "string" && d.toolchain && typeof d.image === "string" && d.image) e.lastPackages = { toolchain: d.toolchain, image: d.image, packages };
+      }
       else if (sourceSize && r.layer === CLONE_INCOMPLETE_LAYER) {
         const d = parse<Partial<CloneIncompleteData>>(r.end_data as string | null, {});
         if (d.head && (d.on === "pr" || d.on === "default")) {
@@ -817,6 +824,13 @@ type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
 export const CLONE_INCOMPLETE_LAYER = "clone-incomplete";
 type CloneIncompleteData = Omit<CloneIncompleteEnd, "end" | "error">;
 /**
+ * A gate build task's toolchain image that lacks packages the CI gate installs (PackagesMissingEnd) is stored as end_kind `infra`
+ * with this layer, which no InfraLayer takes, as a source over its size limit is: no try and no infra failure. Its error is the
+ * end's `error`, the rest is in `end_data`.
+ */
+export const PACKAGES_LAYER = "packages-missing";
+type PackagesMissingData = Omit<PackagesMissingEnd, "end" | "error">;
+/**
  * A run whose task stopped running while it ran (CancelledEnd) is stored as end_kind `infra` with this layer, which no InfraLayer
  * takes, as an unread diff is: no try and no infra failure.
  */
@@ -857,6 +871,7 @@ function endOf(r: RunDbRow): RunEnd | null {
     return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === PACKAGES_LAYER) return { end: "packages-missing", ...parse<PackagesMissingData>(r.end_data, { toolchain: "", image: "", packages: [] }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === CLONE_INCOMPLETE_LAYER) return { end: "clone-incomplete", ...parse<CloneIncompleteData>(r.end_data, { head: "", on: "pr", missing: [], lacks: 0 }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === CANCELLED_LAYER) return { end: "cancelled", error: r.error ?? "" };
@@ -934,6 +949,9 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   } else if (end.end === "clone-incomplete") {
     error = end.error;
     endData = json({ head: end.head, on: end.on, missing: end.missing, lacks: end.lacks } satisfies CloneIncompleteData);
+  } else if (end.end === "packages-missing") {
+    error = end.error;
+    endData = json({ toolchain: end.toolchain, image: end.image, packages: end.packages } satisfies PackagesMissingData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
@@ -943,8 +961,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   const set = {
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "packages-missing" ? PACKAGES_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   };
   const keepsRecord = end.end === "stopped" || end.end === "infra";

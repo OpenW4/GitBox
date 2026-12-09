@@ -448,6 +448,13 @@ function waitDraft(wait: Wait): Draft {
         return said(t("Paused: AutoCraft's clone of the repo lacks {n} objects of {head} ({ids}) that a fresh fetch did not bring; ends when the head moves.", vars),
           t("Paused: AutoCraft's clone lacks objects of {head}", vars), t("Paused: AutoCraft's copy of the source is incomplete"));
       }
+      if (wait.detail.by === "packages") {
+        // Publicly without the image reference: it names AutoCraft's own registry, as the setting of a size limit is its own.
+        const d = wait.detail;
+        const vars = { toolchain: d.toolchain, image: d.image, packages: d.packages.join(", ") };
+        return said(t("Paused: the {toolchain} build image ({image}) lacks packages the repo's CI gate installs ({packages}), and build pods cannot install packages; ends when the toolchain's image changes.", vars),
+          t("Paused: the {toolchain} build image lacks {packages}", vars), t("Paused: the build image lacks packages the repo's CI gate installs ({packages})", vars));
+      }
       if (wait.detail.by === "dry-run") {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));

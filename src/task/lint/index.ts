@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
+import { parsePackagesMissing, type PackagesMissing } from "../../build/pods.ts";
 import { SOURCE_SUMMARY_MAX } from "../../worker/tarball.ts";
 import { loadArtifactFiles, loadLogTails, loadTasks, type TaskRecord } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
@@ -53,11 +54,12 @@ export type LintTimeout = { step: string; timeoutSec: number };
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
  * memory, neither clippy's output nor its stderr returned, or no clippy output although cargo finished); `infra` "workspace"
  * when no step ran at all (its pod was lost or never ran), "network" when the dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
- * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `timedOut`: a step
+ * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `packages`: no
+ * step ran because the toolchain image lacks packages the repo's CI gate installs (parsePackagesMissing). `timedOut`: a step
  * ran to its time cap and was stopped (lintTimeoutOf), apart from a memory kill, a lost pod and the dependency fetch (a
  * network failure): another try on the same tree may stop the same way.
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; timedOut?: LintTimeout } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; packages?: PackagesMissing; timedOut?: LintTimeout } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
 /**
  * The step a lint task was stopped on for time, with the cap its plan gave that step; null when none was. Not counted: a step
@@ -187,8 +189,9 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
   if (t.results.length === 0) {
     const source = sourceRefusalOf(t);
-    // A refused source keeps its whole summary, which ends with the setting that raises the limit.
-    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
+    const packages = parsePackagesMissing(t.summary);
+    // A refused source keeps its whole summary, which ends with the setting that raises the limit; so do missing packages.
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source || packages ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }), ...(packages && { packages }) };
   }
   const oom = t.results.find((r) => r.oomKilled);
   if (oom) return { kind: "infra-failed", reason: `the lint task's ${oom.step} step ran out of memory` };
