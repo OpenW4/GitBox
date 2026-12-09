@@ -180,7 +180,7 @@ export type WaitRefs = {
   author: `login:${string}`;
   item: ItemId | `batch:${number}`;
   access: `login:${string}`;
-  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}`;
+  paused: `switch:${string}` | `breaker:${string}` | "surge" | `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`;
   backoff: `task:${number}` | `item:${ItemId}`;
   infra: HealthLayer;
 };
@@ -209,6 +209,11 @@ export const refs = {
   sourceSize: (repo: string) => `source-size:${repo}` as const,
   /** `clone:<repo>`: AutoCraft's clone of the repo lacks objects of a commit a task seeds at (src/build/clone-repair.ts). */
   clone: (repo: string) => `clone:${repo}` as const,
+  /**
+   * `packages:<repo>`: the toolchain image the repo's gate build ran in lacks packages its CI gate installs; a change of the
+   * toolchain's image (src/build/envs.ts updateEnv) re-checks it.
+   */
+  packages: (repo: string) => `packages:${repo}` as const,
   task: (id: number) => `task:${id}` as const,
 };
 
@@ -276,7 +281,7 @@ export type AccessWait = WaitBase<"access", { login: string; write: "merge" | "c
 /** `until` only for a limit, and always there (design I7): a switch, breaker or surge pause carries no time. */
 export type PausedWait =
   | (WaitBase<"paused", { by: "limit"; step?: string }> & { ref: `limit:${string}`; until: string })
-  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}`>; until?: never })
+  | (WaitBase<"paused", { by: "switch" | "breaker" | "surge"; step?: string }> & { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; until?: never })
   /** A queued merge in a repo whose merge queue runs dry: the item stays queued and the pass records what it would do (MergeEvent `dry-run`). */
   | (WaitBase<"paused", { by: "dry-run"; step: "merge" }> & { ref: `dry-run:${string}`; until?: never })
   /**
@@ -289,7 +294,13 @@ export type PausedWait =
    * A queued task whose last run found that AutoCraft's clone of the repo lacks `lacks` objects of the commit at `head` (`missing`: the first few ids) (the commit
    * the task seeds at), and a repair of the clone did not bring them (CloneIncompleteEnd). Ends when that head moves; no time ends it.
    */
-  | (WaitBase<"paused", { by: "clone-incomplete"; head: string; missing: string[]; lacks: number }> & { ref: `clone:${string}`; until?: never });
+  | (WaitBase<"paused", { by: "clone-incomplete"; head: string; missing: string[]; lacks: number }> & { ref: `clone:${string}`; until?: never })
+  /**
+   * A queued task whose last run found that the image `image` of toolchain `toolchain` lacks `packages`, which the repo's CI gate
+   * installs (PackagesMissingEnd), or AutoCraft CI's own build that ended so. Ends when the toolchain's image reference changes
+   * (`envs set --toolchain-image` re-checks it, event `toolchain-image-changed`); then the work runs once more. No time ends it.
+   */
+  | (WaitBase<"paused", { by: "packages"; toolchain: string; image: string; packages: string[]; more?: number }> & { ref: `packages:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
 /**
  * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
@@ -330,7 +341,7 @@ export const WAIT_TABLE: Record<WaitKind, { waitsFor: string; endsOn: string; re
   author: { waitsFor: "The author's push, reply or ready-for-review", endsOn: "Their push or comment", recheck: "Mirror event on the item", delayedAfter: null },
   item: { waitsFor: "Another item or batch", endsOn: "That item merges, closes or moves", recheck: "That item's state change", delayedAfter: "follows-item" },
   access: { waitsFor: "A person's sign-in, so a write runs as them", endsOn: "They sign in", recheck: "Sign-in event", delayedAfter: 24 * 60 * 60_000 },
-  paused: { waitsFor: "A switch, breaker or limit that covers this work, a source over the repo's size limit, or a commit AutoCraft's clone lacks objects of", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head; for an incomplete clone, a move of the head", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit (event or the 10-minute sweep)", delayedAfter: "until" },
+  paused: { waitsFor: "A switch, breaker or limit that covers this work, a source over the repo's size limit, a commit AutoCraft's clone lacks objects of, or a toolchain image that lacks packages the repo's CI gate installs", endsOn: "Resume; a raised limit; the limit's time; for a source over its size limit, a limit above the size or a move of the head; for an incomplete clone, a move of the head; for missing packages, a change of the toolchain's image", recheck: "Switch, breaker or limit change; the time coming due; a change of the source size limit or of a toolchain image (event or the 10-minute sweep)", delayedAfter: "until" },
   backoff: { waitsFor: "A failure backoff", endsOn: "The time", recheck: "The time coming due", delayedAfter: "until" },
   infra: { waitsFor: "A layer of AutoCraft that is unhealthy or misconfigured", endsOn: "Its health check passes after the task's last failure and its backoff has ended; for AutoCraft's own fault, a deploy", recheck: "A health check of the layer; the backoff's end; every 60 minutes", delayedAfter: 0 },
 };
@@ -813,6 +824,12 @@ export type Tries = {
    */
   lastClone?: { head: string; on: "pr" | "default"; missing: string[]; lacks: number };
   /**
+   * The newest run ended because the image `image` of toolchain `toolchain` lacks `packages`, which the repo's CI gate installs
+   * (PackagesMissingEnd). queuedHold holds the task on it while that toolchain's image reference now (FactsBase.toolchainImages) is
+   * still `image`.
+   */
+  lastPackages?: { toolchain: string; image: string; packages: string[]; more?: number };
+  /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome, stop that
    * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too. The ends of a
    * task that ended at the bound (infra-repeats) clear it and `infra`, so the next task of its key counts from its own first end.
@@ -914,7 +931,7 @@ export type PodFacts = {
 /** A switch, breaker or limit that covers a step of this item, as the paused wait it gives; `until` only for a limit (I7). */
 export type Pause =
   | { ref: `limit:${string}`; by: "limit"; step?: string; until: string }
-  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
+  | { ref: Exclude<WaitRefs["paused"], `limit:${string}` | `dry-run:${string}` | `source-size:${string}` | `clone:${string}` | `packages:${string}`>; by: "switch" | "breaker" | "surge"; step?: string; until?: never };
 
 /**
  * CI at a head. `unread`: the checks reader has no reading at the head (no pr_checks row, or one for an older head), so whether
@@ -958,9 +975,11 @@ export type CiFacts = {
    * fetch failed; or cancelled): why (`reason`, the run's summary), when its last run ended (`at`), its reruns at the head since
    * the tries were last reset (`tries`), whether its build failed before any step ran because no environment can take it
    * (`noEnv`), the layer it failed on (`layer`: the network for a failed fetch, else the pod layer) and whether that layer's
-   * health check passes now (`layerHealthy`). Check 17 reruns it and never starts a CI fix for it. Absent otherwise.
+   * health check passes now (`layerHealthy`), and the packages its toolchain image lacks when its build failed before any step for
+   * them (`packages`: the toolchain, the image reference and the names). Check 17 reruns it and never starts a CI fix for it. Absent
+   * otherwise.
    */
-  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean };
+  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean; packages?: { toolchain: string; image: string; packages: string[]; more?: number } };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
@@ -1276,6 +1295,11 @@ type FactsBase = {
   sourceMaxBytes?: number;
   /** The setting that gives `sourceMaxBytes` now: the repo's `source_max_mib:<repo>` when set, else `source_max_mib`. */
   sourceSetting?: string;
+  /**
+   * Each toolchain's image references now in the enabled kubernetes environments that take builds, sorted: a task whose last run
+   * found its toolchain image lacking packages (Tries.lastPackages) waits while one of them is that image. Absent: not read.
+   */
+  toolchainImages?: Record<string, string[]>;
   /** Unhealthy layers, with when they went unhealthy. */
   infra: Partial<Record<HealthLayer, string>>;
   /** When newly deployed code last released AutoCraft's own faults (src/runner/core-health.ts releaseFaults): it ends infra waits from before it. */
@@ -1601,6 +1625,8 @@ export type ItemEvent = { item: ItemKey; at: string; key?: string } & (
  *   `switch-changed` with `repo: null` (the global switch) sends `{ kind: "paused", ref: "switch:*" }`.
  * - `source-limit-changed`: `{ kind: "paused", ref: "source-size:<repo>" }`, per repo whose source size limit a write changed
  *   (every tracked repo for the instance's `source_max_mib`).
+ * - `toolchain-image-changed`: `{ kind: "paused", ref: "packages:<repo>" }`, per repo on a toolchain whose image reference a
+ *   write of a build environment changed.
  * - `health-changed`: `{ kind: "infra", ref: <layer> }`, sent when a layer's check flips to failing and at each check that
  *   passes (src/runner/core-steps.ts healthFlips); new code's release of AutoCraft's own faults (layer `harness`, healthy)
  *   also re-checks every infra wait and the open failed-twice and cannot questions. A check that flips to passing
@@ -1624,6 +1650,8 @@ export type RecheckEvent = { at: string; keys: RecheckKey[] } & (
   | { kind: "breaker-changed"; ref: `breaker:${string}` }
   | { kind: "limit-changed"; ref: `limit:${string}` }
   | { kind: "source-limit-changed"; repo: string }
+  /** A toolchain's image reference changed in a build environment: the repo's items held by packages its image lacked go on. */
+  | { kind: "toolchain-image-changed"; repo: string; toolchain: string }
   | { kind: "health-changed"; layer: HealthLayer; healthy: boolean; recovered?: true }
   /** The app's permissions on an owner's repositories changed (an installation webhook): what GitHub refused may pass now. */
   | { kind: "permissions-changed"; owner: string }

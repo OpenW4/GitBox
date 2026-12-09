@@ -36,7 +36,7 @@ import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck, loadPassRouter, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
-import { buildTestLog } from "./build-check.ts";
+import { buildTestLog, PackagesMissingError } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
@@ -50,7 +50,7 @@ import { eitherSourceSetting } from "../worker/tarball.ts";
 import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -664,11 +664,13 @@ function sourceSizeEnd(task: Pick<Task, "headAtStart">, atDefault: boolean, sha:
 /**
  * The end of a gate pass a layer's failure ended. A gate build task whose source the repo's own setting (`source_max_mib` or
  * `source_max_mib:<repo>`) refused as too large ends `source-size`, as an oversized seed does: a write of the setting releases
- * it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no setting write raises, is
- * the layer's. `atDefault`: the run seeds at the default branch's head. A refused commit other than the task's head is a merge's
+ * it. A gate build task whose toolchain image lacks packages the CI gate installs ends `packages-missing`: a change of the
+ * toolchain's image releases it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no
+ * setting write raises, is the layer's. `atDefault`: the run seeds at the default branch's head. A refused commit other than the task's head is a merge's
  * default-branch parent (build-check.ts podBaseOf), so the end is keyed on it as a default-branch one.
  */
-export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd {
+export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd | PackagesMissingEnd {
+  if (infra.packages) return packagesMissingEnd(infra.packages, infra.error);
   const s = infra.source;
   const size = s?.size;
   const { repo } = task.item;
@@ -677,6 +679,11 @@ export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault
     return { ...sourceSizeEnd(task, onDefault, s.commit, size, s.detail), atLeast: true, ...(onDefault && s.main !== undefined && { seen: s.main }) };
   }
   return { end: "infra", layer: infra.layer, error: infra.error };
+}
+
+/** The end of a run whose gate build task's toolchain image lacks packages the CI gate installs (PackagesMissingError). */
+function packagesMissingEnd(p: { toolchain: string; image: string; packages: string[]; more?: number }, error: string): PackagesMissingEnd {
+  return { end: "packages-missing", toolchain: p.toolchain, image: p.image, packages: p.packages, ...(p.more && { more: p.more }), error };
 }
 
 /** The end of a run whose seed is a commit AutoCraft's clone lacks objects of after a repair, keyed on the head as sourceSizeEnd's. */
@@ -1027,6 +1034,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
       return (ended = cloneIncompleteEnd(task, kind, e));
     }
+    // A build task whose toolchain image lacks packages the CI gate installs: no try and no infra failure, the item waits for the
+    // toolchain's image to change.
+    if (e instanceof PackagesMissingError) {
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = packagesMissingEnd(e.packages, e.message));
+    }
     // A parked run does not end: its job goes on from here when woken. Nor does one whose saved state is newer than this build:
     // a newer worker goes on with it.
     if (e instanceof ParkedError || e instanceof NewerStateError) {
@@ -1047,7 +1060,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A parked run's next wake in this process skips the rows its wakes keep while they are unchanged.
     if (!parked) rows.end();
     // A read-only session stays while the task's next run goes on from it: after a stop the retry rule lets go on, or an
-    // infra, source-size or clone-incomplete end while a stop is pending (the reducer keeps the task's session for that run).
+    // infra, source-size, clone-incomplete or packages-missing end while a stop is pending (the reducer keeps the task's session for that run).
     if (session && form === "read-only" && !parked && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
@@ -1158,7 +1171,7 @@ export function runCallIds(callId: string | null, record: PassRecord | null): nu
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
 async function goesOn(db: Db, taskId: number, runId: number, end: RunEnd | null): Promise<boolean> {
-  if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete") return false;
+  if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete" && end?.end !== "packages-missing") return false;
   const stops = await taskStops(db, taskId, runId);
   return end.end === "stopped" ? stops.wentOn < STOPS_CONTINUED_MAX : stops.pending !== null;
 }

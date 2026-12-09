@@ -633,12 +633,21 @@ export type SourceSizeEnd = { end: "source-size"; head: string; on: "pr" | "defa
  */
 export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "pr" | "default"; missing: string[]; lacks: number; error: string };
 /**
+ * A gate build task ran no step because the toolchain image it ran in lacks packages the repo's CI gate installs (the pod check,
+ * src/build/pods.ts PACKAGES_CHECK): `toolchain` is the toolchain's name, `image` the image reference the run saw, `packages` the
+ * names it lacks. Build pods cannot install packages, so another try on that image fails the same way. No work try and no layer's
+ * failure, and no backoff: the task stays queued and the item waits on `paused` `packages:<repo>` while the toolchain's image
+ * reference is still `image` (src/item/next.ts queuedHold); a change of it (`envs set --toolchain-image`, event
+ * `toolchain-image-changed`) ends the wait and the task runs once more. `error` says all of it.
+ */
+export type PackagesMissingEnd = { end: "packages-missing"; toolchain: string; image: string; packages: string[]; more?: number; error: string };
+/**
  * The task stopped being `running` while its try ran (src/task/session.ts TaskStoppedError: most often cancelled), or the job that
  * ran a cancelled task's run is gone: no try, no layer's failure and no retry. The task is no longer live, so the reducer ignores
  * the end; it counts toward no infra backoff or bound (triesAt) and is no step failure in the self-evaluation.
  */
 export type CancelledEnd = { end: "cancelled"; error: string };
-export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | CancelledEnd;
+export type RunEnd = OutcomeEnd | FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | PackagesMissingEnd | CancelledEnd;
 
 /**
  * The PR's head is no longer the one the task started at (`from`): no retry at `from` reads its diff. When the head-moved event
@@ -698,8 +707,9 @@ export type RetryDecision =
   /** A diff read that failed DIFF_UNREAD_MAX times at one head: the task ends and the item asks `cannot`. */
   | { type: "cannot"; block: CannotBlock }
   /**
-   * A source over its size limit (SourceSizeEnd), or a commit AutoCraft's clone lacks objects of (CloneIncompleteEnd): the task is
-   * queued again with no backoff, and the item's wait holds it.
+   * A source over its size limit (SourceSizeEnd), a commit AutoCraft's clone lacks objects of (CloneIncompleteEnd), or a toolchain
+   * image that lacks packages the CI gate installs (PackagesMissingEnd): the task is queued again with no backoff, and the item's
+   * wait holds it.
    */
   | { type: "hold" };
 
@@ -764,9 +774,13 @@ export type GateResult =
 /**
  * A layer's failure that ended a gate pass. `source`: a build task's source commit was refused for good (SourceRefusedError);
  * `source.size`: its tree was over the unpack limit, more than `bytes`, against `limitBytes`, which `setting` gives.
- * `source.main`: the default branch's head when that task was queued.
+ * `source.main`: the default branch's head when that task was queued. `packages`: a build task ran no step because its toolchain
+ * image lacks packages the CI gate installs (PackagesMissingError): the toolchain, the image reference and the names.
  */
-export type GateInfra = { layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean; size?: { bytes: number; limitBytes: number; setting: string }; main?: string } };
+export type GateInfra = {
+  layer: InfraLayer; error: string; source?: { commit: string; detail: string; missing: boolean; size?: { bytes: number; limitBytes: number; setting: string }; main?: string };
+  packages?: { toolchain: string; image: string; packages: string[] };
+};
 
 /**
  * GitHub refusing a gate's push for good (`push-denied`; `push-workflows`: a workflow change on a fork, which GitHub lets no app

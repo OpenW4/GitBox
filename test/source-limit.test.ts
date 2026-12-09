@@ -210,6 +210,15 @@ test("a gate build task refused under the repo's setting ends on the source's si
   assert.equal(endOf(worker.summary).end, "infra");
 });
 
+test("a gate build task whose toolchain image lacks packages ends on the packages hold; the same failure without them is infra", () => {
+  const task = { item: { repo: REPO, number: 9 }, headAtStart: "b".repeat(40) };
+  const packages = { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] };
+  const error = "lint task 1: the lint task failed before any step ran: packages missing: toolchain rust-stable, image rust:1, packages ffmpeg; build pods cannot install packages";
+  const held = gateInfraEnd(task, false, { layer: "lint", error, packages });
+  assert.deepEqual(held, { end: "packages-missing", ...packages, error });
+  assert.equal(gateInfraEnd(task, false, { layer: "lint", error }).end, "infra");
+});
+
 test("a standalone worker's refusal under its own maxSourceMb names the setting; one under the task's limit does not", async () => {
   const tree = join(dir, "worker-tree", "app-1");
   mkdirSync(tree, { recursive: true });
