@@ -29,6 +29,8 @@ class FakeRest {
   edits: { channelId: string; messageId: string; body: EditBody }[] = [];
   /** Message ids Discord no longer has. */
   gone = new Set<string>();
+  /** Message ids whose edit Discord refuses with another error (an archived thread). */
+  refuse = new Set<string>();
   async createMessage(channelId: string, body: MessageBody) {
     const id = `m${this.created.length + 1}`;
     this.created.push({ id, channelId, body });
@@ -36,17 +38,25 @@ class FakeRest {
   }
   async editMessage(channelId: string, messageId: string, body: EditBody) {
     if (this.gone.has(messageId)) throw new RestError(404, "Unknown Message", UNKNOWN_MESSAGE);
+    if (this.refuse.has(messageId)) throw new RestError(400, "Thread is archived", 50083);
     this.edits.push({ channelId, messageId, body });
   }
 }
 
 const REPO = "texturecraft";
 const at = (): string => new Date().toISOString();
-/** Puts the item in `state` toward `goal`; with `q`, asks it a question recommending to fix `fix` and with those blocking parts. */
-const put = async (number: number, state: State, o: { goal?: Goal; q?: { fix: number[]; blocking: number[] } } = {}): Promise<void> => {
+/**
+ * Puts the item in `state` toward `goal`; with `q`, asks it a question recommending to fix `fix` and with those blocking parts. The
+ * other parts are follow-ups (listed), `dropped` ones excepted; `retitle` changes their titles.
+ */
+const put = async (number: number, state: State, o: { goal?: Goal; q?: { fix: number[]; blocking: number[]; dropped?: number[]; retitle?: string } } = {}): Promise<void> => {
   const item = { repo: REPO, number }, q = o.q;
   const row = (await loadItemRow(db, item))!;
-  const parts = [1, 2, 3].map((n) => ({ n, title: `Part ${n}`, source: "review" as const, blocking: q?.blocking.includes(n) ?? false, state: "planned" as const }));
+  const parts = [1, 2, 3].map((n) => {
+    const blocking = q?.blocking.includes(n) ?? false;
+    const state = q?.dropped?.includes(n) ? "dropped" as const : blocking || !q ? "planned" as const : "listed" as const;
+    return { n, title: blocking ? `Part ${n}` : `Part ${n}${q?.retitle ?? ""}`, source: "review" as const, blocking, state };
+  });
   const goal = ["merged", "closed"].includes(state) ? null : o.goal ?? "review";
   assert.ok(await writeItemRow(db, { ...row, state, goal, started: { login: "nora", at: at(), via: "discord" }, wait: null, parked: null, parts }, row.version));
   const open = await openQuestion(db, item);
@@ -74,7 +84,7 @@ before(async () => {
   await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: REPO }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: REPO, owner: "storytold", visibility: "public" }]);
-  for (const n of [1, 2, 3, 4, 5, 6]) {
+  for (const n of [1, 2, 3, 4, 5, 6, 7]) {
     await db.run(db.k.insertInto("items").values({ repo: REPO, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/${REPO}/pull/${n}` }));
   }
   await coreRows(db);
@@ -125,8 +135,7 @@ test("a question is posted once; asked again unchanged it posts nothing, changed
   await results.sync();
   assert.equal(questions().length, 1, "the question is posted");
   const post = text(questions()[0]!.body);
-  assert.ok(post.includes("Part 1") && !post.includes("Part 2"), `the blocking part is listed, the rest counted: ${post}`);
-  assert.ok(post.includes("2 follow-ups"), post);
+  assert.ok(post.includes("Part 1") && !post.includes("Part 2"), `the blocking part is listed, the follow-ups only counted: ${post}`);
 
   // Back to work, then the same question again.
   await put(4, "working");
@@ -135,15 +144,52 @@ test("a question is posted once; asked again unchanged it posts nothing, changed
   await results.sync();
   assert.equal(questions().length, 1, "the same question is not posted again");
 
-  // A changed recommendation, then changed blocking parts: each is a new post.
-  await put(4, "asking", { q: { ...q, fix: [1, 2] } });
+  // What the post does not show does not post it again: a follow-up's new title.
+  await put(4, "asking", { q: { ...q, retitle: " reworded" } });
   await results.sync();
-  assert.equal(questions().length, 2);
-  await put(4, "asking", { q: { fix: [1, 2], blocking: [1, 2] } });
+  assert.equal(questions().length, 1, "a follow-up's title is not in the post");
+
+  // What it shows does: the count of follow-ups, a changed recommendation, changed blocking parts.
+  await put(4, "asking", { q: { ...q, dropped: [3] } });
+  await results.sync();
+  assert.equal(questions().length, 2, "the follow-up count changed");
+  assert.notEqual(text(questions()[1]!.body), post);
+  await put(4, "asking", { q: { ...q, fix: [1, 2], dropped: [3] } });
   await results.sync();
   assert.equal(questions().length, 3);
+  await put(4, "asking", { q: { fix: [1, 2], blocking: [1, 2], dropped: [3] } });
   await results.sync();
-  assert.equal(questions().length, 3);
+  assert.equal(questions().length, 4);
+  await results.sync();
+  assert.equal(questions().length, 4);
+});
+
+test("a refused edit of the status message does not hold back a question, and is tried again", async () => {
+  await put(7, "working");
+  const lines: string[] = [];
+  const channelId = `th${++thread}`;
+  await follow(db, keys, {
+    targetHash: threadTarget(keys, channelId), channelHash: keys.hash("channel", "c1"), target: { kind: "thread", guildId: "g1", channelId, messageId: `cmd${thread}` },
+    author: keys.hash("author", "u1"), items: [{ repo: REPO, number: 7 }], command: "review", login: "nora", at: at(),
+  });
+  const rest = new FakeRest();
+  let now = Date.now();
+  const results = new ThreadResults({ db, keys, rest, log: (l) => lines.push(l), summarize: async () => null, now: () => now });
+  await results.sync();
+  const status = rest.created[0]!;
+  // Discord refuses edits (an archived thread, say); a post still goes through.
+  rest.refuse.add(status.id);
+  await put(7, "asking", { q: { fix: [1], blocking: [1] } });
+  await results.sync();
+  assert.equal(rest.created.length, 2, rest.created.map((c) => text(c.body)).join(" | "));
+  assert.ok(lines.length > 0, "the refusal is logged");
+  // Once edits work again, the status message is brought up to date.
+  rest.refuse.clear();
+  now += 24 * 3_600_000;
+  await put(7, "asking", { q: { fix: [1], blocking: [1], retitle: "!" } });
+  await results.sync();
+  assert.ok(rest.edits.some((e) => e.messageId === status.id));
+  assert.equal(rest.created.length, 2);
 });
 
 test("a merge posts once, however the merged item's status changes after", async () => {

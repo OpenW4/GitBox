@@ -7,14 +7,15 @@
 // later passes edit it in place, and post it anew only when Discord no longer has it (10008). A status change posts nothing.
 //
 // New posts only where a person must act or an item finished:
-//   - a question: the status line, the recommendation in one line, the blocking parts, the other parts as a count ("+8
-//     follow-ups"), and a link button to the status comment on GitHub (to the item where none is known), where the full parts list
-//     stays. It is keyed by a hash of its recommendation line and parts, not by the question: the same question asked again posts
-//     nothing, a changed one posts anew. A change of its text under the same key edits its message; a new link edits only the button.
+//   - a question: the status line, the recommendation in one line, the blocking parts, the follow-ups (listed parts that do not
+//     block) as a count ("+8 follow-ups"), and a link button to the status comment on GitHub (to the item where none is known),
+//     where the full parts list stays. It is keyed by a hash of the text it shows, not by the question: the same question asked
+//     again posts nothing, a changed one posts anew. A new link edits only the button.
 //   - a finish: the item's status line and link once it is merged or closed (not for an item that was finished when it was followed).
 //
-// Long questions: one whose blocking parts do not fit one message gets a Haiku summary of them (discord.result.haiku, on an
-// Interactive slot); without a summary they are cut to fit, with how many more are on GitHub. The text is kept in memory by its hash,
+// Long questions: one whose short text (status line, recommendation, blocking parts and follow-up count) does not fit one message
+// gets a Haiku summary of its blocking parts (discord.result.haiku, on an Interactive slot); without a summary they are cut to
+// fit, with how many more are on GitHub. The text is kept in memory by its hash,
 // so a send that is tried again makes no new call.
 //
 // Private repos and quiet items (visibility.ts discordDetail): status lines and links only, never parts, questions or review text;
@@ -144,14 +145,14 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
     const { v, detail } = at;
     const asking = v.state === "asking" && !!v.question;
     const parts: ResultPart[] = v.parts.map((p) => ({ n: p.n, title: plain(p.title), state: p.state, ...(p.blocking ? { major: true } : {}) }));
-    out.set(key, {
+    const view: ItemView = {
       ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: statusOf(v), detail, state: v.state,
       head: v.kind === "pr" ? mirror.get(key)?.head_oid ?? "" : "",
-      result: asking && detail === "full" ? {
-        // Keyed by what it asks: the same question asked again posts nothing, a changed one posts anew.
-        key: `q:${hash(JSON.stringify([v.line, parts]))}`, asked: v.question!.id, parts, rec: v.line,
-      } : null,
-    });
+      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line } : null,
+    };
+    // Keyed by the text the post shows: the same question asked again posts nothing, a changed one posts anew.
+    if (view.result) view.result.key = `q:${hash(shortResult(view))}`;
+    out.set(key, view);
   }
   return out;
 }
@@ -171,16 +172,16 @@ export function recLine(rec: string | null): string | null {
 }
 
 const blockingParts = (v: ItemView): ResultPart[] => v.result!.parts.filter((p) => p.major);
-/** The count of the parts other than the blocking ones; null when there are none. */
+/** The count of the follow-ups (listed parts that do not block); null when there are none. */
 function followUps(v: ItemView): string | null {
-  const n = v.result!.parts.length - blockingParts(v).length;
+  const n = v.result!.parts.filter((p) => !p.major && p.state === "listed").length;
   return n ? (n === 1 ? t("+1 follow-up") : t("+{n} follow-ups", { n })) : null;
 }
 /** The question's text around its blocking parts: the status line and recommendation before, the count of the rest after. */
 const questionText = (v: ItemView, blocking: string | null): string =>
   [`**${v.key}** ${v.status}`, recLine(v.result!.rec), blocking, followUps(v)].filter((s): s is string => !!s).join("\n\n");
 
-/** A question in Discord: the status line, the recommendation in one line, the blocking parts, and the other parts as a count; the full list is on GitHub. */
+/** A question in Discord: the status line, the recommendation in one line, the blocking parts, and the follow-ups as a count; the full list is on GitHub. */
 export function shortResult(v: ItemView): string {
   const blocking = blockingParts(v);
   return questionText(v, blocking.length ? [t("Blocking:"), ...blocking.map(partLine)].join("\n") : null);
@@ -210,9 +211,10 @@ export function summaryResult(v: ItemView, lines: readonly ResultLine[], max = R
 
 const linkRow = (v: ItemView): unknown[] => rows([button(t("Full result on GitHub"), v.url)]);
 
-/** The target's status message: a line per item shown, in the order followed, cut to fit with a count of the rest; a link button per item. */
-export function statusMessage(shown: readonly ItemView[], max = RESULT_MAX): { content: string; components: unknown[] } | null {
-  if (!shown.length) return null;
+/** The target's status message: a line per item shown, by repo and number (the same whatever order the follows are read in), cut to fit with a count of the rest; a link button per item. */
+export function statusMessage(items: readonly ItemView[], max = RESULT_MAX): { content: string; components: unknown[] } | null {
+  if (!items.length) return null;
+  const shown = [...items].sort((a, b) => (a.ref.repo < b.ref.repo ? -1 : a.ref.repo > b.ref.repo ? 1 : a.ref.number - b.ref.number));
   const lines: string[] = [];
   let room = max - 60;
   for (const v of shown) {
@@ -356,21 +358,29 @@ export class ThreadResults {
     const save = async (p: FollowPost): Promise<void> => { await dc.saveFollowPosts(db, [p]); posts.set(dc.followPostKey(p), p); };
 
     // The status message: edited when what it shows changed, posted when the target has none yet and an item is new or changed.
+    // A refused edit (an archived thread, say) does not hold back the question and finish posts, which reach the thread; the pass
+    // then backs the target off and builds its items again, which tries the status message again.
     const message = statusMessage(shown.map((s) => s.v));
+    let statusFailed: { error: unknown } | null = null;
     if (message) {
       const contentHash = hash(JSON.stringify(message));
       const row = statuses.get(f.targetHash);
       const news = shown.some(({ v, base }) => prevOf(base)?.statusHash !== hash(v.status));
       if (row ? row.contentHash !== contentHash : news) {
-        const id = row ? keys.open(row.sealed, statusAad(f.targetHash))?.messageId : undefined;
-        let sealed = row?.sealed ?? "";
-        if (!id || !await this.#edit(f, id, message)) {
-          const sent = await sendToFollow(rest, f.target, message);
-          sealed = keys.seal({ guildId: f.target.guildId, channelId: f.target.channelId, messageId: sent.id, at }, statusAad(f.targetHash));
+        try {
+          const id = row ? keys.open(row.sealed, statusAad(f.targetHash))?.messageId : undefined;
+          let sealed = row?.sealed ?? "";
+          if (!id || !await this.#edit(f, id, message)) {
+            const sent = await sendToFollow(rest, f.target, message);
+            sealed = keys.seal({ guildId: f.target.guildId, channelId: f.target.channelId, messageId: sent.id, at }, statusAad(f.targetHash));
+          }
+          const s: FollowStatus = { targetHash: f.targetHash, sealed, contentHash, at };
+          await dc.saveFollowStatus(db, s);
+          statuses.set(f.targetHash, s);
+        } catch (e) {
+          if (goneTarget(e)) throw e;
+          statusFailed = { error: e };
         }
-        const s: FollowStatus = { targetHash: f.targetHash, sealed, contentHash, at };
-        await dc.saveFollowStatus(db, s);
-        statuses.set(f.targetHash, s);
       }
     }
 
@@ -386,16 +396,27 @@ export class ThreadResults {
         const same = !!prev && (prev.resultKey === v.result.key || prev.resultKey === `q:${v.result.asked}`);
         if (same && prev.resultHash === resultHash && prev.linkHash === linkHash) {
           // Asked again unchanged: nothing to post.
-        } else if (same && prev.resultHash === resultHash && msg && await this.#edit(f, msg, { components: linkRow(v) })) {
-          next = { ...next, resultKey: v.result.key, linkHash };
         } else {
-          const body = { content: await this.#resultText(v, resultHash), components: linkRow(v) };
-          if (same && msg && await this.#edit(f, msg, body)) {
-            next = { ...next, resultKey: v.result.key, resultHash, linkHash, head: v.head, at };
-          } else {
-            const sent = await sendToFollow(rest, f.target, body);
-            const sealed = keys.seal({ guildId: f.target.guildId, channelId: f.target.channelId, messageId: sent.id, at }, sealAad(base));
-            next = { ...next, resultKey: v.result.key, resultHash, linkHash, sealed, head: v.head, at };
+          // The message to edit; dropped once Discord says it is gone, so it is not edited again before the post.
+          let live = same ? msg : undefined;
+          let linked = false;
+          if (live && prev?.resultHash === resultHash) {
+            if (await this.#edit(f, live, { components: linkRow(v) })) {
+              next = { ...next, resultKey: v.result.key, linkHash };
+              linked = true;
+            } else {
+              live = undefined;
+            }
+          }
+          if (!linked) {
+            const body = { content: await this.#resultText(v, resultHash), components: linkRow(v) };
+            if (live && await this.#edit(f, live, body)) {
+              next = { ...next, resultKey: v.result.key, resultHash, linkHash, head: v.head, at };
+            } else {
+              const sent = await sendToFollow(rest, f.target, body);
+              const sealed = keys.seal({ guildId: f.target.guildId, channelId: f.target.channelId, messageId: sent.id, at }, sealAad(base));
+              next = { ...next, resultKey: v.result.key, resultHash, linkHash, sealed, head: v.head, at };
+            }
           }
         }
       } else {
@@ -410,7 +431,8 @@ export class ThreadResults {
           if (next.resultKey !== end && prev && prev.statusHash !== statusHash) {
             const sent = await sendToFollow(rest, f.target, { content: `**${v.key}** ${v.status}`, components: rows([button(v.key, v.url)]) });
             const sealed = keys.seal({ guildId: f.target.guildId, channelId: f.target.channelId, messageId: sent.id, at }, sealAad(base));
-            next = { ...next, resultKey: end, resultHash: "", linkHash: hash(v.url), sealed, head: v.head, at };
+            // A question post's id stays, so a reply to it still maps to the item.
+            next = { ...next, resultKey: end, resultHash: "", linkHash: hash(v.url), sealed: next.sealed || sealed, head: v.head, at };
           } else if (next.resultKey !== end) {
             next = { ...next, resultKey: end };
           }
@@ -419,9 +441,11 @@ export class ThreadResults {
           next = { ...next, resultKey: "" };
         }
       }
-      if (next.statusHash !== statusHash) next = { ...next, statusHash, head: v.head };
+      // While the status message failed, its items' status stays unrecorded, so the next try still finds them new.
+      if (!statusFailed && next.statusHash !== statusHash) next = { ...next, statusHash, head: v.head };
       if (next !== prev) await save(next);
     }
+    if (statusFailed) throw statusFailed.error;
   }
 
   /** The short question when it fits, else Haiku's summary of its blocking parts, else the question cut to fit; kept by `resultHash`. */
