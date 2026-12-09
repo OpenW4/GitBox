@@ -743,11 +743,15 @@ test("a quiet text of the main session may end a steering run's turn, and any as
   assert.ok(!helper.claudeSteer.turnBusy(JSON.stringify({ type: "result", subtype: "success", result: "x" })), "a result");
 });
 
-test("only the main session's end_turn ends a steering run's turn", () => {
-  const line = (o: Record<string, unknown>, stop: string) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
-  assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "end_turn")));
-  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: "toolu_1" }, "end_turn")), "a subagent's turn");
+test("only the main session's final stop reasons end a steering run's turn", () => {
+  const line = (o: Record<string, unknown>, stop: string | null) => JSON.stringify({ type: "assistant", ...o, message: { role: "assistant", content: [{ type: "text", text: "x" }], stop_reason: stop } });
+  for (const stop of ["end_turn", "stop_sequence", "max_tokens", "refusal"]) {
+    assert.ok(helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, stop)), `the main session's ${stop}`);
+    assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: "toolu_1" }, stop)), `a subagent's ${stop}`);
+  }
   assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "tool_use")), "a turn that waits on a tool");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, "pause_turn")), "a paused turn");
+  assert.ok(!helper.claudeSteer.turnEnded(line({ parent_tool_use_id: null }, null)), "no stop reason");
 });
 
 test("a steer message the harness's stdin did not take is neither acknowledged nor recorded, and stays with the heartbeats", async () => {
