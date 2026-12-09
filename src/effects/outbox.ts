@@ -2,6 +2,7 @@
 import type { Db } from "../db/index.ts";
 import { claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
 import { atomically, retryRows } from "../db/rows.ts";
+import { noteUnits } from "../db/path-meter.ts";
 import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
 import { loadRepoGuards, setting, SETTINGS } from "../data/control/index.ts";
@@ -159,6 +160,9 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
       return !waiting.has(itemId(r.effect.item));
     });
     if (!due.length) break;
+    // For the round this run is part of (the `effects` path, src/db/path-meter.ts): the rows taken, aged from when each came due.
+    const t = Date.parse(clock());
+    noteUnits(due.length, { ages: due.map((r) => t - Date.parse(r.nextAt)) });
     const batch = outboxBatch(due, db, { core });
     core = undefined;
     const items = new Map<string, EffectRow[]>();

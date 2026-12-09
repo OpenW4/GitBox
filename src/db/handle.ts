@@ -351,6 +351,9 @@ async function whileBusy<T>(h: Handle, fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** Whether any handle of this process (thread) has a meter, a transaction or a `together` scope open: its statements may be in flight. */
+export const dbBusy = (): boolean => busy.size > 0;
+
 /** The transaction or `together` wave open in this async context, on any handle, as text; `count` counts an effect in its meters. */
 export function busyScopes(count: boolean): string | undefined {
   let scope: string | undefined;

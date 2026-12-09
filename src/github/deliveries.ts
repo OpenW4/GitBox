@@ -13,6 +13,7 @@ import { loadRedeliveries, loadSyncState, noteRedelivery, saveSyncState } from "
 import type { Db } from "../db/index.ts";
 import { appJwt, callPage, GITHUB_API } from "./app.ts";
 import { redeliverWebhook } from "./write.ts";
+import { metered, noteCount, noteUnits, WEBHOOK_FAILED_PREFIX } from "../db/path-meter.ts";
 
 /** `id` is the exact decimal text: GitHub delivery ids exceed 2^53, which a JS number rounds. */
 export type Delivery = { id: string; guid: string; delivered_at: string; status_code: number; event: string };
@@ -66,8 +67,18 @@ export type DeliveryDeps = {
   log?: (line: string) => void;
 };
 
-/** Checks the deliveries since the last check and asks for the failed ones again. */
+/**
+ * Checks the deliveries since the last check and asks for the failed ones again: one `delivery-check` round (src/db/path-meter.ts),
+ * which also counts the failed deliveries it found by status (`webhook-failed:<status>`) for the health check.
+ */
 export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(), deps: DeliveryDeps = {}): Promise<DeliveryCheck> {
+  return await metered(db, "delivery-check", async () => {
+    noteUnits(1);
+    return await check(db, app, now, deps);
+  });
+}
+
+async function check(db: Db, app: AppSecrets, now: number, deps: DeliveryDeps): Promise<DeliveryCheck> {
   const log = deps.log ?? console.log;
   const list = deps.list ?? (async (cursor: string | null): Promise<DeliveryPage> => {
     const r = await callPage(GITHUB_API, cursor ?? `/app/hook/deliveries?per_page=${PAGE}`, appJwt(app), parseDeliveries);
@@ -148,6 +159,7 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     await noteRedelivery(db, latest.guid, accepted, nowIso, iso(now - KEPT_MS));
   }
   await saveSyncState(db, { deliveries_checked_at: checkpoint > since ? checkpoint : since, ...(failed || gap ? { deliveries_failed_at: nowIso } : {}) });
+  for (const [status, n] of statuses) noteCount(`${WEBHOOK_FAILED_PREFIX}${status}`, n);
   if (failed) {
     const codes = [...statuses].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([code, n]) => `${n}× ${code}`).join(", ");
     log(`webhook deliveries: ${failed} failed (${codes}), ${redelivered} asked for again`);

@@ -2,6 +2,7 @@
 // sweep. Each does nothing while the core_v2 setting is off. Registered as steps item, task, merge, effects, status and sweep
 // (src/runner/steps.ts) and queued by the core's schedule (src/runner/core-schedule.ts).
 import type { Db } from "../db/index.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
 import { sessionDeps as realSessionDeps, runTask, sweepSessions, type SessionDeps } from "../task/session.ts";
 import { cancelGateBuildTasks } from "../task/stop.ts";
 import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
@@ -86,6 +87,8 @@ export type StepOptions = {
    * sweep step re-runs no further item.
    */
   timeUp?: () => Promise<boolean>;
+  /** When the task job was queued (its request): a claim's queue age counts from it (the `task-claim` path, src/db/path-meter.ts). */
+  queuedAt?: string;
 };
 
 const OFF: StepReport = { did: 0, note: "the core is off" };
@@ -110,13 +113,18 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
   // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
   await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
   const flips = await healthFlips(db, now, deps);
-  // Events a commit stored and never applied (a crash, a failed reduce whose retry came due).
-  const drained = await drainInbox(db, now);
+  // Events a commit stored and never applied (a crash, a failed reduce whose retry came due): one `core-inbox` round (src/db/path-meter.ts).
+  const drained = await metered(db, "core-inbox", () => drainInbox(db, now));
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
   if (mark !== null && mark >= now) return { did: flips + drained };
-  const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
-  await writeSetting(db, SETTINGS.coreDueAt.name, now);
-  return { did: out.filter((r) => r.changed).length + flips + drained };
+  // One `core-item` round: the items re-checked; waitsDue ages each timed wait from when it came due.
+  const changed = await metered(db, "core-item", async () => {
+    const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
+    await writeSetting(db, SETTINGS.coreDueAt.name, now);
+    noteUnits(out.length);
+    return out.filter((r) => r.changed).length;
+  });
+  return { did: changed + flips + drained };
 }
 
 /**
@@ -434,7 +442,15 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     const task = await taskOf(routed.id);
     if (!task) continue;
     try {
-      const claimed = await claim(db, task, login, clock(), pre, envs);
+      // One `task-claim` round (src/db/path-meter.ts): a task claimed, aged from when it could be claimed (its job's request, or
+      // its creation or backoff end when later).
+      const claimed = await metered(db, "task-claim", async () => {
+        const at = clock();
+        const c = await claim(db, task, login, at, pre, envs);
+        const from = Math.max(...[o.queuedAt, task.createdAt, task.notBefore].map((t) => Date.parse(t ?? "")).filter(Number.isFinite));
+        if (c) noteUnits(1, { ages: Number.isFinite(from) ? [Date.parse(at) - from] : [] });
+        return c;
+      });
       if (claimed) work.push(claimed);
     } catch (e) {
       log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: not claimed: ${e instanceof Error ? e.message : String(e)}`);
@@ -577,6 +593,15 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
  * never decides an implementation's pushed end.
  */
 async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
+  // One `task-finish` round (src/db/path-meter.ts): a run ended.
+  return await metered(db, "task-finish", async () => {
+    const ended = await finishRun(db, task, runId, given, at, again);
+    if (ended) noteUnits(1);
+    return ended;
+  });
+}
+
+async function finishRun(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
   let end = given;
   let event = endEvent(task, runId, end, at);
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
@@ -760,16 +785,18 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   let stopped: StoppedError | null = null;
   const passOf = async (repo: string): Promise<void> => {
     try {
-      await withSharedReads(db, async () => {
+      // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass, its events and batch moves as units.
+      await metered(db, `merge:${repo}`, () => withSharedReads(db, async () => {
         // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
         // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
         const flush = () => flushPlaces(repo);
         let pass: Awaited<ReturnType<typeof merge.run>>;
         try { pass = await merge.run(db, repo, job, apply, { flush, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
         did += pass.events.length + pass.batches.length;
+        noteUnits(pass.events.length + pass.batches.length);
         if (pass.left) unread.push({ pass: "merge", repo });
         await emitPass(db, pass, clock());
-      });
+      }));
     } catch (e) {
       // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
       if (e instanceof StoppedError) { stopped ??= e; return; }
@@ -864,7 +891,8 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const send = deps?.send ?? sendEffect;
   const log = o.log ?? (() => {});
   const timeUp = o.timeUp;
-  const sent = await runOutbox(db, now, { send, kinds: { not: MERGE_WAKE_KINDS }, ...(timeUp && { timeUp }) });
+  // One `effects` round (src/db/path-meter.ts): the outbox reports the rows it takes, aged from when each came due.
+  const sent = await metered(db, "effects", () => runOutbox(db, now, { send, kinds: { not: MERGE_WAKE_KINDS }, ...(timeUp && { timeUp }) }));
   if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
   return { did: sent.sent + sent.failed + sent.retried };
 }
@@ -956,6 +984,11 @@ export async function statusDue(db: Db, nowMs: number, status: Pick<JobRow, "id"
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  // One `core-sweep` round (src/db/path-meter.ts): the items it checked as units.
+  return await metered(db, "core-sweep", () => sweepRound(db, now, o));
+}
+
+async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepReport> {
   const prev = await loadSweepMark(db);
   // A deploy restarts the runner, and a sweep takes minutes: a resumed sweep job goes on after the last item its earlier run saved.
   const job = o.job;
@@ -964,6 +997,7 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
     timeUp: o.timeUp, after: prev?.resumeAfter ?? null,
     ...job ? { from, save: (c: SweepCursor) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {},
   });
+  noteUnits(r.checked);
   const log = o.log ?? (() => {});
   const kept = await earlierFaults(db, prev?.violations ?? [], r).catch((e): StoredFault[] => (log(`earlier sweep faults: ${e instanceof Error ? e.message : String(e)}`), []));
   await saveSweepMark(db, {

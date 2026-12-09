@@ -47,6 +47,8 @@ import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
 import type { IdleReading } from "../sched/idle.ts";
 import { pendingPodAges } from "../build/launcher.ts";
 import { schedPass } from "../sched/pass.ts";
+import { mergePaths, metered, minuteOf } from "../db/path-meter.ts";
+import { pruneStats } from "../data/jobs/index.ts";
 import { baseOf, bandOfScore, DEFAULT_SCORE_CTX } from "../sched/score.ts";
 
 /** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
@@ -92,6 +94,8 @@ const DELIVERY_HOT_EVERY_MS = 5_000;
 const DELIVERY_HOT_FOR_MS = 10 * 60_000;
 /** How often a webhook drain first checks GitHub for new items the mirror lacks (mirror.ts queueNewItems). */
 export const NEW_ITEMS_EVERY_MS = 60_000;
+/** How long the per-path minutes (db_stats, src/db/path-meter.ts) are kept. */
+const STATS_KEEP_MS = 14 * 86_400_000;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
@@ -559,7 +563,7 @@ export class Runner {
       if (Date.now() - this.newItemsAt >= NEW_ITEMS_EVERY_MS && (c.remaining === null || c.remaining >= SYNC_RESERVE)) {
         this.newItemsAt = Date.now();
         // A failed check never keeps this tick's re-reads back; the next one is a minute on.
-        const added = await section("new items", () => queueNewItems(this.db, c, new Date(), this.o.log)).catch((e: unknown): string[] => {
+        const added = await section("new items", () => metered(this.db, "new-items", () => queueNewItems(this.db, c, new Date(), this.o.log))).catch((e: unknown): string[] => {
           if (isFenced(e)) throw e;
           this.o.log(`webhooks: new items not checked: ${(e as Error).message}`);
           return [];
@@ -571,7 +575,7 @@ export class Runner {
       }
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log }));
+        const n = await section("reads", () => metered(this.db, "rereads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log })));
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
     }).catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
@@ -587,11 +591,14 @@ export class Runner {
     if (this.commanding || this.stopping || Date.now() - this.commandAt < COMMANDS_EVERY_MS) return;
     this.commandAt = Date.now();
     this.commanding = rootSection("commands", async () => {
-      if (await hasCommandWork(this.db)) {
-        const c = this.commandClient = await this.seedRate(this.commandClient ?? await this.newClient());
-        const k = await drainCommands(this.db, { ...this.github.commands, querier: c, log: this.o.log });
-        if (k) this.o.log(`commands: carried out ${k} commands from comments`);
-      }
+      // One `commands` round (src/db/path-meter.ts) whether or not there is work: its look for work is the path's cost too.
+      await metered(this.db, "commands", async () => {
+        if (await hasCommandWork(this.db)) {
+          const c = this.commandClient = await this.seedRate(this.commandClient ?? await this.newClient());
+          const k = await drainCommands(this.db, { ...this.github.commands, querier: c, log: this.o.log });
+          if (k) this.o.log(`commands: carried out ${k} commands from comments`);
+        }
+      });
       this.passed("commands");
     }).catch((e) => this.fault("commands", e)).finally(() => (this.commanding = null));
   }
@@ -677,6 +684,8 @@ export class Runner {
     this.detected = null;
     if (found) {
       read.stale = true;
+      // The planner thread's lane rounds (src/runner/worker.ts): this process writes them with its own.
+      if (found.paths) mergePaths(found.paths);
       for (const l of found.logs) this.o.log(l);
       try {
         // Detection read the database a moment ago; the switch may have been turned off since.
@@ -770,6 +779,11 @@ export class Runner {
         await pruneJevUnsure(this.db, t);
       } catch (e) {
         this.o.log(`prune kept Jev answers: ${(e as Error).message}`);
+      }
+      try {
+        await pruneStats(this.db, minuteOf(t - STATS_KEEP_MS));
+      } catch (e) {
+        this.o.log(`prune path stats: ${(e as Error).message}`);
       }
       try {
         await pruneCommands(this.db, t);

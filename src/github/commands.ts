@@ -37,6 +37,7 @@ import { commentLines } from "./comment-lines.ts";
 import { parseComment } from "../commands/parse.ts";
 import type { ItemRef, Parsed } from "../commands/parsed.ts";
 import type { Db } from "../db/index.ts";
+import { noteUnits } from "../db/path-meter.ts";
 
 /** A command not carried out before this long has passed is dropped (the runner was down, or GitHub could not be read). */
 const EXPIRE_MS = 3600_000;
@@ -452,6 +453,9 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   const readNow = deps.readNow ?? ((ref: { repo: string; number: number }) => readItemNow(db, deps.querier, ref, { reserve: SYNC_RESERVE, log: deps.log }));
   const d: Drain = { settled: new Map(), closing: openPrsClosing };
   let settled = 0, calls = 0;
+  // For the `commands` round (src/db/path-meter.ts): how long each command carried out waited since its comment, and those settled.
+  const ages: number[] = [];
+  const done = new Set<string>();
   // Until core_v2 is on, queued commands are neither carried out, expired nor answered: no GitHub call or comment comes from the new code.
   const coreOn = SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
   for (const r0 of rows) {
@@ -460,7 +464,8 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
     let r = r0;
     if (r.state === "queued") {
       if (!coreOn) continue;
-      if (now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS) await expire(db, d, r, now);
+      const expired = now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS;
+      if (expired) await expire(db, d, r, now);
       else {
         if (pinned(r)) {
           // A command pinned to its PR's head needs a read of the PR since the comment. Its item is read now, once the second of
@@ -499,11 +504,18 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
         }
       }
       settled++;
+      done.add(String(r0.comment_id));
+      // An expired command waited out its hour: it is counted, not aged, as the comment-to-command latency leaves it out too.
+      if (!expired) ages.push(clock().getTime() - Date.parse(r0.created_at));
       r = d.settled.get(Number(r.comment_id)) ?? r;
       if (r.state === "queued" || r.reply !== null) continue;
     } else calls++;
     if ((await answer(db, d, r, deps)) === "paced") break;
   }
+  // The oldest command left queued, from its comment: none while the core is off, when no command is carried out at all.
+  const t = clock().getTime();
+  const left = coreOn ? rows.filter((r) => r.state === "queued" && !done.has(String(r.comment_id))).map((r) => t - Date.parse(r.created_at)).filter(Number.isFinite) : [];
+  noteUnits(settled, { ages, oldest: left.length ? Math.max(...left) : null });
   return settled;
 }
 

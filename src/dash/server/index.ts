@@ -69,6 +69,7 @@ import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safe
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
 import type { Db } from "../../db/index.ts";
+import { notePath } from "../../db/path-meter.ts";
 
 export const SESSION_COOKIE = "__Host-craft_session";
 /** `oauth_states.return_to` of an "act as you" authorization, which the shared sign-in callback tells apart from a sign-in by this prefix. */
@@ -659,10 +660,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return role === "operator" || role === "maintainer";
   };
 
-  /** One request, counted by the database meter; a request that ran many statements is logged. The live stream is not a request-sized unit. */
+  /**
+   * One request, counted by the database meter as one unit of the `mcp` path (the MCP routes) or the `dashboard` path (the rest;
+   * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
+   */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if ((req.url ?? "").split("?")[0] === "/api/live") return await serve(req, res);
+    const pathname = (req.url ?? "").split("?")[0] ?? "";
+    if (pathname === "/api/live") return await serve(req, res);
+    const t = Date.now();
     const { stats } = await db.meter(() => serve(req, res));
+    notePath(isMcpPath(pathname) ? "mcp" : "dashboard", stats, { units: 1 }, t);
     if (stats.statements > REQUEST_STATEMENTS_LOGGED) {
       console.log(`${req.method} ${(req.url ?? "").split("?")[0]}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database`);
     }
@@ -1223,6 +1230,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 type RequestReads = { settings?: SettingsSnapshot; permissions?: CachedPermissions };
 
 const settled = <T>(r: PromiseSettledResult<T>): T | undefined => (r.status === "fulfilled" ? r.value : undefined);
+
+/** Whether a request is one of an MCP server's (`/mcp`, and a remote call's tools under ROUTES.mcp): the `mcp` path, else `dashboard`. */
+const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname.startsWith(`${ROUTES.mcp}/`);
 
 /** A request that runs more statements than this is logged with its counts. */
 const REQUEST_STATEMENTS_LOGGED = 100;

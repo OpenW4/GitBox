@@ -3,6 +3,7 @@
 // inbox, src/data/item/inbox.ts), so a crash after the commit or a failed reduce loses none: the item step applies what
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
+import { noteUnits } from "../db/path-meter.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
 import { addInbox, claimDueInbox, findInbox, inboxTries, removeInbox, removeInboxEvent, removeInboxMany, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
@@ -47,6 +48,9 @@ export async function drainInbox(db: Db, now: string, limit = 200): Promise<numb
   const rows = await claimDueInbox(db, now, new Date(Date.parse(now) + INBOX_LEASE_MS).toISOString(), limit);
   let applied = 0;
   for (const r of rows) if (await applyOne(db, r.event, { id: r.id, tries: r.tries })) applied++;
+  // For the `core-inbox` round (src/runner/core-steps.ts itemStep): the rows taken, aged from when each was stored.
+  const t = Date.now();
+  noteUnits(rows.length, { ages: rows.flatMap((r) => (r.createdAt ? [t - Date.parse(r.createdAt)] : [])) });
   return applied;
 }
 

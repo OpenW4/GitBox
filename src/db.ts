@@ -593,6 +593,13 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // The job's statements by call site, over all its runs: a JSON array of { site, statements, roundTrips, rows, ms }, the top
   // sites by round trips and the rest as one "other" entry, adding up to db_statements (src/data/jobs/db-sites.ts).
   ["jobs", "db_sites", "TEXT"],
+  // A path's minute (src/db/path-meter.ts): the units its rounds handled, the p95 and the oldest of their queue ages, and for
+  // `process:<role>` rows the event-loop use (per mille) and an idle round trip; schema.sql says what each holds.
+  ["db_stats", "units", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "queue_p95_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "queue_oldest_ms", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "loop_use", "INTEGER NOT NULL DEFAULT 0"],
+  ["db_stats", "idle_rtt_ms", "INTEGER NOT NULL DEFAULT 0"],
   // A step's daily-limit reset (copied from limit_reset_at:<step>); limit_set 0: the row only records a reset and the step's default limit applies.
   ["stage_limits", "reset_at", "TEXT"],
   ["stage_limits", "limit_set", "INTEGER NOT NULL DEFAULT 1"],

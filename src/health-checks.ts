@@ -29,6 +29,8 @@ import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
 import { BACKSTOP_MS, pollRunState } from "./mirror.ts";
+import { pathDef, PATHS } from "./db/path-meter.ts";
+import type { PathStatRow } from "./data/jobs/index.ts";
 
 /** Thresholds, in one place. */
 export const THRESHOLDS = {
@@ -70,6 +72,13 @@ export const THRESHOLDS = {
   referenceRebuildFailures: 3,
   /** An inbox event that has failed to apply since this long ago, still retrying or failed for good, fails health. */
   inboxStuckFailMs: 30 * 60_000,
+  /** A path whose queue age has stayed over its target this long warns, and this long fails (src/db/path-meter.ts PATHS). */
+  pathQueueWarnMs: 5 * 60_000,
+  pathQueueFailMs: 15 * 60_000,
+  /** A path whose round trips per unit have stayed over twice its budget this long warns. */
+  pathTripsMs: 10 * 60_000,
+  /** A path's minutes count only while its latest is at most this old: a process that stopped writing is another check's. */
+  pathStaleMs: 3 * 60_000,
 } as const;
 
 export type CheckState = "ok" | "warn" | "fail";
@@ -86,7 +95,7 @@ export type Check = {
   /** The repo a check is about; viewers who cannot see the repo do not see the check. */
   repo?: string;
   /** Checks of one kind that /healthz/checks reports as one entry with counts, so no repo or environment name leaves the server. */
-  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes";
+  group?: "workers" | "sync-repos" | "deadlines" | "steps" | "workflows" | "reference-hashes" | "paths";
   /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear it. */
   ackStep?: string;
   /** Set on a warning an operator clears by acknowledging it (other than deadline stops and crash-limit ends). */
@@ -887,8 +896,106 @@ async function referenceHashesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   return out.length ? out : [ok("reference-hashes", "/pipeline", { group: "reference-hashes" })];
 }
 
+/**
+ * Since when the minutes of one path (oldest first) have met `over` without a break, up to the latest, which is at most
+ * THRESHOLDS.pathStaleMs old; null when the latest does not meet it, or is older. A gap of more than one missing minute (the path
+ * did not run) breaks the run.
+ */
+export function overSince(rows: readonly PathStatRow[], over: (r: PathStatRow) => boolean, nowMs: number): string | null {
+  const ms = (m: string): number => Date.parse(`${m}:00Z`);
+  const last = rows.at(-1);
+  if (!last || nowMs - ms(last.minute) > THRESHOLDS.pathStaleMs || !over(last)) return null;
+  let start = last.minute;
+  for (let i = rows.length - 2; i >= 0; i--) {
+    const r = rows[i]!;
+    if (ms(start) - ms(r.minute) > 2 * 60_000 || !over(r)) break;
+    start = r.minute;
+  }
+  return start;
+}
+
+/** A path minute's queue age: the larger of its p95 and the oldest unit it left waiting. */
+const queueAge = (r: PathStatRow): number => Math.max(r.queue_p95_ms, r.queue_oldest_ms);
+const seconds = (ms: number): string => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : ms < 120_000 ? `${Math.round(ms / 1000)} s` : minutes(ms));
+
+/** The minutes of each path in HealthFacts.paths, oldest first. */
+function pathRows(f: HealthFacts): Map<string, PathStatRow[]> {
+  const out = new Map<string, PathStatRow[]>();
+  for (const r of f.paths) if (pathDef(r.scope)) (out.get(r.scope) ?? out.set(r.scope, []).get(r.scope)!).push(r);
+  return out;
+}
+
+/**
+ * Each path with a queue-age target (src/db/path-meter.ts PATHS): its queue age (the larger of the p95 of the units it handled and
+ * the oldest it left waiting) has been over the target in every minute for THRESHOLDS.pathQueueWarnMs (warn) or
+ * THRESHOLDS.pathQueueFailMs (fail). Ok otherwise, with the latest minute's age as its text.
+ */
+async function pathQueueChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const rows = pathRows(f);
+  return Object.entries(PATHS).filter(([, d]) => d.targetMs !== null).map(([path, d]) => {
+    const id = `path-queue:${path}`, mine = rows.get(path) ?? [], target = d.targetMs!;
+    const since = overSince(mine, (r) => queueAge(r) > target, nowMs);
+    const forMs = since === null ? 0 : nowMs - Date.parse(`${since}:00Z`);
+    const last = mine.at(-1);
+    if (since === null || forMs < THRESHOLDS.pathQueueWarnMs) {
+      return ok(id, "/pipeline", { group: "paths", ...(last && nowMs - Date.parse(`${last.minute}:00Z`) <= THRESHOLDS.pathStaleMs && { text: `${path}: queue age ${seconds(queueAge(last))} (target ${seconds(target)})` }) });
+    }
+    const worst = Math.max(...mine.filter((r) => r.minute >= since).map(queueAge));
+    return {
+      id, group: "paths", state: forMs >= THRESHOLDS.pathQueueFailMs ? "fail" : "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
+      text: `${path}: the queue age has been over its target of ${seconds(target)} for ${minutes(forMs)}, up to ${seconds(worst)} (units: ${d.units})`,
+      brief: "Work waits longer than its target",
+    } satisfies Check;
+  });
+}
+
+/** Each path with a round-trip budget whose minutes with units have used over twice the budget per unit for THRESHOLDS.pathTripsMs (warn). */
+async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const out: Check[] = [];
+  for (const [path, mine] of pathRows(f)) {
+    const d = pathDef(path)!;
+    if (d.budget === null) continue;
+    const perUnit = (r: PathStatRow): number => r.round_trips / r.units;
+    const since = overSince(mine.filter((r) => r.units > 0), (r) => perUnit(r) > 2 * d.budget!, nowMs);
+    if (since === null || nowMs - Date.parse(`${since}:00Z`) < THRESHOLDS.pathTripsMs) continue;
+    const run = mine.filter((r) => r.minute >= since && r.units > 0);
+    const trips = run.reduce((n, r) => n + r.round_trips, 0), units = run.reduce((n, r) => n + r.units, 0);
+    out.push({
+      id: `path-trips:${path}`, group: "paths", state: "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
+      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit (units: ${d.units}) for ${minutes(nowMs - Date.parse(`${since}:00Z`))}, over twice its budget of ${d.budget}`,
+      brief: "A path costs more database round trips than it should",
+    });
+  }
+  return out.length ? out : [ok("path-trips", "/pipeline", { group: "paths" })];
+}
+
+/** Webhook deliveries the delivery checks found failed in the last hour (src/github/deliveries.ts), by status (warn). */
+async function webhookFailuresCheck({ f }: CheckCtx): Promise<Check[]> {
+  const n = f.webhookFailed.reduce((k, r) => k + r.n, 0);
+  if (!n) return [ok("webhook-failures", "/pipeline")];
+  return [{
+    id: "webhook-failures", state: "warn", since: null, count: n, to: "/pipeline", brief: "Webhook deliveries failed",
+    text: `${n} webhook deliver${n === 1 ? "y" : "ies"} failed in the last hour (${f.webhookFailed.map((r) => `${r.n}× ${r.status}`).join(", ")}); each is asked for again up to three attempts, and the next sync run polls`,
+  }];
+}
+
+/**
+ * The p99 of the time from GitHub's creation of an item to its `opened` event in the core, over the items opened in the last hour:
+ * ok with it as the text, warn when it passes the new-items path's target.
+ */
+async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
+  const xs = [...f.newItemLatencies].sort((a, b) => a - b);
+  if (!xs.length) return [ok("new-item-latency", "/pipeline")];
+  const p99 = xs[Math.min(xs.length - 1, Math.ceil(0.99 * xs.length) - 1)]!;
+  const target = PATHS["new-items"]!.targetMs!;
+  const text = `New items reached the core ${seconds(p99)} after GitHub created them (p99 of ${xs.length} in the last hour)`;
+  return [p99 > target
+    ? { id: "new-item-latency", state: "warn", since: null, count: xs.length, to: "/pipeline", brief: "New items reach AutoCraft late", text: `${text}, over the target of ${seconds(target)}` }
+    : ok("new-item-latency", "/pipeline", { text, count: xs.length })];
+}
+
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

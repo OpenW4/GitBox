@@ -112,6 +112,9 @@ const ALLOWED: Record<string, string> = {
   "db/open.ts:kysely": SETUP,
   "db/open.ts:bySync": KEYED,
   "db/open.ts:proc": SETUP,
+  // The per-path minutes the process writes (or hands to the runner) for all its jobs at once: added up across jobs by design.
+  "db/path-meter.ts:entries": PROCESS,
+  "db/path-meter.ts:rounds": ALS,
   "db/pg-triggers.ts:stamp": CACHE,
   "db/pg-triggers.ts:newerSaid": PROCESS,
   "db/plan-triggers.ts:inputs": CACHE,

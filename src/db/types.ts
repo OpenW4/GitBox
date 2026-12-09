@@ -612,6 +612,11 @@ export interface DbStats {
   round_trips: Generated<number>;
   ms: Generated<number>;
   calls: Generated<number>;
+  units: Generated<number>;
+  queue_p95_ms: Generated<number>;
+  queue_oldest_ms: Generated<number>;
+  loop_use: Generated<number>;
+  idle_rtt_ms: Generated<number>;
 }
 
 export interface DecisionChoices {
@@ -4112,7 +4117,7 @@ export const COLUMNS = {
   conversation_includes: ["repo", "number", "source", "by", "at", "sent_turn"],
   conversation_turns: ["id", "repo", "number", "kind", "login", "at", "body", "block", "status", "error", "notes", "seq", "claim", "claimed_at", "progress", "conversation_id", "ended_at"],
   conversations: ["repo", "number", "item_block", "item_sig", "created_at", "created_by"],
-  db_stats: ["scope", "minute", "statements", "round_trips", "ms", "calls"],
+  db_stats: ["scope", "minute", "statements", "round_trips", "ms", "calls", "units", "queue_p95_ms", "queue_oldest_ms", "loop_use", "idle_rtt_ms"],
   decision_choices: ["id", "decision_id", "repo", "number", "turn_id", "stamp", "seen", "source", "drafts", "added", "pick", "state", "created_at", "asked_by"],
   decision_claims: ["decision_id", "login", "since", "at"],
   decision_comments: ["id", "decision_id", "login", "at", "body", "via"],

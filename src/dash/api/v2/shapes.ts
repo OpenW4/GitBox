@@ -414,7 +414,7 @@ export type MonitorFinding = {
   outside?: { items: ItemKey[]; count: number };
 };
 /** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items, the Task Runners that can take their work or, for staff, the comment-to-command latency. */
-export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners" | "commands";
+export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners" | "commands" | "paths";
 /** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
 export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };
 /** Capacity (staff only): Task Runners and call slots, model calls waiting and the oldest wait, build and workspace pod room. */
@@ -429,13 +429,30 @@ export type MonitorCapacity = {
  */
 export type MonitorCommands = { since: string; n: number; p50Seconds: number | null; p90Seconds: number | null };
 /**
+ * One path's cost and queue age over the monitor's window (staff only; src/db/path-meter.ts): its rounds, the units they handled,
+ * their database statements, round trips and time, those per unit (null with no unit), the largest p95 queue age and oldest
+ * waiting unit of any minute, the latest minute's queue age (null when its latest minute is over 3 minutes old), its target and
+ * round-trip budget per unit (null: none), and whether the latest minute was over the target.
+ */
+export type MonitorPath = {
+  path: string; rounds: number; units: number; statements: number; roundTrips: number; dbMs: number;
+  perUnit: { statements: number | null; roundTrips: number | null; dbMs: number | null };
+  queueP95Ms: number; oldestMs: number; latestAgeMs: number | null; targetMs: number | null; budget: number | null; overTarget: boolean;
+};
+/** A process role's latest minute (staff only): its event-loop use (0 to 1) and an idle `SELECT 1` round trip (null: none taken), the largest of its processes. */
+export type MonitorProcess = { role: string; minute: string; loopUse: number; idleRttMs: number | null };
+/**
  * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
  * repo's train line, the reader's own work with what each item waits on now and the Task Runners that can take it, and, for staff,
- * the capacity line and the comment-to-command latency. Findings tied to no repo (health), rate drops, Task Runner waits, the capacity line and `commands` are staff only (`commands` is null when its read failed). `unread`: what could not be read for this answer, so problems may be missing.
+ * the capacity line, the comment-to-command latency, and the per-path cost and queue age and process health lines. Findings tied to no repo (health), rate drops, Task Runner waits, the capacity line, `commands`, `paths` and `processes` are staff only (`commands` is null when its read failed). `unread`: what could not be read for this answer, so problems may be missing.
  */
 export type MonitorResponse = {
   now: string; repo: string | null; since: string | null; findings: MonitorFinding[]; trains: MonitorTrain[]; unread: MonitorUnread[]; capacity: MonitorCapacity | null;
   commands: MonitorCommands | null;
+  /** Staff only (null otherwise, or when the read failed): each path's cost and queue age since `since`, else over the last 15 minutes, most database time first. */
+  paths: MonitorPath[] | null;
+  /** Staff only (null otherwise, or when the read failed): each process role's latest event-loop use and idle round trip. */
+  processes: MonitorProcess[] | null;
   you: MonitorYou;
 };
 /** One of the reader's open items: its state, since when it is in it, and what its work waits on now (or the state sentence). */
