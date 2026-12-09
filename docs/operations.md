@@ -419,6 +419,7 @@ The move (`autocraft migrate`, also run at the first start of 1.3.0, before the 
 | `tokens`, `tokens revoke <id>` | `list_tokens`, `revoke_token` | Your MCP Connector tokens: list, revoke. |
 | `runners`, `runners rename <id> "<name>"`, `runners settings <id\|name> --max-calls N`, `runners revoke <id>` | `list_runners`, `rename_runner`, `set_runner_settings`, `revoke_runner` | Your Task Runners: list, rename, set one's Max calls at once (1 to 64), remove. |
 | `limits`, `limits set <login> [--workspaces N] [--builds N]` | `list_agent_limits`, `set_agent_limits` | Operators only: agents' per-login limits of live workspaces and build pods at once, and setting one login's own (0 clears it). |
+| `discord channel <channel id> [--watched on\|off] [--review on\|off]` | `set_discord_channel` | Operators only: a Discord channel's Watch switch and whether it is a review channel (docs/pipeline.md, Review channels), as the Discord page sets them; audited. |
 | `prompts` | `list_prompts` | The model prompts with their active revisions, and the repos with guidance. |
 | `prompts show <id> [--repo R] [--raw]` | `get_prompt` | A prompt's text form with its locked blocks; `--raw` prints only the text, to save and edit; `repo.guidance --repo R` is a repo's guidance. |
 | `prompts history <id> [--repo R]`, `prompts diff <id> <rev> [<rev>] [--repo R]` | `prompt_history`, `prompt_diff` | Its revisions; the changes between two revisions (a number, `release` or `active`, the default for the second). |

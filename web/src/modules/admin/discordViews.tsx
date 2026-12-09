@@ -48,7 +48,7 @@ export function DiscordView(_: ViewProps) {
   const api = useApi();
   const write = useWrite();
   const [showAll, setShowAll] = useRememberedOpen("discord-channels");
-  const inUse = data ? data.channels.filter((c) => c.watched || c.defaultRepo !== null) : [];
+  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.defaultRepo !== null) : [];
   const shown = data ? (showAll ? data.channels : inUse) : [];
   const guilds = [...new Set(shown.map((c) => c.guildId))];
   return (
@@ -66,9 +66,9 @@ export function DiscordView(_: ViewProps) {
             />
             {data.state === "off" && <p className="mt-2 text-sm text-ink/55">The runner has no Discord token file.</p>}
           </Block>
-          <Block className="mt-4" title="Channels" aside={`${data.channels.filter((c) => c.watched).length} watched`} flush>
+          <Block className="mt-4" title="Channels" aside={`${data.channels.filter((c) => c.watched).length} watched, ${data.channels.filter((c) => c.review).length} review`} flush>
             {data.channels.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">The bot has reported no channels.</div>}
-            {data.channels.length > 0 && !showAll && inUse.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">No channel is watched or has a default repo.</div>}
+            {data.channels.length > 0 && !showAll && inUse.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">No channel is watched, a review channel or has a default repo.</div>}
             <div id="discord-channel-list">
             {guilds.map((g) => (
               <GuildSection key={`${g}:${showAll}`} guildId={g} name={data.channels.find((c) => c.guildId === g)?.guildName ?? "Server"} count={data.channels.filter((c) => c.guildId === g).length} defaultOpen={!showAll}>
@@ -94,7 +94,14 @@ export function DiscordView(_: ViewProps) {
                         <option value="">No default repo</option>
                         {data.repos.map((r) => <option key={r} value={r}>{r}</option>)}
                       </Select>
-                      <Switch on={c.watched} label={`Watch #${c.name ?? c.channelId}`} busy={write.busy === c.channelId} onChange={(on) => void write.run(c.channelId, () => api.discord.setChannel(c.channelId, on)).then(() => refetch())} />
+                      <span className="inline-flex items-center gap-x-5">
+                        <span className="text-2xs text-ink/55" aria-hidden="true">Watch</span>
+                        <Switch on={c.watched} label={`Watch #${c.name ?? c.channelId}`} busy={write.busy === c.channelId} onChange={(on) => void write.run(c.channelId, () => api.discord.setChannel(c.channelId, on)).then(() => refetch())} />
+                      </span>
+                      <span className="inline-flex items-center gap-x-5">
+                        <span className="text-2xs text-ink/55" aria-hidden="true">Review</span>
+                        <Switch on={c.review} label={`Review channel #${c.name ?? c.channelId}`} busy={write.busy === `review:${c.channelId}`} onChange={(on) => void write.run(`review:${c.channelId}`, () => api.discord.setChannelReview(c.channelId, on)).then(() => refetch())} />
+                      </span>
                     </li>
                     </Fragment>
                   ))}

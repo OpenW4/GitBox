@@ -765,6 +765,7 @@ export interface DiscordChannels {
   category_id: string | null;
   panel_message: string | null;
   viewable: Generated<number>;
+  review: Generated<number>;
 }
 
 export interface DiscordEvents {
@@ -850,6 +851,14 @@ export interface DiscordReplies {
   quoted_hash: string | null;
   channel_hash: string;
   sealed: string;
+}
+
+export interface DiscordReviewStarts {
+  author: string;
+  repo: string;
+  number: number;
+  head: string | null;
+  at: string;
 }
 
 export interface DiscordRoleGrants {
@@ -3601,6 +3610,7 @@ export interface DB {
   discord_mentions: DiscordMentions;
   discord_optouts: DiscordOptouts;
   discord_replies: DiscordReplies;
+  discord_review_starts: DiscordReviewStarts;
   discord_role_grants: DiscordRoleGrants;
   discord_status: DiscordStatus;
   discord_verify_flows: DiscordVerifyFlows;
@@ -3869,6 +3879,7 @@ export interface DB {
   "main.discord_mentions": DiscordMentions;
   "main.discord_optouts": DiscordOptouts;
   "main.discord_replies": DiscordReplies;
+  "main.discord_review_starts": DiscordReviewStarts;
   "main.discord_role_grants": DiscordRoleGrants;
   "main.discord_status": DiscordStatus;
   "main.discord_verify_flows": DiscordVerifyFlows;
@@ -4129,7 +4140,7 @@ export const COLUMNS = {
   discord_alert_msgs: ["decision_id", "user_hash", "sealed", "choices_id", "sent_at", "workflow_id", "rec_at"],
   discord_alerts: ["user_hash", "sealed", "created_at"],
   discord_categories: ["category_id", "guild_id", "name", "position"],
-  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable"],
+  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review"],
   discord_events: ["at", "kind"],
   discord_filed: ["repo", "number", "login", "reporter", "at"],
   discord_filing_repos: ["name", "owner", "added_by", "added_at"],
@@ -4141,6 +4152,7 @@ export const COLUMNS = {
   discord_mentions: ["msg_hash", "channel_hash", "repo", "number", "sealed", "signal"],
   discord_optouts: ["user_hash", "opted_out_at"],
   discord_replies: ["ping_hash", "quoted_hash", "channel_hash", "sealed"],
+  discord_review_starts: ["author", "repo", "number", "head", "at"],
   discord_role_grants: ["id", "user_sealed", "user_hash", "login", "requested_at", "result", "done_at"],
   discord_status: ["id", "state", "detail", "at"],
   discord_verify_flows: ["flow_hash", "step", "state_hash", "verifier", "user_sealed", "user_hash", "login", "grant_id", "expires_at"],

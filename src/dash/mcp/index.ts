@@ -15,6 +15,7 @@ import { MAX_CALLS_MAX } from "../../remote/max-calls.ts";
 import { parseItemRef } from "../api/item-ref.ts";
 import * as v2Queue from "../api/v2/queue.ts";
 import * as adm from "../api/admin.ts";
+import * as discordApi from "../api/discord.ts";
 import { AccessError, AGENT_LIMIT, listAccess, setAgentLimits } from "../../access.ts";
 import { mergeSettingsOf, takeoverHoursText } from "../../merge/settings.ts";
 import { MERGE_CHECK_NAME } from "../../item/contract.ts";
@@ -656,6 +657,23 @@ export const ACCESS_LIMIT_TOOLS = [
     inputSchema: {
       type: "object", additionalProperties: false, required: ["login"],
       properties: { login: { type: "string", description: "The GitHub login on the access list." }, workspaces: AGENT_LIMIT_ARG("live agent workspaces"), builds: AGENT_LIMIT_ARG("agent build pods at once") },
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+] as const;
+
+/** Offered to operators only: a Discord channel's switches, as the Discord admin page sets them (src/dash/api/discord.ts putChannel). */
+export const DISCORD_TOOLS = [
+  {
+    name: "set_discord_channel",
+    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands) and review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them). A thread or forum post counts under its parent channel. Audited, with via mcp.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["channel_id"],
+      properties: {
+        channel_id: { type: "string", description: "The Discord channel id, as `autocraft-server discord channels` or the Discord page lists it." },
+        watched: { type: "boolean", description: "Watch the channel (true) or stop (false); left out, it stays." },
+        review: { type: "boolean", description: "Make it a review channel (true) or not (false); left out, it stays." },
+      },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -2146,6 +2164,21 @@ async function setAgentLimitsTool(env: McpEnv, raw: unknown): Promise<ToolResult
   return { text: `${r.changed ? "Set" : "Unchanged"}: ${r.login}.\n\n${agentLimitsText(await agentLimits(env.db))}` };
 }
 
+/** set_discord_channel: PUT /api/admin/discord/channel, audited with via mcp. */
+async function setDiscordChannel(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  requireCommands(env);
+  const o = objectArgs(raw, ["channel_id", "watched", "review"]);
+  if (typeof o.channel_id !== "string" || !o.channel_id.trim()) throw new BadArgs(`missing argument "channel_id"`);
+  if (o.watched === undefined && o.review === undefined) throw new BadArgs(`give watched or review`);
+  for (const k of ["watched", "review"] as const) if (o[k] !== undefined && typeof o[k] !== "boolean") throw new BadArgs(`${k} must be true or false`);
+  const user = await env.user(true);
+  if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
+  const id = o.channel_id.trim();
+  const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }) } }), { via: "mcp" });
+  const c = setup.channels.find((x) => x.channelId === id);
+  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}.` : `Set: ${id}.` };
+}
+
 /** check_prompt: POST /api/prompts/:id/check, or POST /api/repos/:repo/guidance/check with repo. */
 async function checkPromptTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const a = args(raw, { id: "id", repo: "repo", body: "body", note: "text", base_rev: "count" }, ["id", "body"]);
@@ -2231,6 +2264,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "revoke_runner": return await revokeRunner(env, raw);
       case "list_agent_limits": return await listAgentLimits(env, raw);
       case "set_agent_limits": return await setAgentLimitsTool(env, raw);
+      case "set_discord_channel": return await setDiscordChannel(env, raw);
       default: {
         const tool = typeof name === "string" ? aw.toolOf(name) : null;
         if (tool) return await workspaceToolCall(env, tool, raw);
@@ -2298,7 +2332,7 @@ export const external = (msg: Msg): boolean => msg.method === "tools/call" && (m
 export type McpServerDef = { name: string; title: string; instructions?: string; tools: readonly unknown[]; call: (name: unknown, args: unknown) => Promise<ToolResult> };
 
 /** Destructive tools of tokens and Task Runners: listed and allowed only to a credential that sends commands, like the cancel and settings tools. */
-const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits"]);
+const NEEDS_COMMANDS: ReadonlySet<string> = new Set(["revoke_token", "revoke_runner", "rename_runner", "set_runner_settings", "set_agent_limits", "set_discord_channel"]);
 
 /** The reply to one JSON-RPC message for `server` (initialize, ping, tools/list, tools/call), or null for a notification or a response. */
 export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | null> {
@@ -2329,7 +2363,7 @@ export async function mcpReply(server: McpServerDef, msg: Msg): Promise<Reply | 
 }
 
 /** Every tool the server may offer, whoever asks: the CLI maps each one or lists it as MCP-only (test/autocraft-cli-layout.test.ts). */
-const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS, ...ACCESS_LIMIT_TOOLS];
+const ALL_TOOLS = [...TOOLS, ...WORKFLOW_READ_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...MERGE_REPORT_TOOLS, ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...TOKEN_MAKE_TOOLS, ...RUNNER_TOOLS, ...RUN_TOOLS, ...MODEL_CALL_TOOLS, ...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...PROMPT_READ_TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKSPACE_TOOLS, ...ACCESS_LIMIT_TOOLS, ...DISCORD_TOOLS];
 export const ALL_TOOL_NAMES: readonly string[] = ALL_TOOLS.map((t) => t.name);
 /** The tools that write: their annotations say so. */
 const WRITE_TOOLS: ReadonlySet<string> = new Set(ALL_TOOLS.filter((t) => t.annotations.readOnlyHint === false).map((t) => t.name));
@@ -2358,6 +2392,7 @@ export const TOOL_ROUTES: Readonly<Record<string, readonly string[]>> = {
   set_runner_settings: ["POST /api/runners/settings"],
   revoke_runner: ["POST /api/runners/revoke"],
   set_agent_limits: ["POST /api/access/limits"],
+  set_discord_channel: ["PUT /api/admin/discord/channel"],
   set_my_settings: ["PUT /api/me/settings"],
   pick_model_call: ["POST /api/model-queue/:id/pick"],
   unpick_model_call: ["POST /api/model-queue/:id/unpick"],
@@ -2380,6 +2415,6 @@ export async function handleMcp(env: McpEnv, msg: Msg): Promise<Reply | null> {
       + MODEL_CALL_INSTRUCTIONS + (steers ? MODEL_PICK_INSTRUCTIONS : "") + (workspaces ? WORKSPACE_INSTRUCTIONS : ""),
     tools: [...TOOLS, ...WORKFLOW_READ_TOOLS, ...(env.canAnswer && steers ? [...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS] : []), ...(env.run ? RUN_TOOLS : []),
       ...MODEL_CALL_TOOLS, ...(steers ? [...MODEL_PICK_TOOLS, ...SETTINGS_TOOLS, ...MERGE_REPORT_TOOLS] : []), ...PROMPT_READ_TOOLS, ...(steers ? PROMPT_EDIT_TOOLS : []),
-      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS, ...(workspaces ? WORKSPACE_TOOLS : []), ...(role === "operator" ? ACCESS_LIMIT_TOOLS : [])].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
+      ...WORK_READ_TOOLS, ...TOKEN_TOOLS, ...(steers && env.credential === "connector" ? TOKEN_MAKE_TOOLS : []), ...RUNNER_TOOLS, ...(workspaces ? WORKSPACE_TOOLS : []), ...(role === "operator" ? [...ACCESS_LIMIT_TOOLS, ...DISCORD_TOOLS] : [])].filter((t) => !NEEDS_COMMANDS.has(t.name) || (env.canAnswer && steers)), call: (name, raw) => callTool(env, name, raw),
   }, msg);
 }

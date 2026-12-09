@@ -246,6 +246,8 @@ export const SETTINGS = {
   discordReactEmoji: reg<string | null>("discord_react_emoji", "text", null, { owner: "discord" }, (r) => (r ? r : null)),
   discordReact: reg("discord_react", "bool", true, { owner: "discord" }, (r) => r !== "off"),
   discordContact: reg("discord_contact", "text", "", { owner: "discord" }, (r) => r ?? ""),
+  /** The reviews one person may start from Discord review channels in 24 hours (src/discord/review-channel.ts); 0 starts none. */
+  discordReviewsPerDay: reg("discord_reviews_per_day", "int", 20, { owner: "discord" }, (r) => intIn(r, 0, 1000, 20)),
   /** The raw `remote_models` object (model families per tier and effort floors); the runners module checks and applies it. */
   remoteModels: reg<Record<string, unknown>>("remote_models", "json", {}, { owner: "runners" }, (r) => { const v = jsonOf(r); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}; }),
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),

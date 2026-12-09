@@ -3003,7 +3003,7 @@ CREATE TABLE IF NOT EXISTS security_fix_log (
 );
 
 -- Discord mentions (optional feature, see docs/pipeline.md). Channels are what the bot reports; `watched` is the operators' choice.
--- A thread or forum post has `parent_id` set and counts under its parent's `watched`; the admin page lists parents only.
+-- A thread or forum post has `parent_id` set and counts under its parent's `watched` and `review`; the admin page lists parents only.
 CREATE TABLE IF NOT EXISTS discord_channels (
   channel_id TEXT PRIMARY KEY,
   guild_id TEXT NOT NULL,
@@ -3015,7 +3015,8 @@ CREATE TABLE IF NOT EXISTS discord_channels (
   position INTEGER,                   -- Discord's sort key within its category; NULL until the bot next connects
   category_id TEXT,                   -- the channel's category (discord_categories), not the thread parent
   panel_message TEXT,                 -- the bot's issue panel message in this channel (src/discord/panel.ts), edited in place on re-post
-  viewable INTEGER NOT NULL DEFAULT 1 -- 0 when the bot lacks View Channel there (src/discord/perms.ts); the admin page omits such channels unless watched
+  viewable INTEGER NOT NULL DEFAULT 1, -- 0 when the bot lacks View Channel there (src/discord/perms.ts); the admin page omits such channels unless watched or a review channel
+  review INTEGER NOT NULL DEFAULT 0   -- 1: a review channel (src/discord/review-channel.ts): people without write access post their own items there to have them reviewed
 );
 -- Channel categories (type 4), for ordering the admin list like Discord's sidebar.
 CREATE TABLE IF NOT EXISTS discord_categories (
@@ -3089,6 +3090,19 @@ CREATE TABLE IF NOT EXISTS discord_follow_posts (
   at TEXT NOT NULL,
   PRIMARY KEY (target_hash, repo, number)
 ) WITHOUT ROWID;
+
+-- The reviews a review channel started (src/discord/review-channel.ts), counted against `discord_reviews_per_day` per poster. `author` is
+-- the keyed hash of the poster's Discord user id; `head` the pull request head the review started at (NULL for an issue). Rows older
+-- than a day are removed as new ones are counted, and a deletion request by user id removes the poster's rows.
+CREATE TABLE IF NOT EXISTS discord_review_starts (
+  author TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS discord_review_starts_author ON discord_review_starts (author, at);
+CREATE INDEX IF NOT EXISTS discord_review_starts_at ON discord_review_starts (at);
 
 -- Discord accounts linked to dashboard logins (src/discord/links.ts). `user_hash` is a keyed hash of the Discord user id; the id
 -- itself is never stored. `source` says how the link was made: code (a dashboard user's `/autocraft account action:link` code; only these run
