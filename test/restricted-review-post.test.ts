@@ -6,7 +6,7 @@ import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { ensureItemRow, loadItemRow, writeItemRow } from "../src/data/item/index.ts";
 import type { Exec } from "../src/github/exec.ts";
-import { loadOwners } from "../src/owners.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
 import { testDatabase } from "./test-db.ts";
 
 const AT = "2026-12-09T10:00:00.000Z";
@@ -14,11 +14,11 @@ const item = { repo: "demo", number: 7 };
 const LEE = { login: "lee", at: AT, via: "discord" as const };
 
 test("a restricted review posts with its author's authorization, never as the app, and nothing without one", async () => {
-  loadOwners(() => ({ rows: [{ name: "demo", owner: "acme" }], home: "acme" }));
   const t = await testDatabase();
   const db = await t.open({ app: true });
   await db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('demo', 'op', ?, 1)").run(AT);
   await db.prepare("INSERT INTO repos (name, owner, default_branch, visibility) VALUES ('demo', 'acme', 'main', 'public')").run();
+  await reloadRepoOwners(db);
   await db.prepare("INSERT INTO items (repo, number, kind, state, head_oid, author, title) VALUES ('demo', 7, 'pr', 'OPEN', 'aaa', 'lee', 'Fix it')").run();
   await db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
   await ensureItemRow(db, item, "pr", AT);
