@@ -3078,10 +3078,11 @@ CREATE TABLE IF NOT EXISTS discord_follows (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS discord_follows_item ON discord_follows (repo, number);
 CREATE INDEX IF NOT EXISTS discord_follows_channel ON discord_follows (channel_hash);
--- What the bot last posted about each item a target follows (src/discord/results.ts), so a restart posts nothing twice. `status_hash` is a
--- hash of the status line last posted; `result_key` the workflow id and recommendation time of the result last posted, `result_hash`
--- a hash of its text and `link_hash` of its GitHub link; `sealed` the result message's id sealed with the target and item (keys.ts),
--- '' when none. No message text. A row goes once its (target, item) row in `discord_follows` is gone.
+-- What the bot last showed about each item a target follows (src/discord/results.ts), so a restart posts nothing twice. `status_hash` is
+-- a hash of the item's line in the target's status message; `result_key` the key of the question last posted (`q:` and a hash of its
+-- recommendation line and parts) or of the finish (`end:merged`, `end:closed`), `result_hash` a hash of the question's text and
+-- `link_hash` of its GitHub link; `sealed` the question's or finish's message id sealed with the target and item (keys.ts), '' when
+-- none. No message text. A row goes once its (target, item) row in `discord_follows` is gone.
 CREATE TABLE IF NOT EXISTS discord_follow_posts (
   target_hash TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -3093,6 +3094,15 @@ CREATE TABLE IF NOT EXISTS discord_follow_posts (
   sealed TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL,
   PRIMARY KEY (target_hash, repo, number)
+) WITHOUT ROWID;
+-- The one status message of each follow target (src/discord/results.ts): a line per followed item, edited in place as they change.
+-- `sealed` is the message id sealed with the target (keys.ts), `content_hash` a hash of what it shows, `at` its last post or edit. No
+-- message text. A row goes once its target has no row in `discord_follows`.
+CREATE TABLE IF NOT EXISTS discord_follow_status (
+  target_hash TEXT PRIMARY KEY,
+  sealed TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  at TEXT NOT NULL
 ) WITHOUT ROWID;
 
 -- The reviews a review channel started (src/discord/review-channel.ts), counted against `discord_reviews_per_day` per poster. `author` is

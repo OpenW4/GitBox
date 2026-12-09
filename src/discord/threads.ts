@@ -8,7 +8,8 @@
 // Rows go with their thread, the channel the command was sent in, the bot's reply, a deletion request by user id, or once no command
 // has named the item there for FOLLOW_KEEP_DAYS.
 //
-// The status changes and results of the followed items are posted by src/discord/results.ts, through sendToFollow. A command's
+// The work on the followed items is shown by src/discord/results.ts, through sendToFollow: one status message per target, edited in
+// place as the items change, and a new post only for a question or a finish (merged, closed). A command's
 // answer and its follow are made by answerAndFollow: at once for a command the parser reads, and by the late reply (reply-v2.ts)
 // for one a model reads after the request returned.
 import * as dc from "../data/discord/index.ts";
@@ -34,6 +35,8 @@ export const threadTarget = (keys: DiscordKeys, threadId: string): string => key
 export const replyTarget = (keys: DiscordKeys, messageId: string): string => keys.hash("message", messageId);
 /** What a result post's seal is bound to (results.ts): its target and item. */
 export const resultAad = (p: { targetHash: string; repo: string; number: number }): string => `result:${p.targetHash}:${p.repo}#${p.number}`;
+/** What a target's status message's seal is bound to (results.ts): its target. */
+export const statusAad = (targetHash: string): string => `status:${targetHash}`;
 
 /** Groups rows by target; a target whose seal does not open is left out. */
 export function followsOf(keys: DiscordKeys, rows: readonly FollowRow[]): Follow[] {

@@ -802,6 +802,13 @@ export interface DiscordFollowPosts {
   head: Generated<string>;
 }
 
+export interface DiscordFollowStatus {
+  target_hash: string;
+  sealed: string;
+  content_hash: string;
+  at: string;
+}
+
 export interface DiscordFollows {
   target_hash: string;
   repo: string;
@@ -3629,6 +3636,7 @@ export interface DB {
   discord_filed: DiscordFiled;
   discord_filing_repos: DiscordFilingRepos;
   discord_follow_posts: DiscordFollowPosts;
+  discord_follow_status: DiscordFollowStatus;
   discord_follows: DiscordFollows;
   discord_hidden_repos: DiscordHiddenRepos;
   discord_link_codes: DiscordLinkCodes;
@@ -3901,6 +3909,7 @@ export interface DB {
   "main.discord_filed": DiscordFiled;
   "main.discord_filing_repos": DiscordFilingRepos;
   "main.discord_follow_posts": DiscordFollowPosts;
+  "main.discord_follow_status": DiscordFollowStatus;
   "main.discord_follows": DiscordFollows;
   "main.discord_hidden_repos": DiscordHiddenRepos;
   "main.discord_link_codes": DiscordLinkCodes;
@@ -4177,6 +4186,7 @@ export const COLUMNS = {
   discord_filed: ["repo", "number", "login", "reporter", "at"],
   discord_filing_repos: ["name", "owner", "added_by", "added_at"],
   discord_follow_posts: ["target_hash", "repo", "number", "status_hash", "result_key", "result_hash", "link_hash", "sealed", "at", "head"],
+  discord_follow_status: ["target_hash", "sealed", "content_hash", "at"],
   discord_follows: ["target_hash", "repo", "number", "kind", "channel_hash", "sealed", "command", "login", "at"],
   discord_hidden_repos: ["name", "hidden_by", "hidden_at"],
   discord_link_codes: ["code_hash", "login", "expires_at"],
