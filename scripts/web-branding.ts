@@ -6,8 +6,10 @@
 //   VITE_BRANDING=neutral node scripts/web-branding.ts <dist>
 //
 // Exits 1 with one line per problem when the build is not right for its branding.
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { applyBranding, checkBranding, parseBranding } from "../src/dash/branding.ts";
+import { applyBranding, BRANDING_FILE, checkBranding, parseBranding } from "../src/dash/branding.ts";
 
 const [dist] = process.argv.slice(2);
 if (!dist) {
@@ -16,10 +18,18 @@ if (!dist) {
 }
 try {
   const b = parseBranding(process.env.VITE_BRANDING);
+  // A refused run does not leave its branding recorded: the record goes back to what it was.
+  const record = join(dist, BRANDING_FILE);
+  let before: string | null = null;
+  try { before = readFileSync(record, "utf8"); } catch { /* no record yet */ }
   applyBranding(dist, b, fileURLToPath(new URL("../web/public-neutral", import.meta.url)));
   const problems = checkBranding(dist);
-  for (const p of problems) console.error(`web branding: ${p}`);
-  if (problems.length) process.exit(1);
+  if (problems.length) {
+    if (before === null) rmSync(record, { force: true });
+    else writeFileSync(record, before);
+    for (const p of problems) console.error(`web branding: ${p}`);
+    process.exit(1);
+  }
   console.log(`web branding: ${b.name}`);
 } catch (e) {
   console.error(`web branding: ${(e as Error).message}`);

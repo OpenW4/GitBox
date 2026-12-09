@@ -71,20 +71,24 @@ export function readBranding(webDist: string): Branding {
   return BRANDINGS[name];
 }
 
-const ICON_LINK = /<link\s+rel="(?:icon|apple-touch-icon)"[^>]*>\s*/g;
+/** A link tag whose rel names an icon (icon, shortcut icon, apple-touch-icon, ...), with any attribute order and either quote. */
+const ICON_LINK = /<link(?=\s)(?=[^>]*\srel\s*=\s*(?:"[^"]*\bicon\b[^"]*"|'[^']*\bicon\b[^']*'|icon(?=[\s/>])))[^>]*>\s*/gi;
 
 /**
  * Makes the fresh Vite build in `dist` a build of `b`. Vite copies web/public, the ArtCraft files, into every build, so a
- * neutral build loses them, gets the files of `neutralPublic` (web/public-neutral) and its own icon links in index.html.
+ * neutral build loses them, gets the files of its `publicFiles` from `neutralPublic` (web/public-neutral) and its own icon
+ * links in index.html. A run that throws changes nothing.
  * Both record their branding.
  */
 export function applyBranding(dist: string, b: Branding, neutralPublic: string): void {
   if (b.name === "neutral") {
-    for (const f of BRANDINGS.artcraft.publicFiles) rmSync(join(dist, f), { force: true });
-    for (const f of b.publicFiles) copyFileSync(join(neutralPublic, f), join(dist, f));
+    // Everything that can refuse comes before the first change, so a refused run leaves the dist as it was.
     const index = join(dist, "index.html");
     const html = readFileSync(index, "utf8").replace(ICON_LINK, "");
     if (!html.includes("</head>")) throw new Error(`${index} has no </head>`);
+    for (const f of b.publicFiles) if (!existsSync(join(neutralPublic, f))) throw new Error(`${join(neutralPublic, f)} is missing`);
+    for (const f of BRANDINGS.artcraft.publicFiles) rmSync(join(dist, f), { force: true });
+    for (const f of b.publicFiles) copyFileSync(join(neutralPublic, f), join(dist, f));
     writeFileSync(index, html.replace("</head>", `${iconLinks(b)}\n</head>`));
   }
   writeFileSync(join(dist, BRANDING_FILE), `${JSON.stringify({ branding: b.name })}\n`);
@@ -119,7 +123,8 @@ export function checkBranding(dist: string): string[] {
   const has = (f: string) => files.includes(f) && statSync(join(dist, f)).size > 0;
   const html = readFileSync(join(dist, "index.html"), "utf8");
   for (const [link] of html.matchAll(ICON_LINK)) {
-    const href = /href="([^"]*)"/.exec(link)?.[1] ?? "";
+    const m = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(link);
+    const href = m?.[1] ?? m?.[2] ?? m?.[3] ?? "";
     if (!href.startsWith("data:") && !has(href)) problems.push(`index.html links ${href || "an icon without href"}, which the build does not have`);
   }
   for (const f of b.publicFiles) if (!has(f)) problems.push(`${f} is missing`);

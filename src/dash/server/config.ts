@@ -7,7 +7,6 @@ import { dbTarget } from "../../db/open.ts";
 import { defaultImageCacheDir } from "./images.ts";
 import { envVar } from "../../env.ts";
 import { dashReplicas } from "./util.ts";
-import { readBranding, type Branding } from "../branding.ts";
 
 // The GitHub App that AutoCraft registered through the manifest flow. The
 // private key and client secret leave this object only to sign a JWT or to
@@ -34,7 +33,6 @@ export type Config = {
   baseUrl: string | null;          // null only with dev auth, where every URL the server builds is relative
   dbTarget: string;                // a SQLite path or a postgres:// URL (dbTarget())
   webDist: string;                 // the frontend's build output (web/dist)
-  branding: Branding;              // the branding that build records (src/dash/branding.ts); artcraft when it records none
   devAuth: boolean;
   devPermsFile: string | null;
   devTokenTtlMs: number | null;    // fake provider's access-token lifetime
@@ -175,10 +173,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const trustRaw = envVar("TRUST_PROXY", env) || "0";
   if (!/^[0-9]$/.test(trustRaw)) throw new ConfigError("AUTOCRAFT_TRUST_PROXY must be the number of trusted proxies in front of the server, 0 to 9");
   const webDist = webDistEnv ? resolve(webDistEnv) : DEFAULT_WEB_DIST;
-  let branding: Branding;
-  try { branding = readBranding(webDist); } catch (e) { throw new ConfigError((e as Error).message); }
   return {
-    host, port, baseUrl, devAuth, secrets, secretsFile, webDist, branding,
+    host, port, baseUrl, devAuth, secrets, secretsFile, webDist,
     dbTarget: configuredDb(env),
     devPermsFile: devAuth ? (envVar("DEV_PERMS", env) ?? null) : null,
     devTokenTtlMs: devAuth && envVar("DEV_TOKEN_TTL", env) ? Number(envVar("DEV_TOKEN_TTL", env)) * 1000 || null : null,
