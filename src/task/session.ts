@@ -482,9 +482,10 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
-    d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
+    d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo, o.rows),
-    // A restricted review's call gets no consumers tool (turnCallRequest), so its prompt names none either.
+    // A restricted review's call goes to its author's own machine: it gets no consumers tool (turnCallRequest) and no owner statements
+    // (operators' item-chat messages are not public), so its prompt names none.
     CONSUMER_KINDS.includes(task.kind) && !task.restricted ? d.consumers(db, task.item.repo) : Promise.resolve([]),
     task.kind === "review" ? d.reference(task.item.repo) : Promise.resolve(false),
   ]);

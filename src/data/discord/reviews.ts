@@ -49,8 +49,8 @@ export async function reviewStartsSince(db: Db, author: string, now: string): Pr
 
 /**
  * How many items `author` (keyed hash) started a review of in the last day that went uncounted (`shared` false, for the restricted
- * Task Runner) and whose review is still queued or running: each holds or will hold a call of that runner, which its leased calls
- * alone do not show while the review waits to be claimed.
+ * Task Runner) and whose review is still queued: it will take a call of that runner, which the runner's leased calls do not show
+ * yet. A running review is left out, as its leased calls are already in the runner's count.
  */
 export async function uncountedInFlight(db: Db, author: string, now: string): Promise<number> {
   const q = queryDb(db);
@@ -59,7 +59,7 @@ export async function uncountedInFlight(db: Db, author: string, now: string): Pr
   const items = [...new Map(starts.map((r) => [`${r.repo}#${Number(r.number)}`, [r.repo, Number(r.number)] as [string, number]])).values()];
   let live = 0;
   for (const part of kx.chunks(items)) {
-    const rows = await q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).where("t.kind", "=", "review").where("t.state", "in", ["queued", "running"]).where(kx.refIn(db, "t", part)), { label: "discord.uncountedLive" });
+    const rows = await q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).where("t.kind", "=", "review").where("t.state", "=", "queued").where(kx.refIn(db, "t", part)), { label: "discord.uncountedLive" });
     live += new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`)).size;
   }
   return live;
