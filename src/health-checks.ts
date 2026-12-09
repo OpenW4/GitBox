@@ -747,24 +747,27 @@ async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
 
 /**
  * Events the reducer failed to apply (src/item/events.ts), waiting for their retry or failed for good, while the core is on: their
- * item does not move until one applies or the sweep finds it. Warns while any is stored; fails once the oldest was stored over
- * THRESHOLDS.inboxStuckFailMs ago. The text names its event, its item and its error.
+ * item does not move until one applies or the sweep finds it. One check per repo (and one for re-checks), so a viewer sees those of
+ * the repos they may see. Warns while any is stored; fails once the oldest was stored over THRESHOLDS.inboxStuckFailMs ago. The
+ * text names its event, its item and its error.
  */
 async function coreInboxCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
   if (!f.core.on) return [];
-  const { count, oldest } = await (await import("./data/item/index.ts")).stuckInbox(db);
-  if (!count || !oldest) return [ok("core-inbox", "/pipeline", { group: "steps" })];
-  const e = oldest.event;
-  const item = e && "item" in e ? e.item : null;
-  const what = e ? `The ${e.kind} event${item ? ` on ${itemId(item)}` : " (a re-check)"}` : "An unreadable event";
-  const state = oldest.failedAt ? `failed for good after ${oldest.tries} tries, kept until new code` : `still retrying after ${oldest.tries} tr${oldest.tries === 1 ? "y" : "ies"}`;
-  const others = count > 1 ? `; ${count - 1} other event${count === 2 ? " is" : "s are"} not applied either` : "";
-  return [{
-    id: "core-inbox", state: nowMs - Date.parse(oldest.createdAt) > THRESHOLDS.inboxStuckFailMs ? "fail" : "warn", group: "steps", count, since: oldest.createdAt,
-    ...(item && { repo: item.repo }), to: item ? itemPath(item.repo, item.number) : "/pipeline",
-    text: `${what} has not been applied since ${oldest.createdAt.slice(11, 16)} UTC (${state}): ${clip(oldest.error ?? "no error recorded", 200)}${others}`,
-    brief: "An event was not applied to an item",
-  }];
+  const stuck = await (await import("./data/item/index.ts")).stuckInbox(db);
+  if (!stuck.length) return [ok("core-inbox", "/pipeline", { group: "steps" })];
+  return stuck.map(({ repo, count, oldest }) => {
+    const e = oldest.event;
+    const item = e && "item" in e ? e.item : null;
+    const what = e ? `The ${e.kind} event${item ? ` on ${itemId(item)}` : " (a re-check)"}` : "An unreadable event";
+    const state = oldest.failedAt ? `failed for good after ${oldest.tries} tries, kept until new code` : `still retrying after ${oldest.tries} tr${oldest.tries === 1 ? "y" : "ies"}`;
+    const others = count > 1 ? `; ${count - 1} other event${count === 2 ? " is" : "s are"} not applied either` : "";
+    return {
+      id: repo === null ? "core-inbox" : `core-inbox:${repo}`, state: nowMs - Date.parse(oldest.createdAt) > THRESHOLDS.inboxStuckFailMs ? "fail" : "warn", group: "steps", count, since: oldest.createdAt,
+      ...(repo !== null && { repo }), to: item ? itemPath(item.repo, item.number) : "/pipeline",
+      text: `${what} has not been applied since ${oldest.createdAt.slice(11, 16)} UTC (${state}): ${clip(oldest.error ?? "no error recorded", 200)}${others}`,
+      brief: "An event was not applied to an item",
+    } satisfies Check;
+  });
 }
 
 /**

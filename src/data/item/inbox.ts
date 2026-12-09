@@ -11,9 +11,10 @@ export type InboxRow = { id: number; event: Event; tries: number; nextAt: string
 
 /**
  * Stores events, one row per event (its key, inboxKey): an event that has a row already, a failed one waiting for its retry or a
- * copy sent again, keeps that row, so its retries count on it. Returns each event's row id, in the order of `events`. Call inside
- * the emitter's write transaction. Inside a pipelined write the insert is deferred: the ids are filled once it was sent, which for
- * an insert that travels with the COMMIT is after the commit (read them in afterCommit).
+ * copy sent again, keeps that row, so its retries count on it. Such a row is due again at `nextAt`, also one that had failed for
+ * good, so the drain applies the event when the emitter dies after its commit. Returns each event's row id, in the order of
+ * `events`. Call inside the emitter's write transaction. Inside a pipelined write the insert is deferred: the ids are filled once it
+ * was sent, which for an insert that travels with the COMMIT is after the commit (read them in afterCommit).
  */
 export async function addInbox(db: Db, events: readonly Event[], at: string, nextAt: string): Promise<number[]> {
   if (!events.length) return [];
@@ -22,8 +23,8 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
   // One row per key in a statement: Postgres refuses an upsert that meets one row twice.
   const rows = [...new Map(events.map((e, i) => [keys[i]!, { event: JSON.stringify(e), event_key: keys[i]!, tries: 0, next_at: nextAt, created_at: at }])).values()];
   const insert = (part: typeof rows) => q.k.insertInto("main.item_event_inbox").values(part)
-    // A row of the key is kept as it is; the no-op update returns its id.
-    .onConflict((oc) => oc.column("event_key").doUpdateSet((eb) => ({ event_key: eb.ref("excluded.event_key") })))
+    // A row of the key keeps its tries and error and is due again; the update returns its id.
+    .onConflict((oc) => oc.column("event_key").doUpdateSet((eb) => ({ next_at: eb.ref("excluded.next_at"), failed_at: null })))
     .returning(["id", "event_key"]);
   const ids: number[] = [];
   const byKey = new Map<string, number>();
@@ -59,6 +60,13 @@ export async function inboxTries(db: Db, id: number): Promise<number> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.item_event_inbox").select("tries").where("id", "=", id));
   return Number(r?.tries ?? 0);
+}
+
+/** The row of an event sent without its row id; null when it has none. */
+export async function findInbox(db: Db, event: Event): Promise<{ id: number; tries: number } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.item_event_inbox").select(["id", "tries"]).where("event_key", "=", inboxKey(event)));
+  return r ? { id: Number(r.id), tries: Number(r.tries) } : null;
 }
 
 /** Deletes the row of an event that was applied without its row id (a resend), so it is not applied again or shown as failed. */
@@ -104,20 +112,27 @@ export async function inboxDue(db: Db, now: string): Promise<boolean> {
   return !!(await q.get(q.k.selectFrom("main.item_event_inbox").select("id").where("failed_at", "is", null).where("next_at", "<=", now).limit(1)));
 }
 
-/** The inbox rows that failed to apply: their count, and the oldest (by when it was stored) with its event and error. */
-export type StuckInbox = { count: number; oldest: { event: Event | null; error: string | null; tries: number; createdAt: string; failedAt: string | null } | null };
+/**
+ * The inbox rows of one repo that failed to apply (`repo` null: re-checks, and rows that do not read): their count, and the oldest
+ * (by when it was stored) with its event and error.
+ */
+export type StuckInbox = { repo: string | null; count: number; oldest: { event: Event | null; error: string | null; tries: number; createdAt: string; failedAt: string | null } };
 
-/** The rows whose event failed to apply: failed for good (its retries ran out), or waiting for a retry. */
-export async function stuckInbox(db: Db): Promise<StuckInbox> {
+/** The rows whose event failed to apply, failed for good (its retries ran out) or waiting for a retry, by repo: the oldest first. */
+export async function stuckInbox(db: Db): Promise<StuckInbox[]> {
   const q = queryDb(db);
-  const base = q.k.selectFrom("main.item_event_inbox").where((eb) => eb.or([eb("failed_at", "is not", null), eb("tries", ">", 0)]));
-  const [n, r] = await Promise.all([
-    q.get(base.select((eb) => eb.fn.countAll<number>().as("n"))),
-    q.get(base.select(["event", "error", "tries", "created_at", "failed_at"]).orderBy("created_at").orderBy("id").limit(1)),
-  ]);
-  let event: Event | null = null;
-  try { event = r ? JSON.parse(r.event) as Event : null; } catch { event = null; }
-  return { count: Number(n?.n ?? 0), oldest: r ? { event, error: r.error, tries: Number(r.tries), createdAt: r.created_at, failedAt: r.failed_at } : null };
+  const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["event", "error", "tries", "created_at", "failed_at"])
+    .where((eb) => eb.or([eb("failed_at", "is not", null), eb("tries", ">", 0)])).orderBy("created_at").orderBy("id"));
+  const repos = new Map<string | null, StuckInbox>();
+  for (const r of rows) {
+    let event: Event | null = null;
+    try { event = JSON.parse(r.event) as Event; } catch { event = null; }
+    const repo = event && "item" in event ? event.item.repo : null;
+    const seen = repos.get(repo);
+    if (seen) seen.count++;
+    else repos.set(repo, { repo, count: 1, oldest: { event, error: r.error, tries: Number(r.tries), createdAt: r.created_at, failedAt: r.failed_at } });
+  }
+  return [...repos.values()];
 }
 
 /** Failed rows due again at `now` (new code may apply them). Returns how many. */

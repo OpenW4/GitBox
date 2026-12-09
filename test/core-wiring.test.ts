@@ -24,7 +24,7 @@ import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
 import { drainInbox, emit } from "../src/item/events.ts";
-import { loadItemRow, questionsOf } from "../src/data/item/index.ts";
+import { addInbox, loadItemRow, questionsOf, removeInbox, retryInbox } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
@@ -34,7 +34,7 @@ import { StoppedError } from "../src/agents/call.ts";
 import { loadEvalFacts } from "../src/data/eval/index.ts";
 import { detect } from "../src/eval/detect.ts";
 import { queryDb } from "../src/db/query-db.ts";
-import { computeChecks } from "../src/health-checks.ts";
+import { computeChecks, THRESHOLDS } from "../src/health-checks.ts";
 
 /** The event inbox's rows, oldest first. */
 async function inboxRows(db: Db): Promise<{ id: number; tries: number; error: string | null }[]> {
@@ -135,7 +135,7 @@ test("a do run that ends failed with a cannot of no detail asks a question with 
     const task = await insertTask(db, { item, kind: "do", scope: "push", pushes: true, instruction: "Fix the export", trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
     assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
-    // A run end written before do kept only a protected file's cannot: a rule whose text is its detail, and no detail.
+    // A run end as written while do still kept any cannot: here a rule whose text is its detail, and no detail.
     const cannot = { rule: "human-review" } as CannotBlock;
     assert.ok(await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "the session stopped", result: { summary: "the session stopped" }, cannot }, { at: START }));
     await taskStep(db, START, {}, { taskId: task.id });
@@ -173,7 +173,13 @@ test("an event the reducer keeps failing on stays one inbox row and shows in hea
     // Every application of the run's end fails: its history line is refused.
     const raw = await t.open();
     await raw.script("CREATE TRIGGER refuse_end BEFORE INSERT ON item_events WHEN NEW.kind = 'run-ended' BEGIN SELECT RAISE(ABORT, 'refused'); END");
-    const coreInbox = async (nowMs: number) => (await computeChecks(db, nowMs)).find((c) => c.id === "core-inbox");
+    const coreInboxes = async (nowMs: number) => (await computeChecks(db, nowMs)).filter((c) => c.id === "core-inbox" || c.id.startsWith("core-inbox:"));
+    const coreInbox = async (nowMs: number) => (await coreInboxes(nowMs)).find((c) => c.repo === item.repo || c.state === "ok");
+    // Resends alone, however many, use up none of the row's retries.
+    await taskStep(db, START, {}, { taskId: task.id });
+    const sent = await inboxRows(db);
+    for (let i = 0; i < 4; i++) await taskStep(db, START, {}, { taskId: task.id });
+    assert.deepEqual(await inboxRows(db), sent);
     let tries = 0;
     for (let i = 0; i < 3; i++) {
       // The task step sends the lost end again, and the drain retries the row past its backoff.
@@ -187,10 +193,17 @@ test("an event the reducer keeps failing on stays one inbox row and shows in hea
     assert.equal((await loadTask(db, task.id))?.state, "running");
     const now = Date.now();
     assert.equal((await coreInbox(now))?.state, "warn");
-    const late = await coreInbox(now + 31 * 60_000);
+    const late = await coreInbox(now + THRESHOLDS.inboxStuckFailMs + 1);
     assert.equal(late?.state, "fail");
     assert.match(late?.text ?? "", /app#1/);
     assert.match(late?.text ?? "", /refused/);
+
+    // An older stuck event of another repo has a check of its own, so a viewer who cannot see that repo still sees this one.
+    const old = new Date(0).toISOString();
+    const [other] = await db.write(() => addInbox(db, [{ item: { repo: "other", number: 2 }, at: old, kind: "closed", by: null }], old, old));
+    await retryInbox(db, other!, { tries: 1, nextAt: old, at: old, error: "refused" });
+    assert.deepEqual((await coreInboxes(now)).map((c) => c.repo).sort(), [item.repo, "other"].sort());
+    await removeInbox(db, other!);
 
     await raw.script("DROP TRIGGER refuse_end");
     await taskStep(db, START, {}, { taskId: task.id });

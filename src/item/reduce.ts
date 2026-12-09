@@ -787,7 +787,8 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
   if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A block with no detail says the run's why or summary instead, else that the task gave no reason: a question always has text.
-      const block: CannotBlock = { ...end.cannot, detail: textOr(end.cannot.detail, end.why, end.result?.summary) ?? noReason(task) };
+      // cannotText puts the detail inside its own sentence, so the stand-in ends without a period.
+      const block: CannotBlock = { ...end.cannot, detail: textOr(end.cannot.detail) ?? (textOr(end.why, end.result?.summary)?.replace(/\.+$/, "") || noDetail(task)) };
       // A failed end counts as a work try, as every failed end does (triesAt sums `tries`).
       done("failed", { ...(end.result ?? { summary: end.why }), cannot: block }, null, { tries: task.tries + 1 });
       // A car's CI fix asks nobody: the train goes on with the car as a red car with no fix.
@@ -802,7 +803,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // A refusal a person's yes would carry (the yes accepts the refused head) offers the carry as its recommendation.
       const offer = refused !== null && carriesOnYes(row, task, refused, carry);
       const cause = cannotCause(task, block, defaultHead);
-      it.asks.push({ kind: "cannot", text: offer ? carryOfferText(block) : cannotText(block, noReason(task)), recommendation: [], cause: offer ? { ...cause, carry: true } : cause });
+      it.asks.push({ kind: "cannot", text: offer ? carryOfferText(block) : cannotText(block, task), recommendation: [], cause: offer ? { ...cause, carry: true } : cause });
       return;
     }
     retry(it, task, end, tries, at, fns, stops, liveHead);
@@ -989,12 +990,16 @@ const textOr = (...texts: (string | null | undefined)[]): string | undefined => 
 const noReason = (task: Pick<Task, "id" | "kind">): string =>
   t("Task {id} ({kind}) stopped without saying why. Answer with instructions to go on.", { id: String(task.id), kind: task.kind });
 
+/** A block's detail when the task's end gave none: a clause naming the task, which cannotText's templates take like a path or a reason. */
+const noDetail = (task: Pick<Task, "id" | "kind">): string =>
+  t("task {id} ({kind}) gave no reason", { id: String(task.id), kind: task.kind });
+
 /**
  * The question a person-only blocker found by a task asks: what blocks, why only a person can change it, and what to do. A
  * task finds only a protected file (design 5.2); its detail is the path, or the gate's reason when no path was named.
  */
-function cannotText(c: CannotBlock, fallback: string): string {
-  c = { ...c, detail: textOr(c.detail) ?? fallback };
+function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
+  c = { ...c, detail: textOr(c.detail) ?? noDetail(task) };
   // A ci-fix whose change could not go onto the fork's own head left no change to push: a person brings the branch up to date.
   if (c.rule === "fork-workflows" && c.onHead) return t("AutoCraft cannot push to this pull request's branch: {detail}. {wayOut}", { detail: c.detail, wayOut: onHeadWayOut() });
   // A workflow change on a fork names its own way out: edits by maintainers do not let an app push it.
@@ -1004,7 +1009,8 @@ function cannotText(c: CannotBlock, fallback: string): string {
   if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released${c.retried ? "" : " or once the failing layer recovers"}, and goes on at a new head.`;
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
-  if (c.rule !== "protected-file") return c.detail;
+  // A rule with no template asks its detail as the whole question.
+  if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
   return `${what}. CI workflows, build scripts, toolchain files, agent instructions, licence and ownership files are protected: only a person may change them. Change the file on GitHub yourself, or answer with instructions that avoid it.`;
 }
@@ -1146,7 +1152,7 @@ function carryRefused(it: Intent, c: Carry, why: string): void {
   }
   if (!fixStops(row, c.task, { kind: "cannot", triesLeft: r.triesLeft })) return;
   const block: CannotBlock = { rule: r.rule, detail: r.detail, ...(r.onHead && { onHead: true as const }) };
-  it.asks.push({ kind: "cannot", text: `${cannotText(block, noReason(c.task))} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id, ...(r.onHead && { onHead: true as const }) } });
+  it.asks.push({ kind: "cannot", text: `${cannotText(block, c.task)} ${t("It was not carried to a pull request of AutoCraft's own: {why}.", { why })}`, recommendation: [], cause: { kind: "cannot", head: c.head, rule: r.rule, detail: r.detail, taskId: c.task.id, ...(r.onHead && { onHead: true as const }) } });
 }
 
 const landingWhy = (landing: NonNullable<TaskResult["landing"]>): string =>
@@ -1235,7 +1241,7 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
       it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: d.block.detail, cannot: d.block } } });
       // A car's CI fix asks nobody, and neither does a task the PR's head has moved past at the infra bound: its question would end at once.
       if (task.trigger.carFix || (d.block.rule === "infra-repeats" && liveHead !== null && task.headAtStart !== null && liveHead !== task.headAtStart)) break;
-      it.asks.push({ kind: "cannot", text: cannotText(d.block, noReason(task)), recommendation: [], cause: cannotCause(task, d.block, null) });
+      it.asks.push({ kind: "cannot", text: cannotText(d.block, task), recommendation: [], cause: cannotCause(task, d.block, null) });
       break;
     case "infra":
       requeue({ infraFailures: d.infraFailures, notBefore: null });

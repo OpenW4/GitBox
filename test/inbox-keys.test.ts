@@ -8,7 +8,7 @@ import { needsPg, testDatabase } from "./test-db.ts";
 import { connect } from "../src/db.ts";
 import { loadPg } from "../src/db/open.ts";
 import { inboxKeysPg, inboxKeysSqlite } from "../src/db/inbox-keys.ts";
-import { addInbox } from "../src/data/item/inbox.ts";
+import { addInbox, claimDueInbox, retryInbox } from "../src/data/item/inbox.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import type { Db } from "../src/db/index.ts";
 import type { Event } from "../src/item/contract.ts";
@@ -42,6 +42,10 @@ async function assertUpgraded(db: Db, before: Row[]): Promise<void> {
   const ids = await db.write(() => addInbox(db, [ended, distinct[1]!], AT, AT));
   assert.deepEqual(ids, [before[0]!.id, before[4]!.id]);
   assert.deepEqual((await rows(db)).map((r) => r.id), after.map((r) => r.id));
+  // A row failed for good that is stored again is due, so the drain applies it if its emitter dies after the commit.
+  await retryInbox(db, before[0]!.id, { tries: 4, nextAt: null, at: AT, error: "refused" });
+  await db.write(() => addInbox(db, [ended], AT, AT));
+  assert.ok((await claimDueInbox(db, AT, AT, 10)).some((r) => r.id === before[0]!.id));
 }
 
 test("at the upgrade, the copies of one inbox event go and the oldest stays keyed; distinct events stay", async () => {

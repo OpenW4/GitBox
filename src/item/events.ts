@@ -4,7 +4,7 @@
 // is left. T1.3.
 import type { Db } from "../db/index.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import { addInbox, claimDueInbox, inboxTries, removeInbox, removeInboxEvent, retryInbox } from "../data/item/index.ts";
+import { addInbox, claimDueInbox, findInbox, inboxTries, removeInbox, removeInboxEvent, retryInbox } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
@@ -53,11 +53,12 @@ export async function drainInbox(db: Db, now: string, limit = 200): Promise<numb
 }
 
 /** The events the task step sends again when their run's end was not applied (src/runner/core-steps.ts taskStep). */
-const RESENT: readonly EventKind[] = ["run-ended", "run-lost", "task-stranded"];
+const RESENT: readonly EventKind[] = ["run-ended", "run-lost"];
 
 /**
  * Applies one event; its inbox row is deleted once applied, or kept for a retry. An event has one row (addInbox): one that had
- * none gets it, or finds the row an earlier failure of the same event left, and the retry series goes on from that row's tries.
+ * none gets it, or finds the row an earlier failure of the same event left. The retry series counts the first failure, the drain's
+ * retries and a copy stored again in a write; a failed copy sent without a row id (a resend) leaves a row that has failed as it is.
  */
 async function applyOne(db: Db, e: Event, row: { id: number | null; tries: number }): Promise<boolean> {
   // Loaded when an event is applied: emitters (the mirror, runners, the GitHub writer) sit below the item core, and a static
@@ -70,9 +71,15 @@ async function applyOne(db: Db, e: Event, row: { id: number | null; tries: numbe
     const at = new Date().toISOString();
     const where = `${e.kind}${isItemEvent(e) ? ` on ${e.item.repo}#${e.item.number}` : ""}`;
     try {
-      const id = row.id ?? (await addInbox(db, [e], at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString()))[0];
+      const kept = row.id === null ? await findInbox(db, e) : null;
+      // The task step sends a lost run end again on each of its jobs: counted, those would use up the series before its backoffs.
+      if (kept && kept.tries > 0) {
+        console.error(`core: event ${where} not applied again; its inbox row keeps its retries: ${error}`);
+        return false;
+      }
+      const id = row.id ?? kept?.id ?? (await addInbox(db, [e], at, new Date(Date.parse(at) + INBOX_LEASE_MS).toISOString()))[0];
       if (id === undefined) throw new Error("no inbox row");
-      // The row may hold earlier failures of the same event (a resend, or a copy emitted again): its tries go on from there.
+      // The row may hold earlier failures of the same event (a copy emitted again): its tries go on from there.
       const tries = Math.max(row.tries, await inboxTries(db, id)) + 1;
       const nextAt = tries <= INFRA_BACKOFF_MS.length ? new Date(Date.parse(at) + INFRA_BACKOFF_MS[tries - 1]!).toISOString() : null;
       console.error(`core: event ${where} not applied (try ${tries})${nextAt ? `; tried again at ${nextAt}` : "; kept until new code"}: ${error}`);

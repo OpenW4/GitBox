@@ -1,7 +1,7 @@
 // Once per row, at the release where the event inbox keeps one row per event (item_event_inbox.event_key, src/data/item/inbox-key.ts):
 // the rows stored before it get their key, and the copies a failed event's retries added (one per retry) are deleted, keeping the
 // oldest row of each key. Rows with a key are left as they are, so a second run changes nothing.
-// Runs on SQLite with backfill() (src/db.ts) and on Postgres inside migratePg's transaction (src/db/pg-triggers.ts).
+// Runs on SQLite with backfill() (src/db.ts) and on Postgres as a migratePg step with its own transaction (src/db/pg-triggers.ts).
 import type { DatabaseSync } from "node:sqlite";
 import type { PgClient } from "./pg-triggers.ts";
 import { inboxKey } from "../data/item/inbox-key.ts";
