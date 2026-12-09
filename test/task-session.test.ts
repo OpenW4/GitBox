@@ -254,8 +254,10 @@ test("a lint step the change made fail, or cargo stopping before it built, is a 
   const p = await readLint(db, lacking);
   assert.ok(p.kind === "infra-failed" && p.packages?.toolchain === "rust-stable" && p.packages.image === image, JSON.stringify(p));
   assert.ok(p.packages.packages.includes("ffmpeg") && p.packages.packages.every((n) => n === "ffmpeg" || names.includes(n)), JSON.stringify(p.packages));
+  assert.equal(p.packages.packages.length + (p.packages.more ?? 0), names.length + 1, "the names not listed are counted: " + JSON.stringify(p.packages));
+  assert.ok((p.packages.more ?? 0) > 0, "this image leaves room for fewer than all the names");
   const built = await readBuildTest(db, (await loadTasks(db, [lacking])).get(lacking)!);
-  assert.ok(built.kind === "lost" && built.packages?.image === image && built.packages.packages.includes("ffmpeg"), JSON.stringify(built));
+  assert.ok(built.kind === "lost" && built.packages?.image === image && built.packages.packages.includes("ffmpeg") && built.packages.more === p.packages.more, JSON.stringify(built));
 
   // Cargo stopped before it built anything: clippy.txt was empty and not stored, and its stderr is the change's finding.
   const allPassed = [{ step: "fetch deps", exitCode: 0, durationMs: 5, timedOut: false }, { step: "format", exitCode: 0, durationMs: 5, timedOut: false }, { step: "clippy", exitCode: 0, durationMs: 5, timedOut: false }];

@@ -452,9 +452,16 @@ export const PACKAGES_MISSING = "packages missing:";
 export const PACKAGES_CHECK = "missing=''; for p in \"$@\"; do dpkg-query -W -f='${Status}' \"$p\" 2>/dev/null | grep -q 'install ok installed' || missing=\"$missing $p\"; done; " +
   `if [ -n "$missing" ]; then echo "${PACKAGES_MISSING}$missing" | tee /dev/termination-log >&2; exit 3; fi`;
 export const PACKAGES_CONTAINER = "packages";
-/** The toolchain (its name in toolchainImages), the image reference a task's pods ran and the packages that image lacks. */
-export type PackagesMissing = { toolchain: string; image: string; packages: string[] };
-/** The most characters of a task summary that names missing packages: the build layer keeps 500 (finishTask). */
+/**
+ * The toolchain (its name in toolchainImages), the image reference a task's pods ran and the packages that image lacks; `more` is
+ * how many further packages the summary counted but did not name (packagesMissingText).
+ */
+export type PackagesMissing = { toolchain: string; image: string; packages: string[]; more?: number };
+/**
+ * The most characters of a task summary that names missing packages: the build layer keeps 500 (finishTask). packagesMissingText
+ * keeps to it except that it always names the first package, so a summary whose toolchain, image and first name are long
+ * enough alone can pass it; the cut then drops the tail, and the head and the names before the cut still parse.
+ */
 const PACKAGES_TEXT_MAX = 500;
 const PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]{0,99}(?::[a-z0-9]+)?$/;
 const PACKAGES_TAIL = "; build pods cannot install packages";
@@ -476,10 +483,11 @@ export function packagesMissingText(p: PackagesMissing): string {
 }
 /** The fields of a summary packagesMissingText wrote; null for any other text. */
 export function parsePackagesMissing(summary: string | null | undefined): PackagesMissing | null {
-  const m = /^packages missing: toolchain ([A-Za-z0-9][A-Za-z0-9._+-]{0,39}), image ([A-Za-z0-9][A-Za-z0-9._\-/:@]{0,299}), packages ([^;(]+)/.exec(summary ?? "");
+  const m = /^packages missing: toolchain ([A-Za-z0-9][A-Za-z0-9._+-]{0,39}), image ([A-Za-z0-9][A-Za-z0-9._\-/:@]{0,299}), packages ([^;(]+)(?:\(and (\d+) more\))?/.exec(summary ?? "");
   if (!m || !summary!.startsWith(PACKAGES_MISSING)) return null;
   const packages = m[3]!.trim().split(" ").filter((n) => PACKAGE_NAME.test(n));
-  return packages.length ? { toolchain: m[1]!, image: m[2]!, packages } : null;
+  const more = m[4] ? Number(m[4]) : 0;
+  return packages.length ? { toolchain: m[1]!, image: m[2]!, packages, ...(more > 0 && { more }) } : null;
 }
 /** The package names the packages check's message names (after PACKAGES_MISSING); null for a message without the prefix. */
 export function missingNamesOf(message: string | undefined): string[] | null {

@@ -2016,8 +2016,13 @@ describe("a task whose toolchain image lacked packages the CI gate installs", ()
     assert.equal(h.until, undefined, "no time ends it");
   });
 
-  test("goes on once the image changed in any environment, or when no image of the toolchain is known", () => {
-    const cases: (Record<string, string[]> | undefined)[] = [{ "rust-stable": ["rust:2"] }, { "rust-stable": ["rust:1", "rust:2"] }, { "node-24": ["node:24"] }, undefined];
+  test("keeps holding while any environment still gives the toolchain the image the run saw", () => {
+    const h = held({ "rust-stable": ["rust:1", "rust:2"] });
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `packages:${REPO}`, JSON.stringify(h));
+  });
+
+  test("goes on once no environment gives the toolchain that image, or when no image of the toolchain is known", () => {
+    const cases: (Record<string, string[]> | undefined)[] = [{ "rust-stable": ["rust:2"] }, { "rust-stable": ["rust:2", "rust:3"] }, { "node-24": ["node:24"] }, undefined];
     for (const images of cases) {
       const h = held(images);
       assert.ok(h === "harness" || h.ref !== `packages:${REPO}`, JSON.stringify({ images, h }));

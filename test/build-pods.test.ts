@@ -254,7 +254,9 @@ test("a toolchain image that lacks packages the CI gate installs ends the task w
   const bin = join(dir, "packages-check");
   mkdirSync(bin);
   writeFileSync(join(bin, "dpkg-query"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
-  const check = spawnSync("/bin/sh", ["-c", PACKAGES_CHECK, "check", "ffmpeg", "libfoo-dev"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+  // The kubelet's termination-log file is the host's own where it exists: the check writes a temp file instead.
+  const script = PACKAGES_CHECK.replaceAll("/dev/termination-log", join(bin, "termination-log"));
+  const check = spawnSync("/bin/sh", ["-c", script, "check", "ffmpeg", "libfoo-dev"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
   assert.equal(check.status, 3);
   assert.deepEqual(missingNamesOf(check.stderr), ["ffmpeg", "libfoo-dev"], check.stderr);
 

@@ -147,7 +147,7 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
  *   provisioner), before its `until` when it names one; a misconfigured session pool's wait while the pool is still misconfigured
  *   the same way; a wait that ends at a time on another layer while that time is ahead, the layer passes and has the same kind of
  *   check, and no new code came since it began. A deploy wait takes the full step. A wait of a task holds only while the task is
- *   queued and no pause, source size or incomplete clone holds it.
+ *   queued and no pause, source size, incomplete clone or missing packages holds it.
  * - paused: the switch, surge or breaker pause covering the wait's step is still the one the wait names.
  * - access: never: no step makes an access wait any more, so the full step leaves it.
  */

@@ -300,7 +300,7 @@ export type PausedWait =
    * installs (PackagesMissingEnd), or AutoCraft CI's own build that ended so. Ends when the toolchain's image reference changes
    * (`envs set --toolchain-image` re-checks it, event `toolchain-image-changed`); then the work runs once more. No time ends it.
    */
-  | (WaitBase<"paused", { by: "packages"; toolchain: string; image: string; packages: string[] }> & { ref: `packages:${string}`; until?: never });
+  | (WaitBase<"paused", { by: "packages"; toolchain: string; image: string; packages: string[]; more?: number }> & { ref: `packages:${string}`; until?: never });
 /** A task's infra backoff (`task:<id>`), or a merge tried again at a time after a refusal that clears by itself (`item:<id>`, MergeRefused `retryAt`). */
 /**
  * `unread`: the task's last run could not read the PR's diff at `head` (UnreadEnd), for `error`. The `diff` form: the automatic
@@ -828,7 +828,7 @@ export type Tries = {
    * (PackagesMissingEnd). queuedHold holds the task on it while that toolchain's image reference now (FactsBase.toolchainImages) is
    * still `image`.
    */
-  lastPackages?: { toolchain: string; image: string; packages: string[] };
+  lastPackages?: { toolchain: string; image: string; packages: string[]; more?: number };
   /**
    * The infra bound's counts (src/task/retry.ts). `infraBound`: the counted infra ends since the newest outcome, stop that
    * went on, or stop counted as a failed work try; for a queued or running task its ends before `since` count too. The ends of a
@@ -979,7 +979,7 @@ export type CiFacts = {
    * them (`packages`: the toolchain, the image reference and the names). Check 17 reruns it and never starts a CI fix for it. Absent
    * otherwise.
    */
-  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean; packages?: { toolchain: string; image: string; packages: string[] } };
+  ownCiUnrun?: { reason: string; at: string; tries: number; noEnv?: true; layer: "pod" | "network"; layerHealthy: boolean; packages?: { toolchain: string; image: string; packages: string[]; more?: number } };
   /** Every failing test also fails on the default branch at the CI's base or its current head (4.3); unknown while a log is unread. */
   noNewFailures: boolean | "unknown";
   /**
@@ -1297,7 +1297,7 @@ type FactsBase = {
   sourceSetting?: string;
   /**
    * Each toolchain's image references now in the enabled kubernetes environments that take builds, sorted: a task whose last run
-   * found its toolchain image lacking packages (Tries.lastPackages) waits while they are all that image. Absent: not read.
+   * found its toolchain image lacking packages (Tries.lastPackages) waits while one of them is that image. Absent: not read.
    */
   toolchainImages?: Record<string, string[]>;
   /** Unhealthy layers, with when they went unhealthy. */

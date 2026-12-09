@@ -695,7 +695,7 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       else if (sourceSize && r.layer === PACKAGES_LAYER) {
         const d = parse<Partial<PackagesMissingData>>(r.end_data as string | null, {});
         const packages = Array.isArray(d.packages) ? d.packages.filter((p): p is string => typeof p === "string") : [];
-        if (typeof d.toolchain === "string" && d.toolchain && typeof d.image === "string" && d.image) e.lastPackages = { toolchain: d.toolchain, image: d.image, packages };
+        if (typeof d.toolchain === "string" && d.toolchain && typeof d.image === "string" && d.image) e.lastPackages = { toolchain: d.toolchain, image: d.image, packages, ...(typeof d.more === "number" && d.more > 0 && { more: d.more }) };
       }
       else if (sourceSize && r.layer === CLONE_INCOMPLETE_LAYER) {
         const d = parse<Partial<CloneIncompleteData>>(r.end_data as string | null, {});
@@ -951,7 +951,7 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
     endData = json({ head: end.head, on: end.on, missing: end.missing, lacks: end.lacks } satisfies CloneIncompleteData);
   } else if (end.end === "packages-missing") {
     error = end.error;
-    endData = json({ toolchain: end.toolchain, image: end.image, packages: end.packages } satisfies PackagesMissingData);
+    endData = json({ toolchain: end.toolchain, image: end.image, packages: end.packages, ...(end.more && { more: end.more }) } satisfies PackagesMissingData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);

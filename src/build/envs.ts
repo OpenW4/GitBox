@@ -147,6 +147,9 @@ export async function createEnv(db: Db, input: unknown, by: string): Promise<{ e
   await saveNewEnv(db, [{ id, label, kind: o.kind as EnvKind, slots, confidential, keyHash: kube ? UNUSABLE_HASH : hashKey(key), settings: kube ? parseSettings(o.settings) : undefined }], by)
     .catch(rethrow);
   await podsReady(db);
+  // A new environment that gives a toolchain an image ends the waits of items held on a different image of it, as updateEnv does.
+  const created = (await loadEnvs(db, { ids: [id] }))[0];
+  if (created) await toolchainImageChanged(db, changedToolchains({}, toolchainImagesOf([created])));
   return { env: (await getEnv(db, id))!, key: kube ? null : key };
 }
 

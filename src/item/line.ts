@@ -451,7 +451,7 @@ function waitDraft(wait: Wait): Draft {
       if (wait.detail.by === "packages") {
         // Publicly without the image reference: it names AutoCraft's own registry, as the setting of a size limit is its own.
         const d = wait.detail;
-        const vars = { toolchain: d.toolchain, image: d.image, packages: d.packages.join(", ") };
+        const vars = { toolchain: d.toolchain, image: d.image, packages: d.packages.join(", ") + (d.more ? ` (and ${d.more} more)` : "") };
         return said(t("Paused: the {toolchain} build image ({image}) lacks packages the repo's CI gate installs ({packages}), and build pods cannot install packages; ends when the toolchain's image changes.", vars),
           t("Paused: the {toolchain} build image lacks {packages}", vars), t("Paused: the build image lacks packages the repo's CI gate installs ({packages})", vars));
       }

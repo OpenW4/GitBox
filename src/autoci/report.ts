@@ -185,7 +185,7 @@ export function finalOutput(t: Pick<TaskRecord, "state" | "results" | "summary" 
  */
 function notRunText(summary: string): string {
   const p = parsePackagesMissing(summary);
-  return p ? `the ${p.toolchain} build image lacks packages the repo's CI gate installs (${p.packages.join(", ")}); build pods cannot install packages` : summary.slice(0, 500);
+  return p ? `the ${p.toolchain} build image lacks packages the repo's CI gate installs (${p.packages.join(", ")}${p.more ? ` (and ${p.more} more)` : ""}); build pods cannot install packages` : summary.slice(0, 500);
 }
 
 /** A path as the checked-out tree names it: the pod's checkout directory and file URLs removed; null for a path outside it. */

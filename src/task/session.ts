@@ -679,8 +679,8 @@ export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault
 }
 
 /** The end of a run whose gate build task's toolchain image lacks packages the CI gate installs (PackagesMissingError). */
-function packagesMissingEnd(p: { toolchain: string; image: string; packages: string[] }, error: string): PackagesMissingEnd {
-  return { end: "packages-missing", toolchain: p.toolchain, image: p.image, packages: p.packages, error };
+function packagesMissingEnd(p: { toolchain: string; image: string; packages: string[]; more?: number }, error: string): PackagesMissingEnd {
+  return { end: "packages-missing", toolchain: p.toolchain, image: p.image, packages: p.packages, ...(p.more && { more: p.more }), error };
 }
 
 /** The end of a run whose seed is a commit AutoCraft's clone lacks objects of after a repair, keyed on the head as sourceSizeEnd's. */

@@ -765,7 +765,7 @@ function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>)
   const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: [CI_RERUN_ID] };
   if (unrun.packages) {
     const p = unrun.packages;
-    const error = `AutoCraft CI could not run at ${short(head)}: the ${p.toolchain} image lacks ${p.packages.join(", ")}`;
+    const error = `AutoCraft CI could not run at ${short(head)}: the ${p.toolchain} image lacks ${p.packages.join(", ")}${p.more ? ` (and ${p.more} more)` : ""}`;
     if (imageUnchanged(f, p)) return wait(packagesWait(f, p), [], error);
     return wait(ciWait(f, reruns), [rerun], `${error}; the toolchain's image changed: run it again`);
   }
@@ -2036,17 +2036,19 @@ function packagesHeld(tries: Tries | undefined, f: Facts): PausedWait | null {
 }
 
 /**
- * Whether toolchain `p.toolchain`'s image references now (FactsBase.toolchainImages) are all `p.image`: false once one of them
- * changed, and when the facts name none (not read, or the toolchain has no image any more: nothing to wait for).
+ * Whether toolchain `p.toolchain`'s image references now (FactsBase.toolchainImages) still include `p.image`: a task claimed by
+ * an environment that gives the toolchain that image can land on it again, so with several environments (one per arch, or one not
+ * yet updated) the hold stands until none gives it. False when the facts name no image (not read, or the toolchain has none any
+ * more: nothing to wait for).
  */
 function imageUnchanged(f: Facts, p: { toolchain: string; image: string }): boolean {
   const now = f.toolchainImages?.[p.toolchain];
-  return !!now && now.length > 0 && now.every((i) => i === p.image);
+  return !!now && now.includes(p.image);
 }
 
-function packagesWait(f: Facts, p: { toolchain: string; image: string; packages: string[] }): PausedWait {
+function packagesWait(f: Facts, p: { toolchain: string; image: string; packages: string[]; more?: number }): PausedWait {
   const ref = refs.packages(f.item.repo);
-  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "packages", toolchain: p.toolchain, image: p.image, packages: p.packages } };
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "packages", toolchain: p.toolchain, image: p.image, packages: p.packages, ...(p.more && { more: p.more }) } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {

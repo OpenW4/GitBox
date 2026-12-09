@@ -631,7 +631,7 @@ export type CloneIncompleteEnd = { end: "clone-incomplete"; head: string; on: "p
  * reference is still `image` (src/item/next.ts queuedHold); a change of it (`envs set --toolchain-image`, event
  * `toolchain-image-changed`) ends the wait and the task runs once more. `error` says all of it.
  */
-export type PackagesMissingEnd = { end: "packages-missing"; toolchain: string; image: string; packages: string[]; error: string };
+export type PackagesMissingEnd = { end: "packages-missing"; toolchain: string; image: string; packages: string[]; more?: number; error: string };
 /**
  * The task stopped being `running` while its try ran (src/task/session.ts TaskStoppedError: most often cancelled), or the job that
  * ran a cancelled task's run is gone: no try, no layer's failure and no retry. The task is no longer live, so the reducer ignores
