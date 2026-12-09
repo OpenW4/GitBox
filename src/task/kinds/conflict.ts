@@ -237,7 +237,7 @@ export async function runConflict(db: Db, task: Task, run: TaskRun, deps: Confli
     await side.git.must(["update-ref", conflictSeedRef(task.item.number), seed]);
     before = await side.git.diffText(m.base, side.head);
   } catch (e) {
-    return harnessError(e);
+    return harnessError(e, task);
   }
   const s = side;
   const problems = lint as string[] | null;

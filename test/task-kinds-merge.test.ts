@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { EMPTY_TREE, exec, Git, type Exec, type ExecResult } from "../src/github/git.ts";
+import { CloneIncompleteError } from "../src/build/clone-repair.ts";
 import { gate, type GateDeps } from "../src/task/gate.ts";
 import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
@@ -165,6 +166,9 @@ test("a clean update needs no model and pushes a merge commit; a conflict or a l
     const sources = { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" };
     const cannot = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => { throw new GateCannot(sources); } }, source: async () => r.side(r.clean) });
     assert.ok(cannot.end === "outcome" && cannot.outcome === "failed" && cannot.cannot?.rule === "package-sources" && !cannot.result?.unclean, JSON.stringify(cannot));
+    // A push that cannot read an object of AutoCraft's clone after its repair ends on the clone, keyed on the task's head: no failed try.
+    const lacking = await runUpdate(db, task("update", r.clean), run, { ...deps, gate: { ...deps.gate, lint: async () => { throw new CloneIncompleteError("demo", r.clean, ["e".repeat(40)]); } }, source: async () => r.side(r.clean) });
+    assert.ok(lacking.end === "clone-incomplete" && lacking.head === r.clean && lacking.on === "pr" && lacking.lacks === 1, JSON.stringify(lacking));
   } finally {
     await t.close();
     rmSync(root, { recursive: true, force: true });
