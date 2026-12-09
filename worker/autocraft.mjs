@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.3";
+export const HELPER_VERSION = "1.16.4";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -937,6 +937,9 @@ export function withStreamInput(args) {
   return out;
 }
 
+/** The stop reasons of an assistant message that ends claude's turn: no tool call follows it in that turn. @type {Set<unknown>} */
+const CLAUDE_FINAL_STOP_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens", "refusal"]);
+
 /** A user message as claude's stream-json input reads it. @type {SteerInput} */
 export const claudeSteer = {
   message: (text) => `${JSON.stringify({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null })}\n`,
@@ -945,10 +948,11 @@ export const claudeSteer = {
     if (!line.startsWith("{")) return false;
     try { const e = JSON.parse(line); return e?.type === "system" && e.subtype === "init"; } catch { return false; }
   },
-  // The main session's assistant message that ends its turn; a subagent's (a string parent_tool_use_id) does not end the run.
+  // The main session's assistant message that ends its turn: one with a final stop reason (CLAUDE_FINAL_STOP_REASONS). tool_use and
+  // pause_turn do not end it, and a subagent's message (a string parent_tool_use_id) does not end the run.
   turnEnded: (line) => {
-    if (!line.startsWith("{") || !line.includes('"end_turn"')) return false;
-    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && e.message?.stop_reason === "end_turn"; } catch { return false; }
+    if (!line.startsWith("{") || !line.includes('"stop_reason"')) return false;
+    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && CLAUDE_FINAL_STOP_REASONS.has(e.message?.stop_reason); } catch { return false; }
   },
   // The main session's text with no tool call and no stop reason, as claude streams it with stdin open: maybe the end of its turn.
   turnQuiet: (line) => {

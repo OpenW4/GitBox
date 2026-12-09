@@ -683,6 +683,20 @@ test("a steering run whose harness writes its result only once stdin ends gets s
   assert.ok(reply.ok, reply.error ?? "no reply");
 });
 
+test("a steering run whose turn ends with stop_sequence and whose result waits for stdin to end gets stdin closed and an ok reply", async () => {
+  const b = { ...steerBundle(), idleSeconds: 20 };
+  const cap = 30_000, began = Date.now();
+  const args = [FAKE_CLAUDE, ...helper.withStreamInput(b.hints.claude!.args)];
+  const env = { ...process.env, FAKE_CLAUDE_RESULT_AT_EOF: "1", FAKE_CLAUDE_STOP_REASON: "stop_sequence" } as Record<string, string>;
+  const r = await helper.harness({ cmd: process.execPath, args, env }, b, quietBeat(), undefined, helper.claudeAdapter, "", null, cap);
+  assert.ok(Date.now() - began < b.idleSeconds * 1000, "it ended well before the progress limit");
+  assert.equal(r.timedOut, false, r.stderr);
+  assert.equal(r.limit, undefined);
+  assert.equal(r.code, 0, "the harness exited by itself once stdin closed");
+  const reply = helper.claudeAdapter.parse(r.stdout, "opus");
+  assert.ok(reply.ok, reply.error ?? "no reply");
+});
+
 test("a steering run whose harness gives no stop_reason and holds its result until stdin ends submits once its turn goes quiet", async () => {
   const h = await scaledHelper("0.1");
   const b = { ...steerBundle(), idleSeconds: 20 };
