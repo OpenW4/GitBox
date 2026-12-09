@@ -280,13 +280,13 @@ export async function handOffPaths(db: Db | null): Promise<void> {
 
 /** How often a process writes its finished minutes and takes its process reading. */
 export const FLUSH_EVERY_MS = 60_000;
-/** How long the minute timer waits at most for a moment with no meter, transaction or wave open before it skips the idle round trip. */
+/** How long the minute timer waits at most for a moment with no statement in flight and no transaction or wave open before it skips the idle round trip. */
 const IDLE_WAIT_MS = 10_000;
 const IDLE_POLL_MS = 250;
 
 /**
  * Starts this process's minute timer (unref'd): each minute it records `process:<role>` (the event-loop use since the last minute,
- * and one `SELECT 1` timed while no meter, transaction or wave of this process was open, skipped when none came within
+ * and one `SELECT 1` timed while no statement of this process was in flight and no transaction or wave open, skipped when none came within
  * IDLE_WAIT_MS), then writes the finished minutes (flushPaths), or, with `toParent`, hands all rows to the parent (handOffPaths).
  * `stop()` ends the timer and writes or hands off what is left.
  */

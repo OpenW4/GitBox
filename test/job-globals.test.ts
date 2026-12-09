@@ -102,6 +102,8 @@ const ALLOWED: Record<string, string> = {
   "db/handle.ts:joinedAt": CACHE,
   "db/handle.ts:slowHolds": PROCESS,
   "db/handle.ts:busy": KEYED,
+  "db/handle.ts:holding": KEYED,
+  "db/handle.ts:inFlight": PROCESS,
   "db/handle.ts:settingsWriteHook": SETUP,
   "db/handle.ts:undeclaredAt": PROCESS,
   "db/handle.ts:textSites": CACHE,

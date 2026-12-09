@@ -301,3 +301,17 @@ test("the minute timer writes the finished minutes and the process reading, and 
     assert.deepEqual(takePaths(), [], "nothing is left in the accumulator");
   });
 });
+
+test("the idle round trip is timed in a process whose job runs inside one meter, where no statement is in flight", async () => {
+  await withDb("sqlite", async (db) => {
+    resetPathsForTests();
+    // A job's whole step runs in one meter: it must not keep the process from being idle between its statements.
+    await db.meter(async () => {
+      const paths = startPathFlush(db, "metered", { everyMs: 10 });
+      await new Promise((r) => setTimeout(r, 300));
+      await paths.stop();
+    });
+    const row = (await loadPathStats(db, minuteOf(Date.now() - 5 * 60_000))).find((r) => r.scope === "process:metered");
+    assert.ok(row && row.idle_rtt_ms > 0, "the reading was taken");
+  });
+});
