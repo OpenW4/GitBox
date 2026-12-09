@@ -143,7 +143,7 @@ autocraft-server sync                   # first sync of the tracked repos
 
 Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
 
-Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd timer (`deploy/systemd/autocraft-sync.timer`) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
+Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd unit (`deploy/systemd/autocraft-periodic.service`, one long-lived process that also reads webhook items again) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
 
 ### Start the dashboard and add the first operator
 
@@ -177,12 +177,12 @@ AutoCraft can count how often tracked items are mentioned in Discord channels yo
 
 ### Deployment
 
-`deploy/` holds a production layout that runs the dashboard, runner, sync timer and a daily backup as systemd units of one unprivileged user. It deploys by `git push` to a bare repository.
+`deploy/` holds a production layout that runs the dashboard, runner, periodic sync process and a daily backup as systemd units of one unprivileged user. It deploys by `git push` to a bare repository.
 
 | File | Use |
 |---|---|
 | `autocraft.env.example` | Settings file, for example `/srv/autocraft/config/autocraft.env` |
-| `systemd/` | Dashboard, runner, sync and backup units (`@ROOT@`, `@USER@` placeholders) |
+| `systemd/` | Dashboard, runner, periodic and backup units (`@ROOT@`, `@USER@` placeholders) |
 | `post-receive`, `hook.sh`, `push.sh` | Push-to-deploy: builds a release directory and switches the `app` symlink |
 | `backup.sh` | Consistent SQLite snapshots |
 | `craft-runner.service`, `craft-worker.service` | User units for the runner and the sandbox worker |

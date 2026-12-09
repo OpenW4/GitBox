@@ -32,6 +32,10 @@ export const PATHS: Readonly<Record<string, PathDef>> = {
   rereads: { targetMs: 60_000, budget: 10, units: "items read again (age from the request)" },
   "new-items": { targetMs: 60_000, budget: 10, units: "new items queued (age from GitHub's created_at)" },
   "poll-page": { targetMs: null, budget: 3, units: "items of a poll page" },
+  // The sync lanes of the periodic process (src/sync/lanes.ts): their rounds, with the lane's queue age as the oldest.
+  "lane:reread": { targetMs: 60_000, budget: null, units: "items read again (queue age: the oldest request the drain takes first)" },
+  "lane:bulk": { targetMs: null, budget: null, units: "rounds: a poll pass, and a reconcile when one is due (queue age: since the previous round started)" },
+  "lane:chores": { targetMs: null, budget: null, units: "rounds of the chores (queue age: since the previous round started)" },
   "reconcile-page": { targetMs: null, budget: 3, units: "items of a reconcile page" },
   "core-inbox": { targetMs: 60_000, budget: 20, units: "inbox events applied (age from storing)" },
   "core-item": { targetMs: 60_000, budget: 20, units: "items re-checked by time (age from when their wait came due)" },
@@ -47,6 +51,8 @@ export const PATH_PREFIXES: Readonly<Record<string, PathDef>> = {
   "merge:": { targetMs: null, budget: null, units: "merge events of the repo's pass" },
   "planner:": { targetMs: null, budget: null, units: "candidates the lane found" },
 };
+/** The paths of the periodic process's sync lanes (`lane:reread`, `lane:bulk`, `lane:chores`; src/sync/lanes.ts). */
+export const LANE_PREFIX = "lane:";
 /** A process's minute: event-loop use and an idle round trip. */
 export const PROCESS_PREFIX = "process:";
 /** Failed webhook deliveries a delivery check found, by status (`webhook-failed:502`, `webhook-failed:no answer`): `units` counts them. */

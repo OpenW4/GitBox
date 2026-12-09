@@ -258,6 +258,25 @@ export async function queueUnmirrored(db: Db, refs: { repo: string; number: numb
   return missing.map((r) => refKey(r.repo, r.number));
 }
 
+/**
+ * When the oldest of the requests a drain takes first was first queued (`first_at`, else its request time; loadSyncRequests): an item
+ * the mirror does not have yet, a request someone waits for, or a CI request first queued at least CI_WAIT_CAP_MS before `now`. Null
+ * when none is queued. With `after`, requests first queued at or before it are left out. One statement.
+ */
+export async function oldestSyncRequestAt(db: Db, now: Date, o: { after?: Date } = {}): Promise<string | null> {
+  const q = queryDb(db);
+  const cutoff = iso(now.getTime() - CI_WAIT_CAP_MS);
+  const since = (eb: any) => eb.fn.coalesce("s.first_at", "s.requested_at");
+  const row = await q.get(q.k.selectFrom("main.sync_requests as s").select((eb) => eb.fn.min<string | null>(since(eb)).as("at"))
+    .where((eb) => eb.or([
+      eb("s.event", "not in", [...CHECK_EVENTS]),
+      eb(since(eb), "<=", cutoff),
+      eb.not(eb.exists(eb.selectFrom("main.items as i").select(eb.lit(1).as("one")).whereRef("i.repo", "=", "s.repo").whereRef("i.number", "=", "s.number"))),
+    ]))
+    .$if(o.after !== undefined, (b) => b.where((eb) => eb(since(eb), ">", iso(o.after!.getTime())))));
+  return row?.at ?? null;
+}
+
 /** Whether any request is queued, or with `of` one for that item. */
 export async function hasSyncRequests(db: Db, of?: { repo: string; number: number }): Promise<boolean> {
   const q = queryDb(db);

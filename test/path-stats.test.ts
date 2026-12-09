@@ -231,6 +231,24 @@ test("the monitor shows staff each path's cost and queue age, a path over its ta
   });
 });
 
+test("the monitor shows staff each sync lane's queue age, the re-read lane marked when over its target", async () => {
+  const [{ get }, { pathLines }] = await Promise.all([import("../src/dash/api/v2/monitor.ts"), import("../src/eval/monitor.ts")]);
+  await withDb("sqlite", async (db) => {
+    const nowMs = Date.now();
+    await minutes(db, "lane:reread", 3, 90_000, nowMs);
+    await minutes(db, "lane:bulk", 3, 240_000, nowMs);
+    await minutes(db, "lane:chores", 3, 70_000, nowMs);
+    const staff = await get(db, req("operator"));
+    const lane = (name: string) => staff.lanes?.find((l) => l.lane === name);
+    assert.deepEqual(staff.lanes?.map((l) => l.lane), ["bulk", "chores", "reread"]);
+    assert.ok(lane("reread")?.overTarget && lane("reread")!.latestAgeMs! > lane("reread")!.targetMs!, "the re-read lane is over its 60 s target");
+    assert.ok(!lane("bulk")?.overTarget && lane("bulk")?.targetMs === null && lane("bulk")!.latestAgeMs! > lane("reread")!.latestAgeMs!, "a bulk lane without a target shows its age unmarked");
+    const text = pathLines(staff.paths!, staff.processes!, "since").join("\n");
+    assert.match(text, /sync lanes, queue age now: bulk [^,]+, chores [^,]+, reread [^,]+\(target [^)]+\) OVER TARGET/);
+    assert.equal((await get(db, req("viewer"))).lanes, null, "another reader gets none");
+  });
+});
+
 test("the monitor lists the merge pass of a repo the reader may not read to an operator only", async () => {
   const { get } = await import("../src/dash/api/v2/monitor.ts");
   await withDb("sqlite", async (db) => {

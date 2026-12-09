@@ -442,6 +442,11 @@ export type MonitorPath = {
 /** A process role's latest minute (staff only): its event-loop use (0 to 1) and an idle `SELECT 1` round trip (null: none taken), the largest of its processes. */
 export type MonitorProcess = { role: string; minute: string; loopUse: number; idleRttMs: number | null };
 /**
+ * A sync lane of the periodic process (src/sync/lanes.ts) from its `lane:<name>` path: its queue age in its latest minute (null
+ * when that minute is over 3 minutes old), the oldest since `since`, its target and whether the latest is over it.
+ */
+export type MonitorLane = { lane: string; latestAgeMs: number | null; oldestMs: number; targetMs: number | null; overTarget: boolean };
+/**
  * The MCP `monitor` tool's read (`repo`, `since`; src/dash/api/v2/monitor.ts): the current problems across the repos the reader sees, ranked by impact (no model call), each
  * repo's train line, the reader's own work with what each item waits on now and the Task Runners that can take it, and, for staff,
  * the capacity line, the comment-to-command latency, and the per-path cost and queue age and process health lines. Findings tied to no repo (health), rate drops, Task Runner waits, the capacity line, `commands`, `paths` and `processes` are staff only (`commands` is null when its read failed). `unread`: what could not be read for this answer, so problems may be missing.
@@ -453,6 +458,8 @@ export type MonitorResponse = {
   paths: MonitorPath[] | null;
   /** Staff only (null otherwise, or when the read failed): each process role's latest event-loop use and idle round trip. */
   processes: MonitorProcess[] | null;
+  /** Staff only (null otherwise, or when the read failed): each sync lane's queue age, from its path in `paths`. */
+  lanes: MonitorLane[] | null;
   you: MonitorYou;
 };
 /** One of the reader's open items: its state, since when it is in it, and what its work waits on now (or the state sentence). */

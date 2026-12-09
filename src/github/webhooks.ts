@@ -1,5 +1,5 @@
 // GitHub App webhooks. A delivery is verified, reduced to the repo and item number it names, and queued; the
-// runner re-reads those items from GitHub. Every verified delivery also marks the webhooks as working (sync_state.webhook_at), which
+// re-read lane of the periodic process (src/sync/lanes.ts) re-reads those items from GitHub. Every verified delivery also marks the webhooks as working (sync_state.webhook_at), which
 // lets the sync poll only as a backstop (src/mirror.ts pollReason). A push or completed check suite on a default branch makes the
 // default-branch CI poll due, and a push there wakes the repo's merge pass. A new comment addressed to the app with a command (src/github/commands.ts) also
 // queues that command, with the commenter and the comment's id. An installation delivery is checked against the allowed
@@ -13,7 +13,7 @@ import { isFenced } from "../db/fence.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
-import { listItems, loadStoredUpdates, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
+import { listItems, loadStoredComment, loadStoredUpdates, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { activeBatchRepos, clearRunDenials } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
@@ -134,19 +134,30 @@ async function wakeMergePass(db: Db, repo: string): Promise<void> {
   }
 }
 
+/** The `issues` and `pull_request` actions of AutoCraft's own writes that the mirror takes from the write's answer. */
+const OWN_ITEM_ACTIONS: readonly unknown[] = ["labeled", "unlabeled", "assigned", "unassigned"];
+
 /**
- * Whether a delivery reports a label change AutoCraft's app made itself that the mirror already holds: a `labeled` or `unlabeled`
- * event of an issue or pull request sent by the app, and the mirror stores the item at exactly the update time the payload gives
- * (our write recorded it, src/labels/github.ts). Other events and actions of the app (a comment edited or deleted moves no update
- * time, an assignment or a status comment) are read as any delivery. One read.
+ * Whether a delivery reports a change AutoCraft's app made itself that the mirror already holds, sent by the app, with the mirror
+ * storing the item at exactly the update time the payload gives (our write recorded it): a `labeled` or `unlabeled` event of an
+ * issue or pull request (src/labels/github.ts), an `assigned` or `unassigned` one (src/github/claim.ts), or an `issue_comment`
+ * `created` or `edited` whose comment the mirror stores with the same body (a status comment, src/prstatus/write.ts). Other events
+ * and actions of the app (a comment deleted, a review) are read as any delivery. One read.
  */
 async function holdsOwnChange(db: Db, repo: string, number: number, event: string, p: Obj, appSlug?: string | null): Promise<boolean> {
   if (!appSlug || obj(p.sender).login !== `${appSlug}[bot]`) return false;
-  if ((event !== "issues" && event !== "pull_request") || (p.action !== "labeled" && p.action !== "unlabeled")) return false;
-  const updated = obj(p.pull_request).updated_at ?? obj(p.issue).updated_at;
-  if (typeof updated !== "string") return false;
+  const at = (v: unknown): string | null => (typeof v === "string" ? v.replace(/\.\d+Z$/, "Z") : null);
+  if (event === "issue_comment") {
+    const c = obj(p.comment), updated = at(obj(p.issue).updated_at);
+    if ((p.action !== "created" && p.action !== "edited") || typeof c.node_id !== "string" || typeof c.body !== "string" || updated === null) return false;
+    const s = await loadStoredComment(db, { repo, number }, c.node_id);
+    return !!s && s.updatedAt === updated && s.body === c.body;
+  }
+  if ((event !== "issues" && event !== "pull_request") || !OWN_ITEM_ACTIONS.includes(p.action)) return false;
+  const updated = at(obj(p.pull_request).updated_at ?? obj(p.issue).updated_at);
+  if (updated === null) return false;
   const s = (await loadStoredUpdates(db, [{ repo, number }])).get(`${repo}#${number}`);
-  return !!s?.mirrored && s.updatedAt !== null && s.updatedAt === updated.replace(/\.\d+Z$/, "Z");
+  return !!s?.mirrored && s.updatedAt !== null && s.updatedAt === updated;
 }
 
 /** Queues the items one delivery names, one row per item, and a command to the app (`appSlug`) in a new comment. Returns how many items were queued. */
@@ -229,9 +240,20 @@ const READS_AT_ONCE = 8;
  * still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or an empty queue; with `only: "person"` every CI row is left
  * for a later drain. A failed read or write drops its request (the regular poll covers it); a transient failure leaves the request
  * for the next drain and ends this one after its batch. Never waits out a rate limit: the reserve is checked before every read,
- * and below it the drain stops, leaving the reads not sent queued.
+ * and below it the drain stops, leaving the reads not sent queued. Returns the items written.
  */
-export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
+export async function drainSyncRequests(db: Db, client: Querier, opts: DrainOptions = {}): Promise<number> {
+  return (await drainSyncRequestsCounted(db, client, opts)).done;
+}
+
+export type DrainOptions = { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void };
+
+/**
+ * drainSyncRequests with what the caller needs to go on: `done` the items written, `taken` the rows taken from the queue
+ * (abandoned, dropped and unwritten ones too), and `full` whether the drain took all its `limit` rows without stopping early (a
+ * rate reserve or a transient failure), so a backlog may remain.
+ */
+export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: DrainOptions = {}): Promise<{ done: number; taken: number; full: boolean }> {
   const limit = opts.limit ?? 20;
   const until = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
   // Each request is handled once a drain: one still queued at the same time after its turn is not picked again.
@@ -239,6 +261,7 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
   const key = (r: SyncRequestRow): string => `${r.repo}#${r.number}@${r.requested_at}`;
   let done = 0;
   let taken = 0;
+  let stopped = false;
   while (taken < limit && Date.now() < until) {
     const now = opts.now ?? new Date();
     const rows = (await loadSyncRequests(db, Math.min(DRAIN_BATCH, limit - taken), { ...(opts.only ? { only: opts.only } : {}), now })).filter((r) => !handled.has(key(r)));
@@ -284,15 +307,16 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
       // writeEach stored every item it could; the rest are left to the poll.
       opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
     }
+    // The batch's events (an `opened` creates the item's core row) are applied in the background: its requests go only once they
+    // are, so a command in another process (the runner's, src/github/commands.ts) that waits while its new item's read is queued
+    // finds the item's core row when it goes on.
+    await backgroundWritesApplied(db);
     await removeSyncRequests(db, gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at })));
-    // The `rereads` round (src/runner/runner.ts webhookTick): the items read, aged from their request; the oldest left queued.
+    // The `rereads` round (src/sync/lanes.ts, the re-read lane): the items read, aged from their request; the oldest left queued.
     const ageOf = (r: SyncRequestRow): number => now.getTime() - Date.parse(r.requested_at);
     const left = due.filter((r) => !gone.includes(r));
     noteUnits(read.length, { ages: read.map((x) => ageOf(x.r)), oldest: left.length ? Math.max(...left.map(ageOf)) : null });
-    if (low || transient) break;
+    if (low || transient) { stopped = true; break; }
   }
-  // The last batch's events (an `opened` creates the item's core row) are applied in the background: wait, so the commands the
-  // runner takes next find the rows of the items just read.
-  await backgroundWritesApplied(db);
-  return done;
+  return { done, taken, full: !stopped && taken >= limit };
 }

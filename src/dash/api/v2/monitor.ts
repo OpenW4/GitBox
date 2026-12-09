@@ -1,8 +1,8 @@
 // The monitor: the current problems across the repos the reader sees, ranked by impact, with each repo's train line, the reader's
-// own work with what each item waits on now and the Task Runners that can take it, and, for staff, the capacity line, the comment-to-command latency and each path's cost and queue age with each process's health (src/eval/monitor.ts; no model call). No HTTP route serves it: the MCP `monitor` tool (and through it
+// own work with what each item waits on now and the Task Runners that can take it, and, for staff, the capacity line, the comment-to-command latency and each path's cost and queue age with each process's health and each sync lane's queue age (src/eval/monitor.ts; no model call). No HTTP route serves it: the MCP `monitor` tool (and through it
 // `autocraft monitor`) calls `get` directly. A reader without internals gets nothing of a quiet pull request's records.
 import { loadOverviewFacts } from "../../../data/views/overview.ts";
-import { findProblems } from "../../../eval/monitor.ts";
+import { findProblems, laneLines } from "../../../eval/monitor.ts";
 import type { Req } from "../../types.ts";
 import { HttpError } from "../../server/util.ts";
 import { allVisibleRepos, visibleRepos } from "../visible.ts";
@@ -55,7 +55,7 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const left: MonitorUnread[] = [...(r.staff && commands === null ? ["commands" as const] : []), ...(r.staff && paths === null ? ["paths" as const] : [])];
   return {
     now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread, ...left], capacity, commands,
-    paths: paths?.paths ?? null, processes: paths?.processes ?? null, you,
+    paths: paths?.paths ?? null, processes: paths?.processes ?? null, lanes: paths ? laneLines(paths.paths) : null, you,
   };
 }
 
