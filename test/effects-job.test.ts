@@ -42,11 +42,19 @@ function fakeGitHub(): { exec: Exec; seen: string[] } {
   const seen: string[] = [];
   let id = 0;
   const exec: Exec = async (_cmd, args, opts) => {
+    // A status comment's writer reads the item's update time just before it posts: a read, not a write.
+    if (args.includes(".updated_at")) return { code: 0, stdout: "2026-01-01T00:00:00Z\n", stderr: "" };
     const check = args.some((a) => a.includes("check-runs"));
     const body = (check ? JSON.parse(opts?.input ?? "{}") : {}) as { head_sha?: string };
-    // `gh pr comment <number> ...` for a status comment, `gh api ... check-runs` with the head in its body for a check.
-    seen.push(check ? `check ${body.head_sha?.replace(/a+$/, "")}` : `comment ${args[args.indexOf("comment") + 1]}`);
-    return check ? { code: 0, stdout: JSON.stringify({ id: ++id }), stderr: "" } : { code: 0, stdout: `https://github.com/x/app/pull/1#issuecomment-${++id}\n`, stderr: "" };
+    // `gh api -X POST repos/<owner>/<repo>/issues/<number>/comments` for a status comment, answered with the comment, `gh api ...
+    // check-runs` with the head in its body for a check.
+    const posted = /\/issues\/(\d+)\/comments$/.exec(args.find((a) => a.startsWith("repos/")) ?? "")?.[1];
+    seen.push(check ? `check ${body.head_sha?.replace(/a+$/, "")}` : `comment ${posted ?? args[args.indexOf("comment") + 1]}`);
+    if (check) return { code: 0, stdout: JSON.stringify({ id: ++id }), stderr: "" };
+    const url = `https://github.com/x/app/pull/1#issuecomment-${++id}`;
+    return posted
+      ? { code: 0, stdout: JSON.stringify({ id, node_id: `IC_${id}`, body: opts?.input ?? "", created_at: "2026-01-01T00:00:01Z", html_url: url, user: { login: "app[bot]", type: "Bot" } }), stderr: "" }
+      : { code: 0, stdout: `${url}\n`, stderr: "" };
   };
   return { exec, seen };
 }
@@ -67,8 +75,12 @@ function install(exec: Exec): void {
  */
 const PER_WRITE = 6;
 
-/** A status comment's writer also reads the PR's status row and item row and its repo's grant (two), and saves the status row. */
-const PER_STATUS = PER_WRITE + 5;
+/**
+ * A status comment's writer also reads the PR's status row and item row and its repo's grant (two), saves the status row, and
+ * stores the comment it posted in the mirror with the item's comment count and update time (two), so its webhook delivery reads
+ * nothing again.
+ */
+const PER_STATUS = PER_WRITE + 7;
 /** A merge check's writer also reads what the check is wanted for (five) and its repo's grant (two); its check run is not paced. */
 const PER_CHECK = PER_WRITE + 7;
 
@@ -104,9 +116,10 @@ test("a merge check costs a fixed number of statements, however many one run sen
 
 /**
  * Statements one write sent alone may cost: the read of what was posted, the guard, the audit around the call and the save. A
- * comment's audit also reads its earlier tries and the write pace (src/github/write.ts); neither reads the item's state or view.
+ * comment's audit also reads its earlier tries and the write pace (src/github/write.ts), and a new status comment is stored in
+ * the mirror (two); neither reads the item's state or view.
  */
-const ONE_WRITE = { "merge-check": 8, "status-comment": 12 } as const;
+const ONE_WRITE = { "merge-check": 8, "status-comment": 14 } as const;
 
 /** Item #1's pending row of `kind`, as the outbox reads it. */
 async function rowOf(w: World, kind: "merge-check" | "status-comment"): Promise<EffectRow> {

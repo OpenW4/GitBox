@@ -1,13 +1,15 @@
-// The runner carries out a command in a GitHub comment on its own loop: a long webhook re-read drain does not hold it back.
+// The runner carries out a command in a GitHub comment on its own loop: a long webhook re-read drain in the periodic process's
+// re-read lane (src/sync/lanes.ts) does not hold it back.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Runner } from "../src/runner/runner.ts";
+import { runLanes } from "../src/sync/lanes.ts";
 import { queueDelivery } from "../src/github/webhooks.ts";
 import { queueSyncRequests } from "../src/data/mirror/index.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
-import { ONE_QUERY, type Querier } from "../src/mirror.ts";
+import { ONE_QUERY } from "../src/mirror.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -49,8 +51,8 @@ test("a command in a PR comment is carried out while a full webhook re-read drai
   let open: () => void = () => {};
   const gate = new Promise<void>((r) => { open = r; });
   let opened = false, parked = 0;
-  const client = (): Querier => validating({
-    spent: 0, remaining: 5000 as number | null,
+  const client = () => validating({
+    spent: 0, remaining: 5000 as number | null, async sleepUntilReset() {},
     async query(q: string, v: Record<string, unknown>) {
       if (q !== ONE_QUERY) return {};
       if (v.number === 3) return { repository: { issueOrPullRequest: pr } };
@@ -74,6 +76,9 @@ test("a command in a PR comment is carried out while a full webhook re-read drai
       },
     },
   });
+  // The re-read lane drains the queue beside the runner, as the periodic process does.
+  const lanes = new AbortController();
+  const draining = runLanes(db, { signal: lanes.signal, lanes: ["reread"], clients: { reread: client() }, log: () => {} });
   try {
     let settled: { state: string; parked: number; opened: boolean } | null = null;
     for (const end = Date.now() + 60_000; Date.now() < end && !settled;) {
@@ -95,6 +100,8 @@ test("a command in a PR comment is carried out while a full webhook re-read drai
       await runner.tick();
       await new Promise((r) => setTimeout(r, 100));
     }
+    lanes.abort();
+    await draining;
     await runner.stop();
     await db.close();
     rmSync(dir, { recursive: true, force: true });

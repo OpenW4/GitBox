@@ -147,7 +147,6 @@ const ALLOWED: Record<string, string> = {
   "github/read.ts:watching": SETUP,
   "github/slugs.ts:remembered": CACHE,
   "github/unsent.ts:unsent": KEYED,
-  "github/webhooks.ts:notedAt": PROCESS,
   "github/write.ts:earlier": CACHE,
   "github/write.ts:sending": ALS,
   "github/write.ts:bookedAt": PROCESS,

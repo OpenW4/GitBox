@@ -103,6 +103,17 @@ export type LocalPatch =
    * the item's next change closes it.
    */
   | { kind: "labels"; repo: string; number: number; labels: string[]; stage?: { at: string; actor: string | null; note: string | null }; updatedAt?: { before: string; after: string } }
+  /**
+   * The assignees AutoCraft's own assignment left (src/github/claim.ts), with GitHub's update time before and after it under the
+   * same rule as `labels`: the caller gives `updatedAt` only when the write's answer shows no change of the assignees but ours.
+   */
+  | { kind: "assignees"; repo: string; number: number; assignees: string[]; updatedAt?: { before: string; after: string } }
+  /**
+   * A comment AutoCraft posted or edited itself, as GitHub answered the write (src/prstatus/write.ts). `created`: a new comment,
+   * which adds one to the item's comment count and takes the item's update time from `before` to `after` (the comment's time)
+   * under the same rule as `labels`; neither moves when the mirror did not hold the item at `before`. An edit writes the row alone.
+   */
+  | { kind: "comment"; repo: string; number: number; comment: CommentInsert; created: boolean; updatedAt?: { before: string; after: string } }
   | { kind: "base"; repo: string; number: number; baseRef: string; by?: string; head: string; keepDiff?: boolean }
   | { kind: "live"; repo: string; number: number; pr: LivePr; at: string };
 

@@ -36,12 +36,18 @@ async function updateItemsFrom(db: Db, rows: Record<string, Param>[], cols: Para
 
 const ONE = { repo: "text", number: "bigint" } as const;
 
+/** The mirror held the item as it was just before our own write: at `v.before` or later, and before `v.after`. */
+const heldBefore = (eb: kx.AnyEb) => [eb("it.updated_at", ">=", eb.ref("v.before")), eb("it.updated_at", "<", eb.ref("v.after"))];
+/** Our own write's update time, when the mirror held the item as it was just before the write (LocalPatch `updatedAt`). */
+const ownUpdate = (eb: kx.AnyEb) => eb.case().when(eb.and(heldBefore(eb))).then(eb.ref("v.after")).else(eb.ref("it.updated_at")).end();
+
 // The row source names its key columns `k_repo` and `k_number`, so that an unqualified `RETURNING repo, number` means the updated table on both engines.
 const keyed = ({ repo, number, ...rest }: Record<string, Param>): Record<string, Param> => ({ k_repo: repo!, k_number: number!, ...rest });
 const keyedCols = ({ repo, number, ...rest }: Parameters<typeof kx.valuesTable>[2]) => ({ k_repo: repo!, k_number: number!, ...rest });
 
 /**
- * The one writer for local state after a GitHub write: one `db.write`, one statement per patch kind present, the audit rows of base changes
+ * The one writer for local state after a GitHub write: one `db.write`, one statement per patch kind present (a `comment` patch: its
+ * upsert and, for a new comment, the item's count and update time), the audit rows of base changes
  * through `control.addAudit`, the stage rows of label patches through `planner.addStageEvents`, and a `diff_facts` delete for a `base` patch
  * without `keepDiff`, and the withdrawal of the queued model calls whose items it merged or closed (runners withdrawGoneItemCalls). Each patch writes only while its guard holds (`merged`, `state`: the item is OPEN; `live`: the PR's head); `changed`
  * lists the items a statement matched. A patch of an item given twice in one kind: the last wins. The items a `state` patch ended
@@ -51,7 +57,7 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
   if (!patches.length) return { changed: [] };
   const q = queryDb(db);
   const of = <K extends LocalPatch["kind"]>(k: K): Kind<K>[] => lastOf(patches.filter((p): p is Kind<K> => p.kind === k));
-  const merged = of("merged"), state = of("state"), labels = of("labels"), base = of("base"), live = of("live");
+  const merged = of("merged"), state = of("state"), labels = of("labels"), base = of("base"), live = of("live"), assignees = of("assignees"), comments = of("comment");
   return await db.write(async () => {
     const changed = new Set<RefKey>();
     const add = (refs: RefKey[]) => refs.forEach((r) => changed.add(r));
@@ -71,11 +77,22 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
       add(await updateItemsFrom(db, labels.map((p) => ({ repo: p.repo, number: p.number, labels: JSON.stringify(p.labels), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
         { ...ONE, labels: "text", before: "text", after: "text" }, (eb) => ({
           labels: eb.ref("v.labels"),
-          // Our own write's update time, when the mirror held the item as it was just before the write (LocalPatch `updatedAt`).
-          updated_at: eb.case().when(eb.and([eb("it.updated_at", ">=", eb.ref("v.before")), eb("it.updated_at", "<", eb.ref("v.after"))])).then(eb.ref("v.after")).else(eb.ref("it.updated_at")).end(),
+          updated_at: ownUpdate(eb),
         })));
       const stages = labels.flatMap((p) => (p.stage ? [{ repo: p.repo, number: p.number, stage: "labeled", ...p.stage }] : []));
       if (stages.length) await addStageEvents(db, stages);
+    }
+    if (assignees.length) {
+      add(await updateItemsFrom(db, assignees.map((p) => ({ repo: p.repo, number: p.number, assignees: JSON.stringify(p.assignees), before: p.updatedAt?.before ?? null, after: p.updatedAt?.after ?? null })),
+        { ...ONE, assignees: "text", before: "text", after: "text" }, (eb) => ({ assignees: eb.ref("v.assignees"), updated_at: ownUpdate(eb) })));
+    }
+    if (comments.length) {
+      // Our comment as GitHub stored it; the sync's next read of the item finds it unchanged.
+      for (const b of kx.batches(comments.map((p) => p.comment))) await q.run(q.k.insertInto("main.comments").values(b as never).onConflict((oc) => oc.column("id").doUpdateSet(kx.excluded(COMMENT_UPSERT))));
+      const created = comments.filter((p) => p.created && p.updatedAt);
+      // The count and the update time move together, and only from the item as it was just before the write.
+      if (created.length) add(await updateItemsFrom(db, created.map((p) => ({ repo: p.repo, number: p.number, before: p.updatedAt!.before, after: p.updatedAt!.after })),
+        { ...ONE, before: "text", after: "text" }, (eb) => ({ comments_count: eb("it.comments_count", "+", 1), updated_at: eb.ref("v.after") }), heldBefore));
     }
 
     if (base.length) {

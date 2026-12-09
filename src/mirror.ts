@@ -31,7 +31,7 @@ import { metered, noteUnits, startPathFlush } from "./db/path-meter.ts";
 import { section } from "./loop-sections.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
-  bindAuthors, markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
+  bindAuthors, loadSyncState, markReposReconciled, markReposRead, markReposSyncedByError, saveGates, saveItems, saveRepoList, saveSyncState, startSyncRun,
   type CommentInsert, type ItemEntry, type ItemRowInput, type StoredUpdate, type SyncPlan, type SyncState,
 } from "./data/mirror/index.ts";
 
@@ -584,7 +584,7 @@ export function selectSyncRepos(listed: string[], tracked: string[], opts: { onl
 const SEARCH_OVERLAP_MS = 10 * 60 * 1000;
 const CATCHUP_EVERY_MS = 60 * 60 * 1000;
 const CATCHUP_SPAN_MS = 6 * 60 * 60 * 1000;
-// Each tracked repo's open items are listed and reconciled with the mirror once a day (by the runner: reconcileNext).
+// Each tracked repo's open items are listed and reconciled with the mirror once a day (by the bulk lane of the periodic process: reconcileNext).
 export const RECONCILE_EVERY_MS = 24 * 60 * 60 * 1000;
 const SEARCH_PAGE = 20;
 const SEARCH_CAP = 1000;
@@ -1035,21 +1035,25 @@ export function fullLockPath(): string {
   return join(lockDir(), `sync-full-${dbLockName()}.lock`);
 }
 
-// Wraps a client for a full re-sync, which runs beside the incremental sync and gives way to it:
-// before each request it waits while `busy()` (an incremental sync is running) and, when fewer than
-// `minRemaining` rate-limit points are left, sleeps until the limit resets so the incremental
-// sync keeps a budget.
+// Wraps a client for work that gives way to other work: a full re-sync, which runs beside the incremental sync, and the bulk
+// passes of the periodic process (poll, catch-up, reconcile), which give way to its re-read lane (src/sync/lanes.ts). Before each
+// request it waits while `busy()` (an incremental sync is running, the re-read lane is behind) and, when fewer than `minRemaining`
+// rate-limit points are left, sleeps until the limit resets so the work it gives way to keeps a budget.
 export type LowPriorityOpts = {
-  busy: () => boolean; minRemaining: number; pollMs?: number;
+  busy: () => boolean | Promise<boolean>; minRemaining: number; pollMs?: number;
   wait?: (ms: number) => Promise<void>; pause?: () => Promise<void>;
 };
-export function lowPriority(inner: Client, o: LowPriorityOpts): Querier {
+/** A client that can wait for its rate limit to reset: a mirror Client, or a test's stand-in. */
+export type WaitingQuerier = Querier & { sleepUntilReset(why: string): Promise<void> };
+export function lowPriority(inner: WaitingQuerier, o: LowPriorityOpts): Querier {
   const wait = o.wait ?? ((ms: number) => sleep(ms));
   return {
     get spent() { return inner.spent; },
     get remaining() { return inner.remaining; },
+    get resetAt() { return inner.resetAt ?? null; },
+    ...(inner.repoMovedTo && { repoMovedTo: (owner: string, name: string) => inner.repoMovedTo!(owner, name) }),
     async query(query: string, variables: object): Promise<Node> {
-      while (o.busy()) await wait(o.pollMs ?? 2000);
+      while (await o.busy()) await wait(o.pollMs ?? 2000);
       if (inner.remaining !== null && inner.remaining < o.minRemaining) {
         await (o.pause ?? (() => inner.sleepUntilReset(`${inner.remaining} points left, full re-sync keeps ${o.minRemaining} for the minute sync`)))();
       }
@@ -1073,8 +1077,9 @@ type SyncOpts = { only: string[]; all: boolean; full: boolean; perRepo: boolean;
 const trackedOnlyRun = (opts: SyncOpts): boolean => !!opts.trackedOnly && !opts.only.length && !opts.all;
 
 /**
- * How long a poll that runs the chores after it may read before it stops: well under the process limit of
- * deploy/periodic.sh (15 minutes), so the chores still run when a poll is slow.
+ * How long a poll may read before it stops and keeps the rest for the next poll: a `sync` run's poll, well under the time a run
+ * takes to reach its chores, and each poll pass of the periodic process's bulk lane (src/sync/lanes.ts), so the reconcile between
+ * its passes still gets its turn.
  */
 export const POLL_BUDGET_MS = 10 * 60_000;
 
@@ -1338,7 +1343,7 @@ export async function queueNewItems(db: Db, client: Querier, now: Date = new Dat
     }
   }
   const queued = await queueUnmirrored(db, seen, "new-item", iso(now));
-  // The `new-items` round (src/runner/runner.ts webhookTick): each item queued, aged from its creation on GitHub.
+  // The `new-items` round (src/sync/lanes.ts, the re-read lane): each item queued, aged from its creation on GitHub.
   noteUnits(queued.length, { ages: queued.flatMap((k) => { const at = Date.parse(created.get(k) ?? ""); return Number.isFinite(at) ? [now.getTime() - at] : []; }) });
   return queued;
 }
@@ -1519,8 +1524,8 @@ async function syncWith(db: Db, client: Querier, opts: SyncOpts, now: Date, trac
         const last = plan.state.search_catchup_at;
         // A poll already past its budget leaves the catch-up unrecorded, for the next run.
         if ((!last || now.getTime() - new Date(last).getTime() >= CATCHUP_EVERY_MS) && !opts.pastBudget?.()) {
-          // Recorded before it runs: a catch-up the process limit (deploy/periodic.sh) cuts short is not started again by every
-          // following run, which would keep each of them from reaching the chores after the poll.
+          // Recorded before it runs: a catch-up a stop cuts short is not started again by every following run, which would keep
+          // each of them from reaching the chores after the poll.
           await saveSyncState(db, { search_catchup_at: started });
           const c = await syncBySearch(db, client, tracked, iso(new Date(new Date(high).getTime() - CATCHUP_SPAN_MS)), iso(new Date(high)), closing, { pastBudget: opts.pastBudget, trackedOnly });
           items += c.count;
@@ -1614,11 +1619,38 @@ async function whyPoll(db: Db, now = Date.now()): Promise<string | null> {
   return pollReason(plan.state, now, { webhooks, unread, deliveries });
 }
 
-/** How often a mirror run checks whether the default-branch poll is due (src/mainci POLL_EVERY_MS). */
-const MAIN_CI_CHECK_MS = 30_000;
+/** How often a mirror run and the chores lane check whether the default-branch poll is due (src/mainci POLL_EVERY_MS). */
+export const MAIN_CI_CHECK_MS = 30_000;
 
 /** The GitHub rate the sync leaves for everything else: it waits for the reset below this many points; the diff re-reads use the same floor. */
 export const SYNC_RESERVE = 1000;
+
+/**
+ * Seeds a client kept for a process's life with the last sync's rate reading, so its reserve holds from its first read. Below the
+ * reserve nothing is read until the limit resets; the sync's reading is newer than the client's when it is the later one.
+ */
+export async function seedRate<C extends Querier>(db: Db, c: C): Promise<C> {
+  const state = await loadSyncState(db);
+  const seen = state.rate_remaining ?? NaN;
+  const reset = Date.parse(state.rate_reset_at ?? "");
+  if (Number.isFinite(seen) && Number.isFinite(reset) && reset > Date.now()) {
+    c.remaining = c.remaining === null ? seen : Math.min(c.remaining, seen);
+    c.resetAt = new Date(reset);
+  } else if (c.resetAt && c.resetAt.getTime() <= Date.now()) {
+    c.remaining = null;
+    c.resetAt = null;
+  }
+  return c;
+}
+
+/**
+ * One poll pass of the periodic process's bulk lane (src/sync/lanes.ts): a sync run without its chores, under the incremental
+ * sync's lock, which the caller holds. Polls when `reason()` (default: whyPoll) gives a reason, stopping at `pastBudget`.
+ */
+export async function pollPass(db: Db, querier: Querier, o: { pastBudget: () => boolean; reason?: () => Promise<string | null> }): Promise<void> {
+  const opts: SyncOpts = { only: [], all: false, full: false, perRepo: false, trackedOnly: envVar("SYNC_TRACKED_ONLY") === "1", pastBudget: o.pastBudget };
+  await syncPass(db, querier, opts, { reason: o.reason ?? (() => whyPoll(db)), chores: [], stuck: [] });
+}
 
 async function sync(args: string[]): Promise<void> {
   const opts: SyncOpts = { only: [], all: false, full: false, perRepo: false, trackedOnly: envVar("SYNC_TRACKED_ONLY") === "1" };
@@ -1657,7 +1689,7 @@ async function sync(args: string[]): Promise<void> {
   const stuck: string[] = [];
   let paths: ReturnType<typeof startPathFlush> | null = null;
   try {
-    // The periodic container runs this command in a loop.
+    // The periodic process runs the same passes in its lanes (src/sync/lanes.ts); this command is a run by hand.
     setDbRole("periodic");
     const db = await openDb();
     // Its paths' minutes (poll pages, delivery checks), written once a minute and at the end of the run.
@@ -1764,8 +1796,8 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
 }
 
 /**
- * How long after a sync run starts its chores may still run: a minute short of the process limit of deploy/periodic.sh
- * (`timeout 900`), which leaves room for the end of the run (endRun).
+ * How long after a sync run starts its chores may still run, so a run by hand ends on its own within 15 minutes, with room for
+ * the end of the run (endRun).
  */
 export const CHORE_DEADLINE_MS = 14 * 60_000;
 

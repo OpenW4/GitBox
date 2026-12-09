@@ -436,8 +436,8 @@ async function openPrsClosing(db: Db, repo: string, issue: number): Promise<numb
 }
 
 /**
- * Carries out the queued commands, oldest first, and posts their answers. The runner runs it on a loop of its own, beside the
- * webhook's re-reads (src/runner/runner.ts commandTick): a command pinned to its PR's head whose item has no read since the command
+ * Carries out the queued commands, oldest first, and posts their answers. The runner runs it on a loop of its own, apart from the
+ * webhook's re-reads (src/runner/runner.ts commandTick; the re-reads run in the periodic process, src/sync/lanes.ts): a command pinned to its PR's head whose item has no read since the command
  * arrived reads that one item at once (`readNow`) rather than wait for the re-read queue, then is carried out; the head it is pinned to is
  * read separately (`prSince` in carryOutAnswer).
  * Returns how many commands were settled.
@@ -507,10 +507,10 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
             continue;
           }
           calls++;
-          // The webhook drain runs beside this one on the same handle and writes items in the background: its `items` row is stored
-          // before the item core applies the events (an `opened` creates the core row). It may have written this command's item
-          // while the rows before it were carried out, so each command waits here, after its checks above: it then finds the core
-          // row of an item just read instead of being refused as unknown.
+          // A read of this process (readNow) writes items in the background: its `items` row is stored before the item core applies
+          // the events (an `opened` creates the core row). Each command waits here, after its checks above: it then finds the core
+          // row of an item just read instead of being refused as unknown. The webhook drain, in the periodic process, removes a
+          // request only once its batch's events are applied (drainSyncRequests).
           await backgroundWritesApplied(db);
           const out = await carryOutAnswer(db, d, r, deps, now);
           if (out === "wait") continue;
