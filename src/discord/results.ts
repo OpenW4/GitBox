@@ -34,7 +34,7 @@ import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { itemId, type View } from "../item/contract.ts";
 import { views as loadViews } from "../item/view.ts";
-import { partLine } from "../prstatus/status.ts";
+import { partLine, partsShown, type PartsShown } from "../prstatus/status.ts";
 import { commentStatuses } from "../public/status.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
@@ -61,7 +61,8 @@ const TEXT_CACHE = 200;
  */
 export type ItemView = {
   ref: ItemRef; key: string; url: string; status: string; detail: DiscordDetail; head: string;
-  result: { key: string; parts: ResultPart[]; rec: string | null } | null;
+  /** `shown`: what the open question does with the parts, for their labels (partsShown). */
+  result: { key: string; parts: ResultPart[]; rec: string | null; shown: PartsShown } | null;
 };
 
 export type ResultDeps = {
@@ -112,7 +113,7 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
     const v = shown.get(key);
     const d = detail.get(key) ?? "status", commentId = commentIds.get(key);
     // What is posted: the public form, and the state line only as a question's recommendation.
-    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify(v.parts))}|${v.question?.id ?? ""}` : "-";
+    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify([v.parts, partsShown(v)]))}|${v.question?.id ?? ""}` : "-";
     out.set(key, { v, detail: d, commentId, sig: `${seen}|${d}|${commentId ?? ""}` });
   }
   return out;
@@ -138,6 +139,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
         key: `q:${v.question!.id}`,
         parts: v.parts.map((p) => ({ n: p.n, title: plain(p.title), state: p.state, ...(p.blocking ? { major: true } : {}) })),
         rec: v.line,
+        shown: partsShown(v),
       } : null,
     });
   }
@@ -154,7 +156,7 @@ const rows = (buttons: unknown[]): unknown[] => {
 /** The result's text as GitHub's status comment shows it: the status line, the parts, the recommendation line. */
 export const fullResult = (v: ItemView): string => {
   const r = v.result!;
-  return [`**${v.key}** ${v.status}`, ...(r.parts.length ? [[t("Parts:"), ...r.parts.map(partLine)].join("\n")] : []), ...(r.rec ? [r.rec] : [])].join("\n\n");
+  return [`**${v.key}** ${v.status}`, ...(r.parts.length ? [[t("Parts:"), ...r.parts.map((p) => partLine(p, r.shown))].join("\n")] : []), ...(r.rec ? [r.rec] : [])].join("\n\n");
 };
 
 /** The result cut to fit: as many parts as fit before the recommendation line, which is kept whole. */
@@ -165,7 +167,7 @@ export function cutResult(v: ItemView, max = RESULT_MAX): string {
   let room = max - head.length - (rec ? rec.length + 2 : 0) - 60;
   const lines: string[] = [];
   for (const p of r.parts) {
-    const l = partLine(p);
+    const l = partLine(p, r.shown);
     if (l.length + 1 > room) break;
     lines.push(l);
     room -= l.length + 1;

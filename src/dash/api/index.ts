@@ -189,7 +189,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
     scoped(get("/api/v2/overview", v2Overview.get)),
-    post("/api/v2/request", v2Request.send),
+    // Each selected item counts against the login's command-item budget, shared with the MCP command tools.
+    { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
@@ -226,6 +227,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/sandbox/workspace", adm.workspaceInfo),
     { method: "GET", pattern: "/api/admin/discord", operator: true, handler: ok(discord.setup) },
     { method: "PUT", pattern: "/api/admin/discord/channel", operator: true, handler: ok(discord.putChannel) },
+    { method: "PUT", pattern: "/api/admin/discord/runner-roles", operator: true, handler: ok(discord.putRunnerRoles) },
     { method: "PUT", pattern: "/api/admin/discord/channel-repo", operator: true, handler: ok(discord.putChannelRepo) },
     { method: "POST", pattern: "/api/admin/discord/unlink", operator: true, handler: ok(discord.removeLink) },
     { method: "POST", pattern: "/api/admin/discord/filing-repos/add", operator: true, handler: ok(discord.addFiling) },

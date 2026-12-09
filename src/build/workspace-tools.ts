@@ -16,7 +16,8 @@ import {
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
 import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFetch, NEEDS_DEPENDENCIES, NO_MIRROR_NOTE, seedFetchWait, STILL_FETCHING } from "./workspace-fetch.ts";
-import { READY_LIMIT_MS } from "./workspace-launch.ts";
+import { READY_FALLBACK_MS, READY_LIMIT_MS } from "./workspace-launch.ts";
+import { WakeWatch, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
 import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, buildTreeChange, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
@@ -380,18 +381,26 @@ export class WorkspaceSession {
 
   /**
    * Returns once the workspace is ready. A parked one is resumed (a new pod, on its volume or rebuilt from the checkpoint);
-   * one that is starting or seeding is waited for, up to the launcher's own limit.
+   * one that is starting or seeding is waited for, up to the launcher's own limit. The wait ends at the workspace's wake (it left
+   * its start: src/data/build/workspaces.ts moveWorkspaces) with READY_FALLBACK_MS behind it, or every READY_POLL_MS while wakes
+   * do not reach the process.
    */
   private async untilReady(): Promise<void> {
     const from = Date.now();
-    for (;;) {
-      const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
-      this.readyState = w?.state ?? null;
-      if (w?.state === "ready") return;
-      if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
-      if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
-      if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
-      await new Promise((r) => setTimeout(r, READY_POLL_MS));
+    const watch = new WakeWatch(this.db, [wakeKey.workspace(this.workspaceId)]);
+    try {
+      for (;;) {
+        const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
+        this.readyState = w?.state ?? null;
+        if (w?.state === "ready") return;
+        if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
+        if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
+        if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
+        // Never past the limit: a workspace that sends no wake times out at READY_LIMIT_MS, not a fallback later.
+        await watch.wait(Math.min(wakeListening(this.db) ? READY_FALLBACK_MS : READY_POLL_MS, from + READY_LIMIT_MS + 1 - Date.now()));
+      }
+    } finally {
+      watch.off();
     }
   }
 

@@ -48,6 +48,9 @@ export const HARDENING = [
   "-c", "core.symlinks=false",
   "-c", "submodule.recurse=false",
   "-c", "fetch.recurseSubmodules=false",
+  // A fetch keeps what it receives as one pack, installed whole: a fetch killed mid-write leaves nothing, where loose objects
+  // (git's default for small fetches) can leave a commit without the trees and blobs under it.
+  "-c", "fetch.unpackLimit=1",
   "-c", "diff.external=",
   "-c", "credential.helper=",
   "-c", "credential.helper=!gh auth git-credential",
@@ -132,13 +135,18 @@ export class Git {
   }
 
   /**
-   * Whether the refspec names a commit by id that the clone already has; its destination ref, if any, is then set
-   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at).
+   * Whether the refspec names a commit by id that the clone already has with its tree; its destination ref, if any, is then set
+   * here instead (only for a forced refspec, which a fetch would set whatever it pointed at). A commit without its tree or a parent (a fetch
+   * cut off partway) is fetched: with no ref on it the fetch brings what it lacks, else src/build/clone-repair.ts repairs it.
    */
   private async haveWanted(refspec: string): Promise<boolean> {
     const m = /^(\+?)([0-9a-f]{40}|[0-9a-f]{64})(?::(refs\/\S+))?$/.exec(refspec);
     if (!m || (m[3] && !m[1])) return false;
-    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}`])).code !== 0) return false;
+    if ((await this.git(["cat-file", "-e", `${m[2]}^{commit}^{tree}`])).code !== 0) return false;
+    // A parent a fetch cut off partway never wrote leaves the commit unusable as well.
+    const parents = await this.git(["rev-list", "--parents", "-n", "1", m[2]!]);
+    if (parents.code !== 0) return false;
+    for (const p of parents.stdout.trim().split(/\s+/).slice(1)) if ((await this.git(["cat-file", "-e", `${p}^{commit}`])).code !== 0) return false;
     return !m[3] || (await this.git(["update-ref", m[3], m[2]!])).code === 0;
   }
 

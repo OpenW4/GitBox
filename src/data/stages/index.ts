@@ -21,15 +21,24 @@ export async function addStageEvents(db: Db, rows: StageEventRow[]): Promise<voi
   });
 }
 
-/** The latest `labeled` note per item of the pass by (at, rowid); a tie on `at` goes to the later row. 1 statement, keyed. */
+/**
+ * Every label the label passes added to each item, as one note "added: a, b": the `labeled` notes of all passes merged in the
+ * order they were written (at, rowid), each label once (case-insensitive). Null for an item whose passes left no note. 1 statement, keyed.
+ */
 export async function loadLabeledNotes(db: Db, keys: ItemKeys): Promise<Map<RefKey, string | null>> {
   const out = new Map<RefKey, string | null>();
   if (noKeys(keys)) return out;
   const q = queryDb(db);
   const { k } = q;
-  const labeled = await q.all(k.selectFrom(k.selectFrom("main.stages as s").innerJoin(keysOf(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "s.repo").onRef("kk.number", "=", "s.number"))
-    .select(["s.repo", "s.number", "s.note", (eb) => eb.fn.agg<number>("row_number").over((o) => o.partitionBy(["s.repo", "s.number"]).orderBy("s.at", "desc").orderBy(kx.rowid("main.stages", "s"), "desc")).as("rn")])
-    .where("s.stage", "=", "labeled").as("t")).select(["t.repo", "t.number", "t.note"]).where("t.rn", "=", 1));
-  for (const l of labeled) out.set(refKey(l.repo, l.number), l.note);
+  const labeled = await q.all(k.selectFrom("main.stages as s").innerJoin(keysOf(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "s.repo").onRef("kk.number", "=", "s.number"))
+    .select(["s.repo", "s.number", "s.note"]).where("s.stage", "=", "labeled").orderBy("s.at").orderBy(kx.rowid("main.stages", "s")));
+  const added = new Map<RefKey, string[]>();
+  for (const l of labeled) {
+    const ref = refKey(l.repo, l.number);
+    const have = added.get(ref) ?? [];
+    added.set(ref, have);
+    for (const a of l.note?.startsWith("added: ") ? l.note.slice(7).split(", ") : []) if (a && !have.some((h) => h.toLowerCase() === a.toLowerCase())) have.push(a);
+  }
+  for (const [ref, a] of added) out.set(ref, a.length ? `added: ${a.join(", ")}` : null);
   return out;
 }

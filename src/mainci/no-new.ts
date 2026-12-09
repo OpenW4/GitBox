@@ -9,8 +9,8 @@ import { readFailure, type CiFailure, type CompareRead, type FailedCheck, type R
 import { crashed, failedTargets, missedTests, summaryTests, testLocations } from "../core/failure-locations.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { optionalMatcher } from "../core/optional-checks.ts";
-import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun } from "../data/merge/index.ts";
-import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes, loadTestedMainHeadBefore, type MainHeadRow } from "../data/mirror/index.ts";
+import { failureIds, failureKey, loadMainFailures, loadPrHeadFailures, loadPrHeadFailuresMany, saveMainFailures, savePrHeadFailures, type CheckFailures, type CheckRun, type PrHeadFailures } from "../data/merge/index.ts";
+import { loadLatestMainHeads, loadMainCiAt, loadMainHeadTimes, loadTestedMainHeadBefore, type LatestMainHead, type MainHeadRow } from "../data/mirror/index.ts";
 import { logSignals } from "../task/ci-triage.ts";
 import { slugOf } from "../owners.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
@@ -264,7 +264,17 @@ export const readHead: HeadRead = readHeadLive;
  * reading `given` holds for the head (read before the transaction, by `headReadKey`), or calls `missed` and answers unknown.
  * Without it, the logs are read in place.
  */
-export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () => void };
+/**
+ * `stored`: the stored reads a caller already holds, from the same snapshot: a PR head's stored failures (undefined: not held,
+ * read here) and a repo's latest default-branch head.
+ */
+export type HeadReadsInTx = { given?: ReadonlyMap<string, Reading>; missed?: () => void; stored?: StoredReads };
+export type StoredReads = { prHead?: (repo: string, head: string) => PrHeadFailures | null | undefined; latestMain?: (repo: string) => LatestMainHead | null | undefined };
+
+const storedPrHead = (db: Db, repo: string, head: string, s?: StoredReads): Promise<PrHeadFailures | null> => {
+  const held = s?.prHead?.(repo, head);
+  return held !== undefined ? Promise.resolve(held) : loadPrHeadFailures(db, repo, head);
+};
 
 export const headReadKey = (repo: string, head: string): string => `${repo}@${head}`;
 
@@ -313,7 +323,7 @@ async function prHeadRead(db: Db, repo: string, head: string, checks: readonly s
   const memo = headReads.get(key);
   if (memo && covers(memo)) return memo;
   // Every core job is its own process, so the stored read of the head stands in for the logs across processes.
-  const stored = await loadPrHeadFailures(db, repo, head);
+  const stored = await storedPrHead(db, repo, head, o.stored);
   if (stored?.state === "read" && covers(stored.keys)) return remember(stored.keys);
   const given = o.missed && db.inTransaction() ? o.given?.get(key) : undefined;
   if (o.missed && db.inTransaction() && !given) {
@@ -339,10 +349,10 @@ async function prHeadRead(db: Db, repo: string, head: string, checks: readonly s
 }
 
 /** The parsed failed logs of a PR head as already read (this process or stored), with no GitHub read; null when none is. */
-export async function knownHeadRead(db: Db, repo: string, head: string): Promise<HeadFailures | null> {
+export async function knownHeadRead(db: Db, repo: string, head: string, s?: StoredReads): Promise<HeadFailures | null> {
   const memo = headReads.get(headReadKey(repo, head));
   if (memo) return memo;
-  const stored = await loadPrHeadFailures(db, repo, head);
+  const stored = await storedPrHead(db, repo, head, s);
   return stored?.state === "read" ? stored.keys : null;
 }
 
@@ -415,7 +425,8 @@ export async function noNewFailures(db: Db, repo: string, at: { head: string; ba
   const target = new Set((targets ?? []).flatMap(norm));
   if (failing.some(({ f }) => norm(f).some((k) => target.has(k)))) return false;
   if (failing.some((x) => x.run === null && !x.name)) return false;
-  const current = (await loadLatestMainHeads(db, [repo])).get(repo);
+  const held = o.stored?.latestMain?.(repo);
+  const current = held !== undefined ? held ?? undefined : (await loadLatestMainHeads(db, [repo])).get(repo);
   const heads = failing.some((x) => x.run) ? await loadMainHeadTimes(db, repo) : [];
   const sets = new Map<string, Promise<Set<string> | "unknown" | "late">>();
   const setOf = (sha: string): Promise<Set<string> | "unknown" | "late"> =>

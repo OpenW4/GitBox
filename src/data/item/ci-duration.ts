@@ -20,16 +20,20 @@ export function medianMs(times: number[]): number | null {
 /** The times (ms) a repo's newest settled default-branch heads took from first seen to settled. Heads first seen already settled tell nothing, nor do heads a re-read settled. */
 export async function ciTimesMsOf(db: Db, repo: string, label = "item.ciTimesMs"): Promise<number[]> {
   const q = queryDb(db);
-  const rows = await q.all(
-    q.k.selectFrom("main.main_ci as m").where("m.repo", "=", repo).where("m.state", "in", SETTLED).whereRef("m.state_changed_at", ">", "m.first_seen_at")
-      // A head settled by a later re-read (saveMainHeads `reread`) has a state_changed_at after its updated_at: that time is when the poll
-      // asked again, up to twice the real CI time, so the head is left out.
-      .whereRef("m.state_changed_at", "<=", "m.updated_at")
-      .select(["m.first_seen_at", "m.state_changed_at"]).orderBy("m.first_seen_at", "desc").limit(HEADS),
-    { label },
-  );
-  return rows.map((r) => Date.parse(r.state_changed_at) - Date.parse(r.first_seen_at)).filter((ms) => Number.isFinite(ms) && ms > 0);
+  return ciTimesFrom(await q.all(ciTimesQuery(db, repo), { label }));
 }
+
+/** ciTimesMsOf's statement. */
+export const ciTimesQuery = (db: Db, repo: string) => queryDb(db).k.selectFrom("main.main_ci as m").where("m.repo", "=", repo).where("m.state", "in", SETTLED)
+  .whereRef("m.state_changed_at", ">", "m.first_seen_at")
+  // A head settled by a later re-read (saveMainHeads `reread`) has a state_changed_at after its updated_at: that time is when the poll
+  // asked again, up to twice the real CI time, so the head is left out.
+  .whereRef("m.state_changed_at", "<=", "m.updated_at")
+  .select(["m.first_seen_at", "m.state_changed_at"]).orderBy("m.first_seen_at", "desc").limit(HEADS);
+
+/** The times of ciTimesQuery's rows. */
+export const ciTimesFrom = (rows: readonly unknown[]): number[] => (rows as { first_seen_at: string; state_changed_at: string }[])
+  .map((r) => Date.parse(r.state_changed_at) - Date.parse(r.first_seen_at)).filter((ms) => Number.isFinite(ms) && ms > 0);
 
 /** The median time (ms) a repo's newest settled default-branch heads took from first seen to settled; null without history. */
 export async function ciMedianMsOf(db: Db, repo: string): Promise<number | null> {

@@ -50,6 +50,22 @@ export async function loadMainFailures(db: Db, repo: string, headSha: string): P
   return r ? { repo: r.repo, headSha: r.head_sha, state: r.state as MainFailures["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at } : null;
 }
 
+type FailuresRow = { repo: string; head_sha: string; state: string; keys: string | null; reason: string | null; read_at: string };
+const failuresOf = <F extends MainFailures | PrHeadFailures>(r: FailuresRow): F => ({ repo: r.repo, headSha: r.head_sha, state: r.state as F["state"], keys: parse<Record<string, CheckFailures>>(r.keys, {}), reason: r.reason, readAt: r.read_at }) as F;
+/** `<repo>@<head sha>`, the key of failuresFrom. */
+export const failuresKey = (repo: string, sha: string): string => `${repo}@${sha}`;
+
+/** The stored failures of default-branch heads `pairs` (repo, sha): loadMainFailures' statement over a set. */
+export const mainFailuresQuery = (db: Db, pairs: readonly (readonly [string, string])[]) => queryDb(db).k.selectFrom("main_ci_failures as f")
+  .select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.tupleIn(db, ["f.repo", "f.head_sha"], pairs, ["text", "text"]));
+/** The stored failures of PR heads `pairs` (repo, sha): loadPrHeadFailures' statement over a set. */
+export const prHeadFailuresQuery = (db: Db, pairs: readonly (readonly [string, string])[]) => queryDb(db).k.selectFrom("pr_head_failures as f")
+  .select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.tupleIn(db, ["f.repo", "f.head_sha"], pairs, ["text", "text"]));
+/** The rows of mainFailuresQuery or prHeadFailuresQuery by failuresKey, as their one-head loaders give them. */
+export function failuresFrom<F extends MainFailures | PrHeadFailures>(rows: readonly unknown[]): Map<string, F> {
+  return new Map((rows as FailuresRow[]).map((r) => [failuresKey(r.repo, r.head_sha), failuresOf<F>(r)]));
+}
+
 /** Stores the failures of a default-branch head; rows of the repo's heads main_ci no longer keeps go. */
 export async function saveMainFailures(db: Db, f: MainFailures): Promise<void> {
   const q = queryDb(db);

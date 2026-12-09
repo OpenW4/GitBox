@@ -18,9 +18,12 @@ const toRevision = (r: Row): PromptRevision => ({
 
 /** Every active revision, of every prompt and scope. 1 statement. */
 export async function loadActive(db: Db): Promise<PromptRevision[]> {
-  const q = queryDb(db);
-  return (await q.all(q.k.selectFrom("prompt_revisions").select([...COLUMNS]).where("active", "=", 1))).map(toRevision);
+  return activeOf(await queryDb(db).all(activeQuery(db)));
 }
+
+/** The query of loadActive, for a statement that reads it beside its own; activeOf maps its rows. */
+export const activeQuery = (db: Db) => queryDb(db).k.selectFrom("prompt_revisions").select([...COLUMNS]).where("active", "=", 1);
+export const activeOf = (rows: readonly Record<string, unknown>[]): PromptRevision[] => rows.map((r) => toRevision(r as never));
 
 /** One revision of a prompt in a scope, or null. */
 export async function loadRevision(db: Db, promptId: string, scope: string, rev: number): Promise<PromptRevision | null> {

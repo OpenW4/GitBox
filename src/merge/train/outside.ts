@@ -1,5 +1,6 @@
-// A default branch head the train did not put there invalidates every car built on the old one: cancel the runs, close the
-// integration PRs and rebuild the whole train on the new head as one layered batch, started at once. `rebuildFrom` is that rebuild
+// A default branch head the train did not put there invalidates every car built on the old one: once the branch settles
+// (`outsideSettle`), cancel the runs, close the integration PRs and rebuild the whole train on the new head as one layered batch,
+// started at once. `rebuildFrom` is that rebuild
 // from any car of the stack upward (pass.ts uses it when a member left the queue, and for the ejections of a red car);
 // `rebuildUnder` is that rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
@@ -9,6 +10,7 @@ import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { ownerOf } from "../../owners.ts";
+import { OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../../stages/registry.ts";
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { CAR_FIX_NOTE } from "./ci.ts";
@@ -17,6 +19,7 @@ import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
 import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
+import type { OutsideSeen } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
@@ -36,6 +39,22 @@ export async function isOutsidePush(ctx: PassCtx, train: Train, mainHead: string
   }
   if (mainHead === train.main.sha) return false;
   return !stackOf(train).some((c) => c.tip === mainHead);
+}
+
+/**
+ * Whether the train rebuilds on the outside push `head` now (`until` null), or waits for the default branch to settle (`until`: the
+ * time it rebuilds at the latest), from the series stored so far (`seen`, merge_repo_state): a burst of pushes outside the queue,
+ * such as PRs merged on GitHub in a row, is rebuilt on once, on its last head, instead of once per push. The train rebuilds once the
+ * head has not moved for OUTSIDE_SETTLE_MS, or OUTSIDE_SETTLE_MAX_MS after the first push of the series. `seen` is the series to
+ * store: the pass keeps it until the rebuild recorded the head or the branch is back at the accepted head, so a rebuild that could
+ * not run is tried again with no new wait, and the series' bound holds across failed rebuilds and new heads.
+ */
+export function outsideSettle(seen: OutsideSeen | null, head: string, now: Date): { until: string | null; seen: OutsideSeen } {
+  const t = now.getTime();
+  // A new head starts its quiet time; the series keeps its first push until the pass ends it.
+  const cur: OutsideSeen = seen && seen.head === head ? seen : { head, at: now.toISOString(), first: seen?.first ?? now.toISOString() };
+  const until = Math.min(Date.parse(cur.at) + OUTSIDE_SETTLE_MS, Date.parse(cur.first) + OUTSIDE_SETTLE_MAX_MS);
+  return { until: t < until ? new Date(until).toISOString() : null, seen: cur };
 }
 
 /**

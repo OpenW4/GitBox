@@ -2,6 +2,7 @@ import { scopeToTracked } from "../repos.ts";
 import { ConfigError, loadConfig } from "./server/config.ts";
 import { startServer } from "./server/index.ts";
 import { connectDb } from "../db/open.ts";
+import { startPathFlush } from "../db/path-meter.ts";
 
 /** How long a helper route waits for the write lock (or, for a lone write on Postgres, a row lock) before it answers 503. */
 const REMOTE_BUSY_MS = 2_000;
@@ -30,7 +31,10 @@ async function serve(): Promise<void> {
   }
   const { url, close } = started;
   console.log(`dashboard listening on ${url}${config.devAuth ? " (development sign-in)" : ""}`);
+  // The `dashboard` and `mcp` paths' minutes and this process's reading (src/db/path-meter.ts), written once a minute and at the stop.
+  const paths = startPathFlush(db, "dashboard");
   const stop = () => void close().then(async () => {
+    await paths.stop();
     await remoteDb.close();
     await db.close();
     process.exit(0);

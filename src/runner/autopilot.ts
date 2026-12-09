@@ -32,6 +32,8 @@ import { refreshOutsideHolds } from "../outside.ts";
 import { loadTriage, triageRefusal } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 import { atomically, retryRows } from "../db/rows.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
+import type { StatRow } from "../data/jobs/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -172,19 +174,32 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       // Only repos with an item due for labels.
       if (!ctx.tracked.length) return [];
       // loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
-      const due = new Map<string, { run: string | null; items: [number, string[], string | null][] }>();
+      const due = new Map<string, { run: string | null; items: [number, string[], string | null][]; person: boolean; auto: number }>();
       for (const { facts, actions } of await loadTriage(db)) {
         for (const a of actions) {
           if (a.kind !== "label" || triageRefusal(facts, a, "pipeline") !== null) continue;
           const add = Array.isArray(a.params?.add) ? (a.params.add as unknown[]).map(String) : [];
-          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [] }).get(facts.repo)!;
+          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [], person: false, auto: 0 }).get(facts.repo)!;
           d.items.push([facts.number, add, facts.updatedAt]);
+          if (facts.person) d.person = true;
+          else d.auto++;
         }
       }
-      const repos = ctx.tracked.filter((repo) => due.has(repo));
-      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => {
+      // Label pacing (registry LABEL_AUTO_PER_HOUR): with the hour's room used up only repos with an item a person started get a
+      // job; the rest wait for the next hour, whose start is part of the input while items wait, so a job runs again then.
+      // Only the items of repos that can get a job count against the room: tracked repos whose write budget has room.
+      const { labelRoom } = await import("../labels/github.ts");
+      const jobRepos = await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked.filter((repo) => due.has(repo)));
+      const auto = jobRepos.reduce((n, repo) => n + due.get(repo)!.auto, 0);
+      const { room, next } = auto ? await labelRoom(db) : { room: Infinity, next: 0 };
+      const capped = room < auto;
+      if (capped) {
+        ctx.wake.push(next);
+        ctx.notes["labels-apply"] ??= `Label pacing: ${auto - room} labels on items no person started wait for the hourly cap until ${hhmm(next)}`;
+      }
+      return jobRepos.filter((repo) => room > 0 || due.get(repo)!.person).map((repo) => {
         const d = due.get(repo)!;
-        const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]) });
+        const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]), ...(capped ? { hour: next } : {}) });
         return { step: "labels-apply", params: { repo }, input };
       });
     },
@@ -590,8 +605,14 @@ export type PlanOptions = { lanes?: Lane[]; nowMs?: number; log?: (line: string)
 
 /** A job the detection pass wants queued; `params` include the `limit` the gate set. */
 export type Proposal = { lane: string; step: string; params: Params; fp?: string };
-/** `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each step without a proposal is not starting. */
-export type Detected = { proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string> };
+/**
+ * `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each step without a proposal is not starting.
+ * `paths`: the per-path rows of the thread that detected (src/db/path-meter.ts takePaths), which the runner writes with its own.
+ */
+export type Detected = { proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string>; paths?: StatRow[] };
+
+/** The path of a lane's detection: `planner:<lane>`. */
+const PLANNER_PATH = "planner:";
 
 /** The fewest proposals of one lane: one per repo, in order, so that when the first is refused at enqueue the next repo's goes in. */
 const PROPOSALS_PER_LANE = 3;
@@ -678,7 +699,12 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     try {
       // A lane whose steps cannot start is not worth detecting.
       if (lane.steps && !(await Promise.all(lane.steps.map(async (s) => !!await gate(s, {}, undefined, false, true)))).some(Boolean)) continue;
-      const candidates = await lane.detect(db, ctx);
+      // One `planner:<lane>` round (src/db/path-meter.ts): the lane's detection, its candidates as units.
+      const candidates = await metered(db, `${PLANNER_PATH}${lane.name}`, async () => {
+        const found = await lane.detect(db, ctx);
+        noteUnits(found.length);
+        return found;
+      });
       if (!candidates.length) { for (const s of lane.steps ?? []) note(s, "nothing to do"); continue; }
       const scope = new Set(await reposFor(db, ctx, lane.scope ?? "work"));
       let taken = 0;

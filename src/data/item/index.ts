@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
+import { noteUnits } from "../../db/path-meter.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
@@ -15,8 +16,12 @@ import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
-export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type PartRead } from "./facts-context.ts";
-export { addInbox, claimDueInbox, countFailedInbox, inboxDue, releaseFailedInbox, removeInbox, retryInbox, type InboxRow } from "./inbox.ts";
+export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type ExtraRead, type PartRead } from "./facts-context.ts";
+export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
+/** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
+export type { ColumnRead } from "../../db/kx.ts";
+export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
+export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, removeInbox, removeInboxEvent, removeInboxMany, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -195,17 +200,23 @@ export async function issuesOfPrs(db: Db, prs: readonly ItemKey[]): Promise<Map<
   return out;
 }
 
+/** The item rows of `pairs` (loadItemRows' statement). */
+export const itemRowsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) => queryDb(db).k.selectFrom("item_state").select(STATE_COLS).where(kx.refIn(db, "item_state", pairs));
+
+/** Adds the rows of itemRowsQuery to `out`, by `repo#number`. */
+export function itemRowsFrom(rows: readonly unknown[], out = new Map<string, ItemRow>()): Map<string, ItemRow> {
+  for (const r of rows) {
+    const row = itemRowOf(r as StateDbRow);
+    out.set(keyOf(row.item), row);
+  }
+  return out;
+}
+
 export async function loadItemRows(db: Db, items: ItemKey[]): Promise<Map<string, ItemRow>> {
   const out = new Map<string, ItemRow>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where(kx.refIn(db, "item_state", part)));
-    for (const r of rows) {
-      const row = itemRowOf(r as StateDbRow);
-      out.set(keyOf(row.item), row);
-    }
-  }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) itemRowsFrom(await q.all(itemRowsQuery(db, part)), out);
   return out;
 }
 
@@ -219,6 +230,44 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
   const r = await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate() : sel);
   return r ? itemRowOf(r as StateDbRow) : null;
 }
+
+/**
+ * What lockItemRowApplied read with the row. `applied`: the keys of `eventKeys` applied to the item (eventApplied). With `live`,
+ * also what decides whether facts read before the lock still hold: the item's live tasks as `<id>:<state>` in id order, and its
+ * open question's id (null: none).
+ */
+export type LockedRow = { row: ItemRow | null; applied: ReadonlySet<string>; live?: string; question?: number | null };
+
+/**
+ * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement; with `live`
+ * (a step that reuses facts read before its lock), the item's live tasks and open question too (LockedRow). `applied` is empty
+ * without keys, and when the item has no row (the caller reads it again once it made the row).
+ */
+export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: readonly string[], o: { live?: boolean } = {}): Promise<LockedRow> {
+  const q = queryDb(db);
+  const keys = [...new Set(eventKeys)];
+  // The row is `st`: kx.jsonRows names its own row set `s`.
+  const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
+    .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
+      .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
+    .$if(o.live === true, (b) => b
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+        .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
+      .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
+        .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question")))
+    .where("st.repo", "=", item.repo).where("st.number", "=", item.number);
+  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
+  if (!r) return { row: null, applied: new Set() };
+  const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
+  return {
+    row: itemRowOf(r), applied,
+    ...(o.live ? { live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
+  };
+}
+
+/** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
+export const liveSignature = (tasks: readonly { id: number | string; state: string }[]): string =>
+  tasks.map((t) => ({ id: Number(t.id), state: t.state })).sort((a, b) => a.id - b.id).map((t) => `${t.id}:${t.state}`).join(",");
 
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
@@ -246,13 +295,60 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
   return inserted;
 }
 
+/**
+ * ensureItemRows for a page of events (src/item/reduce.ts reduceBatch): idle rows for the items the mirror sees for the first time,
+ * in one statement per chunk of 500, as a row write (an insert of values computed beforehand). Returns the ids (`repo#number`) of
+ * the rows it made; existing rows are left as they are.
+ */
+export async function createItemRows(db: Db, items: readonly { item: ItemKey; kind: ItemRow["kind"] }[], at: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(items, 500)) {
+    const made = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.insertInto("main.item_state")
+      .values(part.map((p) => ({ repo: p.item.repo, number: p.item.number, kind: p.kind, state: "idle", updated_at: at })))
+      .onConflict((oc) => oc.doNothing()).returning(["repo", "number"]))));
+    for (const r of made) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
+  }
+  return out;
+}
+
+/**
+ * Takes back idle rows createItemRows made, when nothing wrote them since (version 0, no event line): a page whose items were not
+ * applied leaves no row, so the retry makes it and tells the item as new. Returns how many it removed.
+ */
+export async function removeItemRows(db: Db, items: readonly ItemKey[]): Promise<number> {
+  const q = queryDb(db);
+  let removed = 0;
+  await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    removed = 0;
+    for (const part of kx.chunks(items, 500)) {
+      const rows = part.map((k) => [k.repo, k.number]);
+      const told = await q.all(q.k.selectFrom("item_events").select(["repo", "number"]).distinct()
+        .where(kx.tupleIn(db, ["repo", "number"], rows, ["text", "bigint"])));
+      const withLines = new Set(told.map((r) => keyOf({ repo: r.repo, number: Number(r.number) })));
+      const free = part.filter((k) => !withLines.has(keyOf(k)));
+      if (!free.length) continue;
+      const r = await q.run(q.k.deleteFrom("main.item_state").where("version", "=", 0).where("state", "=", "idle")
+        .where(kx.tupleIn(db, ["repo", "number"], free.map((k) => [k.repo, k.number]), ["text", "bigint"])));
+      removed += r.changes;
+    }
+  });
+  return removed;
+}
+
 /** Writes the row when its version is still `version`, bumping it; false when another write came first. */
 export async function writeItemRow(db: Db, row: ItemRow, version: number): Promise<boolean> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.run(q.k.updateTable("main.item_state").set({ ...stateCols(row), version: version + 1 })
-      .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version));
-    return r.changes === 1;
+    const write = q.k.updateTable("main.item_state").set({ ...stateCols(row), version: version + 1 })
+      .where("repo", "=", row.item.repo).where("number", "=", row.item.number).where("version", "=", version);
+    // Deferred in a pipelined write (predicted: the version still matched).
+    if (q.defers()) {
+      await q.defer(q.k.with("w", () => write.returning("version")).selectNoFrom([kx.deferredCheck("w", 1, `item_state ${row.item.repo}#${row.item.number}`)]));
+      return true;
+    }
+    return (await q.run(write)).changes === 1;
   });
 }
 
@@ -474,8 +570,8 @@ export async function workspaceSlotWaiters(db: Db): Promise<number> {
   }).length;
 }
 
-/** Items in any of the states that `login` started, approved or put on hold, most recently changed first. */
-export async function itemsOfLogin(db: Db, login: string, states: readonly State[], limit: number): Promise<ItemKey[]> {
+/** Items in any of the states that `login` started, approved or put on hold (with `requested`, or has a live task they asked for), most recently changed first. 1 statement. */
+export async function itemsOfLogin(db: Db, login: string, states: readonly State[], limit: number, o: { requested?: boolean } = {}): Promise<ItemKey[]> {
   if (!states.length) return [];
   const q = queryDb(db);
   const who = login.toLowerCase();
@@ -483,6 +579,9 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
     .where((eb) => eb.or([
       eb(eb.fn("lower", ["started_by"]), "=", who), eb(eb.fn("lower", ["approved_by"]), "=", who),
       eb.and([eb("parked_kind", "=", "hold"), eb(eb.fn("lower", ["parked_by"]), "=", who)]),
+      // With `requested`: also the items with a live task `login` asked for.
+      ...(o.requested ? [eb.exists(eb.selectFrom("tasks as k").select(eb.lit(1).as("one")).whereRef("k.repo", "=", "item_state.repo").whereRef("k.number", "=", "item_state.number")
+        .where("k.state", "in", ["queued", "running"]).where((k) => k(k.fn("lower", ["k.requested_by"]), "=", who)))] : []),
     ]))
     .orderBy("updated_at", "desc").orderBy("repo").orderBy("number", "desc").limit(limit);
   return (await q.all(sel)).map((r) => ({ repo: r.repo, number: Number(r.number) }));
@@ -500,9 +599,12 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
   const after = o?.after;
-  let timed = q.k.selectFrom("item_state").select(["repo", "number"]).where("state", "=", "waiting").where("wait_until", "is not", null).where("wait_until", "<=", now);
+  let timed = q.k.selectFrom("item_state").select(["repo", "number", "wait_until"]).where("state", "=", "waiting").where("wait_until", "is not", null).where("wait_until", "<=", now);
   if (after !== undefined) timed = timed.where("wait_until", ">", after);
-  const out: ItemKey[] = (await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"))).map((r) => ({ repo: r.repo, number: Number(r.number) }));
+  const rows = await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"));
+  // In the item step's `core-item` round (src/db/path-meter.ts): how long each wait has been due.
+  noteUnits(0, { ages: rows.map((r) => Date.parse(now) - Date.parse(r.wait_until as string)).filter(Number.isFinite) });
+  const out: ItemKey[] = rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
   if (after !== undefined) {
     const infra = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "infra"));
     const nowMs = Date.parse(now);
@@ -579,12 +681,19 @@ export async function openQuestionsOf(db: Db, items: readonly ItemKey[]): Promis
   const out = new Map<string, Question>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.refIn(db, "questions", part)));
-    for (const r of rows) {
-      const question = questionOf(r as QuestionDbRow);
-      out.set(keyOf(question.item), question);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) openQuestionsFrom(await q.all(openQuestionsQuery(db, part)), out);
+  return out;
+}
+
+/** The open questions of `pairs` (openQuestionsOf's statement). */
+export const openQuestionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where(kx.refIn(db, "questions", pairs));
+
+/** Adds the rows of openQuestionsQuery to `out`, by `repo#number`. */
+export function openQuestionsFrom(rows: readonly unknown[], out = new Map<string, Question>()): Map<string, Question> {
+  for (const r of rows) {
+    const question = questionOf(r as QuestionDbRow);
+    out.set(keyOf(question.item), question);
   }
   return out;
 }
@@ -672,26 +781,87 @@ export async function questionsOf(db: Db, item: ItemKey): Promise<Question[]> {
   return rows.map((r) => questionOf(r as QuestionDbRow));
 }
 
+/** Every question of `pairs`, oldest first (questionsOf's statement over a set). */
+export const questionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("questions").select(QUESTION_COLS).where(kx.refIn(db, "questions", pairs)).orderBy("id");
+
+/** The rows of questionsQuery by `repo#number`, as questionsOf gives each item's. */
+export function questionsFrom(rows: readonly unknown[], out = new Map<string, Question[]>()): Map<string, Question[]> {
+  for (const r of rows) {
+    const x = questionOf(r as QuestionDbRow), k = keyOf(x.item);
+    (out.get(k) ?? out.set(k, []).get(k)!).push(x);
+  }
+  return out;
+}
+
 // ---- item_events
 
 type EventDbRow = { id: number | string; repo: string; number: number | string; at: string; kind: string; actor: string | null; via: string | null; data: string | null; state_before: string | null; state_after: string; line: string };
 const EVENT_COLS = kx.cols("item_events");
 
-/** Appends one event line; null when a line with the same event key exists for the item (the event was applied). */
+/**
+ * Appends one event line; null when a line with the same event key exists for the item (the event was applied). Inside a pipelined
+ * write it is deferred: 0, and a line already there fails the write (WriteOptions.pipeline).
+ */
 export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, eventKey: string | null): Promise<number | null> {
   const q = queryDb(db);
   return db.write(async () => {
-    const r = await q.get(q.k.insertInto("main.item_events").values({
+    const insert = q.k.insertInto("main.item_events").values({
       repo: line.item.repo, number: line.item.number, at: line.at, kind: line.kind, event_key: eventKey, actor: line.actor, via: line.via,
       data: jsonOrNull(line.data), state_before: line.before, state_after: line.after, line: line.line,
-    }).onConflict((oc) => oc.doNothing()).returning("id"));
+    }).onConflict((oc) => oc.doNothing()).returning("id");
+    // Deferred in a pipelined write (predicted: inserted, its key not applied before); its id is not known then: 0.
+    if (q.defers()) {
+      await q.defer(q.k.with("w", () => insert).selectNoFrom([kx.deferredCheck("w", 1, `event line ${line.item.repo}#${line.item.number}`)]));
+      return 0;
+    }
+    const r = await q.get(insert);
     return r ? Number(r.id) : null;
+  });
+}
+
+/**
+ * Appends the lines of one reducer step that folded several events, in order, in one statement; each with its event key or
+ * none. Gives whether every line went in: false when a line with one of the keys exists for its item (that event was applied).
+ * Inside a pipelined write it is deferred: true, and a line already there fails the write (WriteOptions.pipeline).
+ */
+export async function insertEventLines(db: Db, lines: readonly { line: Omit<EventLine, "id">; key: string | null }[]): Promise<boolean> {
+  if (!lines.length) return true;
+  const q = queryDb(db);
+  return db.write(async () => {
+    const insert = q.k.insertInto("main.item_events").values(lines.map(({ line, key }) => ({
+      repo: line.item.repo, number: line.item.number, at: line.at, kind: line.kind, event_key: key, actor: line.actor, via: line.via,
+      data: jsonOrNull(line.data), state_before: line.before, state_after: line.after, line: line.line,
+    }))).onConflict((oc) => oc.doNothing()).returning("id");
+    // Deferred in a pipelined write (predicted: every line inserted, none of its keys applied before).
+    if (q.defers()) {
+      await q.defer(q.k.with("w", () => insert).selectNoFrom([kx.deferredCheck("w", lines.length, `event lines ${lines[0]!.line.item.repo}#${lines[0]!.line.item.number}`)]));
+      return true;
+    }
+    return (await q.all(insert)).length === lines.length;
   });
 }
 
 export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Promise<boolean> {
   const q = queryDb(db);
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
+}
+
+/** The event keys of `keys` applied to their items (eventApplied's statement over a set): rows of repo, number and event_key. */
+export const eventsAppliedQuery = (db: Db, keys: readonly { item: ItemKey; key: string }[]) =>
+  queryDb(db).k.selectFrom("item_events").select(["repo", "number", "event_key"])
+    .where(kx.tupleIn(db, ["repo", "number", "event_key"], keys.map((k) => [k.item.repo, k.item.number, k.key]), ["text", "bigint", "text"]));
+
+/** The applied events of eventsAppliedQuery's rows, as `<repo>#<n>:<event key>`. */
+export const eventsAppliedFrom = (rows: readonly unknown[]): Set<string> =>
+  new Set((rows as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
+
+/** Which of `keys` were applied to their items (eventApplied over a set), as `<repo>#<n>:<event key>`: one statement per chunk. */
+export async function eventsApplied(db: Db, keys: readonly { item: ItemKey; key: string }[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(keys)) for (const k of eventsAppliedFrom(await q.all(eventsAppliedQuery(db, part)))) out.add(k);
+  return out;
 }
 
 /**
@@ -746,19 +916,26 @@ export async function latestInstructions(db: Db, items: readonly ItemKey[], coun
   const out = new Map<string, Map<string, string>>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("item_events").select(["repo", "number", "actor", "at", "kind", "data"])
-      .where(kx.refIn(db, "item_events", part)).where("kind", "in", ["command", "answer"]).where("actor", "is not", null));
-    for (const r of rows) {
-      const data = parse<Record<string, unknown> | null>(r.data, null);
-      if (!counts(r.kind, data)) continue;
-      const sent = (data?.by as { at?: unknown } | undefined)?.at;
-      const at = typeof sent === "string" ? sent : r.at;
-      const id = keyOf({ repo: r.repo, number: Number(r.number) }), login = String(r.actor).toLowerCase();
-      const by = out.get(id) ?? out.set(id, new Map()).get(id)!;
-      const was = by.get(login);
-      if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) instructionsFrom(await q.all(instructionsQuery(db, part)), counts, out);
+  return out;
+}
+
+/** The command and answer lines of `pairs` that name an actor (latestInstructions' statement). */
+export const instructionsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("item_events").select(["repo", "number", "actor", "at", "kind", "data"])
+    .where(kx.refIn(db, "item_events", pairs)).where("kind", "in", ["command", "answer"]).where("actor", "is not", null);
+
+/** Adds instructionsQuery's rows that `counts` accepts to `out`, as latestInstructions gives them. */
+export function instructionsFrom(rows: readonly unknown[], counts: (kind: string, data: Record<string, unknown> | null) => boolean, out = new Map<string, Map<string, string>>()): Map<string, Map<string, string>> {
+  for (const r of rows as { repo: string; number: number | string; actor: string | null; at: string; kind: string; data: string | null }[]) {
+    const data = parse<Record<string, unknown> | null>(r.data, null);
+    if (!counts(r.kind, data)) continue;
+    const sent = (data?.by as { at?: unknown } | undefined)?.at;
+    const at = typeof sent === "string" ? sent : r.at;
+    const id = keyOf({ repo: r.repo, number: Number(r.number) }), login = String(r.actor).toLowerCase();
+    const by = out.get(id) ?? out.set(id, new Map()).get(id)!;
+    const was = by.get(login);
+    if (was === undefined || Date.parse(at) > Date.parse(was)) by.set(login, at);
   }
   return out;
 }
@@ -766,11 +943,20 @@ export async function latestInstructions(db: Db, items: readonly ItemKey[], coun
 /** The item's history, oldest first. With `limit`, the latest that many (before the line id `before`, when given). */
 export async function eventLines(db: Db, item: ItemKey, o?: { limit?: number; before?: number }): Promise<EventLine[]> {
   const q = queryDb(db);
-  let sel = q.k.selectFrom("item_events").select(EVENT_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
+  return eventLinesFrom(await q.all(eventLinesQuery(db, item, o)), o?.limit !== undefined);
+}
+
+/** eventLines' statement: newest first with a limit, else oldest first. */
+export function eventLinesQuery(db: Db, item: ItemKey, o?: { limit?: number; before?: number }) {
+  let sel = queryDb(db).k.selectFrom("item_events").select(EVENT_COLS).where("repo", "=", item.repo).where("number", "=", item.number);
   if (o?.before !== undefined) sel = sel.where("id", "<", o.before);
-  const rows = (await q.all(o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit))) as EventDbRow[];
-  if (o?.limit !== undefined) rows.reverse();
-  return rows.map(eventLineOf);
+  return o?.limit === undefined ? sel.orderBy("id") : sel.orderBy("id", "desc").limit(o.limit);
+}
+
+/** eventLines' lines from its statement's rows (`limited`: read newest first). */
+export function eventLinesFrom(rows: readonly unknown[], limited: boolean): EventLine[] {
+  const lines = (rows as EventDbRow[]).map(eventLineOf);
+  return limited ? lines.reverse() : lines;
 }
 
 /**
@@ -852,15 +1038,22 @@ export async function effectsOfMany(db: Db, items: readonly ItemKey[]): Promise<
   const out = new Map<string, EffectRow[]>();
   if (!items.length) return out;
   const q = queryDb(db);
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) {
-    const rows = await q.all(q.k.selectFrom("effects").select([...EFFECT_COLS, "repo", "number"]).where(kx.refIn(db, "effects", part)).orderBy("id"), { label: "item.effectsOfMany" });
-    for (const r of rows) {
-      const e = effectRowOf(r as EffectDbRow);
-      const key = keyOf({ repo: r.repo, number: Number(r.number) });
-      const list = out.get(key);
-      if (list) list.push(e);
-      else out.set(key, [e]);
-    }
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.repo, i.number]))) effectsFrom(await q.all(effectsQuery(db, part), { label: "item.effectsOfMany" }), out);
+  return out;
+}
+
+/** The effects of `pairs`, oldest first (effectsOfMany's statement). */
+export const effectsQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
+  queryDb(db).k.selectFrom("effects").select([...EFFECT_COLS, "repo", "number"]).where(kx.refIn(db, "effects", pairs)).orderBy("id");
+
+/** Adds the rows of effectsQuery to `out`, by `repo#number`. */
+export function effectsFrom(rows: readonly unknown[], out = new Map<string, EffectRow[]>()): Map<string, EffectRow[]> {
+  for (const r of rows as (EffectDbRow & { repo: string; number: number | string })[]) {
+    const e = effectRowOf(r);
+    const key = keyOf({ repo: r.repo, number: Number(r.number) });
+    const list = out.get(key);
+    if (list) list.push(e);
+    else out.set(key, [e]);
   }
   return out;
 }
