@@ -32,7 +32,7 @@ import { fixRedMainCovers } from "../remote/fix-red-main.ts";
 import { skipsIn, taskChoiceOf } from "../remote/my-tasks.ts";
 import { questionSlotsOf } from "../remote/interactive-slots.ts";
 import { outsideJob } from "./job-scope.ts";
-import { bandOfScore, DEFAULT_SCORE_CTX, score, taskInput, type ScoreCtx } from "../sched/score.ts";
+import { bandOfScore, byClaim, DEFAULT_SCORE_CTX, score, taskInput, type ScoreCtx } from "../sched/score.ts";
 import { loadScoreContext, SCORE_SETTING_KEYS, scoreReads, withRunnerUnits } from "../sched/score-read.ts";
 import { envsOf } from "../data/build/index.ts";
 
@@ -645,14 +645,14 @@ export const claimClass = (task: Task, row: RouteRow): number => (onMergePath(ta
 export const claimScore = (c: RouteCand, ctx: ScoreCtx = DEFAULT_SCORE_CTX, nowMs: number = Date.now()): number => score(taskInput(c.task, c.row, c.sched), ctx, nowMs);
 
 /**
- * Queued tasks in claim order: the scheduler's score, highest first (src/sched/score.ts: a red main's work, then the merge path —
- * the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs merged, so the PR backlog clears before new work
- * takes the runners — then the rest; in each band weight × merge odds × urgency, growing with the time waited, over the remaining
- * cost), then the oldest task.
+ * Queued tasks in claim order (src/sched/score.ts claimRankOf): a red main's work; then, with people-first on, people's work before
+ * automatic work, each with the merge path first (the conflict resolutions, CI fixes, fix-ups and checks that get approved PRs
+ * merged); in each the score, highest first (weight × merge odds × urgency, growing with the time waited, over the remaining
+ * cost); then the oldest task.
  */
 export function claimOrder<C extends RouteCand>(tasks: readonly C[], ctx: ScoreCtx = DEFAULT_SCORE_CTX, nowMs: number = Date.now()): C[] {
   const s = new Map(tasks.map((c) => [c, claimScore(c, ctx, nowMs)]));
-  return [...tasks].sort((a, b) => s.get(b)! - s.get(a)! || a.task.id - b.task.id);
+  return [...tasks].sort((a, b) => byClaim(s.get(a)!, s.get(b)!) || a.task.id - b.task.id);
 }
 
 /**
@@ -968,9 +968,9 @@ export async function primeAhead(db: Db, nowMs: number): Promise<void> {
 
 /**
  * The view one item's facts read (AheadView): the claims of the tasks ahead of the item's first queued task; for an item with no
- * task in the pass, of every task that would bind before work of its row: a higher band (the row's is 2 for a red-main PR, 1 for a
- * PR approved for merge, whose next tasks are on the merge path, else 0), then in the band — people's work first when
- * `sched_strict_people_first` is on — heavier or as heavy. Pure.
+ * task in the pass, of every task that would bind before work of its row: a red main's work (band 2), then people's work when
+ * `sched_strict_people_first` is on, then a higher band (1 for a PR approved for merge, whose next tasks are on the merge path, else
+ * 0), then heavier or as heavy. Pure.
  */
 export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | "goal" | "approved" | "started" | "weight"> & { requests?: ItemRow["requests"]; redMain?: ItemRow["redMain"] }): RouteView {
   const v: RouteView = { ...a.view, pending: new Map(a.view.pending), interactivePending: new Map(a.view.interactivePending) };
@@ -981,9 +981,12 @@ export function viewFor(a: AheadView, item: string, row: Pick<ItemRow, "kind" | 
     const strict = a.view.score?.strict ?? false;
     const bandOf = (e: AheadEntry): number => e.band ?? (e.rank < 2 ? 1 : 0);
     const personOfEntry = (e: AheadEntry): boolean => e.person ?? e.rank % 2 === 0;
+    // The claim order's ranks (claimRankOf): red main, then people's work before automatic work, then the band.
+    const red = (b: number): boolean => b >= 2;
     const ahead = (e: AheadEntry): boolean => {
-      if (bandOf(e) !== band) return bandOf(e) > band;
+      if (red(bandOf(e)) !== red(band)) return red(bandOf(e));
       if (strict && personOfEntry(e) !== mine) return personOfEntry(e);
+      if (bandOf(e) !== band) return bandOf(e) > band;
       return e.weight >= row.weight;
     };
     at = a.order.filter(ahead).length;

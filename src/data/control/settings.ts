@@ -246,6 +246,8 @@ export const SETTINGS = {
   discordReactEmoji: reg<string | null>("discord_react_emoji", "text", null, { owner: "discord" }, (r) => (r ? r : null)),
   discordReact: reg("discord_react", "bool", true, { owner: "discord" }, (r) => r !== "off"),
   discordContact: reg("discord_contact", "text", "", { owner: "discord" }, (r) => r ?? ""),
+  /** The reviews one person may start from Discord review channels in 24 hours (src/discord/review-channel.ts); 0 starts none. */
+  discordReviewsPerDay: reg("discord_reviews_per_day", "int", 20, { owner: "discord" }, (r) => intIn(r, 0, 1000, 20)),
   /** The raw `remote_models` object (model families per tier and effort floors); the runners module checks and applies it. */
   remoteModels: reg<Record<string, unknown>>("remote_models", "json", {}, { owner: "runners" }, (r) => { const v = jsonOf(r); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}; }),
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
@@ -372,7 +374,7 @@ function makeConfig(get: Get): Config {
 // ---- the snapshot ------------------------------------------------------------------------------------------------------
 
 type Store = {
-  db: Db; map: Map<string, string | null>; live: ReadonlySet<string>; watch: boolean; dirty: boolean; reread?: Promise<void>; at: number;
+  db: Db; map: Map<string, string | null>; live: ReadonlySet<string>; watch: boolean; maxAgeMs: number; dirty: boolean; reread?: Promise<void>; at: number;
   /** Writes of the table seen on the handle. */
   writes: number;
   /** The reading of each open transaction that found the snapshot due, for that transaction alone; `writes` as of that reading. */
@@ -404,7 +406,7 @@ const MAX_AGE_MS = 5000;
 const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string | null> | undefined> => {
   const s = pass.getStore();
   if (s?.db !== db || keys.some((k) => s.live.has(k))) return undefined;
-  if (s.watch && Date.now() - s.at > MAX_AGE_MS) s.dirty = true;
+  if (s.watch && Date.now() - s.at > s.maxAgeMs) s.dirty = true;
   const read = (): Promise<SettingsSnapshot> => db.fresh(() => readSettingsSnapshot(db));
   const tx = db.transaction();
   if (tx) {
@@ -448,6 +450,8 @@ export interface SnapshotOptions {
   live?: readonly string[];
   /** Read the table again after a write to it on this handle, from any code path. */
   watchWrites?: boolean;
+  /** How old a watching snapshot may get before it is read again (default MAX_AGE_MS). A test that counts statements passes Infinity, so its count does not depend on how long the run takes. */
+  maxAgeMs?: number;
 }
 
 /**
@@ -461,7 +465,7 @@ export async function withSettingsSnapshot<T>(db: Db, fn: () => Promise<T>, read
     await snapshotOf(db);
     return await fn();
   }
-  return await pass.run({ db, map: await (read ?? readSettingsSnapshot(db)), live: new Set(opts.live), watch: !!opts.watchWrites, dirty: false, at: Date.now(), writes: 0, tx: new WeakMap() }, fn);
+  return await pass.run({ db, map: await (read ?? readSettingsSnapshot(db)), live: new Set(opts.live), watch: !!opts.watchWrites, maxAgeMs: opts.maxAgeMs ?? MAX_AGE_MS, dirty: false, at: Date.now(), writes: 0, tx: new WeakMap() }, fn);
 }
 
 export type SettingsSnapshot = Map<string, string | null>;

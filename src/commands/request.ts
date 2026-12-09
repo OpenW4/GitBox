@@ -148,6 +148,13 @@ export type RequestOptions = {
    * text replace the selected ones, so they are counted where they are known, not by the caller.
    */
   itemBudget?: { charged: number; max: number; spend: (n: number) => void };
+  /**
+   * A review the surface checked itself (a Discord review channel, src/discord/review-channel.ts): the request must be structured
+   * with one plain `review` as its only command, which needs no write access (an AutoCraft login of the sender is still needed: the request
+   * is made as that login, and one without it is refused as not signed in); anything else is refused as not applicable. It approves
+   * no merge.
+   */
+  reviewOnly?: boolean;
 };
 
 const refusalLines: Record<string, (login: string, repo: string) => string> = {
@@ -634,6 +641,9 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
   if (!await s.enabled(db)) return no("core-off", t("AutoCraft's new core is not switched on yet."));
   const login = req.actor.login;
   if (!login) return no("not-signed-in", t("Sign in to AutoCraft to send commands."));
+  if (o.reviewOnly && !(req.commands?.length === 1 && req.commands[0]!.word === "review" && !req.commands[0]!.investigate)) {
+    return no("not-applicable", t("Only a review runs here. Nothing ran."));
+  }
   const now = o.now?.() ?? new Date().toISOString();
   // When the person wrote it; the facts and the events are read and stamped now.
   const by: By = { login, at: req.at ?? now, via: req.via };
@@ -661,7 +671,8 @@ async function gather(db: Db, req: Request, s: RequestStore, o: RequestOptions):
     const key = { repo: repo ?? w.repo.split("/").pop()!, number: w.number };
     if (seen.some((x) => sameItem(x.key, key))) continue;
     if (!repo) { seen.push({ key, out: { item: key, ok: false, code: "not-tracked", line: t("AutoCraft does not track {repo}.", { repo: w.repo }) } }); continue; }
-    const refusal = await refusalOf(db, s, o, login, repo, now);
+    // A review-only request was checked by its surface: who may ask for it there is the surface's rule, not write access.
+    const refusal = o.reviewOnly ? null : await refusalOf(db, s, o, login, repo, now);
     seen.push({ key, out: refusal ? { item: key, ok: false, ...refusal } : null });
   }
   const loaded = await Promise.all(seen.map((x) => (x.out ? null : factsOrRead(db, s, o, x.key, now))));
@@ -923,6 +934,11 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   }
   const no = await questionRefusal(db, s, req, facts, commands);
   if (no) return { ok: false, ...no };
+  // A review-only request (a Discord review channel) never changes what a maintainer decided: a `review` would answer the open
+  // question, resume a held item, drop a merge approval or turn merge or implement work into a review.
+  if (o.reviewOnly && (facts.question?.state === "open" || row.parked !== null || row.approved !== null || row.goal === "merge" || row.goal === "implement")) {
+    return { ok: false, code: "not-applicable", line: t("{ref} has work or a question a maintainer looks after, so a review is not started from here. Nothing ran.", { ref: refOf(key) }) };
+  }
   // An answer to a proposal is checked as the commands it runs, so a yes needs what typing them needs: an `after` it takes from
   // the proposal is refused as a typed one is.
   const open = facts.question?.state === "open" ? facts.question : null;

@@ -40,6 +40,16 @@ export async function mayCommand(db: Db, keys: DiscordKeys, discordUserId: strin
   return code && rows.has(login.toLowerCase());
 }
 
+/**
+ * Whether the sender's commands can run: mayCommand, and the access row's role is operator or maintainer (a viewer's commands are
+ * refused, as request()'s act rule does).
+ */
+export async function mayRunCommands(db: Db, keys: DiscordKeys, discordUserId: string, login: string): Promise<boolean> {
+  const [code, rows] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), access.loadAccess(db, [login])]);
+  const role = rows.get(login.toLowerCase())?.role;
+  return code && (role === "operator" || role === "maintainer");
+}
+
 /** Removes every link of a login; returns how many. */
 export const unlinkLogin = async (db: Db, login: string): Promise<number> => await access.unlinkLogins(db, [login]);
 

@@ -4,7 +4,7 @@ import type { DiscordAccount, DiscordFilingAdded, DiscordLinkCode, DiscordInfo, 
 import { envVar } from "../../env.ts";
 import { listLinks as loadLinks } from "../../data/access/index.ts";
 import { setting, settings, writeSetting } from "../../data/control/index.ts";
-import { loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, markWatched, offeredRepos, setDefaultRepo, type MentionRow } from "../../data/discord/index.ts";
+import { loadChannelNames, loadDiscordSetup, loadMentionCounts, loadMentionsOfItems, markReview, markWatched, offeredRepos, setDefaultRepo, type MentionRow } from "../../data/discord/index.ts";
 import { loadPromptSpend } from "../../data/inference/index.ts";
 import { loadReleaseAppNames } from "../../data/mirror/index.ts";
 import { readsUseApp } from "../../data/access/index.ts";
@@ -107,7 +107,7 @@ async function setupOf(db: Db, now: number = Date.now()): Promise<DiscordSetup> 
   const emoji = stored.get("discord_react_emoji");
   return {
     state: (st?.state ?? "off") as DiscordSetup["state"], detail: st?.detail ?? null, at: st?.at ?? null,
-    channels: data.channels.filter((c) => c.watched || !PLACEHOLDER_NAME.test(c.name ?? "")),
+    channels: data.channels.filter((c) => c.watched || c.review || !PLACEHOLDER_NAME.test(c.name ?? "")),
     repos: publicNames,
     filingRepos,
     offer: offerOf({ filing: data.filing, hidden: data.hidden, publicNames, tracked, labels }),
@@ -133,13 +133,25 @@ export async function setup(db: Db, req: Req): Promise<DiscordSetup> {
   return await setupOf(db);
 }
 
-export async function putChannel(db: Db, req: Req): Promise<DiscordSetup> {
+/**
+ * Sets a channel's Watch switch (`watched`) and/or whether it is a review channel (`review`), each audited. `via`: the surface,
+ * recorded in the audit details when it is not the dashboard (the MCP tool set_discord_channel).
+ */
+export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Promise<DiscordSetup> {
   operator(req);
-  const id = body(req).channelId, watched = body(req).watched;
-  if (typeof id !== "string" || typeof watched !== "boolean") throw new HttpError(400, "channelId and watched are required");
+  const { channelId: id, watched, review } = body(req);
+  if (typeof id !== "string" || (watched === undefined && review === undefined)) throw new HttpError(400, "channelId and watched or review are required");
+  if ((watched !== undefined && typeof watched !== "boolean") || (review !== undefined && typeof review !== "boolean")) throw new HttpError(400, "watched and review must be true or false");
+  const details = o.via ? { via: o.via } : undefined;
   await db.write(async () => {
-    if (!await markWatched(db, id, watched)) throw new HttpError(404, "the bot has not reported that channel");
-    await audit(db, req.user.login, watched ? "discord-watch" : "discord-unwatch", id);
+    if (typeof watched === "boolean") {
+      if (!await markWatched(db, id, watched)) throw new HttpError(404, "the bot has not reported that channel");
+      await audit(db, req.user.login, watched ? "discord-watch" : "discord-unwatch", id, details);
+    }
+    if (typeof review === "boolean") {
+      if (!await markReview(db, id, review)) throw new HttpError(404, "the bot has not reported that channel");
+      await audit(db, req.user.login, review ? "discord-review-channel" : "discord-unreview-channel", id, details);
+    }
   });
   return await setupOf(db);
 }

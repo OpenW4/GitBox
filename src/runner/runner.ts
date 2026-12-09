@@ -7,7 +7,7 @@
 // unfinished back in the queue to resume (src/runner/resuming.ts).
 // Under the setting job_host `workers` it runs no job: its start pass dispatches the jobs it would start to the job workers
 // (src/jobworker/main.ts, src/data/jobs/queue.ts dispatchJobs), within their room, and it keeps only its singletons (planner,
-// scheduler, core, sync, CI, expired leases). It then starts no worker pool and no tool host, and leaves the wakes of parked jobs
+// scheduler, core, comment commands, CI, expired leases). It then starts no worker pool and no tool host, and leaves the wakes of parked jobs
 // to the workers, and the ends and cancels of jobs once it holds no job of its own. Pool workers it started before are still checked.
 import { JobLogCopy, logsDir, pruneJobLogs } from "./job-log.ts";
 import { mkdirSync, utimesSync } from "node:fs";
@@ -47,7 +47,9 @@ import { readIdle, type AdmissionIdle } from "../sched/idle-read.ts";
 import type { IdleReading } from "../sched/idle.ts";
 import { pendingPodAges } from "../build/launcher.ts";
 import { schedPass } from "../sched/pass.ts";
-import { baseOf, bandOfScore, DEFAULT_SCORE_CTX } from "../sched/score.ts";
+import { mergePaths, metered, minuteOf } from "../db/path-meter.ts";
+import { pruneStats } from "../data/jobs/index.ts";
+import { baseOf, claimRankOf, DEFAULT_SCORE_CTX } from "../sched/score.ts";
 
 /** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
 const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
@@ -56,10 +58,9 @@ import { jobsWithLeasedCalls } from "../data/runners/index.ts";
 import { toolHostMode } from "../build/workspace-host.ts";
 import { claimJob, dispatchJobs, failQueued, loadDispatchRoom, loadLiveJobs, loadRunnerTick, saveLaneState, setPids, taskJobItems, type LogCursor, type QueuedJob } from "../data/jobs/index.ts";
 import { AUTO_RULE } from "../item/contract.ts";
-import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
+import { loadSyncState } from "../data/mirror/index.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";
-import { isFenced } from "../db/fence.ts";
 import { parsePoolSteps, pooledStep } from "./pool-steps.ts";
 import { JobHost } from "./job-host.ts";
 
@@ -76,11 +77,6 @@ export function runnerLockPath(): string {
 export const HEARTBEAT_MARK = "heartbeat";
 /** The worst failure of the runner's parts as JSON TickFailure, written with the heartbeat; "" while none fails. */
 export const TICK_FAILURE_MARK = "tick_failure";
-/** How often queued webhook items are read again from GitHub. */
-export const WEBHOOK_DRAIN_MS = 5_000;
-/** How long one webhook drain reads items from GitHub at most, and how many rows it takes at most. */
-const WEBHOOK_BUDGET_MS = 20_000;
-const WEBHOOK_ROWS = 100;
 /** How often the command loop looks for commands in comments to carry out (commandTick). */
 const COMMANDS_EVERY_MS = 2_000;
 /**
@@ -90,10 +86,8 @@ const COMMANDS_EVERY_MS = 2_000;
 const DELIVERY_EVERY_MS = 30_000;
 const DELIVERY_HOT_EVERY_MS = 5_000;
 const DELIVERY_HOT_FOR_MS = 10 * 60_000;
-/** How often a webhook drain first checks GitHub for new items the mirror lacks (mirror.ts queueNewItems). */
-export const NEW_ITEMS_EVERY_MS = 60_000;
-/** How often the runner checks for a repo due for its daily reconcile. */
-export const RECONCILE_CHECK_MS = 5 * 60_000;
+/** How long the per-path minutes (db_stats, src/db/path-meter.ts) are kept. */
+const STATS_KEEP_MS = 14 * 86_400_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
 const CI_EVERY_MS = 15_000;
 
@@ -145,8 +139,8 @@ export type RunnerOptions = {
    */
   alsoMine?: (id: number) => boolean;
   /**
-   * GitHub for the webhook drain and the command loop (tests): `client` makes each one's querier (default a mirror Client keeping
-   * SYNC_RESERVE), `commands` stands in for the command loop's other GitHub reads (CommandDeps).
+   * GitHub for the command loop (tests): `client` makes its querier (default a mirror Client keeping SYNC_RESERVE), `commands`
+   * stands in for its other GitHub reads (CommandDeps).
    */
   github?: { client?: () => Querier; commands?: Omit<Partial<CommandDeps>, "querier" | "log"> };
 };
@@ -175,10 +169,6 @@ export class Runner {
   readonly db: Db;
   /** Runs the jobs this runner claims and supervises them until they end. */
   private readonly host: JobHost;
-  private webhookAt = 0;
-  private newItemsAt = 0;
-  private webhooking: Promise<void> | null = null;
-  private webhookClient: Querier | null = null;
   private commandAt = 0;
   private commanding: Promise<void> | null = null;
   private commandClient: Querier | null = null;
@@ -187,11 +177,8 @@ export class Runner {
   private deliveryCheckedAt = 0;
   private delivering: Promise<void> | null = null;
   private readonly github: NonNullable<RunnerOptions["github"]>;
-  private reconcileAt = 0;
-  private reconciling: Promise<void> | null = null;
   private ciAt = 0;
   private ciRunning: Promise<void> | null = null;
-  private reconcileClient: import("../mirror.ts").Client | null = null;
   private planning: Promise<void> | null = null;
   private detected: Detected | null = null;
   /** The parts that failed when they last ran (not every part runs on every pass), and what is stored of them (undefined: what an earlier runner left). */
@@ -397,16 +384,8 @@ export class Runner {
       }
       this.passed("build tasks");
     } catch (e) { this.fault("build tasks", e); }
-    try {
-      const hooks = wave ? wave.webhooks : read.webhooksDue ? await this.webhookWork() : null;
-      if (hooks !== null) {
-        this.passed("webhooks");
-        this.webhookTick(hooks);
-      }
-    } catch (e) { this.fault("webhooks", e); }
     this.commandTick();
     this.deliveryTick();
-    this.reconcileTick();
     this.ciTick();
     await section("prune", () => this.pruneTick());
     this.workerUpdateTick();
@@ -503,25 +482,17 @@ export class Runner {
    */
   private async load() {
     const db = this.db, at = Date.now();
-    const webhooksDue = !this.webhooking && at - this.webhookAt >= WEBHOOK_DRAIN_MS;
-    if (webhooksDue) this.webhookAt = at;
     try {
-      const [start, staleTasks, seqs, plan, webhooks] = await db.together(() => Promise.all([
+      const [start, staleTasks, seqs, plan] = await db.together(() => Promise.all([
         this.loadStart(at), loadStaleTasks(db, at), db.seqs(), this.planning ? null : loadPlanDue(db, at),
-        webhooksDue ? this.webhookWork() : null,
         refreshReadIdentity(db).catch((e: unknown) => this.o.log(`GitHub identity not refreshed: ${(e as Error).message}`)),
       ]));
       this.passed(READS);
-      return { at, wave: { ...start, staleTasks, seqs, plan, webhooks }, webhooksDue, stale: false };
+      return { at, wave: { ...start, staleTasks, seqs, plan }, stale: false };
     } catch (e) {
       this.fault(READS, e, "fail");
-      return { at, wave: null, webhooksDue, stale: true };
+      return { at, wave: null, stale: true };
     }
-  }
-
-  /** Webhook re-reads are due. */
-  private async webhookWork(): Promise<boolean> {
-    return await hasSyncRequests(this.db);
   }
 
   /**
@@ -547,39 +518,8 @@ export class Runner {
   }
 
   /**
-   * Every NEW_ITEMS_EVERY_MS first queues the new items the mirror lacks (queueNewItems), so an item whose webhook delivery was lost
-   * is read within about that time. Then reads the items GitHub App webhooks named again from GitHub, off the tick, for at most
-   * WEBHOOK_BUDGET_MS of reads. It runs beside a sync run: both write an item under its item domain (writePage), so a webhook's item
-   * never waits for the poll. The poll covers any that fail. Commands in comments run on their own loop beside it (commandTick).
-   */
-  private webhookTick(requests: boolean): void {
-    this.webhooking = rootSection("webhooks", async () => {
-      const { SYNC_RESERVE, queueNewItems } = await import("../mirror.ts");
-      const c = this.webhookClient = await this.seedRate(this.webhookClient ?? await this.newClient());
-      if (Date.now() - this.newItemsAt >= NEW_ITEMS_EVERY_MS && (c.remaining === null || c.remaining >= SYNC_RESERVE)) {
-        this.newItemsAt = Date.now();
-        // A failed check never keeps this tick's re-reads back; the next one is a minute on.
-        const added = await section("new items", () => queueNewItems(this.db, c, new Date(), this.o.log)).catch((e: unknown): string[] => {
-          if (isFenced(e)) throw e;
-          this.o.log(`webhooks: new items not checked: ${(e as Error).message}`);
-          return [];
-        });
-        if (added.length) {
-          this.o.log(`webhooks: queued ${added.length} new items the mirror lacked: ${added.slice(0, 10).join(" ")}`);
-          requests = true;
-        }
-      }
-      if (requests) {
-        const { drainSyncRequests } = await import("../github/webhooks.ts");
-        const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log }));
-        if (n) this.o.log(`webhooks: read ${n} items again`);
-      }
-    }).catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
-  }
-
-  /**
-   * Carries out the commands in comments (drainCommands), off the tick, one drain at a time, every COMMANDS_EVERY_MS, beside the
-   * webhook drain: a command never waits behind its re-reads. A command that needs its PR read since the comment reads that one
+   * Carries out the commands in comments (drainCommands), off the tick, one drain at a time, every COMMANDS_EVERY_MS. The webhook
+   * re-reads run in the periodic process (src/sync/lanes.ts): a command never waits behind them. A command that needs its PR read since the comment reads that one
    * item itself, with a client of its own, so the two loops never share one client's rate figures. With no command to carry out
    * or answer to post, a drain is one database read.
    */
@@ -587,11 +527,14 @@ export class Runner {
     if (this.commanding || this.stopping || Date.now() - this.commandAt < COMMANDS_EVERY_MS) return;
     this.commandAt = Date.now();
     this.commanding = rootSection("commands", async () => {
-      if (await hasCommandWork(this.db)) {
-        const c = this.commandClient = await this.seedRate(this.commandClient ?? await this.newClient());
-        const k = await drainCommands(this.db, { ...this.github.commands, querier: c, log: this.o.log });
-        if (k) this.o.log(`commands: carried out ${k} commands from comments`);
-      }
+      // One `commands` round (src/db/path-meter.ts) whether or not there is work: its look for work is the path's cost too.
+      await metered(this.db, "commands", async () => {
+        if (await hasCommandWork(this.db)) {
+          const c = this.commandClient = await (await import("../mirror.ts")).seedRate(this.db, this.commandClient ?? await this.newClient());
+          const k = await drainCommands(this.db, { ...this.github.commands, querier: c, log: this.o.log });
+          if (k) this.o.log(`commands: carried out ${k} commands from comments`);
+        }
+      });
       this.passed("commands");
     }).catch((e) => this.fault("commands", e)).finally(() => (this.commanding = null));
   }
@@ -621,24 +564,6 @@ export class Runner {
   }
 
   /**
-   * Seeds a client the runner keeps for its life with the last sync's rate reading, so the reserve holds from its first read.
-   * Below the reserve nothing is read until the limit resets; the sync's reading is newer than ours when it is the later one.
-   */
-  private async seedRate<C extends Querier>(c: C): Promise<C> {
-    const state = await loadSyncState(this.db);
-    const seen = state.rate_remaining ?? NaN;
-    const reset = Date.parse(state.rate_reset_at ?? "");
-    if (Number.isFinite(seen) && Number.isFinite(reset) && reset > Date.now()) {
-      c.remaining = c.remaining === null ? seen : Math.min(c.remaining, seen);
-      c.resetAt = new Date(reset);
-    } else if (c.resetAt && c.resetAt.getTime() <= Date.now()) {
-      c.remaining = null;
-      c.resetAt = null;
-    }
-    return c;
-  }
-
-  /**
    * AutoCraft CI's pass (src/autoci): runs, supersedes and reports the CI that AutoCraft runs for repos whose setting `ci` asks for
    * it, off the tick, one pass at a time, every CI_EVERY_MS. It is the repos' CI, not pipeline work, so it runs with the pipeline off too.
    */
@@ -653,22 +578,6 @@ export class Runner {
   }
 
   /**
-   * The daily reconcile of one tracked repo (mirror.ts reconcileNext), off the tick, one at a time. Its reads give way to
-   * the minute sync and a full re-sync: before each one it waits while either holds its lock, and it keeps the sync's reserve.
-   * Sync is not pipeline work, so this runs with the pipeline off too.
-   */
-  private reconcileTick(): void {
-    if (this.reconciling || Date.now() - this.reconcileAt < RECONCILE_CHECK_MS) return;
-    this.reconcileAt = Date.now();
-    this.reconciling = rootSection("reconcile", async () => {
-      const { lockHeld, lockPath, fullLockPath, lowPriority, reconcileNext, Client, SYNC_RESERVE } = await import("../mirror.ts");
-      const c = this.reconcileClient = await this.seedRate(this.reconcileClient ?? new Client(SYNC_RESERVE));
-      const busy = (): boolean => lockHeld(lockPath()) || lockHeld(fullLockPath());
-      await reconcileNext(this.db, lowPriority(c, { busy, minRemaining: SYNC_RESERVE }), new Date(), this.o.log);
-    }).catch((e) => this.o.log(`reconcile: ${(e as Error).message}`)).finally(() => (this.reconciling = null));
-  }
-
-  /**
    * The planner. Detection reads a lot and runs off the loop, at most one pass at a time; the
    * tick queues what it found, so a slow detection never delays the heartbeat or cancels.
    */
@@ -677,6 +586,8 @@ export class Runner {
     this.detected = null;
     if (found) {
       read.stale = true;
+      // The planner thread's lane rounds (src/runner/worker.ts): this process writes them with its own.
+      if (found.paths) mergePaths(found.paths);
       for (const l of found.logs) this.o.log(l);
       try {
         // Detection read the database a moment ago; the switch may have been turned off since.
@@ -772,6 +683,11 @@ export class Runner {
         this.o.log(`prune kept Jev answers: ${(e as Error).message}`);
       }
       try {
+        await pruneStats(this.db, minuteOf(t - STATS_KEEP_MS));
+      } catch (e) {
+        this.o.log(`prune path stats: ${(e as Error).message}`);
+      }
+      try {
         await pruneCommands(this.db, t);
       } catch (e) {
         this.o.log(`prune github commands: ${(e as Error).message}`);
@@ -815,8 +731,9 @@ export class Runner {
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
     const leased = (await toolHostMode(this.db)) === "job"
       ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
-    // Task jobs start by the scheduler's score (src/sched/score.ts, as the routing's claim order): its band first (a red main's
-    // work, then the merge path), then in each a run already under way, then the score of the last scheduler pass. A task the pass
+    // Task jobs start by the scheduler's score (src/sched/score.ts, as the routing's claim order): its claim rank first (a red
+    // main's work, then people's work before automatic work, the merge path first in each), then in each a run already under way,
+    // then the score of the last scheduler pass. A task the pass
     // has not scored yet counts by its band (a red-main PR's, the merge path, the rest), the people-first split, its item's weight
     // tier and its weight. Their ids only tell when the schedule queued them.
     const taskJobs = tick.queued.flatMap((q) => {
@@ -838,7 +755,7 @@ export class Runner {
       if (ta !== tb) return Number(ta) - Number(tb);
       if (!ta) return 0;
       const sa = scores.get(a.id) ?? 0, sb = scores.get(b.id) ?? 0;
-      return bandOfScore(sb) - bandOfScore(sa) || Number(b.resumes > 0) - Number(a.resumes > 0) || sb - sa;
+      return claimRankOf(sb) - claimRankOf(sa) || Number(b.resumes > 0) - Number(a.resumes > 0) || sb - sa;
     };
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;

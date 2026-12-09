@@ -311,6 +311,8 @@ export interface DiscordChannel {
   guildName: string | null;
   name: string | null;
   watched: boolean;
+  /** A review channel: people without write access post their own pull requests and issues there to have them reviewed (threads count under it). */
+  review: boolean;
   /** Tracked repo whose new-issue page the bot's "File a new issue" button opens; null uses the top search result's repo. */
   defaultRepo: string | null;
   /** Name of the category the channel sits in; null when it has none. The list arrives in Discord's sidebar order. */

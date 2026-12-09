@@ -22,6 +22,7 @@ import { JOB_HOLD_MS, loadRunningStates, markDeadlineStops, renewJobHolds, taken
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { forwardListens, forwardsListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
+import { receivePaths } from "../db/path-meter.ts";
 import { WorkerPool, type PoolEnd } from "./pool.ts";
 import { runScopedJob } from "./job-run.ts";
 
@@ -332,7 +333,11 @@ export class JobHost {
       closeSync(fd);
     }
     niceChild(child, this.o.log);
-    if (viaRunner) forwardListens(this.db, child);
+    if (viaRunner) {
+      forwardListens(this.db, child);
+      // The job's per-path rows come over the same channel as it ends (src/runner/exec.ts); this process writes them.
+      receivePaths(child);
+    }
     return child;
   }
 

@@ -16,6 +16,7 @@ import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { startPathFlush } from "../db/path-meter.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
 import { JOB_LEASE_ENV, JobScope, parseLeaseEnv } from "./job-scope.ts";
@@ -186,10 +187,14 @@ export async function execJob(id: number): Promise<number> {
   const scope = new JobScope(id, (t) => void process.stdout.write(t), lease);
   const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
   const job = runJobScoped(id, { db, scope, deadlineMin: deadlineMin > 0 ? deadlineMin : null });
+  // Its per-path rows go to the runner over the IPC channel it listens through each minute, so a job that is killed or runs for
+  // hours loses at most a minute of them; without a channel they are written here (src/db/path-meter.ts).
+  const paths = startPathFlush(db, "job", { toParent: true });
   let stopping = false;
   process.once("SIGTERM", () => {
     stopping = true;
-    void job.stop().then((code) => {
+    void job.stop().then(async (code) => {
+      await paths.stop();
       scope.end({ cut: true });
       process.on("SIGTERM", () => {});
       try { process.kill(-process.pid, "SIGTERM"); } catch { /* not a group leader (a command-line run) */ }
@@ -202,6 +207,8 @@ export async function execJob(id: number): Promise<number> {
   // The runner exits this process now: the after-commit work of the writes the step left running in the background
   // (re-checks, a gate build cancel, the re-step of an item) would be lost, so it ends first.
   await db.settled();
+  // Its last per-path rows go to the runner, or are written here without a channel.
+  await paths.stop();
   return code;
 }
 
@@ -242,7 +249,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   const sliceMs = o.deadlineMin !== null ? o.deadlineMin * 60_000 * SLICE_SHARE : null;
   const ctx: StepContext = {
     db,
-    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0) },
+    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0), requestedAt: row.requested_at },
     params,
     async progress(text) {
       const t = Date.now();

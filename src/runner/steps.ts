@@ -87,8 +87,11 @@ export function claimRulesOf(job: { step: string; repo: string | null; params: s
 
 export type StepContext = {
   db: Db;
-  /** `resumes`: times the job resumed after a runner stop or restart (src/runner/resuming.ts); 0 on its first run. */
-  job: { id: number; requestedBy: string; startedAt: string; resumes: number };
+  /**
+   * `resumes`: times the job resumed after a runner stop or restart (src/runner/resuming.ts); 0 on its first run.
+   * `requestedAt`: when the job was queued, where the runner knows it.
+   */
+  job: { id: number; requestedBy: string; startedAt: string; resumes: number; requestedAt?: string };
   params: Params;
   /** One line shown on the dashboard while the job runs. */
   progress(text: string): Promise<void>;
@@ -563,7 +566,7 @@ export const STEPS: StepDef[] = [
     run: async (ctx) => {
       const { taskStep } = await import("./core-steps.ts");
       const login = typeof ctx.params.login === "string" ? ctx.params.login : undefined;
-      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, log: ctx.log });
+      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, ...(ctx.job.requestedAt !== undefined && { queuedAt: ctx.job.requestedAt }), log: ctx.log });
       ctx.acted(r.did);
       return r.note ?? (r.did ? `task ${ctx.params.task} ran` : `task ${ctx.params.task} had nothing to run`);
     },

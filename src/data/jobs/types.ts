@@ -77,5 +77,14 @@ export type LaneStateKind = "fp" | "reset" | "cursor" | "mark";
 export type LaneStateRow = { kind: LaneStateKind; step: string; repo: string; value: string; job_id: number | null; at: string };
 export type LaneStatePut = { kind: LaneStateKind; step: string; repo?: string; value: string; job_id?: number | null };
 
-export type StatRow = { scope: string; minute: string; statements: number; round_trips: number; ms: number; calls: number };
+/**
+ * One db_stats row: a path's (or a process's, `process:<role>`) minute. `calls` counts the path's rounds; `units` what they handled;
+ * the queue ages and the process readings are the largest written for the minute. The optional columns default to 0.
+ */
+export type StatRow = {
+  scope: string; minute: string; statements: number; round_trips: number; ms: number; calls: number;
+  units?: number; queue_p95_ms?: number; queue_oldest_ms?: number; loop_use?: number; idle_rtt_ms?: number;
+};
+/** A db_stats row as read back, every column present. */
+export type PathStatRow = Required<StatRow>;
 export type StepQueryStat = { step: string; items: number; effects: number; statements: number; round_trips: number; ms: number; started_at: string };

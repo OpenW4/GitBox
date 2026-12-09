@@ -3,7 +3,8 @@
 // eval over all of them and the report over those its reader may see.
 import type { Db } from "../db/index.ts";
 import { loadEvalFacts, loadMonitorFacts, type EvalEvidence, type EvalFacts, type MonitorFacts } from "../data/eval/index.ts";
-import type { MonitorEvidence, MonitorFinding, MonitorTrain, MonitorUnread, MonitorYou } from "../dash/api/v2/shapes.ts";
+import type { MonitorEvidence, MonitorFinding, MonitorLane, MonitorPath, MonitorProcess, MonitorTrain, MonitorUnread, MonitorYou } from "../dash/api/v2/shapes.ts";
+import { LANE_PREFIX } from "../db/path-meter.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { DETECTOR_RULES, dur, HOUR, withDetail, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
 import { detectAll, redSince } from "./detect-monitor.ts";
@@ -234,7 +235,7 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
   });
 }
 
-const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits", "your-work": "your work", "task-runners": "the Task Runners for your work", commands: "comment-to-command latency" };
+const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits", "your-work": "your work", "task-runners": "the Task Runners for your work", commands: "comment-to-command latency", paths: "per-path costs and process health" };
 
 /** Item references as `repo#n, …`, with how many more there are beyond those listed. */
 const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
@@ -279,6 +280,36 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
     const y = r.you;
     lines.push(`your work: ${y.capped ? "at least " : ""}${y.total} open item${y.total === 1 && !y.capped ? "" : "s"}${y.total > y.items.length ? `, the ${y.items.length} changed last listed` : ""}${y.total ? ", each with what it waits on now:" : ""}`);
     for (const w of y.items) lines.push(`  ${w.item} ${w.state}${w.since ? ` for ${dur(nowMs - Date.parse(w.since))}` : ""}: ${w.now}`);
+  }
+  return lines;
+}
+
+/** Each sync lane's queue age (MonitorLane), from the `lane:<name>` paths, in lane name order. */
+export function laneLines(paths: readonly MonitorPath[]): MonitorLane[] {
+  return paths.filter((p) => p.path.startsWith(LANE_PREFIX))
+    .map((p) => ({ lane: p.path.slice(LANE_PREFIX.length), latestAgeMs: p.latestAgeMs, oldestMs: p.oldestMs, targetMs: p.targetMs, overTarget: p.overTarget }))
+    .sort((a, b) => a.lane.localeCompare(b.lane));
+}
+
+/**
+ * The per-path and process lines (staff): one line per path, most database time first, with its rounds and units, its round trips,
+ * statements and database ms per unit (against its budget), its p95 queue age and oldest waiting unit, and whether its latest
+ * minute is over its target; then one line per process role with its event-loop use and idle round trip; then one line with each
+ * sync lane's queue age in its latest minute.
+ */
+export function pathLines(paths: readonly MonitorPath[], processes: readonly MonitorProcess[], since: string): string[] {
+  const s = (ms: number): string => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : ms < 120_000 ? `${Math.round(ms / 1000)} s` : dur(ms));
+  const lines = [`paths since ${since}${paths.length ? ", most database time first:" : ": none ran"}`];
+  for (const p of paths) {
+    const u = p.perUnit;
+    const cost = u.roundTrips === null ? `${p.roundTrips} round trips, ${p.statements} statements, ${Math.round(p.dbMs)} ms` : `${u.roundTrips} round trips${p.budget !== null ? ` (budget ${p.budget})` : ""}, ${u.statements} statements, ${u.dbMs} ms per unit`;
+    const queue = p.queueP95Ms || p.oldestMs || p.targetMs !== null ? `; queue p95 ${s(p.queueP95Ms)}, oldest ${s(p.oldestMs)}${p.targetMs !== null ? ` (target ${s(p.targetMs)})` : ""}` : "";
+    lines.push(`  ${p.path}: ${p.units} unit${p.units === 1 ? "" : "s"} in ${p.rounds} round${p.rounds === 1 ? "" : "s"}, ${cost}${queue}${p.overTarget ? `; OVER TARGET now at ${s(p.latestAgeMs ?? 0)}` : ""}`);
+  }
+  for (const x of processes) lines.push(`process ${x.role} at ${x.minute}: event loop ${Math.round(x.loopUse * 100)}% busy, idle round trip ${x.idleRttMs === null ? "not taken" : `${x.idleRttMs} ms`}`);
+  const lanes = laneLines(paths);
+  if (lanes.length) {
+    lines.push(`sync lanes, queue age now: ${lanes.map((l) => `${l.lane} ${l.latestAgeMs === null ? "no recent round" : s(l.latestAgeMs)}${l.targetMs !== null ? ` (target ${s(l.targetMs)})` : ""}${l.overTarget ? " OVER TARGET" : ""}`).join(", ")}`);
   }
   return lines;
 }

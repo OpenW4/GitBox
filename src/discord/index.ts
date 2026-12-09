@@ -11,6 +11,7 @@ import { Gateway } from "./gateway.ts";
 import { Interactions } from "./interactions.ts";
 import { AtCommands } from "./at-commands.ts";
 import { Pings } from "./pings.ts";
+import { ReviewChannel } from "./review-channel.ts";
 import { Signals, dropSignalTexts } from "./signals.ts";
 import { deleteRepliesOf } from "./replies.ts";
 import { RestClient } from "./rest.ts";
@@ -29,7 +30,7 @@ import { DiscordConfigError, readKeyFile, readTokenFile, type DiscordKeys } from
 import { forgetAuthor, forgetMessages, handleDispatch, setStatus } from "./store.ts";
 import { forgetFollowsOf } from "./threads.ts";
 import { ThreadResults } from "./results.ts";
-import { forgetVerifyRows, listChannelBriefs, markWatched, removeChannelTree, saveCategories, saveChannels, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
+import { forgetReviewStarts, forgetVerifyRows, listChannelBriefs, markReview, markWatched, removeChannelTree, saveCategories, saveChannels, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -143,7 +144,8 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   watchRoleGrants(db, keys, rest, log, signal);
   const results = new ThreadResults({ db, keys, rest, log });
   results.start(signal);
-  const pings = new Pings({ db, keys, rest, search, log, commands: new AtCommands({ db, keys, rest, log, followed: () => void results.sync() }) });
+  const review = new ReviewChannel({ db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null, followed: () => void results.sync() });
+  const pings = new Pings({ db, keys, rest, search, log, review, commands: new AtCommands({ db, keys, rest, log, followed: () => void results.sync() }) });
   const signals = new Signals({ db, keys, log });
   const reactor = new Reactor({ db, rest, log });
   // A crash during a call can leave the question in a recorded prompt.
@@ -161,6 +163,7 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
 const USAGE = `usage: autocraft-server discord forget --message <message link or id> | --user <user id>
        autocraft-server discord channels
        autocraft-server discord watch <channel id> | unwatch <channel id>
+       autocraft-server discord review <channel id> | unreview <channel id>
        autocraft-server discord panel post <channel id>
        autocraft-server discord role-panel | role-panel set <channel id> <role id> | role-panel off
        autocraft-server discord filing list | add <owner/name> | remove <owner/name>
@@ -208,16 +211,21 @@ async function discord(args: string[]): Promise<void> {
       const links = await forgetLink(db, keys, id);
       const signedIn = await forgetReporter(db, keys.hash("author", id));
       const verify = await forgetVerifyRows(db, keys.hash("author", id));
-      await audit(db, "cli", "discord-forget", "user", { rows: n, follows, links, signedIn, verify });
+      const reviews = await forgetReviewStarts(db, keys.hash("author", id));
+      await audit(db, "cli", "discord-forget", "user", { rows: n, follows, links, signedIn, verify, reviews });
       console.log(`deleted ${n} mention ${n === 1 ? "row" : "rows"}, ${follows} thread ${follows === 1 ? "row" : "rows"} and ${links} ${links === 1 ? "link" : "links"}${signedIn ? " and the GitHub sign-in" : ""}`);
     }
   } else if (sub === "channels") {
     for (const c of await listChannelBriefs(db))
-      console.log(`${c.watched ? "watched " : "-       "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
+      console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
   } else if ((sub === "watch" || sub === "unwatch") && a) {
     if (!await markWatched(db, a, sub === "watch")) die("no such channel; the bot has not reported it");
     await audit(db, "cli", sub === "watch" ? "discord-watch" : "discord-unwatch", a);
     console.log(`${sub === "watch" ? "watching" : "no longer watching"} ${a}`);
+  } else if ((sub === "review" || sub === "unreview") && a) {
+    if (!await markReview(db, a, sub === "review")) die("no such channel; the bot has not reported it");
+    await audit(db, "cli", sub === "review" ? "discord-review-channel" : "discord-unreview-channel", a);
+    console.log(`${sub === "review" ? "reviewing posted items in" : "no longer reviewing posted items in"} ${a}`);
   } else if (sub === "panel" && a === "post" && b) {
     const tokenFile = envVar("DISCORD_TOKEN_FILE");
     if (!tokenFile) die("AUTOCRAFT_DISCORD_TOKEN_FILE is not set");
@@ -266,5 +274,5 @@ async function discord(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | panel post | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
+  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | review | unreview | panel post | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
 };

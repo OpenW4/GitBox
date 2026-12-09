@@ -377,6 +377,53 @@ describe("next() on a pull request", () => {
     assert.ok(quiet.type === "wait" && quiet.wait.kind === "runner" && quiet.wait.ref === "login:mira");
   });
 
+  test("a review's recommendation that leaves out its blocking findings asks to fix them too", () => {
+    const part = (n: number, blocking: boolean, over: object = {}) => ({ n, title: `Finding ${n}`, source: "review" as const, blocking, taskId: 40, state: "listed" as const, ...over });
+    const parts = [part(1, false), part(2, false), part(3, true), part(4, true), part(5, true, { placement: { upstream: "craft-libs", issueIn: "upstream" as const } })];
+    const ask = (commands: Command[], ps = parts) => {
+      const text = "Fix part 1 and 2, then merge.";
+      const review = { ...pr().review, fullCovered: true, finalCovered: true, reviewDone: true, lastReviewTaskId: 40, recommendation: { text, commands }, recommendationTaskId: 40 };
+      const n = decide(pr({ row: row({ goal: "review", started: MIRA, parts: ps }), review }));
+      assert.ok(n.type === "ask" && n.ask.kind === "recommendation");
+      return n.ask;
+    };
+    const fixed = (a: ReturnType<typeof ask>) => a.recommendation.flatMap((c) => (c.word === "fix" ? c.parts ?? [] : []));
+    // The fix the review gave leaves out parts 3 and 4: they are added, and the question names them after the review's own words.
+    const left = ask([{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }]);
+    assert.ok([1, 2, 3, 4].every((n) => fixed(left).includes(n)));
+    assert.ok(!fixed(left).includes(5), "a placement finding is filed upstream, not fixed here");
+    assert.ok(left.recommendation.some((c) => c.word === "merge"));
+    assert.ok(left.text.startsWith("Fix part 1 and 2, then merge.") && /3, 4/.test(left.text));
+    // A bare merge past a blocking finding becomes a fix of it.
+    const merge = ask([{ word: "merge", fullReview: false }], [part(3, true)]);
+    assert.deepEqual(merge.recommendation, [{ word: "fix", parts: [3] }]);
+    assert.match(merge.text, /part 3/);
+    // A fix that names every blocking finding, and blocking parts of an older review, are asked as the review gave them.
+    const whole: Command[] = [{ word: "fix", parts: [3, 4] }, { word: "merge", fullReview: false }];
+    const kept = ask(whole);
+    assert.deepEqual(kept.recommendation, whole);
+    assert.equal(kept.text, "Fix part 1 and 2, then merge.");
+    assert.deepEqual(ask(whole, [...parts, part(6, true, { taskId: 30 })]).recommendation, whole);
+    // A drop beside the merge, by number or by title words, and a written-out fix: the blocking findings are fixed before the merge.
+    const only = [part(2, false), part(3, true), part(4, true)];
+    const mergeLast = (a: ReturnType<typeof ask>) => a.recommendation.at(-1)?.word === "merge";
+    const dropNumber = ask([{ word: "drop", part: 3 }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(dropNumber), [4]);
+    assert.ok(mergeLast(dropNumber));
+    const dropWords = ask([{ word: "drop", part: "Finding 3" }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(dropWords), [4], "a part dropped by its title words is not added to the fix");
+    const written = ask([{ word: "do", instructions: "fix the nil check", form: "push" }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(written), [3, 4]);
+    assert.ok(written.recommendation.findIndex((c) => c.word === "fix") < written.recommendation.findIndex((c) => c.word === "merge"));
+    // A merge that asks for a full review keeps it; a fix-up beside a numbered fix covers the parts already.
+    const reviewed = ask([{ word: "merge", fullReview: true }], only);
+    assert.deepEqual(reviewed.recommendation, [{ word: "fix", parts: [3, 4] }, { word: "merge", fullReview: true }]);
+    const fixUp: Command[] = [{ word: "fix", parts: null }, { word: "fix", parts: [3] }, { word: "merge", fullReview: false }];
+    const fixUpAsk = ask(fixUp, only);
+    assert.deepEqual(fixUpAsk.recommendation, fixUp);
+    assert.equal(fixUpAsk.text, "Fix part 1 and 2, then merge.");
+  });
+
   test("a red-main PR's target failures count as red until fixed", () => {
     const redMain = [{ id: "suite::flaky" }];
     const rowRm = approved({ approved: { ...MIRA, via: "red-main" } });
