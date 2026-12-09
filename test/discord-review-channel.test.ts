@@ -72,7 +72,7 @@ before(async () => {
   ]));
   const items: [string, number, string][] = [["photocraft", 4, "Olli"], ["photocraft", 5, "olli"], ["photocraft", 6, "someone"], ["hidden", 3, "olli"], ["photocraft", 8, "olli"], ["photocraft", 9, "nora"]];
   for (let n = 20; n < 23; n++) items.push(["photocraft", n, "pia"]);
-  items.push(["photocraft", 10, "olli"]);
+  items.push(["photocraft", 10, "olli"], ["photocraft", 40, "vera"]);
   for (let n = 30; n < 34; n++) items.push(["photocraft", n, "quin"]);
   for (const [repo, number, author] of items) {
     await db.run(db.k.insertInto("items").values({ repo, number, kind: "pr", state: "OPEN", title: `Fix ${number}`, body: "", author, head_oid: `sha${number}`, url: url(repo, number) }));
@@ -88,6 +88,9 @@ before(async () => {
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "photocraft", permission: "write", checked_at: new Date().toISOString() }));
   const { code } = await createLinkCode(db, keys, "nora");
   assert.equal(await redeemLinkCode(db, keys, code, "u70"), "nora");
+  // A viewer with a dashboard code link: the access row is no operator's or maintainer's, so the commands are refused and the post is a review post.
+  await db.run(db.k.insertInto("main.access").values({ login: "vera", role: "viewer" }).onConflict((oc) => oc.doNothing()));
+  assert.equal(await redeemLinkCode(db, keys, (await createLinkCode(db, keys, "vera")).code, "u71"), "vera");
   await pings.dispatch("READY", { user: { id: "100" } });
 });
 
@@ -177,6 +180,12 @@ test("posts sent at the same time do not start more reviews than the daily limit
   for (let i = 0; i < 19; i++) await addReviewStart(db, { author, repo: "photocraft", number: 200 + i, head: null, at });
   await Promise.all([say("u52", "photocraft#30"), say("u52", "photocraft#31")]);
   assert.equal(await reviews("photocraft", 30) + await reviews("photocraft", 31), 1);
+});
+
+test("a dashboard viewer's own item posted in a review channel is reviewed like an outsider's", async () => {
+  const said = await say("u71", "photocraft#40");
+  assert.equal(await reviews("photocraft", 40), 1);
+  assert.ok(said.length > 0);
 });
 
 test("a limit of 0 starts nothing and the reply names no time", async () => {

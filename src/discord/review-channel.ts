@@ -1,7 +1,8 @@
 // Review channels: channels an operator marked `review` (`discord_channels.review`; a thread or forum post counts under its parent),
 // where people without write access post their own pull requests and issues to have them reviewed. See docs/pipeline.md.
 //
-// Who: a sender who may send commands (a link made with a dashboard code and an access row, links.ts mayCommand) is left to the
+// Who: a sender whose commands can run (a link made with a dashboard code and an operator or maintainer access row, links.ts
+// mayRunCommands; a viewer's commands are refused, so a viewer is handled here like anyone else) is left to the
 // @-commands and pings as in any channel (pings.ts). Every other person's new message in a review channel is handled here, and
 // review is the only thing it can start: no ping or command word is needed, the items it links or names (refs.ts parseRefs, public
 // tracked repos only: an item of a private repo reads as no item, so no reply tells which private repos are tracked) are each reviewed,
@@ -35,7 +36,7 @@ import { REFUSAL_GAP_MS, startsWithCommandWord, statusRest, withoutMentions, typ
 import { audit } from "./audit.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { MENTION_MAX_ITEMS } from "./limits.ts";
-import { loginOf, mayCommand } from "./links.ts";
+import { loginOf, mayRunCommands } from "./links.ts";
 import { CREATE_PUBLIC_THREADS, READ_MESSAGE_HISTORY, SEND_MESSAGES_IN_THREADS, guildPerms } from "./perms.ts";
 import { parseRefs, withoutRefs, type ItemKey } from "./refs.ts";
 import { publicShown, replyRef, shownOf } from "./request-v2.ts";
@@ -126,7 +127,7 @@ export class ReviewChannel {
   }
 
   /**
-   * The job that answers `m` in a review channel, or null when the channel is none or the sender may send commands (the @-commands
+   * The job that answers `m` in a review channel, or null when the channel is none or the sender's commands can run (the @-commands
    * and pings then read it as in any channel). `m` is a person's new message. The job never throws past the caller's job runner.
    */
   async take(m: AtMessage & { author: { id: string } }): Promise<(() => Promise<void>) | null> {
@@ -135,7 +136,7 @@ export class ReviewChannel {
     if (!where) return null;
     const userId = m.author.id;
     const login = await loginOf(db, keys, userId);
-    if (login && await mayCommand(db, keys, userId, login)) return null;
+    if (login && await mayRunCommands(db, keys, userId, login)) return null;
     if (!this.#once(m.id)) return async () => {};
     return () => this.#serial(keys.hash("author", userId), () => this.#run(m, where, login));
   }
