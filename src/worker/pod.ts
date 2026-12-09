@@ -102,6 +102,8 @@ async function fetchCloneSource(e: PodEnv, client: WorkerApi, t: PodTask): Promi
       }
     })();
     await pipeline(Readable.from(capped), createWriteStream(part, { mode: 0o600 }));
+    // A refusal an earlier run of this stage left on the volume must not override this tar.
+    rmSync(refusal, { force: true });
     renameSync(part, tar);
     e.log(`source: ${got} bytes from AutoCraft's clone`);
   } catch (err) {
@@ -110,17 +112,15 @@ async function fetchCloneSource(e: PodEnv, client: WorkerApi, t: PodTask): Promi
   }
 }
 
-/** Unpacks the clone source the task stage left (fetchCloneSource), or throws the refusal it wrote down; the tar goes either way. */
+/**
+ * Unpacks the clone source the task stage left (fetchCloneSource), or throws the refusal it wrote down. The files stay until the
+ * source stage has reported (sourcePhase), so a rerun of the stage on the same volume finds them.
+ */
 async function unpackCloneSource(e: PodEnv, dest: string, limits: ExtractLimits): Promise<number> {
   const tar = join(e.work, CLONE_TAR), refusal = join(e.work, CLONE_REFUSAL);
-  try {
-    if (existsSync(refusal)) throw cloneSourceError(JSON.parse(readFileSync(refusal, "utf8")) as CloneSourceAnswer);
-    if (!existsSync(tar)) throw new TarError("the task stage left no source");
-    return await extractCloneSource(createReadStream(tar) as AsyncIterable<Buffer>, dest, limits);
-  } finally {
-    rmSync(tar, { force: true });
-    rmSync(refusal, { force: true });
-  }
+  if (existsSync(refusal)) throw cloneSourceError(JSON.parse(readFileSync(refusal, "utf8")) as CloneSourceAnswer);
+  if (!existsSync(tar)) throw new TarError("the task stage left no source");
+  return await extractCloneSource(createReadStream(tar) as AsyncIterable<Buffer>, dest, limits);
 }
 
 /** Writes the report the runner reads from pod status. */
@@ -130,7 +130,17 @@ function report(e: PodEnv, o: object): void {
   writeFileSync(e.message, text);
 }
 
+/** The source stage; the clone source's tar and refusal (fetchCloneSource) go once it has reported, whatever it reported. */
 async function sourcePhase(e: PodEnv): Promise<number> {
+  try {
+    return await sourceStage(e);
+  } finally {
+    rmSync(join(e.work, CLONE_TAR), { force: true });
+    rmSync(join(e.work, CLONE_REFUSAL), { force: true });
+  }
+}
+
+async function sourceStage(e: PodEnv): Promise<number> {
   const fail = (summary: string) => {
     e.log(summary);
     report(e, { ok: false, summary: summary.slice(0, SOURCE_SUMMARY_MAX) });

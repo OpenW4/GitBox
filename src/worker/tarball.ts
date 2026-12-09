@@ -104,7 +104,8 @@ export const sourceFailure = (e: unknown, at?: { repo: string; sha: string; sett
 /** Splits `p` (as written in the archive) into safe components below the root, dropping the first component (the `repo-sha/` prefix of GitHub tarballs). */
 export function safeRelative(p: string, strip: number): string[] | null {
   if (p.includes("\0")) throw new SourceRefused("NUL in path");
-  if (p.startsWith("/") || /^[A-Za-z]:/.test(p)) throw new SourceRefused(`absolute path: ${p}`);
+  // A drive letter can only be the archive's own prefix directory (stripped below); with nothing stripped `c:notes` is a plain name.
+  if (p.startsWith("/") || (strip > 0 && /^[A-Za-z]:/.test(p))) throw new SourceRefused(`absolute path: ${p}`);
   const parts = p.split("/").filter((s) => s !== "" && s !== ".");
   if (parts.includes("..")) throw new SourceRefused(`path escapes the tree: ${p}`);
   const rest = parts.slice(strip);

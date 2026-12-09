@@ -50,17 +50,28 @@ async function* resumed(first: IteratorResult<Buffer>, rest: AsyncIterator<Buffe
  * at once is retried after the clone repair with nothing sent. A client that goes away stops git.
  */
 export async function serveCloneSource(db: Db, t: { repo: string; headSha: string }, res: ServerResponse, o: { repair?: RepairOpts; log?: (line: string) => void } = {}): Promise<void> {
+  // Why the stream sent was cut: git's reason when its archive failed. withArchive's second send only finds the response cut.
+  let cut: string | null = null;
   try {
     await withArchive(t.repo, t.headSha, await sourceLimit(db, t.repo), async (src) => {
       if (res.headersSent || res.destroyed) throw new Error("the source stream was cut partway");
       const it = src.open()[Symbol.asyncIterator]();
-      const first = await it.next();
-      res.writeHead(200, { "content-type": "application/x-tar", "cache-control": "no-store", "x-content-type-options": "nosniff" });
-      await pipeline(Readable.from(resumed(first, it)), res);
+      try {
+        const first = await it.next();
+        // A client that left while git made its first chunk: the pipe would fail before `resumed` runs, which alone stops git.
+        if (res.destroyed) throw new Error("the client went away before the source stream began");
+        res.writeHead(200, { "content-type": "application/x-tar", "cache-control": "no-store", "x-content-type-options": "nosniff" });
+        await pipeline(Readable.from(resumed(first, it)), res);
+      } catch (e) {
+        if (res.headersSent) cut = src.failed()?.message ?? (e as Error).message;
+        throw e;
+      } finally {
+        await it.return?.();
+      }
     }, o.repair);
   } catch (e) {
     if (res.headersSent) {
-      o.log?.(`worker api: the source of ${t.repo}@${t.headSha.slice(0, 8)} was cut: ${(e as Error).message}`);
+      o.log?.(`worker api: the source of ${t.repo}@${t.headSha.slice(0, 8)} was cut: ${cut ?? (e as Error).message}`);
       res.destroy();
       return;
     }

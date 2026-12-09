@@ -79,7 +79,8 @@ export class WorkerApi {
       if (res.ok && res.body) return { ok: true, body: res.body };
       const text = (await res.text().catch(() => "")).replaceAll(this.#key, "***");
       if (res.status === 429 && n < 4) {
-        const secs = Number(res.headers.get("retry-after") ?? 1);
+        const header = res.headers.get("retry-after");
+        const secs = header === null || header.trim() === "" ? 1 : Number(header);
         await new Promise((r) => setTimeout(r, (Number.isFinite(secs) && secs >= 0 ? Math.min(secs, 5) : 1) * 1000));
         continue;
       }

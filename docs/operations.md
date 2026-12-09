@@ -784,15 +784,16 @@ Every call carries `Authorization: Bearer <worker key>`, which identifies the en
 | Call | Body | Answer |
 |---|---|---|
 | `POST /worker/hello` | `{ version, capabilities, slots }` | `{ envId, label, slots }` (slots capped by the operator's setting) |
-| `POST /worker/claim` | `{ free, pausedReason }` | `{ tasks: [{ id, repo, headSha, baseSha, requires, plan, sourceUrl, sourceMaxBytes, sourceSetting }], cancel: [ids] }` |
+| `POST /worker/claim` | `{ free, pausedReason }` | `{ tasks: [{ id, repo, headSha, baseSha, requires, plan, sourceUrl, source?, sourceMaxBytes, sourceSetting }], cancel: [ids] }` (`source: "clone"` for a repo not stored as public: read the source with `GET /worker/tasks/:id/source` below) |
 | `POST /worker/tasks/:id/start` | none | `{ cancel }` |
 | `POST /worker/tasks/:id/log` | `{ step, chunk }`, chunk at most 64 KB | `{ truncated }` |
 | `PUT /worker/tasks/:id/artifacts/:name` | raw bytes, at most 50 MB; the name is 1 to 100 of letters, digits, `.`, `_`, `-` | `{ bytes, contentType }` |
 | `POST /worker/tasks/:id/finish` | `{ results: [{ step, exitCode, durationMs, timedOut, peakMemBytes?, cpuMs?, oomKilled? }], summary }` | `{ state }`; retries return the same answer |
 | `POST /worker/tasks/:id/heartbeat` | none (every 15 s while running) | `{ cancel }` |
-| `GET /worker/pod/task` | none; build pod keys only | `{ id, repo, headSha, baseSha, sourceUrl, sourceMaxBytes, sourceSetting, patch?, steps: [{ name, artifacts }] }` |
+| `GET /worker/pod/task` | none; build pod keys only | `{ id, repo, headSha, baseSha, sourceUrl, source?, sourceMaxBytes, sourceSetting, patch?, steps: [{ name, artifacts }] }` |
+| `GET /worker/tasks/:id/source` | none; a task the key's environment is running (a pod key: its own task) | 200 `application/x-tar`: `git archive` of the task's head from AutoCraft's clone, a response cut partway when the archive fails then. Before the first byte: 404 with `refused: "missing"` (GitHub has no such commit; 404 without `refused` is a task that is not this environment's), 413 with `refused: "size"`, `bytes` and `limitBytes` (over the repo's source size limit), 502 with the reason (a failed fetch, an incomplete clone), 403 (a pod key of another task), 405 (not GET) |
 
-A build pod key (`cwp_<task>_…`, see [Build pods](#build-pods)) may call only `GET /worker/pod/task` and the artifact upload of its own task; anything else is 403. `claim` with `free: 0` is allowed and refreshes the heartbeat and the paused reason. The task is `done` when every step exited 0 without a timeout, otherwise `failed` (empty results too). Errors are `{ "error": text }` with status 400 (bad body), 401 (key), 409 (the task is not running on this environment), 413 (size cap), 415 (artifact type), 429 (rate limit; `Retry-After`).
+A build pod key (`cwp_<task>_…`, see [Build pods](#build-pods)) may call only `GET /worker/pod/task`, `GET /worker/tasks/:id/source` and the artifact upload of its own task; anything else is 403. `claim` with `free: 0` is allowed and refreshes the heartbeat and the paused reason. The task is `done` when every step exited 0 without a timeout, otherwise `failed` (empty results too). Errors are `{ "error": text }` with status 400 (bad body), 401 (key), 409 (the task is not running on this environment), 413 (size cap), 415 (artifact type), 429 (rate limit; `Retry-After`).
 
 Operators manage environments on the Build environments page (`/envs`) or from a shell (recorded as `cli`). A worker key is written to a file with mode 0600 and printed only with `--print`:
 
@@ -1329,8 +1330,8 @@ A task runs as a sequence of pods that share one volume (a PersistentVolumeClaim
 
 | Stage | Image | `craft.build/network` | What it does |
 |---|---|---|---|
-| task | AutoCraft | `api` | Fetches the task (source URL, patch, steps) with a one-time key and writes it to the volume. |
-| source | AutoCraft | `fetch` | Downloads the source tarball, applies the patch and reads the CI gate at the base commit (env and extra checkouts). Reports what it found in its termination message. |
+| task | AutoCraft | `api` | Fetches the task (source URL, patch, steps) with a one-time key and writes it to the volume. For a task with `source: "clone"` (a repo not stored as public) it also reads the tar of the commit from AutoCraft's clone and writes it to the volume, or writes down why there is none. |
+| source | AutoCraft | `fetch` | Downloads the source tarball (for `source: "clone"`, unpacks the tar the task stage left, and removes it once the stage has reported), applies the patch and reads the CI gate at the base commit (env and extra checkouts). Reports what it found in its termination message. |
 | steps | toolchain | `fetch`, `mirror` or `none` | One pod per run of consecutive plan steps with the same network mode, which a parallel run also ends (below). A `disk` container (AutoCraft image) first measures the task's volume. Each step is then a container (ordered init containers, the last one the pod's container) that copies the pristine source into its own `/src` and runs under `timeout`. A parallel run (consecutive offline steps with one `parallel` key in the plan) ends its pod: its steps are the pod's regular containers, after the steps before it as init containers, so they start together, the pod ends when all of them have exited and fails when any one failed; every one of them keeps its log and result (when the pod is evicted, only a step whose container or volume the kubelet names is blamed, and the others show as stopped), and the step after the run starts in a new pod on the same volume only when all of them passed. The pod's deadline counts the run's longest step, not their sum. A warm producer's pod runs its steps in order. Steps that read the compile cache run at the CI runners' checkout path (Compile cache below). |
 | upload | AutoCraft | `api` | Uploads the artifacts of the steps that ran, when a step names any. |
 

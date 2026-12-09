@@ -178,8 +178,8 @@ export function handler(o: WorkerServerOptions) {
     // A build pod's key reads its one task and its source, and uploads that task's artifacts; results come from pod status, read by the runner.
     if (env.taskId !== undefined) {
       if (method === "GET" && path === "/worker/pod/task") return reply(res, 200, await podTask(db, env.id, env.taskId));
-      const a = /^\/worker\/tasks\/(\d{1,15})\/(?:artifacts\/[^/]+|source)$/.exec(path);
-      const allowed = a && Number(a[1]) === env.taskId && (path.endsWith("/source") ? method === "GET" : method === "PUT");
+      const a = /^\/worker\/tasks\/(\d{1,15})\/(?:artifacts\/[^/]+|(source))$/.exec(path);
+      const allowed = a && Number(a[1]) === env.taskId && (a[2] !== undefined ? method === "GET" : method === "PUT");
       if (!allowed) throw new Refusal(403, "a build pod key may only read its task and its source and upload its artifacts");
     } else if (path === "/worker/pod/task") throw new Refusal(403, "only a build pod key reads a pod task");
 

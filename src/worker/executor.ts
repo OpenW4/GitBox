@@ -132,16 +132,21 @@ export type CloneSourceRead = (id: number) => ReturnType<WorkerApi["source"]>;
  * A task's source into `dest`: the anonymous tarball download, or for a repo that is not public (`source: "clone"`) the tar of
  * its commit the coordinator streams from its clone (src/build/clone-source.ts), unpacked as it comes by the same rules.
  */
-async function fetchSource(task: ClaimedTask, dest: string, maxBytes: number, o: { fetchImpl?: typeof fetch; source?: CloneSourceRead }): Promise<number> {
+async function fetchSource(task: ClaimedTask, dest: string, maxBytes: number, o: { fetchImpl?: typeof fetch; source?: CloneSourceRead }, answered: { refused: boolean }): Promise<number> {
   const limits = { ...DEFAULT_EXTRACT_LIMITS, maxBytes };
   if (task.source !== "clone") return await downloadAndExtract(task.sourceUrl, dest, sourceDownloadCap(maxBytes), limits, o.fetchImpl);
   if (!o.source) throw new TarError("this worker cannot read a source from AutoCraft's clone");
   const r = await o.source(task.id);
-  if (!r.ok) throw cloneSourceError(r);
+  if (!r.ok) {
+    // The coordinator measured against the repo's limit, whatever this worker's own cap is: its refusal names the task's setting.
+    answered.refused = true;
+    throw cloneSourceError(r);
+  }
   const cap = cloneTarCap(limits);
   let got = 0;
+  const body = Readable.fromWeb(r.body as never);
   const capped = (async function* () {
-    for await (const c of Readable.fromWeb(r.body as never) as AsyncIterable<Buffer>) {
+    for await (const c of body as AsyncIterable<Buffer>) {
       got += c.length;
       if (got > cap) throw new SourceOverLimit(got, maxBytes);
       yield c;
@@ -153,6 +158,9 @@ async function fetchSource(task: ClaimedTask, dest: string, maxBytes: number, o:
     // A cut stream is the transfer's failure, which another try may not have: not a refusal of the tree.
     if (e instanceof TarError) throw e;
     throw new TarError(`the source stream failed: ${(e as Error).message}`);
+  } finally {
+    // The extractor stops at the end of the tar or at its first error without reading on; closing the body lets the coordinator's git stop.
+    body.destroy();
   }
 }
 
@@ -178,11 +186,12 @@ export async function executeTask(cfg: WorkerConfig, task: ClaimedTask, sink: Ta
 
     await emit("source", `fetching source for ${task.repo}@${task.headSha.slice(0, 12)}\n`);
     const limit = sourceLimitOf(cfg, task);
+    const answered = { refused: false };
     try {
-      const files = await fetchSource(task, paths.src, limit.bytes, o);
+      const files = await fetchSource(task, paths.src, limit.bytes, o, answered);
       await emit("source", `unpacked ${files} files\n`);
     } catch (e) {
-      const why = sourceFailure(e, { repo: task.repo, sha: task.headSha, setting: limit.setting });
+      const why = sourceFailure(e, { repo: task.repo, sha: task.headSha, setting: answered.refused ? taskSourceSetting(task.repo, task) : limit.setting });
       await emit("source", `${why}\n`);
       return { results, summary: why.slice(0, SOURCE_SUMMARY_MAX), cancelled: false };
     }
