@@ -1236,9 +1236,11 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
  * Runs `send` with the tar of `sha` (sourceArchive, with its refusals). When the stream's git archive failed (`send` threw or
  * returned), AutoCraft's clone is repaired once (repairClone) and `send` runs again with a new tar: the objects it lacked are
  * fetched again, or another caller's repair made the clone whole meanwhile. Objects still missing after the repair throw
- * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason).
+ * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason). When `canResend()` says `send` cannot
+ * run again (a response already partly sent), the clone is still repaired, for the next caller, and the first stream's
+ * SourceArchiveError is thrown without measuring the source again.
  */
-export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}): Promise<T> {
+export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
   const first = await sourceArchive(repo, sha, limit, o);
   let out: T;
   try {
@@ -1250,6 +1252,7 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   if (!failure) return out!;
   const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
   if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+  if (!canResend()) throw failure;
   const again = await sourceArchive(repo, sha, limit, o);
   let second: T;
   try {
