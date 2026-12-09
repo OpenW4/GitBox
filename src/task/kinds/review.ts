@@ -11,7 +11,7 @@ import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
 import { commandsOf } from "../../commands/request.ts";
 import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
-import { t } from "../../i18n/index.ts";
+import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
 import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
 import { splitDiff } from "../review/diff.ts";
@@ -199,6 +199,34 @@ function unreadCommands(v: unknown): string {
   return one ? `: \`${one.length > 200 ? `${one.slice(0, 200)}…` : one}\`` : "";
 }
 
+/** The plain decisions of a scope, as a person writes them: the options of a recommendation whose commands did not read. */
+const PLAIN_DECISIONS: Record<"issue" | "full", readonly [label: string, commands: string][]> = {
+  issue: [[tk("Ask the reporter"), "ask author"], [tk("Implement it"), "implement"], [tk("Backlog it"), "backlog"], [tk("Close it"), "close"]],
+  full: [[tk("Ask the author"), "ask author"], [tk("Fix up, then merge"), "fix-up, then merge"], [tk("Close it"), "close"]],
+};
+
+/**
+ * The question a full or issue review comes back with when its recommendation has text but its commands do not read: the text and
+ * the commands as written (quoted as unreadCommands quotes them), with the scope's plain decisions as options, read with the same
+ * reader as a model's commands (commandsFrom). A yes runs nothing.
+ */
+function unreadQuestion(scope: "issue" | "full", repo: string, words: string, recommendation: unknown): NonNullable<TaskResult["question"]> {
+  const quoted = unreadCommands(recommendation);
+  const o = recommendation as Record<string, unknown> | null;
+  const given = o && typeof o === "object" ? o.commands ?? o.command : undefined;
+  // Commands given as objects, or a list with any, have nothing to quote but were still given.
+  const gave = Array.isArray(given) ? given.length > 0 : typeof given === "string" ? given.trim() !== "" : given != null;
+  const said = quoted || gave ? t("Its commands did not read as commands{commands}.", { commands: quoted }) : t("It gave no commands.");
+  const options = PLAIN_DECISIONS[scope].flatMap(([label, written]) => {
+    const commands = commandsFrom(written, repo);
+    return commands ? [{ label: t(label), commands }] : [];
+  });
+  const text = scope === "issue"
+    ? t("The issue review recommends: {text} {said} What should happen with this issue?", { text: words, said })
+    : t("The review recommends: {text} {said} What should happen with this pull request?", { text: words, said });
+  return { kind: "decision", text, recommendation: [], options, unread: words };
+}
+
 /** Commands of an issue review's recommendation that start work on the issue. */
 const ISSUE_WORK: ReadonlySet<Command["word"]> = new Set(["implement", "plan"]);
 /** Commands that say not to work on an issue now: beside work in one recommendation, a yes could not run both. */
@@ -281,6 +309,7 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
 
 function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?: number) => string): string {
   if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text, 600) });
+  if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread, 600) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Recommendation: fix the blocking problems above before the merge.");
   // A pre-merge review's non-blocking findings in the PR's files are fixed in one fix-up before the merge (reduce.ts addFindings).
@@ -347,7 +376,9 @@ export function restrictedLabel(task: Pick<Task, "restricted">): string {
  * say whether the commits are accepted, a decision without a readable question, an issue review, or a full review of an item
  * whose goal is review, that does not ask for a decision and has no recommendation whose text and commands read (one whose
  * commands are over COMMAND_TEXT_MAX says so), or an issue review whose recommendation names work beside a backlog, ask-author,
- * hold or release, fails the try. A full review's `nothing-to-do` with no finding may leave the recommendation out.
+ * hold or release, fails the try; except that such a review whose recommendation has text but commands that do not read comes
+ * back as a maintainer's question that shows both (unreadQuestion). A full review's `nothing-to-do` with no finding may leave the
+ * recommendation out.
  */
 export function reviewEnd(task: Task, report: SessionReport, input?: SessionInput): RunEnd {
   const scope = scopeOf(task);
@@ -368,9 +399,10 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
-    // An issue review whose recommendation does not read would come back as a question nobody needs (`review and implement`
-    // would stop at it), and a goal review's full review would come back as a plain merge no review recommended; a fresh review
-    // is tried instead. Any other goal asks no question from it, and a clean review that left it out has nothing to recommend.
+    // An issue review with no recommendation, or one without text, would come back as a question nobody needs (`review and
+    // implement` would stop at it), and a goal review's full review would come back as a plain merge no review recommended; a fresh
+    // review is tried instead. One with text whose commands do not read asks a maintainer, with the text. Any other goal asks no
+    // question from it, and a clean review that left it out has nothing to recommend.
     const clean = report.outcome === "nothing-to-do" && !findings.length && raw.recommendation == null;
     const needed = scope === "issue" || (input?.standing?.goal === "review" && !clean);
     if (!rec && needed && report.outcome !== "needs-decision") {
@@ -380,6 +412,13 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
       if (written && written.length > COMMAND_TEXT_MAX) return failed(`${what}'s recommended commands are longer than the ${COMMAND_TEXT_MAX} characters a command takes`, result);
       const read = o && typeof o === "object" ? commandsFrom(o.commands ?? o.command, repo) : null;
       if (read && (scope === "issue" ? issueDecision(read) : read).length) return failed(`${what}'s recommendation had no text`, result);
+      // Its text still says what the review recommends: a maintainer decides from it, as a fresh review would likely write the same.
+      const words = o && typeof o === "object" ? text(o.text, TEXT_CHARS) : "";
+      if (words) {
+        result.question = unreadQuestion(scope, repo, words, raw.recommendation);
+        result.reply = reviewPost(task, result);
+        return { end: "outcome", outcome: "needs-decision", result };
+      }
       return failed(`${what} gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
     }
     const mixed = scope === "issue" && rec ? mixedIssueDecision(rec.commands) : null;
