@@ -117,7 +117,7 @@ One key per open item decides what the pipeline works on next, for issues and PR
 
 - The key is one integer, `(4 - level) * 10000 + type * 1000 + size * 100 + reach`, so every candidate list sorts by it.
 - PR size comes from changed lines: up to 50 S, up to 300 M, up to 1,000 L, more XL. An issue counts as M until its implementation plan estimates its size.
-- Tasks take the merge path first: the fix-ups, CI fixes, conflict resolutions and reviews of PRs approved for merge, so approved PRs reach the default branch before new work starts. Then, as the merge queue does, they take the heaviest started item first (see Weight), then the highest-ranked item.
+- Tasks of a red main go first. Then work a person asked for, started or approved goes before automatic work, so the automatic merge rule's work never holds back a person's request. In each, the merge path goes first: the fix-ups, CI fixes, conflict resolutions and reviews of PRs approved for merge, so approved PRs reach the default branch before new work starts. Then, as the merge queue does, they take the heaviest started item first (see Weight), then the highest-ranked item.
 - Queue position: an item waiting for a Task Runner has a place among the items waiting for the same one (merge-path work first, then the heaviest started items, then work rank); an item in the merge queue has its place in the repo's merge order. It shows as a badge such as "#3 in line". Items waiting for a person, running, held or done have none.
 - The Work queue page lists every open item in rank order with its level, type, size and state.
 

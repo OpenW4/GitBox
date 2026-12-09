@@ -49,7 +49,7 @@ import { pendingPodAges } from "../build/launcher.ts";
 import { schedPass } from "../sched/pass.ts";
 import { mergePaths, metered, minuteOf } from "../db/path-meter.ts";
 import { pruneStats } from "../data/jobs/index.ts";
-import { baseOf, bandOfScore, DEFAULT_SCORE_CTX } from "../sched/score.ts";
+import { baseOf, claimRankOf, DEFAULT_SCORE_CTX } from "../sched/score.ts";
 
 /** A scale mark carries the last idle-while-waiting reading only while it is at most this old. */
 const IDLE_KEEP_MS = 2 * SCALE_EVERY_MS;
@@ -829,8 +829,9 @@ export class Runner {
     // share. With the pool's host such a job needs no head start: it only adopts its call and parks again.
     const leased = (await toolHostMode(this.db)) === "job"
       ? await jobsWithLeasedCalls(this.db, tick.queued.filter((q) => q.step === "task" && q.resumes > 0).map((q) => q.id)) : new Set<number>();
-    // Task jobs start by the scheduler's score (src/sched/score.ts, as the routing's claim order): its band first (a red main's
-    // work, then the merge path), then in each a run already under way, then the score of the last scheduler pass. A task the pass
+    // Task jobs start by the scheduler's score (src/sched/score.ts, as the routing's claim order): its claim rank first (a red
+    // main's work, then people's work before automatic work, the merge path first in each), then in each a run already under way,
+    // then the score of the last scheduler pass. A task the pass
     // has not scored yet counts by its band (a red-main PR's, the merge path, the rest), the people-first split, its item's weight
     // tier and its weight. Their ids only tell when the schedule queued them.
     const taskJobs = tick.queued.flatMap((q) => {
@@ -852,7 +853,7 @@ export class Runner {
       if (ta !== tb) return Number(ta) - Number(tb);
       if (!ta) return 0;
       const sa = scores.get(a.id) ?? 0, sb = scores.get(b.id) ?? 0;
-      return bandOfScore(sb) - bandOfScore(sa) || Number(b.resumes > 0) - Number(a.resumes > 0) || sb - sa;
+      return claimRankOf(sb) - claimRankOf(sa) || Number(b.resumes > 0) - Number(a.resumes > 0) || sb - sa;
     };
     const queued = tick.queued.sort((a, b) => Number(leased.has(b.id)) - Number(leased.has(a.id)) || (steps.get(b.step)?.priority ?? 0) - (steps.get(a.step)?.priority ?? 0) || claim(a, b) || a.id - b.id);
     this.jobsWaited = queued.length > 0;
