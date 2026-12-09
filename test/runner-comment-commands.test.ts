@@ -43,7 +43,7 @@ test("a command in a PR comment is carried out while a full webhook re-read drai
     __typename: "PullRequest", repository: { name: "a", owner: { login: TEST_OWNER } }, number: 3, title: "t", body: "", url: "u", author: { login: "x" },
     authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: new Date(t0 - 5_000).toISOString(), closedAt: null, state: "OPEN",
     labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 1 }, comments: { nodes: [] }, headRefOid: "h1", isDraft: false,
-    mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
+    maintainerCanModify: false, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
   };
   // Every read of another item waits at the gate, so the drain stays in its first batch until the gate opens.
   let open: () => void = () => {};
