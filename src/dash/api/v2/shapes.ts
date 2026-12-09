@@ -413,8 +413,8 @@ export type MonitorFinding = {
   firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
   outside?: { items: ItemKey[]; count: number };
 };
-/** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items or the Task Runners that can take their work. */
-export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners";
+/** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items, the Task Runners that can take their work or, for staff, the comment-to-command latency. */
+export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners" | "commands";
 /** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
 export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };
 /** Capacity (staff only): Task Runners and call slots, model calls waiting and the oldest wait, build and workspace pod room. */
@@ -425,7 +425,7 @@ export type MonitorCapacity = {
 /**
  * Commands in GitHub comments (staff only): those settled since `since` (the monitor's `since`, else 24 hours before now), `n`
  * of them, and the seconds from each comment's creation to its command being settled, p50 and p90 (null with none). Commands
- * settled unanswered as ignored (no bound AutoCraft login, a deleted or changed comment) are not counted.
+ * settled unanswered as ignored (no bound AutoCraft login, a deleted or changed comment) or expired are not counted.
  */
 export type MonitorCommands = { since: string; n: number; p50Seconds: number | null; p90Seconds: number | null };
 /**

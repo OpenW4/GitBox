@@ -87,7 +87,9 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     covered = !page.next || valid.some((d) => d.delivered_at <= since);
     cursor = page.next;
   }
-  if (!covered && seen.length) {
+  // A span left unread leaves no trace in the checkpoint, which moves past it: the sync's next check would see it covered.
+  const gap = !covered && seen.length > 0;
+  if (gap) {
     const oldest = seen.reduce((a, d) => (d.delivered_at < a ? d.delivered_at : a), seen[0]!.delivered_at);
     log(`webhook deliveries: more than ${MAX_PAGES} pages since ${since}; those before ${oldest} are not checked`);
     if (before(oldest) > since) since = before(oldest);
@@ -145,7 +147,7 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     }
     await noteRedelivery(db, latest.guid, accepted, nowIso, iso(now - KEPT_MS));
   }
-  await saveSyncState(db, { deliveries_checked_at: checkpoint > since ? checkpoint : since, ...(failed ? { deliveries_failed_at: nowIso } : {}) });
+  await saveSyncState(db, { deliveries_checked_at: checkpoint > since ? checkpoint : since, ...(failed || gap ? { deliveries_failed_at: nowIso } : {}) });
   if (failed) {
     const codes = [...statuses].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([code, n]) => `${n}× ${code}`).join(", ");
     log(`webhook deliveries: ${failed} failed (${codes}), ${redelivered} asked for again`);

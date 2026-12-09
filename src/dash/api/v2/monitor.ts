@@ -48,7 +48,9 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
     yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, nowMs }),
   ]);
   const { unread, ...you } = work;
-  return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread], capacity, commands, you };
+  // A staff reader's failed latency read is named, so it does not look like a quiet period.
+  const left: MonitorUnread[] = r.staff && commands === null ? ["commands"] : [];
+  return { now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread, ...left], capacity, commands, you };
 }
 
 /** How many of the reader's open items the monitor lists with their current wait. */

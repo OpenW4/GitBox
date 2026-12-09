@@ -23,7 +23,10 @@ export async function readItemNow(db: Db, client: Querier, ref: { repo: string; 
   try {
     const data = await client.query(ONE_QUERY, { owner: ownerOf(ref.repo), name: ref.repo, number: ref.number });
     const written = await writeItemNodes(db, [{ repo: ref.repo, n: data.repository?.issueOrPullRequest, readAt }]);
-    if (!written.length) return "failed";
+    if (!written.length) {
+      o.log?.(`command read ${ref.repo}#${ref.number}: GitHub returned no item to write (missing, transferred or of another owner)`);
+      return "failed";
+    }
     await dropSyncRequestsReadBy(db, [ref], iso(readAt));
     return "read";
   } catch (e) {

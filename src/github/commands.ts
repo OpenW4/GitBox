@@ -437,7 +437,8 @@ async function openPrsClosing(db: Db, repo: string, issue: number): Promise<numb
 /**
  * Carries out the queued commands, oldest first, and posts their answers. The runner runs it on a loop of its own, beside the
  * webhook's re-reads (src/runner/runner.ts commandTick): a command pinned to its PR's head whose item has no read since the command
- * arrived reads that one item at once (`readNow`) rather than wait for the re-read queue, then is carried out at the head it read.
+ * arrived reads that one item at once (`readNow`) rather than wait for the re-read queue, then is carried out; the head it is pinned to is
+ * read separately (`prSince` in carryOutAnswer).
  * Returns how many commands were settled.
  */
 export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> {
@@ -469,9 +470,12 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
           if (await readBefore(db, r)) {
             if (now.getTime() < readsAfterFrom(r)) continue;
             const read = await readNow({ repo: r.repo, number: r.number });
-            if (read !== "low") calls++;
             if (read === "failed") await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString() }]);
-            if (read !== "read" && await waitsForRead(db, r, now)) continue;
+            // The read and the command's own reads count as one call slot when the command goes on; a read that leaves it waiting counts alone.
+            if (read !== "read" && await waitsForRead(db, r, now)) {
+              if (read !== "low") calls++;
+              continue;
+            }
           }
         } else if (!await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) {
           // A command that pins no head does not wait for a read, unless its item is not in the mirror yet (an issue opened a

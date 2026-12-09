@@ -91,12 +91,13 @@ export async function saveCommandProgress(db: Db, rows: CommandProgress[]): Prom
 /**
  * The comment and settle times of the commands settled at or after `since`, for the comment-to-command latency. Commands settled
  * unanswered as `ignored` (no bound AutoCraft login, a deleted or changed comment) are left out: they are not a maintainer's
- * command carried out. One statement.
+ * command carried out. So are `expired` ones: a command expires only after an hour, which would pull the figure toward an hour.
+ * One statement.
  */
 export async function loadCommandLatencies(db: Db, since: string): Promise<{ created_at: string; done_at: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom(T).select(["created_at", "done_at"])
-    .where("state", "not in", ["queued", "ignored"]).where("done_at", "is not", null).where("done_at", ">=", since));
+    .where("state", "not in", ["queued", "ignored", "expired"]).where("done_at", "is not", null).where("done_at", ">=", since));
   return rows.map((r) => ({ created_at: r.created_at, done_at: r.done_at! }));
 }
 
