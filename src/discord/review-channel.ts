@@ -210,7 +210,8 @@ export class ReviewChannel {
     // start. The sender's jobs run one at a time (#serial), so what is counted here is written before the next message counts. The
     // reviews that go to the sender's own restricted Task Runner (connected, fresh, ready: src/remote/restricted.ts) have no limit, but
     // only as many as it has free calls now; the others of the message go to shared runners and count.
-    const own = eligible.length > 0 ? Math.min(eligible.length, await restrictedRunnerRoom(db, login, nowMs)) : 0;
+    // The room is what it has free now less the reviews an earlier message sent there that it has not leased for yet.
+    const own = eligible.length > 0 ? Math.min(eligible.length, Math.max(0, await restrictedRunnerRoom(db, login, nowMs) - await dc.uncountedInFlight(db, author, now))) : 0;
     const max = SETTINGS.discordReviewsPerDay.read(await setting(db, SETTINGS.discordReviewsPerDay.name));
     const times = eligible.length > own ? await dc.reviewStartsSince(db, author, now) : [];
     const room = own + Math.max(0, max - times.length);

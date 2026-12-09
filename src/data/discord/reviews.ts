@@ -47,6 +47,24 @@ export async function reviewStartsSince(db: Db, author: string, now: string): Pr
   });
 }
 
+/**
+ * How many items `author` (keyed hash) started a review of in the last day that went uncounted (`shared` false, for the restricted
+ * Task Runner) and whose review is still queued or running: each holds or will hold a call of that runner, which its leased calls
+ * alone do not show while the review waits to be claimed.
+ */
+export async function uncountedInFlight(db: Db, author: string, now: string): Promise<number> {
+  const q = queryDb(db);
+  const since = new Date(Date.parse(now) - REVIEW_WINDOW_MS).toISOString();
+  const starts = await q.all(q.k.selectFrom("main.discord_review_starts").select(["repo", "number"]).where("author", "=", author).where("at", ">", since).where("shared", "=", 0), { label: "discord.uncountedStarts" });
+  const items = [...new Map(starts.map((r) => [`${r.repo}#${Number(r.number)}`, [r.repo, Number(r.number)] as [string, number]])).values()];
+  let live = 0;
+  for (const part of kx.chunks(items)) {
+    const rows = await q.all(q.k.selectFrom("main.tasks as t").select(["t.repo", "t.number"]).where("t.kind", "=", "review").where("t.state", "in", ["queued", "running"]).where(kx.refIn(db, "t", part)), { label: "discord.uncountedLive" });
+    live += new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`)).size;
+  }
+  return live;
+}
+
 /** Part of a deletion request by Discord user id: the poster's rows. Returns how many. */
 export async function forgetReviewStarts(db: Db, author: string): Promise<number> {
   const q = queryDb(db);
