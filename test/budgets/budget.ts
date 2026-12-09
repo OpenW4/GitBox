@@ -53,9 +53,10 @@ export interface BudgetUnit {
 
 /**
  * Runs `fn` as a job runs its step (src/runner/exec.ts): one reading of the settings table serves the step's reads, and it sees
- * the step's own writes.
+ * the step's own writes. The snapshot never ages here, unlike a job's, which is read again after 5 s: how long the run takes
+ * (a loaded runner, the latency proxy) must not change its statements.
  */
-export const asJob = <T>(db: Db, fn: () => Promise<T>): Promise<T> => withSettingsSnapshot(db, fn, undefined, { watchWrites: true });
+export const asJob = <T>(db: Db, fn: () => Promise<T>): Promise<T> => withSettingsSnapshot(db, fn, undefined, { watchWrites: true, maxAgeMs: Infinity });
 
 /** The suite's Postgres server URL when it is reached over TCP; undefined on SQLite and over a Unix socket. */
 function tcpServer(): URL | undefined {
@@ -76,7 +77,9 @@ after(async () => {
 function latency(): Promise<LatencyProxy> | undefined {
   const server = tcpServer();
   if (!server) return undefined;
-  return (proxy ??= startLatencyProxy({ host: server.hostname, port: Number(server.port || 5432) }, { delayMs: DELAY_MS }));
+  // URL keeps the brackets of an IPv6 literal; net.connect wants the bare address.
+  const host = server.hostname.replace(/^\[(.*)\]$/, "$1");
+  return (proxy ??= startLatencyProxy({ host, port: Number(server.port || 5432) }, { delayMs: DELAY_MS }));
 }
 
 /**
@@ -90,7 +93,12 @@ async function measuredHandle(u: BudgetUnit): Promise<{ db: Db; delayed: boolean
   url.hostname = "127.0.0.1";
   url.port = String((await p).port);
   const db = await connectDb(url.toString());
-  await db.prepare("SELECT 1 AS one").get();
+  try {
+    await db.prepare("SELECT 1 AS one").get();
+  } catch (e) {
+    await db.close().catch(() => {});
+    throw e;
+  }
   return { db, delayed: true, close: () => db.close() };
 }
 

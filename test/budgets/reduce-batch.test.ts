@@ -1,6 +1,7 @@
 // The round-trip budget of a page of item events (src/item/events.ts applyPage, src/item/reduce.ts reduceBatch): the events a
 // write committed reach the reducer together, and a page of comments that change nothing costs one facts load for the page,
-// however many items it holds. Beside test/reduce-batch-cost.test.ts, whose worlds it shares.
+// however many items it holds within one chunk of the facts load (FACTS_CHUNK; the budget measures 100 items, below it).
+// Beside test/reduce-batch-cost.test.ts, whose worlds it shares.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { FACTS_CHUNK } from "../../src/data/item/facts-query.ts";
@@ -14,7 +15,7 @@ shadowFacts(null);
 
 afterEach(() => { installFactsDeps({}); });
 
-for (const way of ["loaders", "one"] as const) test(`a page of quiet comments costs one facts load, however many items it holds (${way})`, async () => {
+for (const way of ["loaders", "one"] as const) test(`a page of quiet comments costs one facts load at a hundred items as at one (${way})`, async () => {
   await expectBudget(`event page (${way})`, async (k) => {
     const w = await setup(k, way);
     // A first page warms the caches, as a running service has them.
