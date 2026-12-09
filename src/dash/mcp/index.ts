@@ -2189,7 +2189,7 @@ async function setDiscordChannel(env: McpEnv, raw: unknown): Promise<ToolResult>
   const id = o.channel_id.trim();
   const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }), ...(o.runner !== undefined && { runner: o.runner }) } }), { via: "mcp" });
   const c = setup.channels.find((x) => x.channelId === id);
-  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}, ${c.runner ? "Task Runners may be connected" : "no Task Runner may be connected"}.` : `Set: ${id}.` };
+  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}, ${!c.runner ? "no Task Runner may be connected" : setup.runnerRoles.some((g) => g.guildId === c.guildId && g.allowed.length > 0) ? "Task Runners may be connected" : "the Task Runner switch is on, but no role of its server is allowed: nobody can connect one yet"}.` : `Set: ${id}.` };
 }
 
 /** set_discord_runner_roles: PUT /api/admin/discord/runner-roles, audited with via mcp. */

@@ -162,7 +162,10 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
   return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, expiresAt: row.expires_at };
 }
 
-/** Ended credentials, and device logins an hour past their expiry, which their runner has had time to poll for the outcome. */
-export async function pruneTokens(db: Db): Promise<void> {
-  await access.pruneTokens(db, Date.now());
+/**
+ * Ended credentials, and device logins an hour past their expiry, which their runner has had time to poll for the outcome. Returns the
+ * logins of the restricted Task Runner credentials that went (their posting authorization goes with them: dropPostingAuthorization).
+ */
+export async function pruneTokens(db: Db): Promise<string[]> {
+  return await access.pruneTokens(db, Date.now());
 }

@@ -1388,8 +1388,8 @@ function endsOwnReview(row: ItemRow): void {
 
 /**
  * Posts a restricted review's text on the item as its author (Effect `comment` with `own`, src/effects/writers.ts ownReview), never
- * as AutoCraft; a Discord request gets the text where it was asked too. Without the author's posting authorization the writer posts
- * nothing and sends `own.authorize` to the poster, with the way to authorize.
+ * as AutoCraft. A Discord request gets the text where it was asked only from the writer, once it was posted as its author: without
+ * the author's posting authorization the writer posts nothing, anywhere, and sends the poster the way to authorize (`own.replyRef`).
  */
 function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string, author: string): void {
   const item = it.row.item;
@@ -1398,7 +1398,6 @@ function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string,
     item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null },
     own: { replyRef: to?.via === "discord" ? to.ref ?? null : null },
   });
-  if (to?.via === "discord") it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: "discord", ref: to.ref ?? null, body });
 }
 
 /**

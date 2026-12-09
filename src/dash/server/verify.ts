@@ -104,7 +104,7 @@ export type VerifyDeps = {
   keys: () => DiscordKeys | null;
   check: MergedCheck;
   now?: () => number;
-  /** Keeps a restricted Task Runner's posting authorization (user_tokens); null while the server cannot seal tokens. */
+  /** Keeps a restricted Task Runner's posting authorization (user_tokens). The server always gives it; where it is left out, /verify/runner is off. */
   keepTokens?: () => ((login: string, githubId: number, tokens: Tokens) => Promise<void>) | null;
 };
 
@@ -200,8 +200,10 @@ async function runnerAuthorized(d: VerifyDeps, o: { flowHash: string; userId: st
   const user = o.keys.hash("author", o.userId);
   const runnerLogin = await loadRestrictedLoginOf(d.db, user);
   const kept = runnerLogin !== null && runnerLogin.toLowerCase() === who.login.toLowerCase();
-  if (kept) await o.keep(who.login, who.id, tokens);
-  else revoke();
+  if (kept) {
+    // A token set that could not be stored is revoked, not left valid at GitHub, and the failure goes on.
+    try { await o.keep(who.login, who.id, tokens); } catch (e) { revoke(); throw e; }
+  } else revoke();
   await d.db.write(async () => {
     await finishVerifyFlow(d.db, o.flowHash, { login: who.login, step: kept ? "authorized" : "not-runner", grant: null }, o.iso);
     await audit(d.db, who.login, "discord-runner-authorize", who.login, { kept, user });

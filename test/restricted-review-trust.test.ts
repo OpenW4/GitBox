@@ -1,6 +1,7 @@
 // A review that ran on its author's own restricted Task Runner (src/remote/restricted.ts) decides nothing: it ends the poster's review
-// goal with no recommendation, question or acceptance, no reader of reviews counts it, and once a maintainer approves the item for
-// merge a new review is queued and routed to a trusted runner, never to the restricted one.
+// goal with no recommendation, question or acceptance, the readers behind decisions do not count it (reviewAtHead does, so the same
+// review is not started twice), and once a maintainer approves the item for merge a new review is queued and routed to a trusted
+// runner, never to the restricted one.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { type ItemEvent, type ItemRow, type PrFacts } from "../src/item/contract.ts";

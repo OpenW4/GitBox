@@ -5038,18 +5038,26 @@ async function cmdDoctor() {
   const token = credentialOf(cfg);
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
   if (cfg.server) {
+    /** @type {string | null} */
+    let updated = null;
     try {
       let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
       let path = res.ok && !isHtml(res) ? ROUTES.helperMcp : undefined;
-      if (!path) {
-        res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
-        if (res.ok && !isHtml(res)) path = ROUTES.helper;
+      // The paths downloadHelper tries, in its order.
+      for (const p of [ROUTES.helper, ROUTES.legacyHelper]) {
+        if (path) break;
+        res = await fetch(`${cfg.server}${p}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+        if (res.ok && !isHtml(res)) path = p;
       }
       check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
       // Which update path applies: the one past the access gate, the dashboard's own, or none (a manual update from the release).
       console.log(`${path === ROUTES.helperMcp ? "ok  " : "warn"} ${updateSourceLine(path)}`);
-      updateHelperStatus((s) => ({ ...s, updateSource: { path: path ?? "", at: Date.now() } }));
+      updated = path ?? "";
     } catch (e) { check(false, `server unreachable: ${msg(e)}`); }
+    // Not part of the server check: a status file that cannot be written is no unreachable server.
+    if (updated !== null) {
+      try { updateHelperStatus((s) => ({ ...s, updateSource: { path: updated, at: Date.now() } })); } catch (e) { console.log(`warn the update source was not recorded: ${msg(e)}`); }
+    }
   }
   const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
   check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tiers set: add "tiers" with ${adapter.id} model ids to the config`);
@@ -6749,7 +6757,8 @@ async function downloadHelper(server) {
   if (/^\s*<(!doctype|html)/i.test(text)) throw new Error(ACCESS_PROXY_MESSAGE);
   const version = /export const HELPER_VERSION = "([^"]+)"/.exec(text)?.[1];
   if (!version) throw new Error("the download is not an AutoCraft Task Runner");
-  updateHelperStatus((s) => ({ ...s, updateSource: { path: from, at: Date.now() } }));
+  // Only a record of the path: a status file that cannot be written does not fail the download.
+  try { updateHelperStatus((s) => ({ ...s, updateSource: { path: from, at: Date.now() } })); } catch { /* the next download notes it */ }
   return { text, version, path: from };
 }
 

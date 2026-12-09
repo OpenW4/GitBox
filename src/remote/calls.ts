@@ -239,6 +239,7 @@ export type Caller = { tokenId: number; login: string; role: Role };
  */
 async function mayTake(caller: Caller, c: Cand, canWrite: (repo: string) => Promise<boolean>): Promise<boolean> {
   if (c.forLogin !== null && !sameLogin(c.forLogin, caller.login) && !runners.takeableBound(c.prompt_id)) return false;
+  if (c.restricted === true) return false;
   if (!roleFits(caller.role, c)) return false;
   for (const repo of c.repos) if (!(await canWrite(repo))) return false;
   return true;
@@ -356,7 +357,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const sessions = new Set(sessionIds);
   // A follow-up goes with the session that holds its parent, by no repo choice: the parent already passed the caller's rules
   // (a started item's call bypasses My repos, and its fix turn must too).
-  const allFollowUps = q.followUps.filter((r) => sessions.has(r.parent_id!) && sameLogin(r.sticky_login, caller.login) && live(r) && !released(r) && tiers.has(r.tier));
+  const allFollowUps = q.followUps.filter((r) => sessions.has(r.parent_id!) && sameLogin(r.sticky_login, caller.login) && live(r) && !released(r) && tiers.has(r.tier) && !r.restricted);
   // The caller's own picks count for it; other pickers' while they can take them.
   const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
   const picker = (r: Cand): string | null => (r.pickedBy !== null && counts(r) ? r.pickedBy : null);
@@ -369,7 +370,8 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   // With them a call whose fallback is the caller (NewCall.fallbackLogin: the reading of their message, the check of their turn)
   // when they picked it, or nobody did and no shared runner has room for it: in the own lane where the runner has one, outside every limit.
   const fallback = (r: Cand): boolean => r.forLogin === null && r.fallbackLogin === login && (picker(r) === login || (picker(r) === null && !room(r)));
-  const own = q.ordered.filter((r) => (r.forLogin === login || fallback(r)) && live(r) && !released(r) && tiers.has(r.tier) && fast(r));
+  // A restricted review's call is its restricted Task Runner's alone (claimRestricted, src/remote/restricted.ts), never an ordinary runner's of the same login.
+  const own = q.ordered.filter((r) => (r.forLogin === login || fallback(r)) && live(r) && !released(r) && tiers.has(r.tier) && fast(r) && !r.restricted);
   for (const r of own) if (r.forLogin === null) fallbacks.add(r.id);
   if (bound === "only") return [...allFollowUps.filter((r) => r.forLogin === login && !r.boundSlot), ...own.filter((r) => !r.boundSlot)];
   const followUps = bound === "without" ? allFollowUps.filter((r) => r.forLogin === null || r.boundSlot) : allFollowUps;
@@ -735,10 +737,11 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
 /**
  * Leases call `r` to a restricted Task Runner (src/remote/restricted.ts claimRestricted, which checked the call): only while the call
  * is a restricted review's and bound to the caller (the lease statement checks both), within `perRunner` leases, never steered.
+ * `timeoutMs`: the time limit the lease is cut to (the room the runner's harness login has, as leaseOne), null for the call's own.
  */
-export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
+export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number, timeoutMs: number | null = null): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
   const { steer: _steer, ...unsteered } = claim;
-  return await leaseOne(db, { tokenId: caller.tokenId, login: caller.login, role: "viewer" }, unsteered, r, null, { perRunner, interactive: null }, false, null, false, () => true, true);
+  return await leaseOne(db, { tokenId: caller.tokenId, login: caller.login, role: "viewer" }, unsteered, r, timeoutMs, { perRunner, interactive: null }, false, null, false, () => true, true);
 }
 
 /**

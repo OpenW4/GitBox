@@ -13,7 +13,8 @@ import { useWrite } from "../../lib/hooks";
  */
 export function DiscordRunnerBlock({ guilds, channels, onSave }: { guilds: DiscordSetup["runnerRoles"]; channels: DiscordSetup["channels"]; onSave: (guildId: string, roleIds: string[]) => Promise<unknown> }) {
   const open = channels.filter((c) => c.runner);
-  const configured = open.length > 0 && guilds.some((g) => g.allowed.length > 0);
+  // Connecting checks the roles of the server the command is used in: a channel and an allowed role count together only in one server.
+  const configured = open.some((c) => guilds.some((g) => g.guildId === c.guildId && g.allowed.length > 0));
   return (
     <Block className="mt-4" title={t("Own Task Runners")} aside={<Badge tone={configured ? "ok" : "neutral"}>{configured ? t("On") : t("Nobody can connect")}</Badge>}>
       <p className="text-sm text-ink/70">

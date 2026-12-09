@@ -998,7 +998,8 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
  * with the Task Runner login and model a sibling was routed to; and whether the tree was put back at the seed after the passes
  * (`restored`), and found changed.
  */
-export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
+/** `restricted`: the run ran on its starter's restricted Task Runner (src/remote/restricted.ts), so a trusted try does not go on from its plan. */
+export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true; restricted?: true };
 
 /**
  * How a review run kept through someone else's push was steered to the new head (task_runs.steer_record, src/task/review/steer.ts):

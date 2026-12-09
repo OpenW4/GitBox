@@ -224,13 +224,14 @@ export async function revokeRestrictedOf(db: Db, discordUser: string): Promise<{
 /**
  * Deletes expired tokens and runner logins an hour past expiry; one `rows` write: the deletes need no other row and are safe to
  * run again, so it takes no writer lock and does not meet the pipeline's serializable writes. retryRows runs it again after a
- * deadlock.
+ * deadlock. Returns the logins of the restricted runner credentials that went, whose posting authorization goes with them.
  */
-export async function pruneTokens(db: Db, now: number): Promise<void> {
+export async function pruneTokens(db: Db, now: number): Promise<string[]> {
   const q = queryDb(db);
-  await retryRows(db, () => db.write(async () => {
-    await q.run(q.k.deleteFrom("mcp_tokens").where("expires_at", "<=", iso(now)));
+  return await retryRows(db, () => db.write(async () => {
+    const gone = await q.all(q.k.deleteFrom("mcp_tokens").where("expires_at", "<=", iso(now)).returning(["login", "restricted"]));
     await q.run(q.k.deleteFrom("runner_logins").where("expires_at", "<=", now - LOGIN_KEEP_MS));
+    return [...new Set(gone.filter((r) => Number(r.restricted) === 1).map((r) => r.login))];
   }, { rows: true }));
 }
 

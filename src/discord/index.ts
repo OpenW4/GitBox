@@ -32,7 +32,7 @@ import { DiscordConfigError, readKeyFile, readTokenFile, type DiscordKeys } from
 import { forgetAuthor, forgetMessages, handleDispatch, setStatus } from "./store.ts";
 import { forgetFollowsOf } from "./threads.ts";
 import { ThreadResults } from "./results.ts";
-import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerRoles, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
+import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -55,7 +55,8 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
   if (type === "READY") {
     guildPerms.botId = x.user?.id ?? null;
   } else if (type === "GUILD_ROLE_CREATE" || type === "GUILD_ROLE_UPDATE") {
-    if (x.guild_id && x.role) { guildPerms.setRole(x.guild_id, x.role); await saveGuildRole(db, { guildId: x.guild_id, ...named(x.role) }); await reviewGuild(x.guild_id); }
+    // @everyone (the role whose id is the guild's) is not stored, as the guild snapshot leaves it out: allowing it would let nobody connect.
+    if (x.guild_id && x.role) { guildPerms.setRole(x.guild_id, x.role); if (x.role.id !== x.guild_id) await saveGuildRole(db, { guildId: x.guild_id, ...named(x.role) }); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_ROLE_DELETE") {
     if (x.guild_id && x.role_id) { guildPerms.deleteRole(x.guild_id, x.role_id); await removeGuildRole(db, x.guild_id, x.role_id); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_MEMBER_UPDATE") {
@@ -230,7 +231,10 @@ async function discord(args: string[]): Promise<void> {
   } else if (sub === "runner-channel" && a && (b === "on" || b === "off")) {
     if (!await markRunner(db, a, b === "on")) die("no such channel; the bot has not reported it");
     await audit(db, "cli", b === "on" ? "discord-runner-channel" : "discord-unrunner-channel", a);
-    console.log(`${b === "on" ? "Task Runners may be connected in" : "no Task Runner may be connected in"} ${a}`);
+    // Switched on, it lets nobody connect until a role of the channel's server is allowed.
+    const guild = b === "on" ? (await loadRunnerChannels(db, [a])).get(a)?.guildId : undefined;
+    const allowed = guild !== undefined && (await loadRunnerRoles(db, guild)).length > 0;
+    console.log(b === "off" ? `no Task Runner may be connected in ${a}` : allowed ? `Task Runners may be connected in ${a}` : `the Task Runner switch of ${a} is on, but no role of its server is allowed: nobody can connect one yet`);
   } else if (sub === "runner-roles") {
     const roles = await loadRunnerRoles(db, a);
     if (!roles.length) console.log("no role allows connecting a Task Runner: nobody can connect one");

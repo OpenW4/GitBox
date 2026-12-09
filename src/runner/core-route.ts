@@ -21,7 +21,7 @@ import { loadQuiet } from "../data/security/index.ts";
 import type { RunnerRow, RunnerSnapshot } from "../data/runners/types.ts";
 import { queuedRouteCands, runLanesOf, type QueuedRouteCand } from "../data/task/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
-import { configOf, heldSettings, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
+import { configOf, heldSettings, loadTrackedRepos, readConfig, setting, SETTINGS } from "../data/control/index.ts";
 import { ensurePrompts, holdPrompts, promptsRead, type PromptsRead } from "../data/prompts/index.ts";
 import { claudePromptOf } from "../prompts/index.ts";
 import { acceptedModels, modelsOf, REMOTE_MODELS_KEY, tierOfModel } from "../remote/mode.ts";
@@ -692,7 +692,7 @@ export function claimOrder<C extends RouteCand>(tasks: readonly C[], ctx: ScoreC
 /**
  * Binds queued tasks to logins in claim order (claimOrder). A person's `do` goes by doRoute. Every other task a person asked
  * for, started or approved goes first to a shared runner with room (optedInRoute), else to the runner of who asked for it, else
- * the approver's or starter's, when it has room (owner, 12-01: the subscriptions set up for AutoCraft take approved work first,
+ * the approver's or starter's, when it has room (not a review a restricted Task Runner could run: restrictedRoute) (owner, 12-01: the subscriptions set up for AutoCraft take approved work first,
  * and a busy pool never delays it). Automatic work goes only to opted-in runners. A task left out keeps its runner wait and is
  * bound to whichever frees first. Pure; counts the claims in `v`.
  */
@@ -701,7 +701,9 @@ export function routeTasks(v: RouteView, tasks: readonly RouteCand[]): Map<numbe
   for (const { task, row, quiet } of claimOrder(tasks, v.score, v.now)) {
     const own = doRoute(v, task, row, quiet ?? false);
     if (own === "none") continue;
-    const r = own ?? restrictedRoute(v, task, row) ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? ownRoute(v, task, row) : optedInRoute(v, task, row));
+    // A review its starter's restricted Task Runner could run (restrictedStarter) falls to shared runners only, never to the starter's other runners.
+    const restrictable = restrictedStarter(task, row, v.snapshot.reviewMarks?.get(itemId(task.item))) !== null;
+    const r = own ?? restrictedRoute(v, task, row) ?? (personsTask(task, row) ? optedInRoute(v, task, row) ?? (restrictable ? null : ownRoute(v, task, row)) : optedInRoute(v, task, row));
     if (r) out.set(task.id, r);
   }
   return out;
@@ -1223,9 +1225,10 @@ export function giveBackCheck(db: Db, login: string, repo: string, tier: Tier, l
   let allFull = true, last: RunnerWhy | "ok" | null = null, callId: number | null = null, roomSeen = false;
   const look = async (nowMs: number) => {
     checked = nowMs;
-    const [snapshot, accepted] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db)]));
-    // A restricted review's turn waits for its starter's restricted Task Runner (restrictedView), the only runner that takes it.
-    const seen: RouteView = { snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs };
+    const [snapshot, accepted, cap] = await db.together(() => Promise.all([loadRunnerSnapshot(db, nowMs), acceptedModels(db), restricted ? setting(db, RESTRICTED_CAP_KEY) : Promise.resolve(undefined)]));
+    // A restricted review's turn waits for its starter's restricted Task Runner (restrictedView), the only runner that takes it, under
+    // the same cap as the router and the claim read (restricted_runner_max_calls).
+    const seen: RouteView = { snapshot, accepted, pending: new Map(), interactivePending: new Map(), now: nowMs, ...(restricted && { restrictedCap: SETTINGS.restrictedRunnerMaxCalls.read(cap) }) };
     const st = loginState(restricted ? restrictedView(seen, login) : seen, login, repo, [tier], lane === "interactive" ? "interactive" : "slots");
     const slotsFull = !st.ok && full(st.why);
     const fullNow = slotsFull && lane !== "own";

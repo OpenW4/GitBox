@@ -7,6 +7,7 @@
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
 import { effectMarker, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
+import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
@@ -80,29 +81,32 @@ async function vaultLane(db: Db, login: string): Promise<{ exec: Exec } | null |
 /** The line a poster gets when their review was not posted for want of their posting authorization. */
 const authorizeLine = (ref: string): string => {
   const base = envVar("BASE_URL")?.replace(/\/+$/, "");
-  const url = base ? `${base}/verify/runner` : "AutoCraft's /verify/runner page";
-  return `The review of ${ref} on your own Task Runner was not posted: AutoCraft has no authorization to post it as you. Authorize it at ${url}; your next reviews are then posted as you.`;
+  const url = base ? `${base}/verify/runner` : t("AutoCraft's /verify/runner page");
+  return t("The review of {ref} on your own Task Runner was not posted: AutoCraft has no authorization to post it as you. Authorize it at {url}; your next reviews are then posted as you.", { ref, url });
 };
 
 /**
  * A review that ran on its author's own restricted Task Runner (Effect `comment` with `own`, src/remote/restricted.ts), posted as that
  * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft. With no usable token,
- * or one GitHub refuses, nothing is posted, the poster is told how to authorize where they asked (`own.replyRef`, once), and the
- * effect ends: the next review after an authorization is posted.
+ * or one GitHub refuses, nothing is posted anywhere, the poster is told how to authorize where they asked (`own.replyRef`), and the
+ * effect ends: the next review after an authorization is posted. Only a review that was posted is also sent to the Discord request
+ * (the bot's reply carries the text only after it went out as its author).
  */
 async function ownReview(db: Db, d: WriterDeps, e: Of<"comment">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const reads = readsOf(db, batch);
   const g = await grants(db, e, reads);
   if (!e.as) throw new Error(`${itemId(e.item)}: a review run on its author's Task Runner names no author`);
+  const tell = async (body: string, what: string): Promise<void> => {
+    if (!e.own?.replyRef) return;
+    await reply(db, d, { item: e.item, as: null, key: null, kind: "reply", via: "discord", ref: e.own.replyRef, body }, row, batch)
+      .catch((x: unknown) => console.error(`effects: the ${what} for ${itemId(e.item)} was not sent: ${x instanceof Error ? x.message : String(x)}`));
+  };
   if (mayHaveSent(row)) {
     const found = await postedComment(d, e.item, row);
     if (found) return found;
   }
   const unauthorized = async (): Promise<unknown> => {
-    if (e.own?.replyRef && row.tries === 0) {
-      await reply(db, d, { item: e.item, as: null, key: null, kind: "reply", via: "discord", ref: e.own.replyRef, body: authorizeLine(itemId(e.item)) }, row, batch)
-        .catch((x: unknown) => console.error(`effects: the authorize line for ${itemId(e.item)} was not sent: ${x instanceof Error ? x.message : String(x)}`));
-    }
+    await tell(authorizeLine(itemId(e.item)), "authorize line");
     return { posted: false, as: e.as, why: "no posting authorization" };
   };
   const lane = await (d.userLane ?? vaultLane)(db, e.as);
@@ -110,9 +114,12 @@ async function ownReview(db: Db, d: WriterDeps, e: Of<"comment">, row: EffectRow
   if (!lane) return await unauthorized();
   const r = await ghOwnReview({ db, login: ACTOR }, g.item, lane.exec, "core-own-review", { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, noteOf(e), e.body, { effect: row.id });
   if (r.code !== 0) {
-    if (authFailure(new Error(`${r.stderr} ${r.stdout}`)) === "waiting-token") return await unauthorized();
+    // A token GitHub refuses (expired, revoked, or without access to the item) is no authorization: the poster is told, not retried.
+    const refused = authFailure(new Error(`${r.stderr} ${r.stdout}`));
+    if (refused === "waiting-token" || refused === "waiting-permission") return await unauthorized();
     throw failed(`${itemId(e.item)}: the review was not posted as ${e.as}`, r);
   }
+  await tell(e.body, "review text");
   return { url: r.stdout.trim().split("\n").pop() ?? null, as: e.as };
 }
 

@@ -38,7 +38,7 @@ import { ROUTES, type Claim, type ClaimReply, type Tier } from "./protocol.ts";
 import { CALLER_STALE_MS } from "./room.ts";
 import { sameLogin } from "./rules.ts";
 import { startedOf } from "./started.ts";
-import { freshReady, isActive, olderVersion, settingsOf, tiersOf, tooOldForWorkspaces } from "./view.ts";
+import { freshReady, isActive, LOGIN_CUT_MIN_MS, olderVersion, settingsOf, tiersOf, tooOldForWorkspaces } from "./view.ts";
 import type { RestrictedCaller } from "../dash/mcp/tokens.ts";
 import { dropUserTokens } from "../dash/server/user-tokens.ts";
 import { DEFAULT_MAX_CALLS } from "../data/runners/index.ts";
@@ -68,7 +68,7 @@ export type ItemFacts = { item: ItemKey; author: string | null; public: boolean;
 
 /**
  * Whether `login`'s restricted Task Runner may run a review of the item now: one public item by `login` whose start is `login`'s from a
- * review channel (restrictedStarter, with the review as a full or issue review). Pure.
+ * review channel (restrictedStarter, with a full review's scope: the call's own scope is not read here). Pure.
  */
 export function restrictedReview(f: ItemFacts, login: string): boolean {
   if (!f.public || !f.author || lower(f.author) !== lower(login)) return false;
@@ -79,15 +79,18 @@ export function restrictedReview(f: ItemFacts, login: string): boolean {
 /** The calls a restricted Task Runner holds at once: its reported Max calls at once, at most `cap` (restricted_runner_max_calls). */
 export const restrictedCapOf = (r: Pick<RunnerRow, "maxCalls"> | undefined, cap: number): number => Math.max(1, Math.min(r?.maxCalls ?? DEFAULT_MAX_CALLS, cap));
 
-/** Whether `login` has a restricted Task Runner that is fresh, ready and claiming, offers `tier` (any, without one) and has a free call under `cap`. Pure. */
-export function restrictedRoomOf(s: RunnerSnapshot, login: string, now: number, cap: number, o: { accepted?: Record<Tier, string[]>; tier?: Tier; pending?: number } = {}): boolean {
-  return (s.restricted ?? []).some((r) => lower(r.login) === lower(login) && freshReady(s, r, now) && isActive(r, now) && r.harness === "claude" && !tooOldForWorkspaces(r)
-    && (o.tier === undefined || !o.accepted || tiersOf(r.models, o.accepted).has(o.tier))
-    && r.leased + (o.pending ?? 0) < restrictedCapOf(r, cap));
+/**
+ * How many more calls `login`'s restricted Task Runner takes now: the free calls under `cap` of one that is fresh, ready and claiming
+ * and offers `tier` (any, without one); 0 when there is none. Pure.
+ */
+export function restrictedRoomOf(s: RunnerSnapshot, login: string, now: number, cap: number, o: { accepted?: Record<Tier, string[]>; tier?: Tier; pending?: number } = {}): number {
+  return Math.max(0, ...(s.restricted ?? []).filter((r) => lower(r.login) === lower(login) && freshReady(s, r, now) && isActive(r, now) && r.harness === "claude" && !tooOldForWorkspaces(r)
+    && (o.tier === undefined || !o.accepted || tiersOf(r.models, o.accepted).has(o.tier)))
+    .map((r) => restrictedCapOf(r, cap) - r.leased - (o.pending ?? 0)));
 }
 
-/** Whether `login`'s restricted Task Runner would take a review now (restrictedRoomOf with the setting's cap), read now. */
-export async function restrictedRunnerReady(db: Db, login: string, nowMs: number = Date.now()): Promise<boolean> {
+/** How many reviews `login`'s restricted Task Runner would take now (restrictedRoomOf with the setting's cap), read now. */
+export async function restrictedRunnerRoom(db: Db, login: string, nowMs: number = Date.now()): Promise<number> {
   const [snapshot, cap] = await Promise.all([runners.loadRunnerSnapshot(db, nowMs), setting(db, SETTINGS.restrictedRunnerMaxCalls.name)]);
   return restrictedRoomOf(snapshot, login, nowMs, SETTINGS.restrictedRunnerMaxCalls.read(cap));
 }
@@ -113,7 +116,8 @@ const none = (reserve: ClaimReply["reserve"], maxCalls: number, reason?: string)
  * A restricted Task Runner's claim (see the module comment): follow-ups of its own sessions first, then the calls bound to its login,
  * oldest first, each only when it is a restricted review's call (the lease statement checks the mark and the binding again) whose item
  * restrictedReview accepts and which its owner owns as started work (ownsStarted); at most the restricted cap at once, one past it for a
- * follow-up so a session can finish. A fast-lane, own-lane or interactive-lane claim takes nothing. Never waits.
+ * follow-up so a session can finish. A call longer than the room its harness login has before its refresh (Claim.maxTimeoutSeconds) is
+ * leased cut to the room, or left when the room is short, as the ordinary claim does. A fast-lane, own-lane or interactive-lane claim takes nothing. Never waits.
  */
 export async function claimRestricted(db: Db, caller: RestrictedCaller, claim: Claim, nowMs: number = Date.now()): Promise<ClaimReply> {
   if (olderVersion(claim.helperVersion, REQUIRED_HELPER)) throw new HttpError(409, `helper ${claim.helperVersion} is older than ${REQUIRED_HELPER}, the oldest this server accepts; download the current helper from ${ROUTES.helper}`);
@@ -141,40 +145,47 @@ export async function claimRestricted(db: Db, caller: RestrictedCaller, claim: C
     return none(reserve, cap);
   }
   const started = startedOf({ now: nowMs, snapshot, accepted, floors });
+  let tooLong = 0;
   const facts = await itemFacts(db, cands.flatMap((r) => r.refs.slice(0, 1)), snapshot.reviewMarks);
   for (const r of cands) {
     if (r.refs.length !== 1) continue;
     const f = facts.get(`${r.refs[0]!.repo}#${r.refs[0]!.number}`);
     if (!f || !restrictedReview(f, login) || !ownsStarted(started, r, login)) continue;
     if (r.parent_id === null && leased >= cap) return none(reserve, cap, `this Task Runner runs ${cap} calls at once, the most a restricted Task Runner runs`);
-    const got = await leaseRestricted(db, caller, claim, r, r.parent_id !== null ? cap + 1 : cap);
+    // A call that outlasts the room its harness login has before its refresh is cut to it, or left when the room is short (as the ordinary claim).
+    const room = claim.maxTimeoutSeconds === undefined ? null : claim.maxTimeoutSeconds * 1000;
+    const cut = room !== null && r.timeoutMs > room;
+    if (cut && room < LOGIN_CUT_MIN_MS) { tooLong++; continue; }
+    const got = await leaseRestricted(db, caller, claim, r, r.parent_id !== null ? cap + 1 : cap, cut ? Math.floor(room / 1000) * 1000 : null);
     if (got === "limit") return none(reserve, cap, `this Task Runner runs ${cap} calls at once, the most a restricted Task Runner runs`);
     if (got === "old") return none(reserve, cap, "a queued review needs a newer Task Runner: update it");
     if (got && got !== "gone") return { lease: got, reserve, maxCalls: cap };
   }
-  return none(reserve, cap);
+  return none(reserve, cap, tooLong ? `${tooLong} queued call${tooLong === 1 ? " needs" : "s need"} more time than this Task Runner's harness login has before its refresh` : undefined);
 }
 
 /**
  * Removes a login's stored GitHub App user authorization (user_tokens) that its restricted Task Runner posted with, unless the login is
- * on the access list (a dashboard user's authorization serves their own sign-in and person actions too). Returns whether one went.
+ * on the access list (a dashboard user's authorization serves their own sign-in and person actions too) or has a restricted Task Runner
+ * again. Returns whether one went.
  */
 export async function dropPostingAuthorization(db: Db, login: string): Promise<boolean> {
   if ((await loadAccess(db, [login])).size) return false;
+  // A runner connected again since keeps the authorization it posts with.
+  if (await access.loadRestrictedOf(db, login)) return false;
   return await dropUserTokens(db, login);
 }
 
 /**
  * Ends the restricted Task Runner the Discord user (keyed hash) connected, with its helper row and the posting authorization of its
- * login (dropPostingAuthorization). Returns the logins whose runner went.
+ * login (dropPostingAuthorization), in one write. Returns the logins whose runner went.
  */
 export async function removeRestricted(db: Db, discordUser: string): Promise<string[]> {
-  const gone = await db.write(async () => {
+  return await db.write(async () => {
     const rows = await access.revokeRestrictedOf(db, discordUser);
     if (rows.length) await runners.removeHelpers(db, rows.map((r) => r.id));
-    return rows;
+    const logins = [...new Set(rows.map((r) => r.login))];
+    for (const l of logins) await dropPostingAuthorization(db, l);
+    return logins;
   });
-  const logins = [...new Set(gone.map((r) => r.login))];
-  for (const l of logins) await dropPostingAuthorization(db, l);
-  return logins;
 }

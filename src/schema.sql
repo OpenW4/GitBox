@@ -3177,7 +3177,9 @@ CREATE INDEX IF NOT EXISTS discord_alert_msgs_user ON discord_alert_msgs (user_h
 -- The public contributor verification at /verify (src/dash/server/verify.ts). A row of `discord_verify_flows` is one browser's
 -- sign-in, keyed by the hash of the random flow id in its cookie; `state_hash` is the hash of the current step's OAuth state, spent
 -- when its callback arrives. `step` is discord (waiting for Discord), github (waiting for GitHub), then the outcome: requested (a role
--- request was made), no-merge or unchecked (GitHub could not be asked). `user_sealed` holds the Discord user id proven by the Discord
+-- request was made), no-merge or unchecked (GitHub could not be asked); a /verify/runner flow (`purpose` runner) ends authorized (the
+-- posting authorization was kept) or not-runner (the proven Discord account has no restricted Task Runner for the proven login, so
+-- nothing was kept). `user_sealed` holds the Discord user id proven by the Discord
 -- step, sealed with the Discord key, and `user_hash` its keyed hash (to delete the rows on unlink); `login` is the GitHub login
 -- proven by the GitHub step. Unfinished flows go at their expiry. A row of `discord_role_grants` asks the runner to give
 -- the contributor role to a Discord user whose GitHub login has a merged pull request; the runner writes `result` (granted, already,
