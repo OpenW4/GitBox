@@ -58,7 +58,13 @@ test("a re-read lane round costs a fixed amount per batch of queued requests", a
     });
     return {
       db, file,
-      run: async (on) => assert.equal(await rereadRound(on, client, { newItems: true, log: () => {} }), k, "every queued item is read and written"),
+      run: async (on) => {
+        // A failed new-items check is logged and the round goes on, so its statements would silently be missing from the count.
+        const logs: string[] = [];
+        const r = await rereadRound(on, client, { newItems: true, log: (l) => logs.push(l) });
+        assert.equal(r.read, k, "every queued item is read and written");
+        assert.ok(!logs.some((l) => /new items not checked/.test(l)), logs.join("\n"));
+      },
       close: () => db.close(),
     };
   }, { perUnit: 0, chunk: DRAIN_BATCH, perChunk: PER_BATCH, tripsPerChunk: TRIPS_PER_BATCH });

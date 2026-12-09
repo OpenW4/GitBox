@@ -19,7 +19,6 @@ import { fileURLToPath } from "node:url";
 import type { Db } from "../db/index.ts";
 import { isFenced } from "../db/fence.ts";
 import { metered, noteUnits } from "../db/path-meter.ts";
-import { envVar } from "../env.ts";
 import { exclusive } from "../async-seq.ts";
 import { hasSyncRequests, oldestSyncRequestAt } from "../data/mirror/index.ts";
 import {
@@ -142,9 +141,10 @@ export function rereadBehind(db: Db, state: () => RereadState | null, o: { signa
 /**
  * One round of the re-read lane, metered as `lane:reread` with the age of the oldest request it takes first: with `newItems` it
  * first queues the new items the mirror lacks (queueNewItems), then, when requests are queued, drains them (drainSyncRequests;
- * the drain reads items the mirror lacks first) for at most REREAD_BUDGET_MS or REREAD_ROWS rows. Returns the items it read.
+ * the drain reads items the mirror lacks first) for at most REREAD_BUDGET_MS or REREAD_ROWS rows. Returns the items it read, and
+ * whether the drain took all its rows, so a backlog may remain.
  */
-export async function rereadRound(db: Db, c: Querier, o: { newItems: boolean; log: (line: string) => void }): Promise<number> {
+export async function rereadRound(db: Db, c: Querier, o: { newItems: boolean; log: (line: string) => void }): Promise<{ read: number; full: boolean }> {
   const { log } = o;
   return await metered(db, lanePath("reread"), async () => {
     const now = new Date();
@@ -163,21 +163,23 @@ export async function rereadRound(db: Db, c: Querier, o: { newItems: boolean; lo
         requests = true;
       }
     }
-    if (!requests) return 0;
-    const { drainSyncRequests } = await import("../github/webhooks.ts");
-    const n = await metered(db, "rereads", () => drainSyncRequests(db, c, { limit: REREAD_ROWS, budgetMs: REREAD_BUDGET_MS, reserve: SYNC_RESERVE, log }));
-    noteUnits(n);
-    if (n) log(`re-read: read ${n} items again`);
-    return n;
+    if (!requests) return { read: 0, full: false };
+    const { drainSyncRequestsCounted } = await import("../github/webhooks.ts");
+    const { done, full } = await metered(db, "rereads", () => drainSyncRequestsCounted(db, c, { limit: REREAD_ROWS, budgetMs: REREAD_BUDGET_MS, reserve: SYNC_RESERVE, log }));
+    noteUnits(done);
+    if (done) log(`re-read: read ${done} items again`);
+    return { read: done, full };
   });
 }
 
 /** The directory deploy/backup.sh writes to, or null on Postgres, whose provider keeps the backups. */
 export function backupDir(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (envVar("DB_URL", env)) return null;
-  const data = envVar("DATA_DIR", env);
-  const db = envVar("DB", env) || (data ? join(data, "mirror.db") : "");
-  return envVar("BACKUP_DIR", env) ?? join(dirname(db || "."), "backups");
+  // An empty value counts as unset, as in deploy/backup.sh and the shell loop this replaced (`:-`), also for the older name.
+  const set = (name: string): string | undefined => env[`AUTOCRAFT_${name}`] || env[`CRAFT_AUTO_${name}`] || undefined;
+  if (set("DB_URL")) return null;
+  const data = set("DATA_DIR");
+  const db = set("DB") || (data ? join(data, "mirror.db") : "");
+  return set("BACKUP_DIR") ?? join(dirname(db || "."), "backups");
 }
 
 /** When the newest daily snapshot in `dir` was written (epoch ms), 0 when there is none: a restart keeps the schedule. */
@@ -228,7 +230,7 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
       } finally {
         reread = { at: Date.now(), low: c.remaining !== null && c.remaining < SYNC_RESERVE };
       }
-    }, (n) => (n !== undefined && n >= REREAD_ROWS ? 0 : every.reread ?? REREAD_EVERY_MS));
+    }, (r) => (r?.full ? 0 : every.reread ?? REREAD_EVERY_MS));
   };
 
   const bulkLane = async (): Promise<void> => {

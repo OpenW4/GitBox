@@ -9,6 +9,7 @@ import { runLanes } from "../src/sync/lanes.ts";
 import { queueDelivery } from "../src/github/webhooks.ts";
 import { queueSyncRequests } from "../src/data/mirror/index.ts";
 import { saveSettings, SETTINGS } from "../src/data/control/index.ts";
+import { ensureItemRow } from "../src/data/item/index.ts";
 import { ONE_QUERY } from "../src/mirror.ts";
 import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -102,6 +103,57 @@ test("a command in a PR comment is carried out while a full webhook re-read drai
     }
     lanes.abort();
     await draining;
+    await runner.stop();
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a command on an issue the mirror holds waits for its core row while a read of the item is queued", async () => {
+  const dir = mkdtempSync(join(SCRATCH, "runner-commands-"));
+  const dbFile = join(dir, "m.db");
+  const db = await connectDb(dbFile);
+  await db.run(db.k.deleteFrom("tracked_repos"));
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "a", added_by: "t", added_at: "x", pipeline: 1 }));
+  await putRepos(db, { name: "a" });
+  await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
+  await db.run(db.k.insertInto("access").values({ login: "maint", role: "maintainer", github_id: 5 }));
+  // The drain of the periodic process stored the issue's row; the item core has not applied its events yet, and the drain keeps
+  // the request until it has.
+  const t0 = Date.now();
+  await db.run(db.k.insertInto("items").values({ repo: "a", number: 4, kind: "issue", state: "OPEN" }));
+  await queueSyncRequests(db, [{ repo: "a", number: 4, event: "issues", requestedAt: new Date(t0 - 60_000).toISOString().replace(/\.\d+Z$/, "Z") }]);
+  const body = `@${SLUG} stop`;
+  const comment = {
+    action: "created", repository: { full_name: `${TEST_OWNER}/a`, name: "a" }, issue: { number: 4 },
+    comment: { id: 78, body, created_at: new Date(t0 - 5_000).toISOString(), user: { login: "maint", id: 5, type: "User" } },
+  };
+  await queueDelivery(db, "issue_comment", comment, new Date(t0 - 3_000), SLUG);
+  const state = async () => (await db.get(db.k.selectFrom("github_commands").select("state").where("comment_id", "=", 78)))!.state;
+  const runner = new Runner({
+    db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {}, detect: async () => ({ proposals: [], logs: [] }),
+    github: {
+      client: () => validating({ spent: 0, remaining: 5000 as number | null, async sleepUntilReset() {}, async query() { return {}; } }),
+      commands: {
+        slug: SLUG,
+        comment: async () => ({ kind: "ok", authorId: 5, body }),
+        permission: async () => ({ kind: "ok", permission: "write" }),
+        pr: async () => ({ head: "h1", opened: "2026-01-01T00:00:00Z", changed: false }),
+        exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+        mint: async () => "token",
+      },
+    },
+  });
+  try {
+    for (let i = 0; i < 3; i++) await runner.tick();
+    assert.equal(await state(), "queued", "the command waits while the item's core row is missing and a read is queued");
+    await ensureItemRow(db, { repo: "a", number: 4 }, "issue", new Date(t0).toISOString());
+    for (const end = Date.now() + 30_000; Date.now() < end && (await state()) === "queued";) {
+      await runner.tick();
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.notEqual(await state(), "queued", "the command went on once the core row existed");
+  } finally {
     await runner.stop();
     await db.close();
     rmSync(dir, { recursive: true, force: true });

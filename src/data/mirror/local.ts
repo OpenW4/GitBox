@@ -87,12 +87,15 @@ export async function applyLocal(db: Db, patches: LocalPatch[]): Promise<{ chang
         { ...ONE, assignees: "text", before: "text", after: "text" }, (eb) => ({ assignees: eb.ref("v.assignees"), updated_at: ownUpdate(eb) })));
     }
     if (comments.length) {
+      // The count and the update time move together, from the item as it was just before the write: held before the comment's time,
+      // or already at it (the item changed in the same second) while the mirror does not hold the comment yet, which a read made
+      // since would have stored with the count that includes it. Before the upsert, which makes the comment held.
+      const created = comments.filter((p) => p.created && p.updatedAt);
+      if (created.length) add(await updateItemsFrom(db, created.map((p) => ({ repo: p.repo, number: p.number, before: p.updatedAt!.before, after: p.updatedAt!.after, cid: p.comment.id })),
+        { ...ONE, before: "text", after: "text", cid: "text" }, (eb) => ({ comments_count: eb("it.comments_count", "+", 1), updated_at: eb.ref("v.after") }),
+        (eb) => [eb.or([eb.and(heldBefore(eb)), eb.and([eb("it.updated_at", "=", eb.ref("v.after")), eb.not(eb.exists(kx.schemaEb(eb).selectFrom("main.comments as cc").select(eb.lit(1).as("one")).where("cc.id", "=", eb.ref("v.cid"))))])])]));
       // Our comment as GitHub stored it; the sync's next read of the item finds it unchanged.
       for (const b of kx.batches(comments.map((p) => p.comment))) await q.run(q.k.insertInto("main.comments").values(b as never).onConflict((oc) => oc.column("id").doUpdateSet(kx.excluded(COMMENT_UPSERT))));
-      const created = comments.filter((p) => p.created && p.updatedAt);
-      // The count and the update time move together, and only from the item as it was just before the write.
-      if (created.length) add(await updateItemsFrom(db, created.map((p) => ({ repo: p.repo, number: p.number, before: p.updatedAt!.before, after: p.updatedAt!.after })),
-        { ...ONE, before: "text", after: "text" }, (eb) => ({ comments_count: eb("it.comments_count", "+", 1), updated_at: eb.ref("v.after") }), heldBefore));
     }
 
     if (base.length) {

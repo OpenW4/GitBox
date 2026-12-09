@@ -240,9 +240,20 @@ const READS_AT_ONCE = 8;
  * still inside CI_WAIT_CAP_MS. Reads until `limit` rows, `budgetMs` or an empty queue; with `only: "person"` every CI row is left
  * for a later drain. A failed read or write drops its request (the regular poll covers it); a transient failure leaves the request
  * for the next drain and ends this one after its batch. Never waits out a rate limit: the reserve is checked before every read,
- * and below it the drain stops, leaving the reads not sent queued.
+ * and below it the drain stops, leaving the reads not sent queued. Returns the items written.
  */
-export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void } = {}): Promise<number> {
+export async function drainSyncRequests(db: Db, client: Querier, opts: DrainOptions = {}): Promise<number> {
+  return (await drainSyncRequestsCounted(db, client, opts)).done;
+}
+
+export type DrainOptions = { limit?: number; budgetMs?: number; only?: "person"; reserve?: number; now?: Date; log?: (l: string) => void };
+
+/**
+ * drainSyncRequests with what the caller needs to go on: `done` the items written, `taken` the rows taken from the queue
+ * (abandoned, dropped and unwritten ones too), and `full` whether the drain took all its `limit` rows without stopping early (a
+ * rate reserve or a transient failure), so a backlog may remain.
+ */
+export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: DrainOptions = {}): Promise<{ done: number; taken: number; full: boolean }> {
   const limit = opts.limit ?? 20;
   const until = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
   // Each request is handled once a drain: one still queued at the same time after its turn is not picked again.
@@ -250,6 +261,7 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
   const key = (r: SyncRequestRow): string => `${r.repo}#${r.number}@${r.requested_at}`;
   let done = 0;
   let taken = 0;
+  let stopped = false;
   while (taken < limit && Date.now() < until) {
     const now = opts.now ?? new Date();
     const rows = (await loadSyncRequests(db, Math.min(DRAIN_BATCH, limit - taken), { ...(opts.only ? { only: opts.only } : {}), now })).filter((r) => !handled.has(key(r)));
@@ -304,7 +316,7 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
     const ageOf = (r: SyncRequestRow): number => now.getTime() - Date.parse(r.requested_at);
     const left = due.filter((r) => !gone.includes(r));
     noteUnits(read.length, { ages: read.map((x) => ageOf(x.r)), oldest: left.length ? Math.max(...left.map(ageOf)) : null });
-    if (low || transient) break;
+    if (low || transient) { stopped = true; break; }
   }
-  return done;
+  return { done, taken, full: !stopped && taken >= limit };
 }

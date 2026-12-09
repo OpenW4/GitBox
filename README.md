@@ -182,7 +182,7 @@ AutoCraft can count how often tracked items are mentioned in Discord channels yo
 | File | Use |
 |---|---|
 | `autocraft.env.example` | Settings file, for example `/srv/autocraft/config/autocraft.env` |
-| `systemd/` | Dashboard, runner, sync and backup units (`@ROOT@`, `@USER@` placeholders) |
+| `systemd/` | Dashboard, runner, periodic and backup units (`@ROOT@`, `@USER@` placeholders) |
 | `post-receive`, `hook.sh`, `push.sh` | Push-to-deploy: builds a release directory and switches the `app` symlink |
 | `backup.sh` | Consistent SQLite snapshots |
 | `craft-runner.service`, `craft-worker.service` | User units for the runner and the sandbox worker |

@@ -12,6 +12,7 @@
 // most one "link your account" answer a week, and only when GitHub reports write access on the repo, so a stranger cannot make the
 // app write. Answers go through write.ts.
 import { actorOf, type AccessRow } from "../data/access/index.ts";
+import { loadItemRows } from "../data/item/index.ts";
 import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestReadsAfter } from "../data/mirror/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
@@ -386,8 +387,14 @@ async function waitsForRead(db: Db, r: Row, now: Date): Promise<boolean> {
   return true;
 }
 
-/** Whether the mirror has a copy of the command's item. */
-const inMirror = async (db: Db, r: Row): Promise<boolean> => (await loadItems(db, [{ repo: r.repo, number: r.number }], "ref")).size > 0;
+/**
+ * Whether the mirror has a copy of the command's item and the item core has applied it (its row exists): the periodic process's
+ * drain commits an item's row first and the core applies its events after, so the row alone is not yet "known" to request().
+ */
+const inMirror = async (db: Db, r: Row): Promise<boolean> => {
+  const ref = { repo: r.repo, number: r.number };
+  return (await loadItems(db, [ref], "ref")).size > 0 && (await loadItemRows(db, [ref])).size > 0;
+};
 
 /** The answer posted on GitHub for a carried-out command. */
 export function answerText(r: { login: string; state: string; result: string | null; command?: string }): string {
@@ -500,17 +507,18 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
               }
             }
           } else if (!await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) {
-            // A command that pins no head does not wait for a read, unless its item is not in the mirror yet (an issue opened a
-            // moment ago): then it waits only while a read of the item is still queued, which the webhook drain makes, rather than
-            // reach request() before the item is known. Once that read is done or dropped and the item is still missing (moved,
-            // other owner), the command runs and request() refuses it.
+            // A command that pins no head does not wait for a read, unless its item is not in the mirror yet, or the item core has
+            // not applied it yet (an issue opened a moment ago; the periodic process's drain stores the row, then the core's events
+            // follow): then it waits only while a read of the item is still queued, which the webhook drain makes and removes only
+            // once its events are applied, rather than reach request() before the item is known. Once that read is done or dropped
+            // and the item is still missing (moved, other owner), the command runs and request() refuses it.
             continue;
           }
           calls++;
           // A read of this process (readNow) writes items in the background: its `items` row is stored before the item core applies
           // the events (an `opened` creates the core row). Each command waits here, after its checks above: it then finds the core
-          // row of an item just read instead of being refused as unknown. The webhook drain, in the periodic process, removes a
-          // request only once its batch's events are applied (drainSyncRequests).
+          // row of an item just read instead of being refused as unknown. A read of the periodic process's drain is not seen by
+          // this wait (it is per connection): the check above covers it, by the core row.
           await backgroundWritesApplied(db);
           const out = await carryOutAnswer(db, d, r, deps, now);
           if (out === "wait") continue;

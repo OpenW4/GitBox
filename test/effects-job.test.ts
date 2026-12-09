@@ -77,10 +77,10 @@ const PER_WRITE = 6;
 
 /**
  * A status comment's writer also reads the PR's status row and item row and its repo's grant (two), saves the status row, and
- * stores the comment it posted in the mirror with the item's comment count and update time (two), so its webhook delivery reads
- * nothing again.
+ * stores the comment it posted in the mirror with the item's comment count and update time (two) after reading the names a comment
+ * addresses the pipeline by (three), so its webhook delivery reads nothing again.
  */
-const PER_STATUS = PER_WRITE + 7;
+const PER_STATUS = PER_WRITE + 10;
 /** A merge check's writer also reads what the check is wanted for (five) and its repo's grant (two); its check run is not paced. */
 const PER_CHECK = PER_WRITE + 7;
 
@@ -117,9 +117,9 @@ test("a merge check costs a fixed number of statements, however many one run sen
 /**
  * Statements one write sent alone may cost: the read of what was posted, the guard, the audit around the call and the save. A
  * comment's audit also reads its earlier tries and the write pace (src/github/write.ts), and a new status comment is stored in
- * the mirror (two); neither reads the item's state or view.
+ * the mirror (two, after three reads of the names a comment addresses the pipeline by); neither reads the item's state or view.
  */
-const ONE_WRITE = { "merge-check": 8, "status-comment": 14 } as const;
+const ONE_WRITE = { "merge-check": 8, "status-comment": 16 } as const;
 
 /** Item #1's pending row of `kind`, as the outbox reads it. */
 async function rowOf(w: World, kind: "merge-check" | "status-comment"): Promise<EffectRow> {

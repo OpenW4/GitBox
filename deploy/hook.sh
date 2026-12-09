@@ -15,7 +15,7 @@
 #                              default: the branch's commit when the hook starts)
 #   AUTOCRAFT_UNITS            systemd units restarted after the build
 #                              (default "autocraft-dashboard autocraft-runner autocraft-periodic";
-#                              empty for none).
+#                              empty for none). A unit that is not installed is skipped with a notice.
 #                              Not restarted while the database file does not exist yet.
 #   AUTOCRAFT_RUNNER_UNIT      the unit that runs the pipeline (default autocraft-runner). It is
 #                              restarted only when the code it runs changed since its release
@@ -173,6 +173,19 @@ fi
 if [ -n "$units" ] && [ "$runner_changed" = no ]; then
 	echo "-> The runner's code is unchanged since ${runner_sha:0:12}; it keeps running that release."
 	units="$(printf '%s\n' $units | { grep -vx "$runner_unit" || true; } | tr '\n' ' ' | sed 's/ *$//')"
+fi
+if [ -n "$units" ]; then
+	# A unit this release introduces (autocraft-periodic) does not exist on an install that predates it: restarting it
+	# would fail the deploy after the switch. Skip it until the operator installs it (docs/operations.md, Upgrading).
+	present=""
+	for u in $units; do
+		if systemctl cat "$u.service" >/dev/null 2>&1; then
+			present="${present:+$present }$u"
+		else
+			echo "-> $u.service is not installed; not restarting it." >&2
+		fi
+	done
+	units="$present"
 fi
 if [ -n "$units" ]; then
 	echo "-> Restarting: $units"

@@ -62,7 +62,8 @@ services:
 
   # One long-lived process (`autocraft-server periodic`, src/sync/lanes.ts) that runs the sync lanes, as the systemd
   # autocraft-periodic.service does: webhook re-reads and new items; the poll, its catch-up and the daily reconcile; the
-  # chores with the default-branch CI poll; and on SQLite the daily snapshot (keeping 7). Same as the `periodic` container
+  # chores with the default-branch CI poll. Unlike that unit, which runs with --no-backup (its backup timer takes the
+  # snapshot), this container also takes the daily snapshot (keeping 7) on SQLite. Same as the `periodic` container
   # of deploy/k8s/autocraft.yaml.
   periodic:
     <<: *common

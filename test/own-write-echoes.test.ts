@@ -13,6 +13,8 @@ import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { guardRepo } from "../src/github/guard.ts";
 import { claimItem, pullRequestInfo, releaseItem } from "../src/github/claim.ts";
 import { queueDelivery } from "../src/github/webhooks.ts";
+import { writeSetting } from "../src/data/control/index.ts";
+import { MENTION_KEY } from "../src/github/slugs.ts";
 import { writeStatusComment } from "../src/prstatus/write.ts";
 import type { Exec } from "../src/github/exec.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
@@ -22,13 +24,13 @@ const SLUG = "autocraft-test";
 const BOT = `${SLUG}[bot]`;
 const ME = { id: "U1", login: "pipeline-bot" };
 
-async function world(t: Awaited<ReturnType<typeof testDatabase>>): Promise<Db> {
+async function world(t: Awaited<ReturnType<typeof testDatabase>>, updatedAt = "2026-12-01T09:00:00Z"): Promise<Db> {
   const db = await t.open({ app: true });
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
-  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", updated_at: "2026-12-01T09:00:00Z", assignees: "[]", comments_count: 0, detail_level: "full" }));
+  await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 1, kind: "pr", state: "OPEN", updated_at: updatedAt, assignees: "[]", comments_count: 0, detail_level: "full" }));
   return db;
 }
 
@@ -120,6 +122,43 @@ test("a status comment AutoCraft posted and then edited queues no re-read when i
     assert.equal((await stored(db)).comments_count, 1, "an edit adds no comment");
     assert.equal(await queueDelivery(db, "issue_comment", delivery("edited", edited), new Date(), SLUG), 0);
     assert.equal(await queueDelivery(db, "issue_comment", delivery("edited", edited, "alice"), new Date(), SLUG), 1, "someone else's edit is read");
+  } finally {
+    await t.close();
+  }
+});
+
+/** A status-comment write for item #1 of `world`, posted at 09:05 on a PR GitHub held at `before`. */
+async function postStatus(db: Db, before: string, line: string): Promise<void> {
+  const item = { repo: "app", number: 1 };
+  const row = await ensureItemRow(db, item, "pr", AT);
+  assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login: "maint", at: AT, via: "github" } }, row.version));
+  const exec: Exec = async (_cmd, args, opts) => {
+    if (args.includes(".updated_at")) return { code: 0, stdout: `${before}\n`, stderr: "" };
+    return { code: 0, stdout: JSON.stringify({ id: 77, node_id: "IC_77", body: opts?.input ?? "", created_at: "2026-12-01T09:05:00Z", html_url: "u", author_association: "NONE", user: { login: BOT, type: "Bot" } }), stderr: "" };
+  };
+  const effect: Extract<Effect, { kind: "status-comment" }> = { item, as: null, key: "status:1", kind: "status-comment", line, body: line, person: true, final: false, issue: false };
+  await writeStatusComment(db, effect, { id: 1 } as EffectRow, { exec, mint: async () => "token" });
+}
+
+test("a status comment posted in the same second as the item's last update still counts in the mirror", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t, "2026-12-01T09:05:00Z");
+    await postStatus(db, "2026-12-01T09:05:00Z", "Working.");
+    assert.deepEqual(await stored(db), { updated_at: "2026-12-01T09:05:00Z", assignees: "[]", comments_count: 1 });
+  } finally {
+    await t.close();
+  }
+});
+
+test("the stored status comment is marked as addressing the pipeline by the configured mention name", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await world(t);
+    await writeSetting(db, MENTION_KEY, "helper");
+    await postStatus(db, "2026-12-01T09:00:00Z", "Reply @helper to go on.");
+    const q = queryDb(db);
+    assert.equal((await q.get(q.k.selectFrom("main.comments").select("mentions_pipeline").where("id", "=", "IC_77")))?.mentions_pipeline, 1);
   } finally {
     await t.close();
   }

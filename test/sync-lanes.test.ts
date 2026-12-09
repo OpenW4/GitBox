@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { BULK_RESERVE, runLanes, type LaneOptions } from "../src/sync/lanes.ts";
+import { backupDir, BULK_RESERVE, runLanes, type LaneOptions } from "../src/sync/lanes.ts";
 import { ONE_QUERY, SYNC_RESERVE } from "../src/mirror.ts";
 import { setHomeOwner } from "../src/repos.ts";
 import { loadSyncRuns, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
@@ -51,10 +51,11 @@ async function until(what: string, ok: () => boolean | Promise<boolean>, ms = 15
 
 /**
  * Fake GitHub clients of the re-read and bulk lanes that log every request in order: the poll's search answers two pages (the
- * first at `o.page1`), a re-read answers the item (at `o.reread`), the new-items check finds nothing, and a reconcile lists `a`'s
+ * first at `o.page1`), a re-read answers the item (at `o.reread`, started when the read is sent; only the read of item `o.hang` when
+ * that is given), the new-items check finds nothing, and a reconcile lists `a`'s
  * open items (none). A wait for the rate limit's reset is logged and resets the client once `o.reset` holds.
  */
-function github(order: string[], o: { page1?: Promise<void>; reread?: Promise<void>; remaining?: number; reset?: () => boolean } = {}) {
+function github(order: string[], o: { page1?: Promise<void>; reread?: Promise<void> | (() => Promise<void>); hang?: number; remaining?: number; reset?: () => boolean } = {}) {
   const client = (lane: "reread" | "bulk") => {
     const c = validating({
       spent: 0, remaining: (o.remaining ?? 4000) as number | null, resetAt: null as Date | null,
@@ -74,7 +75,8 @@ function github(order: string[], o: { page1?: Promise<void>; reread?: Promise<vo
           return { search: { issueCount: 2, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node(2)] } };
         }
         if (query === ONE_QUERY) {
-          await o.reread;
+          order.push(`reading a#${String(v.number)}`);
+          if (o.hang === undefined || o.hang === v.number) await (typeof o.reread === "function" ? o.reread() : o.reread);
           order.push(`re-read a#${String(v.number)}`);
           return { repository: { issueOrPullRequest: node(Number(v.number)) } };
         }
@@ -131,13 +133,21 @@ test("a bulk poll does not wait for a re-read queue whose oldest request is with
   const db = await world(iso(Date.now()));
   const order: string[] = [];
   const reread = gate();
-  // The request is fresh, and its read hangs: the poll must not wait for it.
+  const poll = gate();
+  // A request the re-read lane reads at once: its round ends, so the lane counts as running, and the next one hangs on a fresh request.
   await queueSyncRequests(db, [{ repo: "a", number: 6, event: "issues", requestedAt: iso(Date.now()) }]);
-  const run = lanes(db, github(order, { reread: reread.wait }));
+  const run = lanes(db, github(order, { reread: reread.wait, hang: 8 }), { pollReason: async () => { await poll.wait; return "asked"; } });
   try {
+    await until("the first read", async () => order.includes("re-read a#6") && !(await queued(db, 6)));
+    await queueSyncRequests(db, [{ repo: "a", number: 8, event: "issues", requestedAt: iso(Date.now()) }]);
+    // The second round has begun, so the first one has recorded its end; the read of the fresh request never answers.
+    await until("the read of the fresh request", () => order.includes("reading a#8"));
+    poll.open();
     await until("the poll's second page", () => order.includes("poll page 2"));
-    assert.ok(!order.includes("re-read a#6") && await queued(db, 6), "the poll read on while the request was still queued");
+    assert.ok(!order.includes("re-read a#8") && await queued(db, 8), "the poll read on while the request was still queued");
+    assert.ok(!run.logs.some((l) => /paused while the re-read lane is behind/.test(l)), run.logs.join("\n"));
   } finally {
+    poll.open();
     reread.open();
     await run.stop();
     await db.close();
@@ -150,7 +160,7 @@ test("between the two reserves the re-read lane still reads while the bulk lane 
   const left = Math.round((SYNC_RESERVE + BULK_RESERVE) / 2);
   await queueSyncRequests(db, [{ repo: "a", number: 7, event: "issues", requestedAt: iso(Date.now()) }]);
   // The re-read is answered once the bulk lane waits, and the bulk lane's limit resets once the re-read is answered.
-  const run = lanes(db, github(order, { remaining: left, reread: until("the bulk lane's wait", () => order.includes("bulk waits for the reset")), reset: () => order.includes("re-read a#7") }));
+  const run = lanes(db, github(order, { remaining: left, reread: () => until("the bulk lane's wait", () => order.includes("bulk waits for the reset")), reset: () => order.includes("re-read a#7") }));
   try {
     await until("the poll's first page", () => order.includes("poll page 1"));
     const wait = order.indexOf("bulk waits for the reset"), read = order.indexOf("re-read a#7");
@@ -175,7 +185,8 @@ test("the bulk lane reconciles a repo whose reconcile is due", async () => {
   }
 });
 
-test("a stop ends every lane's loop, though each rests for a minute between rounds", async () => {
+// The loops rest for a minute between rounds: a stop that did not cut the rests short would hold the test to its timeout.
+test("a stop ends every lane's loop, though each rests for a minute between rounds", { timeout: 30_000 }, async () => {
   const db = await world(iso(Date.now()));
   const order: string[] = [];
   const clients = github(order);
@@ -188,12 +199,20 @@ test("a stop ends every lane's loop, though each rests for a minute between roun
   try {
     await until("a round of the chores", () => chores > 0);
     await until("the poll pass", async () => (await loadSyncRuns(db, 5)).some((r) => r.ended_at !== null));
-    const t = Date.now();
+    const ran = chores;
     ac.abort();
     await done;
-    assert.ok(Date.now() - t < 10_000, "the loops ended without resting out their minute");
+    assert.equal(chores, ran, "no round started after the stop");
   } finally {
     ac.abort();
+    await done.catch(() => {});
     await db.close();
   }
+});
+
+test("an empty backup directory or database URL counts as unset, as in deploy/backup.sh", () => {
+  assert.equal(backupDir({ AUTOCRAFT_DB: "/srv/data/m.db", AUTOCRAFT_BACKUP_DIR: "" }), "/srv/data/backups");
+  assert.equal(backupDir({ AUTOCRAFT_DB: "/srv/data/m.db", AUTOCRAFT_BACKUP_DIR: "", CRAFT_AUTO_BACKUP_DIR: "/b" }), "/b");
+  assert.equal(backupDir({ AUTOCRAFT_DB_URL: "", CRAFT_AUTO_DB_URL: "postgres://x" }), null);
+  assert.notEqual(backupDir({ AUTOCRAFT_DB_URL: "", AUTOCRAFT_DB: "/srv/data/m.db" }), null);
 });

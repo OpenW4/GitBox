@@ -12,7 +12,7 @@ import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
 import { appSlug } from "../github/identity.ts";
-import { mentionName, shownMention } from "../github/slugs.ts";
+import { mentionName, mentionNames, shownMention } from "../github/slugs.ts";
 import { ghComment, ghEditComment, type Writer } from "../github/write.ts";
 import { envVar } from "../env.ts";
 import { isCounted } from "../github/counted.ts";
@@ -180,19 +180,22 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
   return { commentId };
 }
 
-/** A comment as GitHub's REST API answers its write, in the mirror's row (as src/mirror.ts commentRows builds it); null for another answer. */
-export function restCommentRow(repo: string, number: number, stdout: string): CommentInsert | null {
+/**
+ * A comment as GitHub's REST API answers its write, in the mirror's row (as src/mirror.ts commentRows builds it); null for another
+ * answer. `names` are the names a comment can address the pipeline by (mentionNames), which set `mentions_pipeline`.
+ */
+export function restCommentRow(repo: string, number: number, stdout: string, names: string[]): CommentInsert | null {
   let c: { node_id?: unknown; body?: unknown; created_at?: unknown; html_url?: unknown; author_association?: unknown; user?: { login?: unknown; type?: unknown } | null } | null;
   try { c = JSON.parse(stdout) as typeof c; } catch { return null; }
   if (typeof c?.node_id !== "string" || typeof c.body !== "string" || typeof c.created_at !== "string") return null;
   // The mirror stores an app's login without its `[bot]` suffix, as GitHub's GraphQL API gives it.
   const author = typeof c.user?.login === "string" ? c.user.login.replace(/\[bot\]$/, "") : null;
   const association = typeof c.author_association === "string" ? c.author_association : null;
-  const slug = appSlug();
+  const body = c.body.toLowerCase();
   return {
     repo, number, id: c.node_id, kind: "comment", author, created_at: c.created_at, body: c.body, review_state: null, commit_oid: null,
     counted: Number(isCounted({ author, association, bot: c.user?.type === "Bot", body: c.body })), author_association: association,
-    mentions_pipeline: slug && c.body.toLowerCase().includes(`@${slug.toLowerCase()}`) ? 1 : 0, url: typeof c.html_url === "string" ? c.html_url : null,
+    mentions_pipeline: names.some((n) => n && body.includes(`@${n.toLowerCase()}`)) ? 1 : 0, url: typeof c.html_url === "string" ? c.html_url : null,
   };
 }
 
@@ -204,9 +207,9 @@ export function restCommentRow(repo: string, number: number, stdout: string): Co
  * failed store, which is logged.
  */
 async function storeOwnComment(db: Db, repo: string, number: number, r: ExecResult & { before?: string | null }, created: boolean): Promise<void> {
-  const comment = restCommentRow(repo, number, r.stdout);
-  if (!comment) return;
   try {
+    const comment = restCommentRow(repo, number, r.stdout, await mentionNames(db, appSlug()));
+    if (!comment) return;
     await applyLocal(db, [{ kind: "comment", repo, number, comment, created, ...(created && r.before ? { updatedAt: { before: r.before, after: comment.created_at! } } : {}) }]);
   } catch (e) {
     if (isFenced(e)) throw e;

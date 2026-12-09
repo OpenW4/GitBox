@@ -18,7 +18,9 @@ Environment=PATH=@ROOT@/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/usr/bin/bash -c 'set -a; . @ROOT@/config/autocraft.env; set +a; exec /usr/bin/node --no-warnings @ROOT@/app/src/cli.ts periodic --no-backup'
 Restart=always
 RestartSec=10
-# SIGTERM lets the lanes' rounds in progress finish for up to 20 s.
+# SIGTERM lets the lanes' rounds in progress finish for up to 20 s. It goes to the main process only, so the `gh` reads
+# of those rounds are not killed and their re-read requests are kept; the rest is killed after the stop timeout.
+KillMode=mixed
 TimeoutStopSec=30
 NoNewPrivileges=true
 PrivateTmp=true

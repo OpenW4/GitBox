@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { redeliverWebhook } from "../src/github/write.ts";
 import { safeEqual } from "../src/dash/server/crypto.ts";
 import { checkDeliveries, parseDeliveries, type Delivery, type DeliveryPage } from "../src/github/deliveries.ts";
-import { DRAIN_BATCH, drainSyncRequests, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
+import { DRAIN_BATCH, drainSyncRequests, drainSyncRequestsCounted, handleDelivery, resetDeliveryNote, signatureOf } from "../src/github/webhooks.ts";
 import { CI_WAIT_CAP_MS, loadSyncState, queueSyncRequests, saveSyncState } from "../src/data/mirror/index.ts";
 import { saveSettings, SETTINGS, writeSetting } from "../src/data/control/index.ts";
 import { pollReason, queueNewItems, syncBySearch, writeItemNode } from "../src/mirror.ts";
@@ -167,6 +167,17 @@ test("a new issue and a comment are read before older CI rows", async () => {
   assert.equal(await drainSyncRequests(db, r.c, { limit: 2 }), 0);
   assert.deepEqual(r.read, [3, 4]);
   assert.deepEqual((await queued(db)).map((x) => x.number), [1, 2]);
+});
+
+test("a drain that took its rows says so though it wrote fewer items, and one that stopped early does not", async () => {
+  const db = await scratch();
+  await queueSyncRequests(db, [3, 4, 5].map((n) => ({ repo: "a", number: n, event: "issues", requestedAt: ago(5) })));
+  // The reader finds no item for these requests: taken, not written.
+  const r = reader();
+  const full = await drainSyncRequestsCounted(db, r.c, { limit: 2 });
+  assert.ok(full.done < full.taken && full.full, `took ${full.taken} rows and wrote ${full.done}`);
+  const rest = await drainSyncRequestsCounted(db, r.c, { limit: 2 });
+  assert.ok(!rest.full && rest.taken < 2, "one row left: not a full drain");
 });
 
 test("a request queued while the drain runs is read in the same drain, before older CI rows not yet taken", async () => {

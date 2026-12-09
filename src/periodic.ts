@@ -45,16 +45,14 @@ async function periodic(args: string[]): Promise<void> {
 
 /**
  * The sync lanes in this process. A lost lease exits at once (the container restarts as a standby); a stop ends the lanes, whose
- * rounds in progress get STOP_GRACE_MS to finish. A lane that fails ends the process with 1, so its supervisor starts it again.
+ * rounds in progress get STOP_GRACE_MS to finish. A failed round is logged by its lane and the lane goes on; only a fenced write
+ * (or a failure to start the lanes) ends the process with 1, so its supervisor starts it again.
  */
 async function runInProcess(db: Db, lost: AbortSignal, stop: AbortSignal, backup: boolean): Promise<number> {
   lost.addEventListener("abort", () => {
     writeSync(2, `periodic: lost the leader lease (${String((lost.reason as Error | undefined)?.message ?? "")}); exiting\n`);
     process.exit(LOST_LEADER_EXIT);
   }, { once: true });
-  const { runLanes } = await import("./sync/lanes.ts");
-  // The lanes' paths (re-reads, poll and reconcile pages, the lanes' rounds), written once a minute and at the end.
-  const paths = startPathFlush(db, "periodic");
   const grace = new Promise<void>((resolve) => {
     stop.addEventListener("abort", () => setTimeout(() => {
       console.log(`periodic: work still running ${STOP_GRACE_MS / 1000} s after the stop; ending it`);
@@ -62,13 +60,18 @@ async function runInProcess(db: Db, lost: AbortSignal, stop: AbortSignal, backup
     }, STOP_GRACE_MS).unref(), { once: true });
   });
   let code = 0;
+  let paths: ReturnType<typeof startPathFlush> | null = null;
+  // Inside the try, so a failure to load or start the lanes still lets the caller release the lease and close the database.
   try {
+    const { runLanes } = await import("./sync/lanes.ts");
+    // The lanes' paths (re-reads, poll and reconcile pages, the lanes' rounds), written once a minute and at the end.
+    paths = startPathFlush(db, "periodic");
     await Promise.race([runLanes(db, { signal: stop, backup }), grace]);
   } catch (e) {
     console.error(`periodic: ${(e as Error)?.stack ?? String(e)}`);
     code = 1;
   }
-  await paths.stop();
+  await paths?.stop();
   return code;
 }
 
