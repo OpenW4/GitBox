@@ -227,6 +227,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/sandbox/workspace", adm.workspaceInfo),
     { method: "GET", pattern: "/api/admin/discord", operator: true, handler: ok(discord.setup) },
     { method: "PUT", pattern: "/api/admin/discord/channel", operator: true, handler: ok(discord.putChannel) },
+    { method: "PUT", pattern: "/api/admin/discord/runner-roles", operator: true, handler: ok(discord.putRunnerRoles) },
     { method: "PUT", pattern: "/api/admin/discord/channel-repo", operator: true, handler: ok(discord.putChannelRepo) },
     { method: "POST", pattern: "/api/admin/discord/unlink", operator: true, handler: ok(discord.removeLink) },
     { method: "POST", pattern: "/api/admin/discord/filing-repos/add", operator: true, handler: ok(discord.addFiling) },

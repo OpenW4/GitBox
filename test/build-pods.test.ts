@@ -5,7 +5,7 @@
 // producer's pod gets the cache's write credentials and the signing key only where it needs them, and only it takes warm builds;
 // a running step's output reaches the task log while it runs, each line once across a runner restart.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
@@ -16,7 +16,7 @@ import { KubeError, type CapacityApi, type ExecResult, type KNode, type KPod, ty
 import { podLimits, podRequest } from "../src/build/capacity.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
-import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared } from "../src/build/pods.ts";
+import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared, missingNamesOf, PACKAGES_CHECK, parsePackagesMissing } from "../src/build/pods.ts";
 import { claim, createTask, getTask, sourceRefusalOf, warmKeyOf } from "../src/build/tasks.ts";
 import { podPhase } from "../src/worker/pod.ts";
 import { clearBuildSize, setBuildSize, setWarmTarget } from "../src/build/sizing.ts";
@@ -247,6 +247,40 @@ test("a failing step ends the task without running later pods", async () => {
   assert.equal(t.state, "failed");
   assert.match(t.summary ?? "", /build failed \(exit 101\)/);
   assert.equal(kube.pods.size, 0);
+});
+
+test("a toolchain image that lacks packages the CI gate installs ends the task with a summary naming the toolchain, the image and the packages", async () => {
+  // The check's own output, with a dpkg-query that knows no package, is what the launcher reads.
+  const bin = join(dir, "packages-check");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "dpkg-query"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  // The kubelet's termination-log file is the host's own where it exists: the check writes a temp file instead.
+  const script = PACKAGES_CHECK.replaceAll("/dev/termination-log", join(bin, "termination-log"));
+  const check = spawnSync("/bin/sh", ["-c", script, "check", "ffmpeg", "libfoo-dev"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+  assert.equal(check.status, 3);
+  assert.deepEqual(missingNamesOf(check.stderr), ["ffmpeg", "libfoo-dev"], check.stderr);
+
+  const run = async (message: string) => {
+    const id = await createTask(db, { step: "gate-lint", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "build", cmd: ["cargo", "build"], network: "none", timeoutSec: 600 }] });
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: ["ffmpeg", "pkg-config"], checkouts: [] }) } });
+    await pass();
+    const pod = kube.only(id);
+    assert.ok(pod.spec.initContainers.some((x: { name: string }) => x.name === "packages"), "the first step pod checks the packages");
+    kube.end(pod, { packages: { exitCode: 3, message } });
+    await pass();
+    return (await getTask(db, id))!;
+  };
+  const lacking = await run("packages missing: ffmpeg\n");
+  assert.equal(lacking.state, "failed");
+  assert.deepEqual(lacking.results, []);
+  assert.deepEqual(parsePackagesMissing(lacking.summary), { toolchain: "rust-stable", image: "rust-stable:test", packages: ["ffmpeg"] }, lacking.summary ?? "");
+  // A message of another form (an image of an older release) keeps the text it says.
+  const other = await run("the toolchain image lacks packages the CI gate installs: ffmpeg");
+  assert.equal(parsePackagesMissing(other.summary), null, other.summary ?? "");
+  assert.match(other.summary ?? "", /ffmpeg/);
 });
 
 test("the steps of a parallel run are one pod's concurrent containers; the next step waits for all of them, and a failure in any one fails the task", async () => {

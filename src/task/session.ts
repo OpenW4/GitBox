@@ -36,7 +36,7 @@ import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck, loadPassRouter, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
-import { buildTestLog } from "./build-check.ts";
+import { buildTestLog, PackagesMissingError } from "./build-check.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
@@ -50,7 +50,7 @@ import { eitherSourceSetting } from "../worker/tarball.ts";
 import { ownPushLanded, readConfig, REPO_SETTINGS, settingKey, SETTINGS } from "../data/control/index.ts";
 import {
   GATE_REFUSALS_MAX, GATE_STEPS, GATE_STAGE_PREFIX, GIVEN_BACK, HARNESS_KINDS, HeadMovedError, implementedParts, isIssueReview, NO_ROOM, REPORT_LOST, LOGIN_CUTS_MAX, OUTCOMES, deniedPush, SESSION_LIMIT_DEFAULTS, STOPS_CONTINUED_MAX,
-  type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
+  type CannotBlock, type OutcomeEnd, type GateInfra, type GateInput, type GateProblem, type GateRecord, type GateResult, type ItemSession, type InfraEnd, type ItemStanding, type KindModule, type PassContext, type PassPlan, type PassRecord, type RunEnd, type SessionForm, type SessionInput, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type StoppedEnd, type TurnCut, type TurnStopLimit,
   type SessionReport, type Task, type TaskRun, type TaskState, type TextProblem,
 } from "./contract.ts";
 import { gate, gateDeps, mergeGate } from "./gate.ts";
@@ -482,10 +482,13 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
-    d.ciLogs(db, task), d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
+    d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run), d.standing(db, task.item),
     d.repoDocs(db, task.item.repo, o.rows),
-    CONSUMER_KINDS.includes(task.kind) ? d.consumers(db, task.item.repo) : Promise.resolve([]),
-    task.kind === "review" ? d.reference(task.item.repo) : Promise.resolve(false),
+    // A restricted review's call goes to its author's own machine: it gets no consumers tool (turnCallRequest) and no owner statements
+    // (operators' item-chat messages are not public), so its prompt names none.
+    CONSUMER_KINDS.includes(task.kind) && !task.restricted ? d.consumers(db, task.item.repo) : Promise.resolve([]),
+    // A restricted review gets no private reference documentation either: its author controls the machine that holds the lease.
+    task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]);
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
@@ -661,11 +664,13 @@ function sourceSizeEnd(task: Pick<Task, "headAtStart">, atDefault: boolean, sha:
 /**
  * The end of a gate pass a layer's failure ended. A gate build task whose source the repo's own setting (`source_max_mib` or
  * `source_max_mib:<repo>`) refused as too large ends `source-size`, as an oversized seed does: a write of the setting releases
- * it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no setting write raises, is
- * the layer's. `atDefault`: the run seeds at the default branch's head. A refused commit other than the task's head is a merge's
+ * it. A gate build task whose toolchain image lacks packages the CI gate installs ends `packages-missing`: a change of the
+ * toolchain's image releases it. Any other failure, also a refusal under a standalone worker's own cap (maxSourceMb), which no
+ * setting write raises, is the layer's. `atDefault`: the run seeds at the default branch's head. A refused commit other than the task's head is a merge's
  * default-branch parent (build-check.ts podBaseOf), so the end is keyed on it as a default-branch one.
  */
-export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd {
+export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault: boolean, infra: GateInfra): InfraEnd | SourceSizeEnd | PackagesMissingEnd {
+  if (infra.packages) return packagesMissingEnd(infra.packages, infra.error);
   const s = infra.source;
   const size = s?.size;
   const { repo } = task.item;
@@ -674,6 +679,11 @@ export function gateInfraEnd(task: Pick<Task, "item" | "headAtStart">, atDefault
     return { ...sourceSizeEnd(task, onDefault, s.commit, size, s.detail), atLeast: true, ...(onDefault && s.main !== undefined && { seen: s.main }) };
   }
   return { end: "infra", layer: infra.layer, error: infra.error };
+}
+
+/** The end of a run whose gate build task's toolchain image lacks packages the CI gate installs (PackagesMissingError). */
+function packagesMissingEnd(p: { toolchain: string; image: string; packages: string[]; more?: number }, error: string): PackagesMissingEnd {
+  return { end: "packages-missing", toolchain: p.toolchain, image: p.image, packages: p.packages, ...(p.more && { more: p.more }), error };
 }
 
 /** The end of a run whose seed is a commit AutoCraft's clone lacks objects of after a repair, keyed on the head as sourceSizeEnd's. */
@@ -945,7 +955,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       // A try that goes on from its last call keeps the parts its first prompt gave; one that starts again sends this prompt.
       const given = await givenParts(db, task, run, input, cut.go.first !== null, now);
       // Cut off in the passes, the try takes back their calls; cut off in the plan's loop, the plan is rebuilt from its record.
-      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, await podBase(ws, resumed.ref), passBook(db, run.id, cut.record, true)) : null;
+      const pc = cut.record && kind.passes ? passContext(ws, session, input, files, await podBase(ws, resumed.ref), passBook(db, run.id, cut.record, true, task.restricted === true)) : null;
       const plan = pc && kind.passes ? await kind.passes(db, pc) : null;
       return await loop(plan, pc, { task, run, kind, session, ws, seed: resumed, ...(cut.go.first && { first: cut.go.first }), quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own, (p) => p);
     }
@@ -966,8 +976,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       // A stop in a passes plan's loop goes on in that loop: the plan is rebuilt from the stopped run's record, kept on this run too.
       const kept = kind.passes ? await loadPassRecord(db, cont.runId) : null;
       let plan: PassPlan | null = null, pc: PassCtx | null = null;
-      if (kept?.plan != null && kind.passes) {
-        const book = passBook(db, run.id, { plan: kept.plan, calls: {}, ...(kept.restored && { restored: true }), ...(kept.treeChanged && { treeChanged: true }) });
+      // A restricted run's plan, written on its author's machine, is not gone on from by a trusted try.
+      if (kept?.plan != null && kind.passes && (!kept.restricted || task.restricted === true)) {
+        const book = passBook(db, run.id, { plan: kept.plan, calls: {}, ...(kept.restored && { restored: true }), ...(kept.treeChanged && { treeChanged: true }) }, false, task.restricted === true);
         await book.flush();
         pc = passContext(ws, session, input, files, await podBase(ws, cont.seed.ref), book);
         plan = await kind.passes(db, pc);
@@ -1000,7 +1011,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     let book: PassBook | null = null;
     if (kind.passes) {
       const kept = await carriedRecord(db, task, run, kind);
-      book = passBook(db, run.id, kept ?? { plan: null, calls: {} });
+      book = passBook(db, run.id, kept ?? { plan: null, calls: {} }, false, task.restricted === true);
       if (kept) await book.flush();
     }
     const pc = book ? passContext(ws, session, input, files, await podBase(ws, seed.ref), book) : null;
@@ -1023,6 +1034,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
       return (ended = cloneIncompleteEnd(task, kind, e));
     }
+    // A build task whose toolchain image lacks packages the CI gate installs: no try and no infra failure, the item waits for the
+    // toolchain's image to change.
+    if (e instanceof PackagesMissingError) {
+      await stopIfEnded().catch((x: unknown) => { if (x instanceof TaskStoppedError) throw x; });
+      return (ended = packagesMissingEnd(e.packages, e.message));
+    }
     // A parked run does not end: its job goes on from here when woken. Nor does one whose saved state is newer than this build:
     // a newer worker goes on with it.
     if (e instanceof ParkedError || e instanceof NewerStateError) {
@@ -1043,7 +1060,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // A parked run's next wake in this process skips the rows its wakes keep while they are unchanged.
     if (!parked) rows.end();
     // A read-only session stays while the task's next run goes on from it: after a stop the retry rule lets go on, or an
-    // infra, source-size or clone-incomplete end while a stop is pending (the reducer keeps the task's session for that run).
+    // infra, source-size, clone-incomplete or packages-missing end while a stop is pending (the reducer keeps the task's session for that run).
     if (session && form === "read-only" && !parked && !(await goesOn(db, task.id, run.id, ended).catch(() => false))) {
       await endSession(db, ws ? { ...session, workspaceId: ws.id } : session, now(), w).catch(() => {});
     }
@@ -1054,14 +1071,16 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
  * The passes record a fresh try starts from after infrastructure ends (not one at a head the PR had left): what the kind carries
  * (KindModule.carryPasses) of the newest plan an earlier run saved, going back over such runs, since one may have ended before it
  * wrote its record. No calls are taken back, and `restored` is left out, as this workspace is freshly seeded; `treeChanged` stays
- * with the passes it describes. Null when there is nothing to carry, or when the run that saved the plan was steered to a head
- * that changes the diff: its candidates may point at code this tree does not hold.
+ * with the passes it describes. Null when there is nothing to carry, when the run that saved the plan was steered to a head
+ * that changes the diff (its candidates may point at code this tree does not hold), or when it ran on its starter's restricted Task
+ * Runner and this try does not: a plan its author's machine wrote must not steer a trusted review.
  */
 async function carriedRecord(db: Db, task: Task, run: TaskRun, kind: KindModule): Promise<PassRecord | null> {
   for (const prev of (await runsOf(db, task.id)).filter((r) => r.id < run.id).reverse()) {
     if (prev.end?.end !== "infra" || prev.end.movedTo !== undefined) return null;
     const record = await loadPassRecord(db, prev.id);
     if (record?.plan == null) continue;
+    if (record.restricted && task.restricted !== true) return null;
     const steer = await loadSteerRecord(db, prev.id);
     if (steer && !steer.unchanged) return null;
     const plan = kind.carryPasses?.(record.plan) ?? null;
@@ -1103,7 +1122,10 @@ type PassBook = {
 /** A pass context with the session's own step: the tree put back at the seed before the plan's loop, true when it ran now. */
 type PassCtx = PassContext & { restoreTree(): Promise<boolean> };
 
-function passBook(db: Db, runId: number, record: PassRecord, earlier = false): PassBook {
+function passBook(db: Db, runId: number, record: PassRecord, earlier = false, restricted = false): PassBook {
+  // The record says whether its run was restricted, for a later try that would go on from it (carriedRecord).
+  if (restricted) record.restricted = true;
+  else delete record.restricted;
   const left = new Map(earlier ? Object.entries(record.calls) : []);
   let chain: Promise<void> = Promise.resolve();
   const write = (): Promise<void> => {
@@ -1149,7 +1171,7 @@ export function runCallIds(callId: string | null, record: PassRecord | null): nu
 
 /** Whether the task's next run goes on from this run's session and workspace, by the same rule the reducer applies to `end`. */
 async function goesOn(db: Db, taskId: number, runId: number, end: RunEnd | null): Promise<boolean> {
-  if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete") return false;
+  if (end?.end !== "stopped" && end?.end !== "infra" && end?.end !== "source-size" && end?.end !== "clone-incomplete" && end?.end !== "packages-missing") return false;
   const stops = await taskStops(db, taskId, runId);
   return end.end === "stopped" ? stops.wentOn < STOPS_CONTINUED_MAX : stops.pending !== null;
 }
@@ -1667,9 +1689,12 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
   return {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier: tierOfModel(p.model), effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: o.as?.maxTurns ?? TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
-    servers: [ITEM_SERVER, ...(o.reference ? [REFERENCE_SERVER] : []), ...(o.consumers ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
+    // A restricted review's turns (src/remote/restricted.ts) run on its starter's own machine: marked so that only then its restricted
+    // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
+    servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
+    ...(o.task.restricted && { restricted: true }),
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
-    ...(o.reference && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
+    ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }
 
@@ -1705,7 +1730,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   // A turn whose runner is in any other state at that limit (room but not taking it, offline or not ready for under 2 minutes, or
   // busy or at its limit at the last look after an earlier look of the wait found it not full) ends as NO_ROOM, its error naming that state; so does an own-lane call, which uses no slots. A sibling pass
   // sets no queue limit and waits for room on its runner however long the queue is: a busy runner is a wait, not a failure.
-  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS);
+  const giveBack = giveBackCheck(db, login, o.task.item.repo, tier, lane, TURN_QUEUE_WAIT_MS, o.task.restricted === true);
   // A follow-up waits for its session's runner while that runner is connected, as long as a fresh call would: the fresh call is
   // bound to the same runner.
   // While the call waits for a Task Runner, or one runs it, its job may park (src/runner/park.ts): the call's end, its return to the

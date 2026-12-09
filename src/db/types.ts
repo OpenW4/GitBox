@@ -766,6 +766,7 @@ export interface DiscordChannels {
   panel_message: string | null;
   viewable: Generated<number>;
   review: Generated<number>;
+  runner: Generated<number>;
 }
 
 export interface DiscordEvents {
@@ -866,6 +867,7 @@ export interface DiscordReviewStarts {
   number: number;
   head: string | null;
   at: string;
+  shared: Generated<number>;
 }
 
 export interface DiscordRoleGrants {
@@ -876,6 +878,18 @@ export interface DiscordRoleGrants {
   requested_at: string;
   result: string | null;
   done_at: string | null;
+}
+
+export interface DiscordRoles {
+  guild_id: string;
+  role_id: string;
+  name: string;
+  position: Generated<number>;
+}
+
+export interface DiscordRunnerRoles {
+  guild_id: string;
+  role_id: string;
 }
 
 export interface DiscordStatus {
@@ -895,6 +909,7 @@ export interface DiscordVerifyFlows {
   login: string | null;
   grant_id: string | null;
   expires_at: string;
+  purpose: string | null;
 }
 
 export interface DownloadDeltas {
@@ -1928,6 +1943,8 @@ export interface McpTokens {
   machine: string | null;
   can_agent: Generated<number>;
   parent_id: number | null;
+  restricted: Generated<number>;
+  discord_user: string | null;
 }
 
 export interface MergeBatchPrs {
@@ -2725,6 +2742,7 @@ export interface RemoteCalls {
   refusals: Generated<number>;
   refused_token: number | null;
   sched_score: number | null;
+  restricted: Generated<number>;
   steer: Generated<number>;
   lease_timeout_ms: number | null;
   stop: string | null;
@@ -2915,6 +2933,13 @@ export interface ReviewBlockers {
   repo: string;
   number: number;
   head_oid: string;
+}
+
+export interface ReviewChannelItems {
+  repo: string;
+  number: number;
+  login: string;
+  at: string;
 }
 
 export interface ReviewFollowups {
@@ -3306,6 +3331,7 @@ export interface Tasks {
   session_id: number | null;
   created_at: string;
   ended_at: string | null;
+  restricted: Generated<number>;
 }
 
 export interface TokenUsage {
@@ -3620,6 +3646,8 @@ export interface DB {
   discord_replies: DiscordReplies;
   discord_review_starts: DiscordReviewStarts;
   discord_role_grants: DiscordRoleGrants;
+  discord_roles: DiscordRoles;
+  discord_runner_roles: DiscordRunnerRoles;
   discord_status: DiscordStatus;
   discord_verify_flows: DiscordVerifyFlows;
   download_deltas: DownloadDeltas;
@@ -3772,6 +3800,7 @@ export interface DB {
   resolutions: Resolutions;
   resource_estimates: ResourceEstimates;
   review_blockers: ReviewBlockers;
+  review_channel_items: ReviewChannelItems;
   review_followups: ReviewFollowups;
   review_gates: ReviewGates;
   review_posts: ReviewPosts;
@@ -3890,6 +3919,8 @@ export interface DB {
   "main.discord_replies": DiscordReplies;
   "main.discord_review_starts": DiscordReviewStarts;
   "main.discord_role_grants": DiscordRoleGrants;
+  "main.discord_roles": DiscordRoles;
+  "main.discord_runner_roles": DiscordRunnerRoles;
   "main.discord_status": DiscordStatus;
   "main.discord_verify_flows": DiscordVerifyFlows;
   "main.download_deltas": DownloadDeltas;
@@ -4042,6 +4073,7 @@ export interface DB {
   "main.resolutions": Resolutions;
   "main.resource_estimates": ResourceEstimates;
   "main.review_blockers": ReviewBlockers;
+  "main.review_channel_items": ReviewChannelItems;
   "main.review_followups": ReviewFollowups;
   "main.review_gates": ReviewGates;
   "main.review_posts": ReviewPosts;
@@ -4149,7 +4181,7 @@ export const COLUMNS = {
   discord_alert_msgs: ["decision_id", "user_hash", "sealed", "choices_id", "sent_at", "workflow_id", "rec_at"],
   discord_alerts: ["user_hash", "sealed", "created_at"],
   discord_categories: ["category_id", "guild_id", "name", "position"],
-  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review"],
+  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner"],
   discord_events: ["at", "kind"],
   discord_filed: ["repo", "number", "login", "reporter", "at"],
   discord_filing_repos: ["name", "owner", "added_by", "added_at"],
@@ -4162,10 +4194,12 @@ export const COLUMNS = {
   discord_mentions: ["msg_hash", "channel_hash", "repo", "number", "sealed", "signal"],
   discord_optouts: ["user_hash", "opted_out_at"],
   discord_replies: ["ping_hash", "quoted_hash", "channel_hash", "sealed"],
-  discord_review_starts: ["author", "repo", "number", "head", "at"],
+  discord_review_starts: ["author", "repo", "number", "head", "at", "shared"],
   discord_role_grants: ["id", "user_sealed", "user_hash", "login", "requested_at", "result", "done_at"],
+  discord_roles: ["guild_id", "role_id", "name", "position"],
+  discord_runner_roles: ["guild_id", "role_id"],
   discord_status: ["id", "state", "detail", "at"],
-  discord_verify_flows: ["flow_hash", "step", "state_hash", "verifier", "user_sealed", "user_hash", "login", "grant_id", "expires_at"],
+  discord_verify_flows: ["flow_hash", "step", "state_hash", "verifier", "user_sealed", "user_hash", "login", "grant_id", "expires_at", "purpose"],
   download_deltas: ["asset_id", "t", "span", "delta"],
   dupe_carries: ["decision_id", "repo", "number", "state", "attempts", "outcome", "to_head", "from_head", "updated_at"],
   dupe_comparisons: ["repo", "key", "kind", "members", "hash", "kept", "source", "model", "reason", "result", "error", "attempts", "at", "heads", "summary", "why", "sizes"],
@@ -4237,7 +4271,7 @@ export const COLUMNS = {
   main_ci: ["repo", "head_sha", "branch", "state", "failing", "checks", "committed_at", "headline", "first_seen_at", "state_changed_at", "updated_at", "settled_state"],
   main_ci_failures: ["repo", "head_sha", "state", "keys", "reason", "read_at"],
   main_fixes: ["repo", "head_sha", "check", "verdict", "state", "reason", "run_id", "run_url", "excerpt", "decision_id", "issue_number", "pr_number", "pr_url", "created_at", "updated_at", "session", "patch", "files", "lint_task", "lint_round", "lint_state", "tries", "session_turn"],
-  mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id"],
+  mcp_tokens: ["id", "login", "token_hash", "label", "can_answer", "created_at", "last_used_at", "expires_at", "can_run", "idle_claim_at", "idle_tiers", "idle_repos", "kind", "machine", "can_agent", "parent_id", "restricted", "discord_user"],
   merge_batch_prs: ["batch_id", "number", "head_oid", "position", "repo", "resolved"],
   merge_batches: ["id", "repo", "branch", "state", "base_sha", "commit_sha", "parent_id", "task_id", "retries", "pr_number", "pr_url", "summary", "created_at", "updated_at", "fork", "merge_sha", "build_state", "build_tries", "ci_reruns", "ci_rerun_at", "opened_at", "topped_up", "below_id", "root_sha", "side", "culprit_call", "branch_gone", "pr_at", "silent_rebuilt", "first_failed_at", "failed_job", "run_ids", "burst_id", "split_of", "rebuild_reason", "fix_at", "fix_task", "car_fixes", "moved", "alone", "rerun_refused_at"],
   merge_car_checks: ["repo", "batch_id", "name", "role", "status", "conclusion", "started_at", "completed_at", "url"],
@@ -4296,7 +4330,7 @@ export const COLUMNS = {
   release_assets: ["asset_id", "repo", "release_id", "tag", "release_name", "published_at", "prerelease", "name", "platform", "processor", "format", "downloads", "first_seen", "updated_at", "gone_at"],
   relink_requests: ["id", "repo", "number", "kinds", "head", "why", "at"],
   remote_call_items: ["call_id", "pos", "repo", "number"],
-  remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "repos", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "lane", "fallback_login", "released_by", "released_at", "released_token", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "sched_score", "steer", "lease_timeout_ms", "stop", "workspace_id", "room_seen_at", "item_session"],
+  remote_calls: ["id", "job_id", "step", "stage", "run_id", "prompt_id", "prompt_version", "tier", "effort", "asked_model", "bundle", "state", "items", "repo", "repos", "class", "level", "since", "seen_at", "queued_since", "queued_ms", "user_login", "harness", "harness_version", "model", "lease_secret_hash", "token_id", "leased_at", "heartbeat_at", "started_at", "claim_id", "attempt", "max_attempts", "timeout_ms", "parent_id", "sticky_login", "for_login", "own_lane", "bound_slot", "lane", "fallback_login", "released_by", "released_at", "released_token", "release_wait_ms", "setup_retries", "progress", "reply", "usage", "turns", "session_id", "duration_ms", "error", "ended_at", "reference_repo", "root", "authors", "picked_by", "picked_at", "pick_until", "no_taker_since", "bundle_hash", "consumed_at", "base_stdin", "refusals", "refused_token", "sched_score", "restricted", "steer", "lease_timeout_ms", "stop", "workspace_id", "room_seen_at", "item_session"],
   remote_checks: ["id", "call_id", "run_id", "input", "state", "result", "requested_at", "ended_at"],
   remote_cooloffs: ["login", "until", "reason", "failures", "failures_since"],
   remote_helpers: ["token_id", "login", "readiness", "until", "reason", "harness", "models", "reserve", "usage", "reported_at", "slots", "busy", "last_error", "helper_version", "login_renews_at", "idle_claim_at", "idle_tiers", "idle_repos", "machine", "interactive_lane", "max_calls"],
@@ -4316,6 +4350,7 @@ export const COLUMNS = {
   resolutions: ["id", "repo", "number", "head", "base", "commit_sha", "remote", "branch", "task_id", "at"],
   resource_estimates: ["resource", "repo", "kind", "stage", "n", "p50", "p90", "cpu_millicores", "memory_bytes", "computed_at"],
   review_blockers: ["b_repo", "b_number", "repo", "number", "head_oid"],
+  review_channel_items: ["repo", "number", "login", "at"],
   review_followups: ["repo", "number", "head_oid", "issue_number", "url", "state", "at", "note"],
   review_gates: ["repo", "number", "blocked", "by_login", "read_at", "failures", "reviews", "failed_at"],
   review_posts: ["repo", "number", "review_id", "head_oid", "posted_at", "edited_at", "posted_as", "opus_at"],
@@ -4343,7 +4378,7 @@ export const COLUMNS = {
   sync_state: ["id", "org_high_water", "full_sync_cursor", "search_catchup_at", "repos_refreshed_at", "main_ci_polled_at", "releases_polled_at", "releases_offset", "rate_remaining", "rate_reset_at", "points_last_run", "full_points_last_run", "author_ids_backfilled_at", "author_ids_error", "app_install_sweep_at", "webhook_at", "webhook_started_at", "polled_at", "poll_missed_at", "poll_missed", "deliveries_checked_at", "deliveries_failed_at"],
   task_run_stages: ["run_id", "stage", "data", "result", "started_at", "ended_at", "version"],
   task_runs: ["id", "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "ended_at", "end_kind", "outcome", "layer", "error", "fault", "end_data", "gate", "turns", "cost", "transcript", "login_cuts", "cost_unreported", "first_call_id", "pass_record", "steer_record", "job_ends", "requested_workspace_id", "merged_default", "no_log_checks"],
-  tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at"],
+  tasks: ["id", "repo", "number", "kind", "scope", "pushes", "instruction", "trigger", "requested_by", "requested_via", "head_at_start", "state", "outcome", "result", "pushed_head", "tries", "infra_failures", "not_before", "session_id", "created_at", "ended_at", "restricted"],
   token_usage: ["run_id", "agent", "stage", "model", "repo", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"],
   tracked_repos: ["name", "added_by", "added_at", "pipeline", "workflow", "switched_by", "switched_at"],
   transcript_waits: ["secret_hash", "run_id", "call_id", "attempt", "outcome", "root", "until_ms"],

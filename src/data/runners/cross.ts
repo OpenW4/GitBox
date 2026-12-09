@@ -63,11 +63,15 @@ export function itemsGoneExpr(eb: Eb, callIdRef: string, cols: { lane: string; p
   ]);
 }
 
-/** The Task Runner credential is live (a runner token not expired) and its login may run tasks (maintainer or operator). */
+/**
+ * The Task Runner credential is live (a runner token not expired) and its login may run tasks (maintainer or operator), or it is a
+ * restricted Task Runner's (src/remote/restricted.ts), which holds only the leases its own claim checked.
+ */
 export function credentialLive(eb: Eb, tokenIdRef: string, nowIso: string): Expression<SqlBool> {
   const w = schemaEb(eb) as any;
-  return w.exists(schemaEb(w).selectFrom("main.mcp_tokens as lt").innerJoin("main.access as la", "la.login", "lt.login").select(w.lit(1).as("one"))
-    .where("lt.id", "=", ref<number>(tokenIdRef)).where("lt.kind", "=", "runner").where("lt.expires_at", ">", nowIso).where("la.role", "in", ["maintainer", "operator"]));
+  return w.exists(schemaEb(w).selectFrom("main.mcp_tokens as lt").leftJoin("main.access as la", "la.login", "lt.login").select(w.lit(1).as("one"))
+    .where("lt.id", "=", ref<number>(tokenIdRef)).where("lt.kind", "=", "runner").where("lt.expires_at", ">", nowIso)
+    .where((x: any) => x.or([x("lt.restricted", "=", 1), x("la.role", "in", ["maintainer", "operator"])])));
 }
 
 /** The role of a live Task Runner credential's user and whether its helper marked itself idle; null when the credential is gone or expired. */
@@ -92,7 +96,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
   const r = await q.get(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.kind", "=", "runner").on("t.expires_at", ">", new Date(now).toISOString()))
     .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]))
-    .select([...LEASE_COLS, "a.login as ok", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost")])
+    .select([...LEASE_COLS, "a.login as ok", "t.restricted as restricted_token", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost")])
     .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo", "c.steer"]))
     .where("c.lease_secret_hash", "=", hash).where("c.state", "=", "leased"));
   if (!r) return null;
@@ -100,7 +104,8 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
     await expireLeases(db, { now, ids: [Number(r.id)] });
     return null;
   }
-  if (r.ok === null) {
+  // A restricted Task Runner's credential holds its lease while it lives (its login has no role to read).
+  if (r.ok === null && Number(r.restricted_token ?? 0) !== 1) {
     await unlease(db, { id: Number(r.id), runId: r.run_id, hash }, "returned to the queue: the Task Runner that claimed it was removed or may no longer run tasks", now);
     return null;
   }
