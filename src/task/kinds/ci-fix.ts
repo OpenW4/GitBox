@@ -8,8 +8,8 @@
 // batch the PR failed alone in tested its changes on the default-branch commit the batch was built on, so the harness makes
 // that merge (clean only) and seeds the session there, and the push is the merge with the session's change on top. Once the
 // default branch moved past that commit after a CI fix of the car, the merge is with the default-branch head the trigger names
-// (`onMain`), so the session sees whether the failure is still there. With no named commit the default head merged is the one
-// the run first merged (TaskRun.mergedDefault), so a job restart makes the same seed; a failure
+// (`onMain`), so the session sees whether the failure is still there. With no named commit the branch holds, the default head
+// merged is the one the run first merged (TaskRun.mergedDefault), so a job restart makes the same seed; a failure
 // only in push runs, or in AutoCraft's build and test, keeps the bare head. When the PR's branch is on a fork and the merge
 // brings in CI workflow changes, which GitHub lets no app push to a fork, the push is the session's change alone, applied on
 // the PR's head (a merge batch is where the default branch meets the PR), and the prompt says so; a change that does not apply
@@ -95,9 +95,10 @@ export const ciFixSeedRef = (number: number): string => `refs/item-session/ci-fi
  * does not apply cleanly (next() check 13 sends a conflict to `update` and `conflict`). A head whose conflict was resolved on
  * AutoCraft's side for a batch (`resolutionAt`) is merged with that resolution instead.
  *
- * Given the `run`, the default branch head is the one its first execution found, recorded on the run (TaskRun.mergedDefault) while
- * the branch still holds it: a job restart makes the same merge commit from the same PR head, and the session goes on in its
- * workspace (session.ts resumedSeed) whatever the default branch did since.
+ * Given the `run`, the default branch head merged when the CI names no commit the branch holds is the one its first execution found,
+ * recorded on the run (TaskRun.mergedDefault) while the branch still holds it: a job restart makes the same merge commit from the
+ * same PR head, and the session goes on in its workspace (session.ts resumedSeed). A commit the CI names and the branch holds is
+ * merged instead, whatever the run recorded, so a restart that finds another named commit makes another seed.
  */
 export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "session">, run?: Pick<TaskRun, "id" | "mergedDefault">): Promise<{ commit: string; branch: string; sha: string; batch?: number; git: Git; head: string } | null> {
   const head = task.headAtStart;
@@ -116,10 +117,15 @@ export async function mergedSeed(db: Db, task: Task, deps: Omit<CiFixDeps, "sess
     if (!tested.merge) return null;
     named = tested.base;
   }
-  // The run's first default head (TaskRun.mergedDefault), so the fallback below makes the same merge at every execution of the run.
-  const side = await (deps.source ?? mergeSource)(db, task, run?.mergedDefault);
-  if (run && side.defaultHead !== run.mergedDefault) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
-  const at = named && named !== side.defaultHead && (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0 ? named : side.defaultHead;
+  // The commit CI named is merged when the fetched default branch holds it, whatever the run pinned; the fallback is the run's first
+  // default head (TaskRun.mergedDefault), so it makes the same merge at every execution of the run.
+  const pin = run?.mergedDefault;
+  let side = await (deps.source ?? mergeSource)(db, task, named ?? pin);
+  const holds = !!named && (side.defaultHead === named || (await side.git.git(["merge-base", "--is-ancestor", named, side.defaultHead])).code === 0);
+  // The source gave the tip for a named commit it does not hold: the fallback is the pin, not the tip.
+  if (named && !holds && pin && side.defaultHead !== pin) side = await (deps.source ?? mergeSource)(db, task, pin);
+  if (!holds && run && side.defaultHead !== pin) await (deps.pinDefault ?? pinMergedDefault)(db, run.id, side.defaultHead);
+  const at = holds && named ? named : side.defaultHead;
   const s = { ...side, defaultHead: at };
   const m = await mergeDefault(s);
   let tree = m.state === "clean" ? m.tree : null;

@@ -698,10 +698,12 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
 /**
  * The seed of a try a restart cut off: the tree its workspace holds. A merge seed is a commit only AutoCraft's clone holds,
  * which the kind makes again at every try from fetchable parents: the try goes on only when the kind made that same commit
- * again (with its parents for the gate). The merge kinds keep the default head the run first merged (TaskRun.mergedDefault), so
- * the same PR head makes the same commit again whatever the default branch did since. Null when the kind made another (the PR
- * head in it moved, the pinned default head left the branch, CI tested another base): the tree's commit can be neither fetched
- * nor trusted, so the try starts again at the new seed.
+ * again (with its parents for the gate). A run a restart cut off keeps the default head it first merged (TaskRun.mergedDefault) in the
+ * merge kinds, so the same PR head makes the same commit again whatever the default branch did since; a run that continues after a
+ * progress stop is a new run with no pin yet, so it merges the current tip, and once the default branch moved its stopped
+ * workspace is dropped. The PR head of a task never changes (task.headAtStart). Null when the kind made another (the pinned default
+ * head left the branch, a ci-fix's CI-named base changed, or a new run took the tip): the tree's commit can be neither fetched nor trusted, so the
+ * try starts again at the new seed.
  */
 function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref: string }) | null {
   const s = kind.seed(task);
@@ -925,7 +927,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId });
     const cut = await cutOff(db, task, run, deps, w, rows);
     // The tree is the one the workspace was seeded at for this try, whatever the default branch did since: a merge seed keeps
-    // the default head the run first merged, so only a moved PR head (or a pin gone from the branch) makes another one.
+    // the default head the run first merged, so only a pin gone from the branch, a changed CI-named base in a ci-fix, or a run with
+    // no pin yet (a continuation after a progress stop) makes another one.
     const resumed = cut?.go ? resumedSeed(task, kind, cut.go.ws.head) : null;
     if (cut?.go && !resumed) {
       await withdrawRunCalls(db, cut.go.first && "adopt" in cut.go.first ? cut.go.first.adopt : null, cut.record, "the merge its workspace was seeded at could not be made again after the job restarted, so the try starts again");
