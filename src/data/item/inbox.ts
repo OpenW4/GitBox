@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Event } from "../../item/contract.ts";
-import { batches } from "../../db/kx.ts";
+import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { inboxKey } from "./inbox-key.ts";
 
@@ -36,7 +36,7 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
     }
   };
   if (q.defers()) {
-    for (const part of batches(rows)) {
+    for (const part of kx.batches(rows)) {
       await q.defer(q.k.with("ins", () => insert(part)).selectFrom("ins").select(["ins.id", "ins.event_key"]), { onRows: (got) => {
         for (const r of got) byKey.set(String(r.event_key), Number(r.id));
         fill();
@@ -47,7 +47,7 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
   await db.write(async () => {
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     byKey.clear();
-    for (const part of batches(rows)) {
+    for (const part of kx.batches(rows)) {
       for (const r of await q.all(insert(part))) byKey.set(String(r.event_key), Number(r.id));
     }
   });
@@ -82,6 +82,15 @@ export async function removeInbox(db: Db, id: number): Promise<void> {
   const q = queryDb(db);
   // One row by id: a row write, so the reducer's applied events never wait for the writer lock.
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where("id", "=", id))));
+}
+
+/** removeInbox for the rows of a page the reducer applied together, in one statement. */
+export async function removeInboxMany(db: Db, ids: readonly number[]): Promise<void> {
+  if (!ids.length) return;
+  if (ids.length === 1) return await removeInbox(db, ids[0]!);
+  const q = queryDb(db);
+  // Rows by id: a row write, as removeInbox.
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where(kx.inList(db, "id", [...ids], "bigint")))));
 }
 
 /** A failed application: tried again at `nextAt`, or failed for good when `nextAt` is null. */

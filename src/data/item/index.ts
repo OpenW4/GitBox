@@ -20,7 +20,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, removeInbox, removeInboxEvent, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, removeInbox, removeInboxEvent, removeInboxMany, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -231,18 +231,42 @@ export async function lockItemRow(db: Db, item: ItemKey): Promise<ItemRow | null
 }
 
 /**
- * lockItemRow and whether the event under `eventKey` was applied to the item (eventApplied), in one statement; `applied` is
- * false without a key, and when the item has no row (the caller reads it again once it made the row).
+ * What lockItemRowApplied read with the row. `applied`: the keys of `eventKeys` applied to the item (eventApplied). With `live`,
+ * also what decides whether facts read before the lock still hold: the item's live tasks as `<id>:<state>` in id order, and its
+ * open question's id (null: none).
  */
-export async function lockItemRowApplied(db: Db, item: ItemKey, eventKey: string | null): Promise<{ row: ItemRow | null; applied: boolean }> {
+export type LockedRow = { row: ItemRow | null; applied: ReadonlySet<string>; live?: string; question?: number | null };
+
+/**
+ * lockItemRow and which of the events under `eventKeys` were applied to the item (eventApplied), in one statement; with `live`
+ * (a step that reuses facts read before its lock), the item's live tasks and open question too (LockedRow). `applied` is empty
+ * without keys, and when the item has no row (the caller reads it again once it made the row).
+ */
+export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: readonly string[], o: { live?: boolean } = {}): Promise<LockedRow> {
   const q = queryDb(db);
-  const sel = q.k.selectFrom("item_state as s").select(STATE_COLS.map((c) => `s.${c}` as const))
-    .select((eb) => (eventKey === null ? eb.lit(0) : eb.exists(eb.selectFrom("item_events as e").select(eb.lit(1).as("one"))
-      .whereRef("e.repo", "=", "s.repo").whereRef("e.number", "=", "s.number").where("e.event_key", "=", eventKey))).as("applied"))
-    .where("s.repo", "=", item.repo).where("s.number", "=", item.number);
-  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("s") : sel)) as (StateDbRow & { applied: unknown }) | undefined;
-  return r ? { row: itemRowOf(r), applied: r.applied === true || Number(r.applied) === 1 } : { row: null, applied: false };
+  const keys = [...new Set(eventKeys)];
+  // The row is `st`: kx.jsonRows names its own row set `s`.
+  const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
+    .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
+      .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
+    .$if(o.live === true, (b) => b
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+        .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
+      .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
+        .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question")))
+    .where("st.repo", "=", item.repo).where("st.number", "=", item.number);
+  const r = (await q.get(db.dialect === "postgres" && !db.inTransaction("read") ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live?: string | null; question?: number | string | null }) | undefined;
+  if (!r) return { row: null, applied: new Set() };
+  const applied = new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key));
+  return {
+    row: itemRowOf(r), applied,
+    ...(o.live ? { live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
+  };
 }
+
+/** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
+export const liveSignature = (tasks: readonly { id: number | string; state: string }[]): string =>
+  tasks.map((t) => ({ id: Number(t.id), state: t.state })).sort((a, b) => a.id - b.id).map((t) => `${t.id}:${t.state}`).join(",");
 
 /** Creates the row of an item the mirror sees for the first time (state idle); an existing row is left as it is. */
 export async function ensureItemRow(db: Db, item: ItemKey, kind: ItemRow["kind"], at: string): Promise<ItemRow> {
@@ -268,6 +292,48 @@ export async function ensureItemRows(db: Db, items: readonly { item: ItemKey; ki
     }
   });
   return inserted;
+}
+
+/**
+ * ensureItemRows for a page of events (src/item/reduce.ts reduceBatch): idle rows for the items the mirror sees for the first time,
+ * in one statement per chunk of 500, as a row write (an insert of values computed beforehand). Returns the ids (`repo#number`) of
+ * the rows it made; existing rows are left as they are.
+ */
+export async function createItemRows(db: Db, items: readonly { item: ItemKey; kind: ItemRow["kind"] }[], at: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(items, 500)) {
+    const made = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.insertInto("main.item_state")
+      .values(part.map((p) => ({ repo: p.item.repo, number: p.item.number, kind: p.kind, state: "idle", updated_at: at })))
+      .onConflict((oc) => oc.doNothing()).returning(["repo", "number"]))));
+    for (const r of made) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
+  }
+  return out;
+}
+
+/**
+ * Takes back idle rows createItemRows made, when nothing wrote them since (version 0, no event line): a page whose items were not
+ * applied leaves no row, so the retry makes it and tells the item as new. Returns how many it removed.
+ */
+export async function removeItemRows(db: Db, items: readonly ItemKey[]): Promise<number> {
+  const q = queryDb(db);
+  let removed = 0;
+  await db.write(async () => {
+    // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
+    removed = 0;
+    for (const part of kx.chunks(items, 500)) {
+      const rows = part.map((k) => [k.repo, k.number]);
+      const told = await q.all(q.k.selectFrom("item_events").select(["repo", "number"]).distinct()
+        .where(kx.tupleIn(db, ["repo", "number"], rows, ["text", "bigint"])));
+      const withLines = new Set(told.map((r) => keyOf({ repo: r.repo, number: Number(r.number) })));
+      const free = part.filter((k) => !withLines.has(keyOf(k)));
+      if (!free.length) continue;
+      const r = await q.run(q.k.deleteFrom("main.item_state").where("version", "=", 0).where("state", "=", "idle")
+        .where(kx.tupleIn(db, ["repo", "number"], free.map((k) => [k.repo, k.number]), ["text", "bigint"])));
+      removed += r.changes;
+    }
+  });
+  return removed;
 }
 
 /** Writes the row when its version is still `version`, bumping it; false when another write came first. */
@@ -750,6 +816,28 @@ export async function insertEventLine(db: Db, line: Omit<EventLine, "id">, event
   });
 }
 
+/**
+ * Appends the lines of one reducer step that folded several events, in order, in one statement; each with its event key or
+ * none. Gives whether every line went in: false when a line with one of the keys exists for its item (that event was applied).
+ * Inside a pipelined write it is deferred: true, and a line already there fails the write (WriteOptions.pipeline).
+ */
+export async function insertEventLines(db: Db, lines: readonly { line: Omit<EventLine, "id">; key: string | null }[]): Promise<boolean> {
+  if (!lines.length) return true;
+  const q = queryDb(db);
+  return db.write(async () => {
+    const insert = q.k.insertInto("main.item_events").values(lines.map(({ line, key }) => ({
+      repo: line.item.repo, number: line.item.number, at: line.at, kind: line.kind, event_key: key, actor: line.actor, via: line.via,
+      data: jsonOrNull(line.data), state_before: line.before, state_after: line.after, line: line.line,
+    }))).onConflict((oc) => oc.doNothing()).returning("id");
+    // Deferred in a pipelined write (predicted: every line inserted, none of its keys applied before).
+    if (q.defers()) {
+      await q.defer(q.k.with("w", () => insert).selectNoFrom([kx.deferredCheck("w", lines.length, `event lines ${lines[0]!.line.item.repo}#${lines[0]!.line.item.number}`)]));
+      return true;
+    }
+    return (await q.all(insert)).length === lines.length;
+  });
+}
+
 export async function eventApplied(db: Db, item: ItemKey, eventKey: string): Promise<boolean> {
   const q = queryDb(db);
   return !!(await q.get(q.k.selectFrom("item_events").select("id").where("repo", "=", item.repo).where("number", "=", item.number).where("event_key", "=", eventKey)));
@@ -763,6 +851,14 @@ export const eventsAppliedQuery = (db: Db, keys: readonly { item: ItemKey; key: 
 /** The applied events of eventsAppliedQuery's rows, as `<repo>#<n>:<event key>`. */
 export const eventsAppliedFrom = (rows: readonly unknown[]): Set<string> =>
   new Set((rows as { repo: string; number: number | string; event_key: string }[]).map((r) => `${keyOf({ repo: r.repo, number: Number(r.number) })}:${r.event_key}`));
+
+/** Which of `keys` were applied to their items (eventApplied over a set), as `<repo>#<n>:<event key>`: one statement per chunk. */
+export async function eventsApplied(db: Db, keys: readonly { item: ItemKey; key: string }[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(keys)) for (const k of eventsAppliedFrom(await q.all(eventsAppliedQuery(db, part)))) out.add(k);
+  return out;
+}
 
 /**
  * The post-merge finding an issue follows up (src/effects/followups.ts postMergeEffects): the merged item and the finding's class,
