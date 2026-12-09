@@ -11,6 +11,7 @@ import {
 } from "../task/contract.ts";
 import { unreadText } from "../task/retry.ts";
 import type { Command } from "../commands/contract.ts";
+import { partsMatching } from "../commands/parts.ts";
 import { isBotLogin } from "../github/bots.ts";
 import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
@@ -1540,6 +1541,11 @@ function ownSideConflictRoute(f: PrFacts): Next {
   };
 }
 
+/**
+ * A PR review's recommendation comes back. After a fix since that review, the question is built from the parts: fix the blocking
+ * listed ones, else merge. Otherwise it asks the stored recommendation, with the review's blocking findings it leaves out added to
+ * its fix, or its bare merge turned into a fix of them, and a sentence naming them (withBlocking).
+ */
 function recommendationAsk(f: PrFacts): Ask {
   const cause = recommendationCause(f.github.head, f.review.lastReviewTaskId);
   const parts = f.row.parts;
@@ -1554,12 +1560,47 @@ function recommendationAsk(f: PrFacts): Ask {
     return { kind: "recommendation", text, recommendation: blocking.length ? [{ word: "fix", parts: blocking }] : [{ word: "merge", fullReview: false }], cause };
   }
   const rec = f.review.recommendation;
-  return {
-    kind: "recommendation",
-    text: rec?.text ?? "The review is done and the planned work is made. Merge?",
-    recommendation: rec?.commands ?? [{ word: "merge", fullReview: false }],
-    cause,
+  if (!rec) return { kind: "recommendation", text: "The review is done and the planned work is made. Merge?", recommendation: [{ word: "merge", fullReview: false }], cause };
+  const { commands, added, merged } = withBlocking(rec.commands, parts, f.review.recommendationTaskId);
+  const one = added.length === 1;
+  const named = `blocking part${one ? "" : "s"} ${added.join(", ")}`;
+  const note = !added.length ? ""
+    : merged ? ` The review's ${named} ${one ? "is" : "are"} not fixed and ${one ? "blocks" : "block"} the merge: a yes fixes ${one ? "it" : "them"} instead of merging.`
+    : ` The recommendation left out the review's ${named}, which ${one ? "blocks" : "block"} the merge: ${one ? "it is" : "they are"} added to the fix.`;
+  return { kind: "recommendation", text: `${rec.text}${note}`, recommendation: commands, cause };
+}
+
+/**
+ * The commands of a stored review recommendation with that review's blocking findings it leaves out: a part listed by the review
+ * `taskId`, blocking, and no placement finding (one that belongs upstream is filed, never fixed here), that no fix or drop of the
+ * recommendation names (a drop by number or by title words). They are added to its first fix that names parts. A bare merge
+ * becomes a fix of them (`merged`), as after a fix; a merge that asks for a full review, and a merge beside a drop or a written-out
+ * fix, get a fix of them before it: a yes never merges past a blocking finding. A fix-up (parts null) covers every listed part
+ * already; a recommendation with a fix-up, or with no merge and no fix, is kept as it is.
+ */
+function withBlocking(commands: Command[], parts: readonly Part[], taskId: number | null): { commands: Command[]; added: number[]; merged: boolean } {
+  const kept = { commands, added: [], merged: false };
+  if (taskId === null) return kept;
+  if (commands.some((c) => c.word === "fix" && c.parts === null)) return kept;
+  const dropped = (c: Command): number[] => {
+    if (c.word !== "drop") return [];
+    if (typeof c.part === "number") return [c.part];
+    const [p] = partsMatching(parts, c.part, ["planned", "listed"]);
+    return p ? [p.n] : [];
   };
+  const named = new Set(commands.flatMap((c) => (c.word === "fix" ? c.parts ?? [] : dropped(c))));
+  const missed = parts.filter((p) => p.state === "listed" && p.blocking && !p.placement && p.taskId === taskId && !named.has(p.n)).map((p) => p.n);
+  if (!missed.length) return kept;
+  if (commands.length && commands.every((c) => c.word === "merge" && !c.fullReview)) return { commands: [{ word: "fix", parts: missed }], added: missed, merged: true };
+  const at = commands.findIndex((c) => c.word === "fix" && c.parts !== null);
+  if (at >= 0) {
+    const fix = commands[at] as Extract<Command, { word: "fix" }>;
+    const out = commands.map((c, i) => (i === at ? { word: "fix" as const, parts: [...fix.parts!, ...missed].sort((a, b) => a - b) } : c));
+    return { commands: out, added: missed, merged: false };
+  }
+  const merge = commands.findIndex((c) => c.word === "merge");
+  if (merge < 0) return kept;
+  return { commands: [...commands.slice(0, merge), { word: "fix", parts: missed }, ...commands.slice(merge)], added: missed, merged: false };
 }
 
 /**

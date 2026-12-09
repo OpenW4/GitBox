@@ -41,7 +41,7 @@ import type { Db } from "../db/index.ts";
 import { t } from "../i18n/index.ts";
 import { itemId, type View } from "../item/contract.ts";
 import { views as loadViews } from "../item/view.ts";
-import { partLine } from "../prstatus/status.ts";
+import { partLine, partsShown, type PartsShown } from "../prstatus/status.ts";
 import { commentStatuses } from "../public/status.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
@@ -75,7 +75,8 @@ const FINISHED: readonly View["state"][] = ["merged", "closed"];
  */
 export type ItemView = {
   ref: ItemRef; key: string; url: string; status: string; detail: DiscordDetail; head: string; state: View["state"];
-  result: { key: string; asked: number; parts: ResultPart[]; rec: string | null } | null;
+  /** `shown`: what the open question does with the parts, for their labels (partsShown). */
+  result: { key: string; asked: number; parts: ResultPart[]; rec: string | null; shown: PartsShown } | null;
 };
 
 export type ResultDeps = {
@@ -126,7 +127,7 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
     const v = shown.get(key);
     const d = detail.get(key) ?? "status", commentId = commentIds.get(key);
     // What is posted: the public form, and the state line only as a question's recommendation.
-    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify(v.parts))}|${v.question?.id ?? ""}` : "-";
+    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify([v.parts, partsShown(v)]))}|${v.question?.id ?? ""}` : "-";
     out.set(key, { v, detail: d, commentId, sig: `${seen}|${d}|${commentId ?? ""}` });
   }
   return out;
@@ -148,7 +149,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
     const view: ItemView = {
       ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: statusOf(v), detail, state: v.state,
       head: v.kind === "pr" ? mirror.get(key)?.head_oid ?? "" : "",
-      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line } : null,
+      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line, shown: partsShown(v) } : null,
     };
     // Keyed by the text the post shows: the same question asked again posts nothing, a changed one posts anew.
     if (view.result) view.result.key = `q:${hash(shortResult(view))}`;
@@ -171,6 +172,12 @@ export function recLine(rec: string | null): string | null {
   return one.length <= REC_MAX ? one : `${one.slice(0, REC_MAX - 1).trimEnd()}…`;
 }
 
+/** The result's text as GitHub's status comment shows it: the status line, the parts, the recommendation line. */
+export const fullResult = (v: ItemView): string => {
+  const r = v.result!;
+  return [`**${v.key}** ${v.status}`, ...(r.parts.length ? [[t("Parts:"), ...r.parts.map((p) => partLine(p, r.shown))].join("\n")] : []), ...(r.rec ? [r.rec] : [])].join("\n\n");
+};
+
 const blockingParts = (v: ItemView): ResultPart[] => v.result!.parts.filter((p) => p.major);
 /** The count of the follow-ups (listed parts that do not block); null when there are none. */
 function followUps(v: ItemView): string | null {
@@ -181,7 +188,7 @@ function followUps(v: ItemView): string | null {
 const plannedParts = (v: ItemView): ResultPart[] => v.result!.parts.filter((p) => !p.major && p.state === "planned");
 const plannedLines = (v: ItemView): string | null => {
   const planned = plannedParts(v);
-  return planned.length ? [t("Also planned:"), ...planned.map(partLine)].join("\n") : null;
+  return planned.length ? [t("Also planned:"), ...planned.map((p) => partLine(p, v.result!.shown))].join("\n") : null;
 };
 /** The question's text around its blocking parts: the status line and recommendation before, the planned parts and the count of the follow-ups after. */
 const questionText = (v: ItemView, blocking: string | null): string =>
@@ -190,7 +197,7 @@ const questionText = (v: ItemView, blocking: string | null): string =>
 /** A question in Discord: the status line, the recommendation in one line, the blocking parts, the other planned parts, and the follow-ups as a count; the full list is on GitHub. */
 export function shortResult(v: ItemView): string {
   const blocking = blockingParts(v);
-  return questionText(v, blocking.length ? [t("Blocking:"), ...blocking.map(partLine)].join("\n") : null);
+  return questionText(v, blocking.length ? [t("Blocking:"), ...blocking.map((p) => partLine(p, v.result!.shown))].join("\n") : null);
 }
 
 /** The question cut to fit: as many blocking parts as fit, then how many more are on GitHub. */
@@ -199,7 +206,7 @@ export function cutResult(v: ItemView, max = RESULT_MAX): string {
   let room = max - questionText(v, null).length - 80;
   const lines: string[] = [];
   for (const p of blocking) {
-    const l = partLine(p);
+    const l = partLine(p, v.result!.shown);
     if (l.length + 1 > room) break;
     lines.push(l);
     room -= l.length + 1;
