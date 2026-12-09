@@ -487,7 +487,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     // A restricted review's call goes to its author's own machine: it gets no consumers tool (turnCallRequest) and no owner statements
     // (operators' item-chat messages are not public), so its prompt names none.
     CONSUMER_KINDS.includes(task.kind) && !task.restricted ? d.consumers(db, task.item.repo) : Promise.resolve([]),
-    task.kind === "review" ? d.reference(task.item.repo) : Promise.resolve(false),
+    // A restricted review gets no private reference documentation either: its author controls the machine that holds the lease.
+    task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
   ]);
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
@@ -1677,10 +1678,10 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: o.as?.maxTurns ?? TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
     // A restricted review's turns (src/remote/restricted.ts) run on its starter's own machine: marked so that only then its restricted
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
-    servers: [ITEM_SERVER, ...(o.reference ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
+    servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
     ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
-    ...(o.reference && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
+    ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }
 
