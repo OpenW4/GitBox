@@ -176,6 +176,16 @@ test("a Node test step is sized from its CPU-seconds for the target time, not fr
   const testContainer = [...pod.spec.initContainers, ...pod.spec.containers].find((c: { name: string }) => c.name === stepContainer(2));
   assert.equal(Math.round(quantity(testContainer.resources.requests.cpu) * 1000), test, "the test stage after a fetch-stage shrink keeps its size");
 
+  // A test step beside a Postgres sidecar keeps its size too: the shrunk reservation counts the sidecar within it.
+  const withPg = parseSettings({ postgresImage: "postgres:18@sha256:" + "0".repeat(64) }, s);
+  const pgPlan = plan.map((x) => (x === pgStep ? { ...x, postgres: true } : x));
+  const pgShrunk = shrunkCpu(withPg, cpu, pgPlan, 1, lint);
+  assert.ok(pgShrunk !== null && pgShrunk < lint);
+  const pgPod = stepPod({ s: withPg, envId: "pods", taskId: 1, stage: 3, name: "p", pvc: "v", deadlineSec: 600, cpu, node: "node-a", cpuCap: pgShrunk }, "node-24:test", "autocraft:test", pgPlan, groupsOf(pgPlan)[1]!, prepared, false, "app") as { spec: Record<string, any> };
+  const requestM = (name: string) => Math.round(quantity([...pgPod.spec.initContainers, ...pgPod.spec.containers].find((c: { name: string }) => c.name === name).resources.requests.cpu) * 1000);
+  assert.equal(requestM(stepContainer(3)), stepCpu(withPg, cpu, pgStep), "the step beside the sidecar keeps its size");
+  assert.ok(requestM(stepContainer(3)) + requestM("postgres") <= pgShrunk, "within the reservation, sidecar and all");
+
   // testCpuMax caps the test steps' request, and the shrink keeps the capped size.
   const capped = parseSettings({ testCpuMax: 4 }, s);
   const cpuCapped = stepCpuOf(capped, sizing, plan);

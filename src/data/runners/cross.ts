@@ -6,6 +6,7 @@ import { queryDb } from "../../db/query-db.ts";
 import { atomically } from "../../db/rows.ts";
 import { ciEq, indexedBy, literal, ref, schemaEb, type Eb, type Ex } from "../../db/kx.ts";
 import { setRunProgress } from "../inference/index.ts";
+import { notifyWakes, wakeKey } from "../jobs/index.ts";
 import { NOT_STARTED_STATES } from "../control/index.ts";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { DEFAULT_MAX_CALLS, callRepos, onInteractiveLane, TAKEABLE_BOUND_PROMPTS, MAX_CALLS_MAX, STATUS_FRESH_MS, lostLeaseExpr, sha256hex } from "./calls-shared.ts";
@@ -139,6 +140,8 @@ export async function heartbeatLease(db: Db, secret: string, h: { progress: stri
   if (!validSecret(secret)) return null;
   const q = queryDb(db);
   const hash = sha256hex(secret);
+  // The line the call showed before, to wake its waiter only for a new one (a heartbeat repeats its last line).
+  const before = h.progress === null ? null : await q.get(q.k.selectFrom("main.remote_calls").select("progress").where("lease_secret_hash", "=", hash).where("state", "=", "leased"));
   const r = await atomically(db, 1, () => q.get(q.k.updateTable("main.remote_calls").set((eb) => ({
     heartbeat_at: now, ...(h.progress !== null && { progress: h.progress }),
     ...(h.phase === "running" && { started_at: eb.case().when("started_at", "is", null).then(now).else(eb.ref("started_at")).end() }),
@@ -151,6 +154,9 @@ export async function heartbeatLease(db: Db, secret: string, h: { progress: stri
     return null;
   }
   if (h.progress !== null && r.run_id !== null) await setRunProgress(db, [{ id: r.run_id, line: h.progress }]);
+  // A waiting caller reads a call's progress when it reads the call, which on its wakes is at a wake or its fallback: a new line sends
+  // its wake. Only the notification: a job parked on the call stays parked (wakeJobs would queue it).
+  if (h.progress !== null && h.progress !== before?.progress) await notifyWakes(db, [wakeKey.call(Number(r.id))]);
   return { id: Number(r.id), runId: r.run_id, steer: Number(r.steer) === 1, hash };
 }
 

@@ -5,6 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
+import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
 import { taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
@@ -147,6 +148,22 @@ export async function cancelTasks(db: Db, sel: { ids: number[] } | { step: strin
 }
 
 /**
+ * Cancels the queued build tasks of core task jobs that ended once their item task is over (endedTaskJob): a gate awaits its
+ * build tasks in its own job, and a lost run's tasks wait only for that task's next try (src/runner/core-steps.ts lose). Build
+ * tasks other jobs queue for later readers (the outbox's build checks) are left alone. Returns how many it cancelled. 1
+ * statement without a match.
+ */
+export async function cancelOrphanTasks(db: Db): Promise<number> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("build_tasks as t").select(["t.id", "t.job_id"]).where("t.state", "=", "queued").where("t.job_id", "is not", null)
+    .where((eb) => endedTaskJob(db, eb, "t.job_id")).orderBy("t.id"), { label: "build.cancelOrphanTasks" });
+  if (!rows.length) return 0;
+  const jobOf = new Map(rows.map((r) => [r.id, r.job_id]));
+  const out = await cancelTasks(db, { ids: rows.map((r) => r.id) }, "core", (t) => `Cancelled: job ${jobOf.get(t.id)} that queued it ended before it started.`);
+  return out.filter((o) => o.result === "cancelled").length;
+}
+
+/**
  * Compare-and-set claim of a queued task for a pod environment: the task goes to `running` in the same transaction that inserts
  * its pod run (`claimed_at` and `started_at` are equal). Null when the task was no longer queued. A warm task's `heads` replace its
  * head, base and plan; `image` is the AutoCraft image all of the run's pods use. Under the environment's domain (envDomain):
@@ -166,7 +183,10 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
   }, { locks: [envDomain(a.envId)] });
 }
 
-/** Compare-and-set claim for worker environments (`claimed`); returns the ids that won, in pick order. A warm task's heads replace its head, base and plan. 2 statements. */
+/**
+ * Compare-and-set claim for worker environments (`claimed`); returns the ids that won, in pick order. A warm task's heads replace
+ * its head, base and plan; a pick with a plan and no head (a plan without `parallel`, chooseTasks) replaces the plan alone. Up to 3 statements.
+ */
 export async function claimTasks(db: Db, envId: string, picks: { id: number; head?: string; base?: string; plan?: unknown }[], at: string): Promise<number[]> {
   if (picks.length === 0) return [];
   const q = queryDb(db);
@@ -175,6 +195,8 @@ export async function claimTasks(db: Db, envId: string, picks: { id: number; hea
       .where(kx.inList(db, "id", picks.map((p) => p.id), "bigint")).where("state", "=", "queued").returning("id"))).map((r) => r.id));
     const heads = picks.filter((p) => won.has(p.id) && p.head !== undefined).map((p) => ({ id: p.id, head_sha: p.head!, base_sha: p.base ?? null, plan: JSON.stringify(p.plan) }));
     if (heads.length) await kx.updateFrom(db, "build_tasks", ["id"], heads);
+    const plans = picks.filter((p) => won.has(p.id) && p.head === undefined && p.plan !== undefined).map((p) => ({ id: p.id, plan: JSON.stringify(p.plan) }));
+    if (plans.length) await kx.updateFrom(db, "build_tasks", ["id"], plans);
     return picks.map((p) => p.id).filter((id) => won.has(id));
   }, { locks: [envDomain(envId)] });
 }

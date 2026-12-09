@@ -6,7 +6,8 @@ import { readFileSync } from "node:fs";
 import type { TaskStep } from "../../../web/src/api/types.ts";
 import { absolute } from "../../build/artifacts.ts";
 import { sourceRefusalOf, type SourceRefusal } from "../../build/tasks.ts";
-import { loadArtifactFiles, loadLogTails, loadTasks } from "../../data/build/index.ts";
+import { SOURCE_SUMMARY_MAX } from "../../worker/tarball.ts";
+import { loadArtifactFiles, loadLogTails, loadTasks, type TaskRecord } from "../../data/build/index.ts";
 import { FORMAT_ARTIFACT, FORMAT_SCRIPT, gitFormatDiff } from "./format.ts";
 import { rustPlan } from "../../worker/rust.ts";
 import { CLIPPY_COMMAND } from "../../worker/rust-targets.ts";
@@ -46,13 +47,35 @@ export function lintSteps(files: string[]): TaskStep[] {
 }
 
 export type Finding = { level: "warning" | "error"; code: string | null; message: string; file: string; line: number; rendered: string };
+/** A lint step stopped for time: its name and the cap the task's plan gave it, in seconds. */
+export type LintTimeout = { step: string; timeoutSec: number };
 /**
  * `infra-failed`: the task could not run its steps (gone, cancelled, lost, stopped outside a step, a step killed for time or
- * memory, no clippy output); `infra` "workspace" when no step ran at all (its pod was lost or never ran), "network" when the
- * dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
- * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf).
+ * memory, neither clippy's output nor its stderr returned, or no clippy output although cargo finished); `infra` "workspace"
+ * when no step ran at all (its pod was lost or never ran), "network" when the dependency fetch failed for a reason the change did not cause (registry, crate mirror or a git dependency unreachable).
+ * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `timedOut`: a step
+ * ran to its time cap and was stopped (lintTimeoutOf), apart from a memory kill, a lost pod and the dependency fetch (a
+ * network failure): another try on the same tree may stop the same way.
  */
-export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; timedOut?: LintTimeout } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
+
+/**
+ * The step a lint task was stopped on for time, with the cap its plan gave that step; null when none was. Not counted: a step
+ * that ran out of memory (a memory kill reads as one, also on a step marked timed out too), the dependency fetch (a network
+ * failure, not the lint's cap), and a step that ended before reaching its cap, which a lost pod or a lower step limit of the
+ * environment stops the same way (the cap the pod applied is then not the plan's). The same 2 s slack as the pods' own read.
+ */
+export function lintTimeoutOf(t: Pick<TaskRecord, "results" | "plan">): LintTimeout | null {
+  if (t.results.some((r) => r.oomKilled)) return null;
+  const hit = t.results.find((r) => r.timedOut && r.step !== FETCH_STEP);
+  if (!hit) return null;
+  const timeoutSec = t.plan.find((s) => s.name === hit.step)?.timeoutSec;
+  if (timeoutSec === undefined || hit.durationMs < timeoutSec * 1000 - 2000) return null;
+  return { step: hit.step, timeoutSec };
+}
+
+/** A cap in seconds as people read it: minutes when whole, with the seconds beside. */
+export const capText = (sec: number): string => (sec >= 60 && sec % 60 === 0 ? `${sec / 60}-minute cap (${sec} s)` : `${sec}-second cap`);
 
 /** Lines each file's patch adds or changes, by new-side line number. */
 export function patchLines(patch: string): Map<string, Set<number>> {
@@ -139,6 +162,14 @@ export const FETCH_STEP = rustPlan({ test: false })[0]!.name;
 /** Cargo's refusal under `--locked`, or pnpm's under `--frozen-lockfile`, to rewrite a lock file that no longer matches the manifests. */
 export const LOCKED_REFUSAL = /--locked was passed|needs to be updated but --locked|cannot update the lock file|ERR_PNPM_OUTDATED_LOCKFILE/i;
 
+/**
+ * Cargo's output once it got as far as compiling: its `Finished` line for a build that ran to its end, or `could not compile`
+ * for one that failed. Cargo stops before either on a manifest or lock file error.
+ */
+const CARGO_BUILT = /^\s*Finished\b|^error: could not compile\b/m;
+/** ANSI colour codes, which cargo writes before its status words when CARGO_TERM_COLOR is `always`. */
+const ANSI = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+
 /** Whether the patch adds, changes or deletes a `Cargo.toml` or `Cargo.lock`. */
 export function touchesCargoFiles(patch: string): boolean {
   return /^(?:\+\+\+ b|--- a)\/(?:\S*\/)?Cargo\.(?:toml|lock)$/m.test(patch);
@@ -156,10 +187,17 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   if (t.state === "queued" || t.state === "claimed" || t.state === "running") return { kind: "pending" };
   if (t.results.length === 0) {
     const source = sourceRefusalOf(t);
-    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
+    // A refused source keeps its whole summary, which ends with the setting that raises the limit.
+    return { kind: "infra-failed", reason: `the lint task ${t.state} before any step ran${t.summary ? `: ${t.summary.slice(0, source ? SOURCE_SUMMARY_MAX : 200)}` : ""}`, infra: "workspace", ...(source && { source }) };
   }
-  const killed = t.results.find((r) => r.timedOut || r.oomKilled);
-  if (killed) return { kind: "infra-failed", reason: `the lint task's ${killed.step} step ${killed.timedOut ? "timed out" : "ran out of memory"}` };
+  const oom = t.results.find((r) => r.oomKilled);
+  if (oom) return { kind: "infra-failed", reason: `the lint task's ${oom.step} step ran out of memory` };
+  // A step stopped for time other than the fetch is infra, as it was before: the cap is known only when it ran to it (lintTimeoutOf).
+  const stopped = t.results.find((r) => r.timedOut && r.step !== FETCH_STEP);
+  if (stopped) {
+    const timedOut = lintTimeoutOf(t);
+    return { kind: "infra-failed", reason: `the lint task's ${stopped.step} step timed out${timedOut ? ` at its ${capText(timedOut.timeoutSec)}` : ""}`, ...(timedOut && { timedOut }) };
+  }
   const failedStep = t.results.find((r) => r.exitCode !== 0);
   if (failedStep) {
     const tail = ((await loadLogTails(db, [{ id: taskId, step: failedStep.step }], { maxBytes: STEP_TAIL_BYTES })).get(taskId)?.text ?? "").slice(-STEP_TAIL_BYTES).trim();
@@ -177,7 +215,12 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
   const patch = (await loadTasks(db, [taskId], { patch: true })).get(taskId)?.patch ?? "";
   const fmt = await artifactText(db, taskId, FORMAT_ARTIFACT);
   const clippy = await artifactText(db, taskId, CLIPPY_ARTIFACT);
-  if (clippy === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
-  const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy, await artifactText(db, taskId, CLIPPY_ERR_ARTIFACT) ?? "", o.against ?? patch)];
+  const clippyErr = await artifactText(db, taskId, CLIPPY_ERR_ARTIFACT);
+  // An empty clippy.txt is not stored: cargo stopped before it built anything and said why on stderr, which findingsOf turns
+  // into a finding. A missing clippy.txt after cargo got as far as compiling (it finished, or its build failed) was dropped
+  // (over the size cap, or the task's artifact budget was used up), so its diagnostics are lost and the stderr has none to report.
+  if (clippy === null && clippyErr === null) return { kind: "infra-failed", reason: "the lint task returned no clippy output" };
+  if (clippy === null && CARGO_BUILT.test((clippyErr ?? "").replace(ANSI, ""))) return { kind: "infra-failed", reason: "the lint task's clippy output was not returned although cargo got as far as building" };
+  const findings = [...formatErrorFindings(await artifactText(db, taskId, FORMAT_ERR_ARTIFACT) ?? ""), ...findingsOf(clippy ?? "", clippyErr ?? "", o.against ?? patch)];
   return { kind: "result", formatDiff: fmt && fmt.trim() ? gitFormatDiff(fmt) : null, findings };
 }

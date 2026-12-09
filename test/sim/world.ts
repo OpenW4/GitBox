@@ -59,7 +59,8 @@ export function recordingCore(): SimCore & { events: Event[]; requests: Request[
 }
 
 /** One write that reached GitHub, or a notice to a person. `head` is the head it was made at, where it names one. */
-export type Write = { at: string; item: ItemKey | null; kind: string; as: string | null; head?: string; detail?: string };
+/** `askedBy`: on a push, the person who asked for its task (a person's work pushes beside an open question). */
+export type Write = { at: string; item: ItemKey | null; kind: string; as: string | null; head?: string; detail?: string; askedBy?: string };
 
 export type RepoSim = {
   name: string;

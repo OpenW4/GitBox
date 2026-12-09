@@ -15,7 +15,8 @@
 // the instance's database) for what only the instance knows: who started or approved the item, its owner statements, its
 // repo's guidance and prompt edits, AutoCraft's own logins (whose comments the review leaves out) and the maintainers.
 // `--item-state` also takes its parts and open question, which are usually what earlier reviews left. `--variant` sets
-// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant.
+// review_variant (src/task/review/variant.ts) after the facts' settings, so the review runs that variant; a value that names
+// no variant is refused before the run starts.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
@@ -104,7 +105,7 @@ const [
   { connectDb }, { queryDb }, { reloadRepoOwners }, { Client, ONE_QUERY, writeItemNode }, { writeSetting }, { createEnv }, { createWorkspace, execWs, moveWorkspace },
   { sourceArchive }, { workspaceEnv }, { POD_UID }, { WS_POD_PATH }, { WorkspaceSession, WORKSPACE_SERVER }, { addWorkspaceCalls }, { callTaskTool, TASK_TOOLS },
   { mcpReply }, { acceptsEvents, progressTokenOf, toolWaiter }, { writeSnapshot, snapshotFile }, { updateSession }, session, { workspaceCallBundle },
-  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule,
+  { reviewKind }, { reviewContext, reviewContextDeps }, { placeInputs, PR_DIFF_PATH }, { InfraError }, { cachedDiff }, helperModule, { variantOf },
 ] = await Promise.all([
   import("../src/db/open.ts"), import("../src/db/query-db.ts"), import("../src/repos.ts"), import("../src/mirror.ts"), import("../src/data/control/index.ts"),
   import("../src/build/envs.ts"), import("../src/build/workspaces.ts"), import("../src/build/workspace-launch.ts"), import("../src/build/workspace-pods.ts"),
@@ -112,8 +113,16 @@ const [
   import("../src/remote/tools.ts"), import("../src/dash/mcp/index.ts"), import("../src/dash/mcp/progress.ts"), import("../src/itemtools/snapshot.ts"),
   import("../src/data/task/index.ts"), import("../src/task/session.ts"), import("../src/build/workspace-call.ts"), import("../src/task/kinds/review.ts"),
   import("../src/task/review/context.ts"), import("../src/task/workspace.ts"), import("../src/effects/infra.ts"), import("../src/task/review/diff.ts"),
-  import("../worker/autocraft.mjs"),
+  import("../worker/autocraft.mjs"), import("../src/task/review/variant.ts"),
 ]);
+// The review falls back to auto on a value that names no variant; an eval run must not, so a bad --variant stops here.
+if (a.variant !== undefined) {
+  const v = variantOf(a.variant);
+  if ("error" in v) {
+    console.error(`--variant: ${v.error}\n${usage}`);
+    process.exit(2);
+  }
+}
 type Task = import("../src/task/contract.ts").Task;
 type TaskRun = import("../src/task/contract.ts").TaskRun;
 type RunEnd = import("../src/task/contract.ts").RunEnd;
@@ -288,7 +297,7 @@ let fetched = "";
 // ---- the MCP servers the session's harness reaches, as the dashboard serves them for a lease ------------------------------
 
 const secret = randomBytes(24).toString("hex");
-let lease: { id: number; runId: number | null; login: string; servers: string[]; mounts: []; referenceRepo: null } | null = null;
+let lease: { id: number; runId: number | null; login: string; servers: string[]; mounts: []; referenceRepo: null; repo: string | null } | null = null;
 const TICK_MS = 15_000;
 
 async function workCall(tool: unknown, args: unknown, opts: { signal: AbortSignal; tick: () => void }): Promise<WorkspaceToolResult> {
@@ -373,7 +382,7 @@ async function turn(o: TurnRequest): Promise<TurnReply> {
   const taskDir = mkdtempSync(join(RUN, "task", `call-${b.callId}-`));
   const mcpFile = join(taskDir, "mcp.json");
   writeFileSync(mcpFile, JSON.stringify(helper.mcpConfig(mcpUrl, b.mcpServers, secret)), { mode: 0o600 });
-  lease = { id: b.callId, runId: o.run.id, login: o.run.runner!.login, servers: b.mcpServers, mounts: [], referenceRepo: null };
+  lease = { id: b.callId, runId: o.run.id, login: o.run.runner!.login, servers: b.mcpServers, mounts: [], referenceRepo: null, repo: o.task.item.repo };
   const c = adapter.command({ bundle: b, model, bin, token: tok.token, mounts: [], taskDir, mcpFile, sessionDir, ...(parent && { resumeId: parent.sessionId }), lease: { server: mcpUrl, secret } });
   const started = Date.now();
   log(`turn ${b.callId}: ${model}, effort ${p.effort}${parent ? `, resuming call ${b.resume!.parentCallId}` : ""}`);
@@ -419,12 +428,13 @@ const deps: import("../src/task/session.ts").SessionDeps = {
     ownerStatements: async () => facts?.ownerStatements ?? [],
     parts: async () => (a["item-state"] ? facts?.parts ?? [] : []),
     question: async () => (a["item-state"] ? facts?.question ?? null : null),
-    reference: () => false,
+    reference: async () => false,
     quiet: async () => false,
     ...(prDiff && { prDiff }),
   },
 };
 gaps.push(
+  "The replay has no downstream consumers: its scratch database has no repo_deps rows, so the review gets no Downstream consumers section and no consumer_uses tool, and cannot report `breaks`, though production's review of a repo that other tracked repos depend on does.",
   "The workspace is a container on this machine (same toolchain image, user, environment, read-only root and no network) in place of a pod: the tree sits at /work/src (production's CI layout and its warm target, compile cache and opt-level config for the repo's own crates are not set up), the target and cargo home persist per repo across replays, crates are fetched at seed with network instead of through the crate mirror, the fetch_dependencies tool cannot run, and CPU and memory are this run's limits.",
   "The harness is the Task Runner's Claude Code with its sandbox and login, started directly: no claim, lease or heartbeats, and only the cap and idle limits apply (the dashboard's call deadlines and give-back rules do not).",
 );

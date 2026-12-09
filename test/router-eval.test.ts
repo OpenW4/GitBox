@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readingRuns, routeMessage, type ReadContext, type ReadDeps, type ReadText } from "../src/commands/read.ts";
+import { readingRuns, routeMessage, type ReadContext, type ReadDeps, type Reading, type ReadText } from "../src/commands/read.ts";
 import { classifyText } from "../src/commands/classify.ts";
-import { planRisk, type RunPlan } from "../src/commands/plan.ts";
+import { parse } from "../src/commands/parse.ts";
+import { describePlan, planCommands, planFromReply, planRisk, type RunPlan } from "../src/commands/plan.ts";
 import { loadCases, loadRecording, replay, report, runCase, score, type CaseResult } from "../scripts/router-eval.ts";
 
 test("the router eval set, on the recorded Jev and Haiku answers, runs no wrong merge or close and mostly reads right", async (t) => {
@@ -41,12 +42,21 @@ const ctx: ReadContext = {
   ask: { ref: "photocraft#812", message: "", items: [{ ref: "photocraft#812", kind: "pull request", work: "waiting" }] }, quiet: false, asks: true,
   choice: [{ kind: "pr", live: true, held: false, approved: false, rec: null, parts }],
 };
-const route = async (text: string, plan: RunPlan, jev: number | null, dist: Record<string, number> | null = null, c: ReadContext = ctx): Promise<{ ran: boolean; scored: boolean }> => {
+const routed = async (text: string, plan: RunPlan, jev: number | null, dist: Record<string, number> | null = null, c: ReadContext = ctx): Promise<{ ran: boolean; scored: boolean; reading: Reading | null }> => {
   let scored = false;
   const deps: ReadDeps = { choose: async () => dist, translate: async () => ({ plan, confidence: 0.99 }), score: async () => { scored = true; return jev; } };
   const read: ReadText = { text, own: [ITEM], named: false, repo: "photocraft", deps };
   const r = (await routeMessage(null as never, "mira", read, { ...c, ask: { ...c.ask, message: text } })).reading;
-  return { ran: !!r && readingRuns(r, read), scored };
+  return { ran: !!r && readingRuns(r, read), scored, reading: r };
+};
+const route = async (...a: Parameters<typeof routed>): Promise<{ ran: boolean; scored: boolean }> => {
+  const { ran, scored } = await routed(...a);
+  return { ran, scored };
+};
+/** An issue nobody started, as the router sees it. */
+const issueCtx: ReadContext = {
+  ask: { ref: "photocraft#812", message: "", items: [{ ref: "photocraft#812", kind: "issue", work: "not started" }] }, quiet: false, asks: true,
+  choice: [{ kind: "issue", live: false, held: false, approved: false, rec: null, parts: [] }],
 };
 const skills = (...s: { skill: "review" | "merge" | "fix-up" | "fix" | "hold" | "close"; instructions?: string; parts?: number[] }[]): RunPlan => ({ kind: "skills", skills: s, weight: null });
 
@@ -94,6 +104,49 @@ test("on an item approved for merge, an answer to a task's question that names t
   };
   for (const text of ["Remove the old API, but don't merge yet", "Remove the old API and leave the merge to me", "Remove the old API. I will merge it myself."]) assert.equal(await answer(text), false, text);
   assert.equal(await answer("Keep main's version of the old API and resolve the merge conflicts around it"), true);
+});
+
+test("a wait for named items in other words is an after step beside the goal work: it runs as the typed after does, and only beside goal work on items the message names", async () => {
+  const text = "review, implement and merge after issue 443";
+  const after: RunPlan = { kind: "skills", skills: [{ skill: "review" }, { skill: "implement" }, { skill: "merge" }, { skill: "after", targets: ["#443"] }], weight: null };
+  const r = await routed(text, after, 0.97, null, issueCtx);
+  assert.equal(r.ran, true);
+  assert.deepEqual(planCommands(r.reading!.plan, { repo: "photocraft" }), [{ word: "implement", thenMerge: true, reviewFirst: true }, { word: "after", on: [{ repo: "", number: 443 }] }]);
+  // after alone, after an item the message does not name, and after beside a close are no plans: Jev is not even asked.
+  assert.deepEqual(await route(text, { kind: "skills", skills: [{ skill: "after", targets: ["#443"] }], weight: null }, 0.99, null, issueCtx), { ran: false, scored: false });
+  assert.equal((await route(text, { ...after, skills: [...after.skills.slice(0, 3), { skill: "after", targets: ["#444"] }] }, 0.99, null, issueCtx)).scored, false);
+  assert.equal((await route("close it after issue 443", { kind: "skills", skills: [{ skill: "close" }, { skill: "after", targets: ["#443"] }], weight: null }, 0.99, null, issueCtx)).scored, false);
+  // Without the after step the wait is still a condition the plan does not meet, and a wait for other items or a time still doubts it.
+  assert.equal((await route(text, { ...after, skills: after.skills.slice(0, 3) }, 0.99, null, issueCtx)).ran, false);
+  assert.equal((await route(`${text} and Friday`, after, 0.99, null, issueCtx)).ran, false);
+  for (const more of ["is merged and I approve", "is merged on Friday", "is reverted", "fails"]) assert.equal((await route(`${text} ${more}`, after, 0.99, null, issueCtx)).ran, false, more);
+  assert.equal((await route(`${text} is merged, please.`, after, 0.99, null, issueCtx)).ran, true);
+  // Another repo's #443 is not the item's own.
+  assert.equal((await route("review, implement and merge after lib#443", after, 0.99, null, issueCtx)).scored, false);
+  // The plan as a person would type it reads back as the same wait, and the reply JSON carries its items.
+  const typed = parse(describePlan(after));
+  assert.ok(typed.kind === "commands" && typed.parts.some((p) => p.word === "after" && p.on.length === 1 && p.on[0]!.number === 443 && p.on[0]!.repo === null), describePlan(after));
+  // A repo written by name alone is typed with its owner, and a bare ignore target with the item's repo.
+  const other: RunPlan = { kind: "skills", skills: [{ skill: "implement" }, { skill: "ignore", target: "#450" }, { skill: "after", targets: ["lib#12"] }], weight: null };
+  const written = describePlan(other, 200, { repo: "photocraft", slug: (name) => `acme/${name}` });
+  const back = parse(written);
+  assert.ok(back.kind === "commands" && back.parts.some((p) => p.word === "after" && p.on[0]!.repo === "acme/lib") && back.parts.some((p) => p.word === "ignore"), written);
+  // A fix in the person's words reads back as that fix alone, held: no fix-up beside it.
+  const fix = describePlan({ kind: "skills", skills: [{ skill: "fix", instructions: "rename x" }, { skill: "after", targets: ["#443"] }], weight: null });
+  const read = parse(fix);
+  assert.ok(read.kind === "commands" && read.parts.some((p) => p.word === "after") && !read.parts.some((p) => p.word === "fix-up"), fix);
+  const reply = planFromReply(JSON.stringify({ kind: "skills", skills: [{ skill: "implement" }, { skill: "after", targets: ["#443", "lib#12", "#443"] }], weight: null, confidence: 0.9 }));
+  assert.deepEqual(reply?.plan.kind === "skills" && reply.plan.skills[1], { skill: "after", targets: ["#443", "lib#12"] });
+});
+
+test("on an issue, going on without an item it waits for is ignore of that item", async () => {
+  const ignore = (target: string): RunPlan => ({ kind: "skills", skills: [{ skill: "ignore", target }], weight: null });
+  const r = await routed("go on without #450", ignore("#450"), 0.97, null, issueCtx);
+  assert.equal(r.ran, true);
+  assert.deepEqual(planCommands(r.reading!.plan, { repo: "photocraft" }), [{ word: "ignore", target: "photocraft#450" }]);
+  assert.equal((await route("go on without #450", ignore("#451"), 0.99, null, issueCtx)).scored, false);
+  for (const target of ["#450", "photocraft#450"]) assert.equal((await route("go on without issue 450", ignore(target), 0.97, null, issueCtx)).ran, true, target);
+  assert.equal((await route("go on without #450 on Friday", ignore("#450"), 0.99, null, issueCtx)).ran, false);
 });
 
 test("drops alone answer the open question with the rest of its recommendation, so they carry its merge's risk", () => {

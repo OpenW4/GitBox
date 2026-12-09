@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.2";
+export const HELPER_VERSION = "1.16.4";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -937,6 +937,9 @@ export function withStreamInput(args) {
   return out;
 }
 
+/** The stop reasons of an assistant message that ends claude's turn: no tool call follows it in that turn. @type {Set<unknown>} */
+const CLAUDE_FINAL_STOP_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens", "refusal"]);
+
 /** A user message as claude's stream-json input reads it. @type {SteerInput} */
 export const claudeSteer = {
   message: (text) => `${JSON.stringify({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null })}\n`,
@@ -945,10 +948,11 @@ export const claudeSteer = {
     if (!line.startsWith("{")) return false;
     try { const e = JSON.parse(line); return e?.type === "system" && e.subtype === "init"; } catch { return false; }
   },
-  // The main session's assistant message that ends its turn; a subagent's (a string parent_tool_use_id) does not end the run.
+  // The main session's assistant message that ends its turn: one with a final stop reason (CLAUDE_FINAL_STOP_REASONS). tool_use and
+  // pause_turn do not end it, and a subagent's message (a string parent_tool_use_id) does not end the run.
   turnEnded: (line) => {
-    if (!line.startsWith("{") || !line.includes('"end_turn"')) return false;
-    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && e.message?.stop_reason === "end_turn"; } catch { return false; }
+    if (!line.startsWith("{") || !line.includes('"stop_reason"')) return false;
+    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && CLAUDE_FINAL_STOP_REASONS.has(e.message?.stop_reason); } catch { return false; }
   },
   // The main session's text with no tool call and no stop reason, as claude streams it with stdin open: maybe the end of its turn.
   turnQuiet: (line) => {
@@ -5848,6 +5852,10 @@ const repoWhy = (has) => (has.has("my_items")
   ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
   : "the server did not offer it");
 /** @param {Set<string>} has */
+const steerStatusWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to every repository the call names (a call that names no repository: operators only), read a model call's steer messages, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  : "the server did not offer it");
+/** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
 
 // The permission each command's help names. Every server command also needs a credential with Agent access.
@@ -5876,7 +5884,8 @@ export const CLI_COMMANDS = [
   { path: ["calls"], tool: "list_model_calls", usage: "", summary: "model calls waiting for a Task Runner, and why each waits", why: () => LOCAL_WHY, needs: N_LOCAL },
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy, needs: N_MAINT, example: `autocraft calls pick 123` },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
-  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered; `autocraft steer-status <call>` shows later whether it was delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer-status"], tool: "model_call_steers", args: ["id"], usage: "<call>", summary: "the messages sent to a model call, each with its seq, sender, created and delivered times and state: delivered, pending (its lease has not ended; a lost lease reads pending until the lease expiry ends it) or not delivered (that lease ended first; it is never sent again)", why: steerStatusWhy, needs: N_STEER, example: `autocraft steer-status 4711` },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --manual-only off` },
@@ -5909,6 +5918,7 @@ export const CLI_COMMANDS = [
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved", example: `autocraft items` },
   { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words", example: `autocraft items search --repo designcraft --view waiting` },
+  { path: ["items", "export"], tool: "export_items", jsonFormat: true, usage: "--repo R [--since T] [--cursor C] [--format json]", summary: "every open issue and PR of a repository, plus those closed or merged since T (a day, or an ISO time with Z or an offset), up to 1,000 per page with the facts a dashboard shows; --json prints the JSON alone", example: `autocraft items export --repo designcraft --since 2026-12-01T00:00:00Z --json` },
   { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older", example: `autocraft items show designcraft#1557` },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you", example: `autocraft commands` },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
@@ -5916,13 +5926,13 @@ export const CLI_COMMANDS = [
   { path: ["repos", "fix-red-main"], tool: "set_fix_red_main", args: ["repo", "on"], usage: "<repo> on|off", summary: "approve or revoke Fix red main for a repository", why: repoWhy, needs: N_REPO, example: `autocraft repos fix-red-main designcraft on` },
   { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy, needs: N_REPO, example: `autocraft repos optional-check designcraft Lint on` },
   { path: ["repos", "build-feature"], tool: "set_build_feature", args: ["repo", "feature", "on"], usage: "<repo> <feature> on|off", summary: "switch a build feature for a repository", why: repoWhy, needs: N_REPO },
-  { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's merge train settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
-  { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's merge queue dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
+  { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's landing queue settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
+  { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's landing queue dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
   { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy, needs: N_REPO },
   { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
-  { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, merge trains, queues and service" },
-  { path: ["monitor"], tool: "monitor", jsonFormat: true, usage: "[--repo R] [--since T] [--json]", summary: "what is wrong right now and where: current problems ranked by impact, merge train lines and capacity, with --json the report as JSON (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },
+  { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, landing queues, other queues and service" },
+  { path: ["monitor"], tool: "monitor", jsonFormat: true, usage: "[--repo R] [--since T] [--json]", summary: "what is wrong right now and where: current problems ranked by impact, landing queue lines and capacity, with --json the report as JSON (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
   { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
   { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },
@@ -6416,7 +6426,7 @@ const LOCAL_TAIL = [
 /** The help topic of each server command group; groups not named here are in "admin". */
 const GROUP_TOPIC = /** @type {Record<string, string>} */ ({
   do: "items", skill: "items", withdraw: "items", item: "items", history: "items", notes: "items", items: "items", commands: "commands",
-  queue: "queue", workspace: "workspaces", repos: "repos", prompts: "prompts", calls: "runner", steer: "runner", settings: "runner",
+  queue: "queue", workspace: "workspaces", repos: "repos", prompts: "prompts", calls: "runner", steer: "runner", "steer-status": "runner", settings: "runner",
 });
 
 /**
@@ -6516,7 +6526,7 @@ Exit codes
   (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
   code. items search exits 0 with no results.`;
 
-const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
+const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
 const COMMAND_WORDS = `Write them as you would on GitHub. A command runs only on an unambiguous instruction; otherwise
 nothing runs and the reply says what AutoCraft understood.
@@ -6664,7 +6674,7 @@ function commandHelp(words) {
   };
   const subs = docs.filter((c) => !shown.includes(c) && c.path.length > used);
   return [shown.map(block).join("\n\n"), ...(subs.length ? ["", `More under ${shown[0].path.slice(0, used).join(" ")}:`, ...subs.map((c) => `  ${usageOf(c)}`)] : []),
-    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor`: the report as JSON). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
+    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
 }
 
 /** `help [<topic> | <command> | --all]`. @param {string[]} words */
@@ -6859,4 +6869,4 @@ export async function main(argv) {
 const self = fileURLToPath(import.meta.url);
 let direct = false;
 try { direct = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(self); } catch { /* imported */ }
-if (direct) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+if (direct) void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });

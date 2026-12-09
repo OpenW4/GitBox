@@ -25,11 +25,18 @@ const evidenceOf = (text: string): string[] => {
 
 async function rows(db: Db, f: { active?: boolean; keys?: string[] }): Promise<Map<string, TripRow>> {
   if (f.keys && !f.keys.length) return new Map();
-  const q = queryDb(db);
-  const found = await q.all(q.k.selectFrom("main.stage_trips").select(["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by"])
+  return tripsOf(await queryDb(db).all(tripsQuery(db, f)));
+}
+
+/** The trips' rows, oldest first: loadTrips's statement, for a reader that runs it inside a larger one. */
+export const tripsQuery = (db: Db, f: { active?: boolean; keys?: string[] }) =>
+  queryDb(db).k.selectFrom("main.stage_trips").select(["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by"])
     .$if(f.active !== undefined, (b) => b.where("active", "=", f.active ? 1 : 0))
-    .$if(!!f.keys, (b) => b.where(kx.inList(db, "stage", f.keys!))).orderBy("tripped_at").orderBy("stage"));
-  return new Map(found.map((r) => [r.stage, { stage: r.stage, active: r.active === 1, reason: r.reason, evidence: evidenceOf(r.evidence), trippedAt: r.tripped_at, clearedAt: r.cleared_at, clearedBy: r.cleared_by }]));
+    .$if(!!f.keys, (b) => b.where(kx.inList(db, "stage", f.keys!))).orderBy("tripped_at").orderBy("stage");
+
+/** The trips of tripsQuery's rows, by breaker. */
+export function tripsOf(found: readonly { stage: string; active: number; reason: string; evidence: string; tripped_at: string; cleared_at: string | null; cleared_by: string | null }[]): Map<string, TripRow> {
+  return new Map(found.map((r) => [r.stage, { stage: r.stage, active: Number(r.active) === 1, reason: r.reason, evidence: evidenceOf(r.evidence), trippedAt: r.tripped_at, clearedAt: r.cleared_at, clearedBy: r.cleared_by }]));
 }
 
 /** Active trips by default (`active: false` gives the cleared ones), oldest first; `keys` limits them to those breakers. */

@@ -6,7 +6,7 @@
 // queue's interval. workspace_calls is in no change topic, so the relay's writes never wake the planner.
 import { holderId, mayTakeOver } from "./holder.ts";
 import { allocation } from "../agents/call.ts";
-import type { Db } from "../db/index.ts";
+import type { Db, Subscription } from "../db/index.ts";
 import {
   addWorkspaceCalls, callWorkspaceId, claimQueuedCalls, countKeptImages, loadCallResult, loadFailedRunOf, loadRunningCalls, loadRunShells, loadWorkspaceCallSince, loadWorkspaces, markCalls, pruneWorkspaceImageBatch, refuseQueuedCalls, stubbedImages, stubImages as stubRows,
 } from "../data/build/index.ts";
@@ -88,25 +88,29 @@ export const STOPPED_STREAK = 3;
 /**
  * Whether the workspace stopped answering a model call whose tool calls, in order, are `rows`: its last STOPPED_STREAK calls
  * all failed in the workspace's infrastructure (the pod, the exec connection to it, or no job serving it; marked `infra` on the
- * row). Returns the last failure's text and the layer that failed: `cluster` when every one of them is marked so (their exec into
- * the pod never started: the cluster's exec), else `workspace`; null when the workspace did not stop.
+ * row). Returns the last failure's text and the layer that failed, null when the workspace did not stop. The layer is always
+ * `workspace`, also when every one of the calls' execs into the pod never started (rows marked `layer: "cluster"`): that layer's
+ * check runs a command in the pod, so it sees an exec outage that the cluster's check (listing pods, an access review) passes.
+ * fetch_dependencies calls that failed in AutoCraft's infrastructure are left out (they are dependencyFetchDown's), so they
+ * neither make nor break a streak; a fetch that worked still breaks one.
  */
-export function workspaceStopped(rows: readonly { result: string | null }[]): { text: string; layer: "workspace" | "cluster" } | null {
-  if (rows.length < STOPPED_STREAK) return null;
-  const tail = rows.slice(-STOPPED_STREAK).map((r) => {
+export function workspaceStopped(rows: readonly { tool?: string; result: string | null }[]): { text: string; layer: "workspace" } | null {
+  const parsed = rows.map((r) => {
     try {
-      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown; layer?: unknown };
-      return o.infra === true && typeof o.text === "string" ? { text: o.text, cluster: o.layer === "cluster" } : null;
+      const o = JSON.parse(r.result ?? "") as { infra?: unknown; text?: unknown };
+      return { tool: r.tool, infra: o.infra === true && typeof o.text === "string" ? o.text : null };
     } catch {
-      return null;
+      return { tool: r.tool, infra: null };
     }
-  });
+  }).filter((r) => !(r.tool === "fetch_dependencies" && r.infra !== null));
+  if (parsed.length < STOPPED_STREAK) return null;
+  const tail = parsed.slice(-STOPPED_STREAK).map((r) => r.infra);
   if (!tail.every((t) => t !== null)) return null;
-  return { text: tail.at(-1)!.text, layer: tail.every((t) => t.cluster) ? "cluster" : "workspace" };
+  return { text: tail.at(-1)!, layer: "workspace" };
 }
 
 /** workspaceStopped over the tool calls that model call `callId`'s own leases made in workspace `workspaceId`. */
-export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" | "cluster" } | null> {
+export async function workspaceStoppedFor(db: Db, workspaceId: number, callId: number): Promise<{ text: string; layer: "workspace" } | null> {
   return workspaceStopped((await loadWorkspaceCallSince(db, workspaceId, callId, OWN_CALLS, { own: true })).stats);
 }
 
@@ -346,7 +350,8 @@ export class WorkspaceRows {
   /**
    * Claims with `claim` (in one transaction: a call claimed by a pass that then fails would stay running with nothing that runs
    * it) and starts the rows; `callOf` names the model call of a run. `siblingOf` says whether a model call is a read-only
-   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). The claim writes `deadlineAt` on the
+   * sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call); a check that throws counts as not a
+   * sibling, since every claimed row must be started. The claim writes `deadlineAt` on the
    * rows it claims: the call's wait limit (WAIT_LIMIT) and CALL_GRACE_MS, which the session moves on once the call's exec starts.
    * Each row waits for the kill of an earlier run's shells within its own wait limit, so nothing here waits for an exec.
    */
@@ -374,7 +379,12 @@ export class WorkspaceRows {
     const before = this.#stopping ?? undefined;
     for (const r of parsed) {
       const call = r.runId === null ? undefined : callOf(r.runId);
-      const sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      let sibling = false;
+      try {
+        sibling = call !== undefined && siblingOf !== undefined && await siblingOf(call);
+      } catch {
+        // A claimed row must start: one whose check failed runs as the workspace's own call's, waiting for the seed's fetch.
+      }
       this.#run(r.id, r.tool, r.parsed, { waitUntil, before, sibling });
     }
   }
@@ -468,7 +478,9 @@ export class WorkspaceServer {
   /** The call is a read-only sibling's, whose tool calls do not wait for the seed's fetch (WorkspaceSession.call). */
   readonly sibling: boolean;
   readonly #rows: WorkspaceRows;
-  #sub: { off(): void } | null = null;
+  #sub: Subscription | null = null;
+  /** Called when a serve on a tool call's wake failed: the caller's next read of the call serves it (src/remote/calls.ts awaitCall). */
+  onMissed: (() => void) | null = null;
 
   private constructor(db: Db, callId: number, workspaceId: number, session: ToolSession, sibling: boolean) {
     this.db = db;
@@ -489,13 +501,18 @@ export class WorkspaceServer {
     if (!ws) return null;
     const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id), ws.sibling);
     await s.#rows.takeOver((await loadRunningCalls(db, ws.id, callId)).filter((r) => mayTakeOver(r.held_by)));
-    s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => { /* the next poll serves */ }); });
+    s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => s.onMissed?.()); });
     return s;
   }
 
   /** Calls still running on the session. */
   get running(): number {
     return this.#rows.running;
+  }
+
+  /** Whether the workspace's tool calls reach this server by their wake now (CALL_CHANNEL); while false its caller polls for them. */
+  listening(): boolean {
+    return this.#sub?.listening() ?? false;
   }
 
   async serve(): Promise<void> {

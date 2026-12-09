@@ -12,7 +12,7 @@ import { writeSetting } from "../src/data/control/index.ts";
 import { createToken } from "../src/dash/mcp/tokens.ts";
 import { insertRun, insertTask, loadSteerRecord, loadTask, moveTask, noteRun } from "../src/data/task/index.ts";
 import { unlease } from "../src/data/runners/calls-unlease.ts";
-import { claimCall, enqueueCall, leaseHeartbeat, parseClaim, submitCall, type Caller } from "../src/remote/calls.ts";
+import { claimCall, enqueueCall, leaseHeartbeat, parseClaim, STEER_HELPER, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, STEER_TEXT_MAX, type TaskBundle } from "../src/remote/protocol.ts";
 import { steerState } from "../src/remote/steer.ts";
 import type { Task } from "../src/task/contract.ts";
@@ -46,7 +46,7 @@ let claims = 0;
 /** A call of the review, leased by a Task Runner (protocol 5: one that cannot steer); with `ws`, a sibling bound to that workspace. */
 async function leased(o: { protocol?: number; ws?: number } = {}): Promise<{ id: number; secret: string }> {
   const id = await enqueueCall(db, { promptId: "review.opus", promptVersion: "1", tier: "top", effort: "medium", askedModel: "opus", items: [item], level: 2, maxAttempts: 3, bundle });
-  const body = { requestId: `review-steer-${String(++claims).padStart(4, "0")}`, protocol: o.protocol ?? PROTOCOL_VERSION, helperVersion: "1.16.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true };
+  const body = { requestId: `review-steer-${String(++claims).padStart(4, "0")}`, protocol: o.protocol ?? PROTOCOL_VERSION, helperVersion: STEER_HELPER, harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true };
   const l = (await claimCall(db, caller, parseClaim(body), async () => true)).lease!;
   assert.equal(l.id, id);
   if (o.ws !== undefined) await db.run(db.k.updateTable("remote_calls").set({ workspace_id: o.ws }).where("id", "=", id));
@@ -181,7 +181,7 @@ test("a call run again on a later lease did not read the message its first lease
   // The lease ends and the call goes back to the queue: the next lease starts from the original bundle, with no note.
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(await unlease(db, { id: call.id, runId: null, hash }, "the runner gave it back", Date.now()));
-  const body = { requestId: `review-steer-again-${call.id}`, protocol: PROTOCOL_VERSION, helperVersion: "1.16.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true };
+  const body = { requestId: `review-steer-again-${call.id}`, protocol: PROTOCOL_VERSION, helperVersion: STEER_HELPER, harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" }, steer: true };
   const again = (await claimCall(db, caller, parseClaim(body), async () => true)).lease;
   assert.ok(again && again.id === call.id, "the same call is leased again");
   await end(again.secret);
@@ -200,6 +200,14 @@ test("a follow-up that falls back to a fresh call, and a failed read of the reco
   assert.equal(asked[0]!.prompt, "Review the pull request.");
   assert.ok(asked[0]!.fresh?.startsWith("Review the pull request.") && asked[0]!.fresh.includes(NEW_COMMITS_PATH), "the fallback call is told");
   assert.equal(await tracker.steeredTo(), B);
+
+  // A call taken back after a restart, queued before the steer record, falls back too: the fresh call gets the note and counts.
+  const idle = await review({ calls: false });
+  await steerReview(db, idle.task.id, B, deps().d);
+  const resumed = steerTracker(db, idle.task, idle.run.id);
+  await resumed.wrap(seen)({ ...turnOf(idle.task, idle.run), adopt: "900009" });
+  assert.ok(asked[1]!.freshNote?.includes(NEW_COMMITS_PATH), "the fallback call of a call taken back is told");
+  assert.equal(await resumed.steeredTo(), B);
 
   // A record that cannot be read when a turn ends is not covered, though a read at the run's end works.
   let broken = false;

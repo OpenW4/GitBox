@@ -40,7 +40,10 @@ export const WORKER_LAG_MAX_MS = 500;
  */
 export const HOST_YIELD_MS = 100;
 export const HOST_YIELD_MAX_MS = 1_000;
-/** Longest wait at a stop for the workspace host to give its serve leases up. */
+/**
+ * Longest wait at a stop for the workspace host to give its serve leases up; then, once the jobs have ended, as long again for
+ * the database's after-commit work left running in the background (Db.settled).
+ */
 export const HOST_CLOSE_MS = 5_000;
 
 export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
@@ -93,9 +96,14 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   const hostStop = new AbortController();
   let host: WorkspaceHost | null = null;
   // A stop of the worker stops each job as SIGTERM stopped a job's process, and gives up the serve leases of the workspaces it
-  // hosts where nothing runs, so other workers take them at once; the worker exits once all its jobs have ended and the leases
-  // are given up.
-  process.once("SIGTERM", () => {
+  // hosts where nothing runs, so other workers take them at once. Once all its jobs have ended and the leases are given up, it
+  // waits up to HOST_CLOSE_MS for the after-commit work its jobs' writes left running in the background (re-checks of freed
+  // workspaces, a gate's build cancel, an item's re-step), which the exit would lose, then exits. The pool signals a retiring or
+  // restarting worker again at each check, and once more at its close: a stop already under way ignores those.
+  let stopping = false;
+  process.on("SIGTERM", () => {
+    if (stopping) return;
+    stopping = true;
     hostStop.abort();
     let closed = false;
     let timer: NodeJS.Timeout | undefined;
@@ -105,9 +113,24 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
       new Promise<void>((r) => { timer = setTimeout(r, HOST_CLOSE_MS); }),
     ]).then(() => { clearTimeout(timer); closed = true; });
     for (const r of jobs.values()) void r.job.stop();
-    const leave = setInterval(() => { if (!jobs.size && closed) process.exit(0); }, 100);
+    const leave = setInterval(() => {
+      if (jobs.size || !closed) return;
+      clearInterval(leave);
+      void settleThenExit();
+    }, 100);
     leave.unref();
   });
+  const settleThenExit = async (): Promise<void> => {
+    let limit: NodeJS.Timeout | undefined;
+    const settled = await Promise.race([
+      // Nothing to wait for when the database never opened. settled() never rejects: each callback's error is logged.
+      (db?.settled() ?? Promise.resolve()).then(() => true),
+      new Promise<boolean>((r) => { limit = setTimeout(() => r(false), HOST_CLOSE_MS); }),
+    ]);
+    clearTimeout(limit);
+    if (!settled) console.error(`worker: the database's after-commit work still runs ${HOST_CLOSE_MS / 1000} s after the jobs ended; exiting without it`);
+    process.exit(0);
+  };
 
   db = await openDb();
   const opened = db;

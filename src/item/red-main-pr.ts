@@ -106,7 +106,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
   const run = o.exec ?? realExec;
   const root = o.root ?? fixupDir();
   let client: Querier | undefined;
-  const querier = o.querier ?? (() => (client ??= new Client(1000)));
+  const querier = o.querier ?? (() => (client ??= new Client(1000, undefined, { waits: false })));
   const w = (db: Db): Writer => ({ db, login: ACTOR });
 
   return {

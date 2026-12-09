@@ -17,7 +17,7 @@ export const IMAGE_TOOLS = ["screenshot", "read"];
 export const IMAGE_KEEP_MS = 30 * 24 * 3600_000;
 const PRUNE_BATCH = 200;
 const NUMERIC = ["workspace_id", "n", "run_id"] as const;
-const STUCK = { text: "failed: the process running this call ended before it finished, so its outcome is unknown; check the workspace and call it again", isError: true };
+const STUCK = { text: "failed: the process running this call ended before it finished, so its outcome is unknown; check the workspace and call it again", isError: true, infra: true };
 
 /** `created_at` (ISO text) in epoch ms, within float error; compared with a 0.5 ms margin so an equal ms counts as not before. */
 const createdMs = (eb: any) => eb(eb.parens(eb.fn("julianday", [eb.ref("created_at")]), "-", eb.lit(2440587.5)), "*", eb.lit(86400000));
@@ -63,9 +63,12 @@ export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promi
   });
 }
 
-/** Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in); returns the ids changed. Values are set as given. */
-export async function markCalls(db: Db, rows: { id: number; where?: string[]; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
-  return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set })), NUMERIC);
+/**
+ * Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in) and on `heldBy` (the
+ * holder the row must still name); returns the ids changed. Values are set as given.
+ */
+export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
+  return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set, ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }) })), NUMERIC);
 }
 
 /** True while no workspace tool host holds the workspace's serve lease (src/build/workspace-host.ts): its holder serves every call. */
@@ -123,18 +126,23 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
 }
 
 /**
- * Fails calls running past their deadline: the process that ran them died. A claimed tool call has one from its claim, then from
- * its exec; rows without a deadline are the relay's own. The rows of a running agent build (`agent-build`,
- * src/build/agent-workspaces.ts) are left: the runner that restarts decides each one (a line's start row may still run in the pod,
- * and the resumed build hands it back to the session). Returns the rows failed. A row write: a compare-and-set on each call's
- * running state, as a settle of the call is (markCalls).
+ * Fails calls running more than `marginMs` past their deadline: the process that ran them died. A claimed tool call has one from
+ * its claim, then from its exec; rows without a deadline are the relay's own. The margin must be longer than the relay's longest
+ * wait between polls of a row (src/build/workspace-relay.ts: its safety poll and keep-alive tick), so a live relay always reaches
+ * a row past its deadline first and settles it with its own `start: "relay"` result; only rows whose relay or process is gone
+ * reach this sweep, which marks them `infra`. The rows of a running agent build (`agent-build`, src/build/agent-workspaces.ts) are
+ * left: the runner that restarts decides each one (a line's start row may still run in the pod, and the resumed build hands it
+ * back to the session). Returns the ids failed, in order. A row write: a compare-and-set on each call's running state, as a settle
+ * of the call is (markCalls).
  */
-export async function failStuckCalls(db: Db, nowIso: string): Promise<number> {
+export async function failStuckCalls(db: Db, nowIso: string, marginMs: number): Promise<number[]> {
   const q = queryDb(db);
-  return (await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", nowIso)
+  const before = new Date(Date.parse(nowIso) - marginMs).toISOString();
+  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
+    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", before)
     .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
-    .returning("id"))))).length;
+    .returning("id"))));
+  return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 
 /** The state, result and deadline of one call (of the workspace when given), or null; callers wrap it in `db.fresh`. */
@@ -144,19 +152,49 @@ export async function loadCallResult(db: Db, id: number, workspaceId?: number): 
     .$if(workspaceId !== undefined, (b) => b.where("workspace_id", "=", workspaceId!)))) ?? null;
 }
 
+/** How far back, at least, countStartDeadlines reads in one step when it looks for the start of the current run of start-deadline failures. */
+export const START_DEADLINE_LOOKBACK_MS = 24 * 3600_000;
+/** Rows countStartDeadlines reads per statement while walking back. */
+const START_DEADLINE_PAGE = 500;
+
 /**
- * Tool calls that failed at a start deadline and finished at or after `sinceIso`, by where: their exec into the pod did not start
- * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). 1 statement.
+ * Tool calls that failed at a start deadline in the `windowMs` before `nowMs`, by where: their exec into the pod did not start
+ * in either try (`exec`, marked by the session), or the relay had no result by the call's deadline (`relay`). `since`: when the
+ * current run of such failures began, the oldest failure reached walking back from the newest while each is less than `windowMs`
+ * before the next; null with none in the window. The counts come from one grouped statement; the walk reads newest first in pages,
+ * in steps of max(START_DEADLINE_LOOKBACK_MS, windowMs), and goes on past a step's start only while the run does, so it ends at
+ * the first real gap however long the run is. 1 statement, plus 1 per page and step walked.
  */
-export async function countStartDeadlines(db: Db, sinceIso: string): Promise<{ exec: number; relay: number }> {
+export async function countStartDeadlines(db: Db, nowMs: number, windowMs: number): Promise<{ exec: number; relay: number; since: string | null }> {
   const q = queryDb(db);
   const start = (eb: any) => kx.jsonText(db, eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end(), "$.start");
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls")
+  const counts = await q.all(q.k.selectFrom("main.workspace_calls")
     .select((eb) => [start(eb).as("start"), eb.fn.countAll<number>().as("n")] as const)
-    .where("state", "=", "failed").where("finished_at", ">=", sinceIso).groupBy((eb) => start(eb)));
-  const out = { exec: 0, relay: 0 };
-  for (const r of rows) if (r.start === "exec" || r.start === "relay") out[r.start] = Number(r.n);
-  return out;
+    .where("state", "=", "failed").where("finished_at", ">=", new Date(nowMs - windowMs).toISOString())
+    .where((eb) => eb(start(eb), "in", ["exec", "relay"])).groupBy("start"));
+  const out = { exec: 0, relay: 0, since: null as string | null };
+  for (const c of counts) if (c.start === "exec" || c.start === "relay") out[c.start] = Number(c.n);
+  if (!out.exec && !out.relay) return out;
+  const step = Math.max(START_DEADLINE_LOOKBACK_MS, windowMs);
+  let below: number | null = null, oldestMs = NaN;
+  for (;;) {
+    const lo: number = (below ?? nowMs) - step;
+    const page = await q.all(q.k.selectFrom("main.workspace_calls").select("finished_at")
+      .where("state", "=", "failed").where("finished_at", ">=", new Date(lo).toISOString())
+      .$if(below !== null, (b) => b.where("finished_at", "<", new Date(below!).toISOString()))
+      .where((eb) => eb(start(eb), "in", ["exec", "relay"])).orderBy("finished_at", "desc").limit(START_DEADLINE_PAGE));
+    for (const r of page) {
+      if (r.finished_at === null) continue;
+      const ms = Date.parse(r.finished_at);
+      if (out.since !== null && oldestMs - ms >= windowMs) return out;
+      out.since = r.finished_at;
+      oldestMs = ms;
+    }
+    if (out.since === null) return out;
+    if (page.length === START_DEADLINE_PAGE) below = oldestMs;
+    else if (oldestMs - lo >= windowMs) return out;
+    else below = lo;
+  }
 }
 
 /** Calls of the workspace for the tool session, oldest first: by id, ids, tool, call number `n` and the build that made them (all given filters apply). */

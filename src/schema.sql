@@ -639,6 +639,7 @@ CREATE TABLE IF NOT EXISTS sync_requests (
   number INTEGER NOT NULL,
   event TEXT NOT NULL,
   requested_at TEXT NOT NULL,
+  first_at TEXT,                      -- the item's place in line and the start of its CI wait cap: the request time, kept by every later delivery until a read of the item; NULL (a row from requestReadsAfter or before the column): requested_at
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- Commands a person wrote to the GitHub App in a comment (`@<app> merge queue`, `@<app> autorepin <pr>`, src/github/commands.ts), for the runner to
@@ -1217,6 +1218,8 @@ CREATE TABLE IF NOT EXISTS build_pod_runs (
   node TEXT,                          -- the node the run was placed on; its volume binds there
   reserved_cpu_m INTEGER,             -- the run's largest stage request, held on that node for the run's life
   reserved_mem_bytes INTEGER,
+  reserved_lim_cpu_m INTEGER,         -- the run's reserved CPU and memory limits, counted against a quota on limits; null on runs of before them
+  reserved_lim_mem_bytes INTEGER,
   disruptions INTEGER NOT NULL DEFAULT 0, -- stage pods the cluster took away (preemption, eviction) and that were recreated
   replaces INTEGER NOT NULL DEFAULT 0, -- first pods no node had room for, deleted and placed again
   log_positions TEXT NOT NULL DEFAULT '{}', -- JSON {"<pod>/<container>": LogPos}: how far a running container's output reached the task log
@@ -3362,7 +3365,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
   polled_at TEXT,                     -- start of the last finished org-wide poll
   poll_missed_at TEXT,                -- start of the last poll that found changes no webhook had brought
   poll_missed TEXT,                   -- that poll's count and first items: `<n> <repo#number> ...`
-  deliveries_checked_at TEXT          -- GitHub's list of the app's webhook deliveries was checked up to here
+  deliveries_checked_at TEXT,         -- GitHub's list of the app's webhook deliveries was checked up to here
+  deliveries_failed_at TEXT           -- the last time a delivery check found a failed delivery: the next sync run polls after it
 );
 
 -- Webhook deliveries the delivery check asked GitHub to send again (src/github/deliveries.ts), by delivery GUID. GitHub keeps
@@ -3585,7 +3589,8 @@ CREATE INDEX IF NOT EXISTS ci_fixes_to_head ON ci_fixes(to_head) WHERE to_head I
 CREATE INDEX IF NOT EXISTS conflict_merges_to_head ON conflict_merges(to_head) WHERE to_head IS NOT NULL;
 
 -- The causes the hourly self-evaluation found (eval, src/eval): one row per cause key, with its evidence, the model's
--- investigation and the issue filed for it on the eval repo.
+-- investigation and the issue filed for it on the eval repo. A row keyed detector:<name> gathers the causes of one detector
+-- that misreads its records (verdict detector-wrong) into one issue (src/eval/file.ts).
 CREATE TABLE IF NOT EXISTS eval_causes (
   cause_key TEXT PRIMARY KEY,
   detector TEXT NOT NULL,
@@ -3597,7 +3602,7 @@ CREATE TABLE IF NOT EXISTS eval_causes (
   seen INTEGER NOT NULL DEFAULT 0,    -- distinct evidence ids seen in all
   investigated_at TEXT,
   investigated_seen INTEGER NOT NULL DEFAULT 0, -- seen when the last investigation was asked
-  verdict TEXT,                       -- defect | not-defect | failed
+  verdict TEXT,                       -- defect | not-defect | detector-wrong | failed
   failures INTEGER NOT NULL DEFAULT 0, -- investigations in a row without a valid reply; 3 stop the retries until new evidence
   finding TEXT,                       -- JSON: the investigation's reply as kept
   model TEXT,
@@ -4031,6 +4036,20 @@ CREATE TABLE IF NOT EXISTS item_links (
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
+
+-- Dependency links a mirror write moved, to find again once it committed (src/deps/links.ts relinkAfterMirror): stored with the
+-- write, deleted once found. The relinks chore takes the rows a process that stopped in between left behind. One row per item a
+-- write changed. Bookkeeping: no live topic.
+CREATE TABLE IF NOT EXISTS relink_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kinds TEXT NOT NULL,                -- comma list of LinkChanges parts: relinked, first-seen, head, unmerged, moved
+  head TEXT,                          -- head: the PR's new head commit
+  why TEXT,                           -- moved: the state change, for the event key
+  at TEXT NOT NULL                    -- the write's time, which the links and event keys carry
+);
+CREATE INDEX IF NOT EXISTS relink_requests_at ON relink_requests(at);
 
 -- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
 -- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.

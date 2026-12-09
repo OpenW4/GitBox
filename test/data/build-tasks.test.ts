@@ -6,8 +6,8 @@ import { queryDb } from "../../src/db/query-db.ts";
 import { TEST_PG_URL, testDatabase } from "../test-db.ts";
 import { expectFlat } from "../helpers/query-count.ts";
 import {
-  addArtifact, appendTaskLogs, claimRun, claimTasks, createTasks, finishTask, hasWarmBuild, loadArtifactFiles, loadArtifacts, loadEnvPass, loadLogTails, loadOpenTasks,
-  loadQueuedStats, loadStandaloneTasks, loadTasks, loadTaskStates, loseTasks, MAX_QUEUED, QueueFullError, reapStaleTasks, releaseClaims, savePodRuns, TaskAccessError,
+  addArtifact, appendTaskLogs, claimRun, claimTasks, createTasks, finishTask, hasWarmBuild, insertCiRun, loadArtifactFiles, loadArtifacts, loadCiStop, loadEnvPass, loadEnvs, loadLogTails, loadOpenTasks,
+  loadQueuedStats, loadStandaloneTasks, loadTaskDetail, loadTasks, loadTaskStates, loseTasks, MAX_QUEUED, QueueFullError, reapStaleTasks, releaseClaims, savePodRuns, TaskAccessError, updateCiRun,
 } from "../../src/data/build/index.ts";
 
 const T0 = "2026-01-01T00:00:00.000Z";
@@ -119,6 +119,49 @@ both("loadLogTails returns the chunks the byte-budget loop of the old code kept"
   return got.text;
 });
 
+both("loadCiStop reads every failed step of a parallel run with its own log and names the run as the stop whichever step failed", async (db) => {
+  await env(db, "w1", "remote");
+  const step = (name: string, parallel?: string) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60, ...(parallel && { parallel }) });
+  const plan = [step("lint"), step("test-a", "tests"), step("test-b", "tests"), step("doc")];
+  const result = (s: string, exitCode: number) => ({ step: s, exitCode, durationMs: 1, timedOut: false });
+  const run = async (n: number, head: string, failA: boolean): Promise<void> => {
+    const [id] = await createTasks(db, [newTask(n, { headSha: head, plan })]);
+    await claimTasks(db, "w1", [{ id: id! }], T0);
+    for (const s of ["lint", "test-a", "test-b"]) await appendTaskLogs(db, "w1", id!, s, [`${s} log ${"x".repeat(40)}\n`]);
+    await finishTask(db, "w1", id!, { results: [result("lint", 0), result("test-a", failA ? 1 : 0), result("test-b", 101)], summary: null, sandbox: null, failed: true });
+    const ci = await insertCiRun(db, { repo: "app", number: n, head, taskId: id!, at: T0 });
+    await updateCiRun(db, ci!, { state: "ended", endedAt: T0 });
+  };
+  await run(1, "b".repeat(40), true);
+  await run(2, "c".repeat(40), false);
+  const two = (await loadCiStop(db, { repo: "app", head: "b".repeat(40), checkId: null, maxBytes: 10_000 }))!;
+  assert.deepEqual(two.failed.map((f) => f.step), ["test-a", "test-b"]);
+  // Each step's text is its own log alone.
+  for (const f of two.failed) assert.deepEqual(["lint", "test-a", "test-b"].filter((s) => f.text.includes(`${s} log`)), [f.step]);
+  assert.equal(two.cut, false);
+  const later = (await loadCiStop(db, { repo: "app", head: "c".repeat(40), checkId: null, maxBytes: 10_000 }))!;
+  assert.deepEqual(later.failed.map((f) => f.step), ["test-b"]);
+  assert.ok(two.stoppedAt !== null && plan.slice(1, 3).some((s) => s.name === two.stoppedAt));
+  assert.equal(later.stoppedAt, two.stoppedAt);
+  // The steps share the cap: less than both logs together cuts the read, and what was read stays within it.
+  const whole = two.failed.reduce((n, f) => n + Buffer.byteLength(f.text), 0);
+  const capped = (await loadCiStop(db, { repo: "app", head: "b".repeat(40), checkId: null, maxBytes: whole - 1 }))!;
+  assert.equal(capped.cut, true);
+  assert.ok(capped.failed.reduce((n, f) => n + Buffer.byteLength(f.text), 0) <= whole - 1);
+  // A run with a step that has no result (a worker that stops at the first failure) is not named as the stop: the failed step keeps its own name.
+  const [skipId] = await createTasks(db, [newTask(3, { headSha: "d".repeat(40), plan })]);
+  await claimTasks(db, "w1", [{ id: skipId! }], T0);
+  await appendTaskLogs(db, "w1", skipId!, "test-a", [`test-a log ${"x".repeat(40)}\n`]);
+  await finishTask(db, "w1", skipId!, { results: [result("lint", 0), result("test-a", 1)], summary: null, sandbox: null, failed: true });
+  const skipCi = await insertCiRun(db, { repo: "app", number: 3, head: "d".repeat(40), taskId: skipId!, at: T0 });
+  await updateCiRun(db, skipCi!, { state: "ended", endedAt: T0 });
+  const skipped = (await loadCiStop(db, { repo: "app", head: "d".repeat(40), checkId: null, maxBytes: 10_000 }))!;
+  assert.equal(skipped.stoppedAt, "test-a");
+  assert.deepEqual(skipped.stoppedRun, ["test-a"]);
+  assert.deepEqual(skipped.failed.map((f) => f.step), ["test-a"]);
+  return [two, later, capped, skipped];
+});
+
 both("a task that loses its worker is requeued once, then failed; a cancelled one stays cancelled", async (db) => {
   await env(db, "w1", "remote");
   const ids = await createTasks(db, [newTask(1), newTask(2)]);
@@ -226,6 +269,52 @@ both("hasWarmBuild finds a warm producer of the head or one queued since, and no
   const got = [await hasWarmBuild(db, "app", SHA, later), await hasWarmBuild(db, "app", "b".repeat(40), later), await hasWarmBuild(db, "app", "b".repeat(40), "2025-12-31T00:00:00.000Z"), await hasWarmBuild(db, "other", SHA, later)];
   assert.deepEqual(got, [true, false, true, false]);
   return got;
+});
+
+const step = (name: string, over: Record<string, unknown> = {}) => ({ name, cmd: ["true"], network: "none" as const, timeoutSec: 60, ...over });
+/** fetch deps, then three steps that run at the same time. */
+const PARALLEL_PLAN = [step("fetch deps", { network: "fetch" }), ...["check", "test", "test:pg"].map((n) => step(n, { parallel: "ci" }))];
+/** One offline stage whose steps run one after another. */
+const SEQUENTIAL_PLAN = ["build", "test", "screenshot"].map((n) => step(n));
+const setResults = async (db: Db, id: number, steps: string[]) =>
+  await queryDb(db).run(k(db).updateTable("build_tasks").set({ results: JSON.stringify(steps.map((s) => ({ step: s, exitCode: 0, durationMs: 1, timedOut: false }))) }).where("id", "=", id));
+
+both("the environments and the task detail list every running step of a parallel run on pods and only the log's step of a sequential stage or a runtime without pods", async (db) => {
+  await env(db, "w1");
+  const [par, seq, alone] = await createTasks(db, [newTask(1, { plan: PARALLEL_PLAN }), newTask(2, { plan: SEQUENTIAL_PLAN }), newTask(3, { plan: PARALLEL_PLAN })]);
+  await claimTasks(db, "w1", [{ id: par! }, { id: seq! }], T0);
+  await setResults(db, par!, ["fetch deps"]);
+  await appendTaskLogs(db, "w1", par!, "test", ["a\n"]);
+  // The pod records results when its stage ends: the log is on `test` while `build` has no result yet.
+  await appendTaskLogs(db, "w1", seq!, "build", ["b\n"]);
+  await appendTaskLogs(db, "w1", seq!, "test", ["c\n"]);
+  // A remote environment runs a parallel run's steps one after another, so only the step its log is on runs.
+  await env(db, "r1", "remote");
+  await claimTasks(db, "r1", [{ id: alone! }], T0);
+  await appendTaskLogs(db, "r1", alone!, "check", ["e\n"]);
+  const fromEnvs = async () => new Map((await loadEnvs(db, { ids: ["w1"] }))[0]!.tasks.map((t) => [t.id, t.runningSteps]));
+  const fromDetail = async (id: number, staff: boolean) => (await loadTaskDetail(db, id, { hiddenRepos: [], staff }))!.runningSteps;
+  const envs = await fromEnvs();
+  assert.deepEqual(envs.get(par!), ["check", "test", "test:pg"]);
+  assert.deepEqual(envs.get(seq!), ["test"]);
+  for (const staff of [true, false]) {
+    assert.deepEqual(await fromDetail(par!, staff), envs.get(par!));
+    assert.deepEqual(await fromDetail(seq!, staff), envs.get(seq!));
+  }
+  assert.deepEqual((await loadEnvs(db, { ids: ["r1"] }))[0]!.tasks.map((t) => t.runningSteps), [["check"]]);
+  assert.deepEqual(await fromDetail(alone!, false), ["check"]);
+  await setResults(db, par!, ["fetch deps", "test"]);
+  assert.deepEqual((await fromEnvs()).get(par!), ["check", "test:pg"], "a run step with a result no longer runs");
+  await finishTask(db, "w1", seq!, { results: [], summary: null, sandbox: null, failed: false });
+  assert.deepEqual(await fromDetail(seq!, true), [], "an ended task runs nothing");
+
+  await env(db);
+  const [pod] = await createTasks(db, [newTask(4, { plan: PARALLEL_PLAN })]);
+  await claimRun(db, { envId: "pods", taskId: pod!, keyHash: "h", pvc: "pvc", stage: 2, at: T0 });
+  await setResults(db, pod!, ["fetch deps"]);
+  const pass = (await loadEnvPass(db, "kubernetes")).envs.find((e) => e.id === "pods")!;
+  assert.deepEqual(pass.tasks.map((t) => t.runningSteps), [["check", "test", "test:pg"]]);
+  return [[...envs.values()], pass.tasks.map((t) => t.runningSteps)];
 });
 
 test("statement counts of the loaders and writers do not grow with the number of tasks", async () => {

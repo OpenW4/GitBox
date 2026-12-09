@@ -1,7 +1,9 @@
-// The GitHub App's own record of its webhook deliveries (`GET /app/hook/deliveries`, newest first), read by each sync run. A
-// delivery this server did not take (the receiver was restarting, the gateway failed, a timeout) is asked for again, up to
-// three attempts in all, so a missed change and a missed command in a comment both arrive late instead of never. Any delivery
-// that did not succeed also makes the run poll GitHub (src/mirror.ts pollReason), because what it named is not in the mirror.
+// The GitHub App's own record of its webhook deliveries (`GET /app/hook/deliveries`, newest first), read by the runner on a loop
+// of its own (every few seconds while a delivery failed recently, src/runner/runner.ts deliveryTick) and by each sync run as a
+// backstop. A delivery this server did not take (any answer but a 2xx: the receiver was restarting, the gateway or the edge in
+// front of it failed or refused it, a timeout) is asked for again, up to three attempts in all, so a missed change and a missed
+// command in a comment both arrive late instead of never. Any delivery that did not succeed also makes the next sync run poll
+// GitHub (src/mirror.ts pollReason, through sync_state.deliveries_failed_at), because what it named is not in the mirror.
 //
 // Comment commands arrive only by webhook, so a failed delivery the check skips is a command lost for good. The checkpoint
 // (sync_state.deliveries_checked_at) therefore moves only up to the oldest failed delivery a check left for later (past the
@@ -24,8 +26,11 @@ export function parseDeliveries(text: string): unknown {
 /** One page of the list; `next` is the next page's cursor, null on the last page. */
 export type DeliveryPage = { deliveries: Delivery[]; next: string | null };
 
-/** Deliveries newer than this may still be in flight; the next check looks at them. */
-const SETTLE_MS = 30_000;
+/**
+ * Deliveries newer than this may still be in flight; the next check looks at them. GitHub gives up on a delivery after 10 seconds,
+ * and the list shows its result a moment later.
+ */
+const SETTLE_MS = 12_000;
 /** How far back the first check looks. */
 const FIRST_LOOK_MS = 3600_000;
 /** Attempts of one delivery, the first included, after which it is left alone. */
@@ -44,8 +49,8 @@ const iso = (ms: number): string => new Date(ms).toISOString().replace(/\.\d+Z$/
 /** The second before `t`: a checkpoint there keeps a delivery at `t` in the next check's span, which starts after it. */
 const before = (t: string): string => iso(Date.parse(t) - 1000);
 const ok = (d: Delivery): boolean => d.status_code >= 200 && d.status_code < 300;
-/** No answer, a server error or a rate limit: worth sending again. A 4xx is this server refusing it, which a retry repeats. */
-const retryable = (d: Delivery): boolean => d.status_code === 0 || d.status_code === 429 || d.status_code >= 500;
+/** A delivery's status as the log shows it. */
+const statusText = (code: number): string => (code ? String(code) : "no answer");
 
 export type DeliveryCheck = {
   /** Deliveries in the checked span that never succeeded. */
@@ -82,7 +87,9 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     covered = !page.next || valid.some((d) => d.delivered_at <= since);
     cursor = page.next;
   }
-  if (!covered && seen.length) {
+  // A span left unread leaves no trace in the checkpoint, which moves past it: the sync's next check would see it covered.
+  const gap = !covered && seen.length > 0;
+  if (gap) {
     const oldest = seen.reduce((a, d) => (d.delivered_at < a ? d.delivered_at : a), seen[0]!.delivered_at);
     log(`webhook deliveries: more than ${MAX_PAGES} pages since ${since}; those before ${oldest} are not checked`);
     if (before(oldest) > since) since = before(oldest);
@@ -105,6 +112,8 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
   const nowIso = iso(now);
   let failed = 0;
   let redelivered = 0;
+  /** The latest status of each failed delivery, by status: the log line names them, so a pattern (an edge refusing, timeouts) shows. */
+  const statuses = new Map<string, number>();
   for (const all of failedInSpan) {
     const latest = all[0]!;
     const row = asked.get(latest.guid);
@@ -115,9 +124,12 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
       continue;
     }
     failed++;
+    const status = statusText(latest.status_code);
+    statuses.set(status, (statuses.get(status) ?? 0) + 1);
+    // Every answer but a 2xx is sent again, a 4xx too: an edge in front of the receiver may refuse a delivery the receiver would take.
     const tries = Math.max(all.length, 1 + (row?.asked ?? 0));
-    if (!retryable(latest) || tries >= MAX_ATTEMPTS) {
-      log(`webhook delivery ${latest.guid} (${latest.event}) failed with ${latest.status_code || "no answer"}; not sent again`);
+    if (tries >= MAX_ATTEMPTS) {
+      log(`webhook delivery ${latest.guid} (${latest.event}) failed with ${status}; not sent again`);
       continue;
     }
     if (redelivered >= MAX_REDELIVER) {
@@ -135,7 +147,10 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     }
     await noteRedelivery(db, latest.guid, accepted, nowIso, iso(now - KEPT_MS));
   }
-  await saveSyncState(db, { deliveries_checked_at: checkpoint > since ? checkpoint : since });
-  if (failed) log(`webhook deliveries: ${failed} failed, ${redelivered} asked for again`);
+  await saveSyncState(db, { deliveries_checked_at: checkpoint > since ? checkpoint : since, ...(failed || gap ? { deliveries_failed_at: nowIso } : {}) });
+  if (failed) {
+    const codes = [...statuses].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([code, n]) => `${n}× ${code}`).join(", ");
+    log(`webhook deliveries: ${failed} failed (${codes}), ${redelivered} asked for again`);
+  }
   return { failed, redelivered, covered };
 }

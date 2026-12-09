@@ -74,8 +74,11 @@ const toEnv = (r: EnvRecord): BuildEnv => ({
 
 /** Every environment, in the order they were registered. */
 export async function listEnvs(db: Db, nowMs: number = Date.now()): Promise<BuildEnv[]> {
-  return (await loadEnvs(db, { nowMs })).map(toEnv);
+  return buildEnvsOf(await loadEnvs(db, { nowMs }));
 }
+
+/** The environments of loadEnvs' records, as listEnvs gives them. Pure. */
+export const buildEnvsOf = (records: readonly EnvRecord[]): BuildEnv[] => records.map(toEnv);
 
 export async function getEnv(db: Db, id: string, nowMs: number = Date.now()): Promise<BuildEnv | null> {
   const r = (await loadEnvs(db, { ids: [id], nowMs }))[0];
@@ -215,6 +218,12 @@ export type EnvHeadWait = { cpuM: number; memBytes: number; fits: number };
 export async function kubeReport(db: Db, id: string, caps: Capabilities, slots: number | undefined, health: Omit<EnvHealth, "since"> | null | undefined, reachable: boolean): Promise<void> {
   const priorHealth = health ? (await loadEnvs(db, { ids: [id] }))[0]?.health ?? null : null;
   await reportKubeEnv(db, { id, caps, slots, health, priorHealth, reachable, at: new Date().toISOString() });
+}
+
+/** Whether `text` is what sessionEnvProblem says for some count of eligible environments. */
+export function isSessionEnvProblem(text: string): boolean {
+  const count = /^(\d+) kubernetes environments are enabled; item sessions need exactly one$/.exec(text)?.[1];
+  return text === sessionEnvProblem(0) || (count !== undefined && text === sessionEnvProblem(Number(count)));
 }
 
 /** Why item sessions have no environment, given how many are eligible (src/task/workspace.ts sessionEnv); null when exactly one is. */

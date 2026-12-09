@@ -4,13 +4,15 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { EvalFacts, MonitorFacts } from "../src/data/eval/index.ts";
 import { detectMonitor } from "../src/eval/detect-monitor.ts";
-import { findProblems, monitorLines } from "../src/eval/monitor.ts";
+import { findProblems, monitorLines, roomLines } from "../src/eval/monitor.ts";
+import { yourWork } from "../src/dash/api/v2/monitor.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { loadEvalCauses } from "../src/data/eval/index.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
 import type { MonitorFinding } from "../src/dash/api/v2/shapes.ts";
 import { OPERATOR, world, type World } from "./world-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { listQuietPrs } from "../src/data/security/quiet.ts";
 
 let current: World | null = null;
 afterEach(() => current?.close());
@@ -137,6 +139,25 @@ test("update runs that record a park as a failure show by the third, with their 
   assert.ok(failing.folded.some((f) => f.detector === "repeated-asks" && f.count === 3), "the questions it asked are grouped under it");
 });
 
+test("runs failing with the same infrastructure error show to every reader, the error text to staff only", async () => {
+  const w = await newWorld();
+  const error = "the pod went away: node gpu-node-7 was evicted";
+  for (const n of [31, 32, 33]) {
+    const at = iso(NOW - (60 - n) * M);
+    const { id } = (await w.db.get(w.db.k.insertInto("tasks").values({ repo: "app", number: n, kind: "update", pushes: 1, state: "queued", created_at: at }).returning("id"))) as { id: number };
+    await w.db.run(w.db.k.insertInto("task_runs").values({ task_id: id, try: 1, claimed_at: at, ended_at: at, end_kind: "infra", layer: "pod", error }));
+  }
+  const failing = async (staff: boolean) => {
+    const r = await find(w, { staff });
+    return { f: flat(r.findings).find((f) => f.detector === "step-failing" && f.key.startsWith("task-failed:update:")), text: monitorLines(r, NOW).join("\n") };
+  };
+  const staff = await failing(true), other = await failing(false);
+  assert.ok(staff.f && other.f && staff.f.key === other.f.key, "both readers see the failing step");
+  assert.ok(staff.f.evidence.every((e) => e.note.includes(error)) && staff.text.includes(error));
+  assert.ok(other.f.evidence.every((e) => !e.note.includes("gpu-node-7") && /update task \d+ try 1 failed \(infrastructure: pod\)/.test(e.note)), "others get the note without the error");
+  assert.ok(!other.text.includes("gpu-node-7"), other.text);
+});
+
 test("a quiet hour with only waits on people, an open question, held items and normal call volume shows no problem", async () => {
   const w = await newWorld();
   await callRuns(w, steady(40, NOW));
@@ -161,6 +182,23 @@ test("a reader's findings count only the repos they may see: another repo's reco
   assert.ok(seen.every((f) => f.summary.startsWith(`${f.count} piece`) && f.firstSeen >= iso(NOW - 40 * M)), "no summary or age from the other repo");
 });
 
+test("a quiet PR's records reach no finding of a reader without internals: no evidence, note, blocked item or count of it", async () => {
+  const w = await newWorld();
+  for (const n of [21, 22, 23, 24]) await parkedUpdate(w, n, 80 + n);
+  await w.db.run(w.db.k.insertInto("security_findings").values({ repo: "app", number: 1, scan_id: 1, area: "a", title: "t", severity: "high", urgent: 0, state: "landing", refs: "[]", reach: "r", impact: "i", fingerprint: "f", fix_pr: 22, created_at: "t", updated_at: "t" }));
+  const quiet = await listQuietPrs(w.db);
+  assert.ok(quiet.has("app#22"));
+  const staff = flat((await find(w)).findings);
+  const staffAsks = staff.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(staffAsks.evidence.some((e) => e.ref?.number === 22 && e.note.includes("app#22")), "staff see the quiet PR");
+
+  const other = flat((await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, quiet, sources })).findings);
+  assert.ok(!other.some((f) => f.evidence.some((e) => (e.ref?.repo === "app" && e.ref.number === 22) || e.note.includes("app#22"))), "no evidence names it");
+  assert.ok(!other.some((f) => f.blocked.some((r) => r.repo === "app" && r.number === 22)), "it blocks nothing they see");
+  const asks = other.find((f) => f.detector === "repeated-asks")!;
+  assert.ok(asks.count < staffAsks.count && asks.evidence.every((e) => /3 such questions on 3 items/.test(e.note)), "it adds to no count");
+});
+
 test("a task that waits for a Task Runner with free slots is shown to staff only", async () => {
   const w = await newWorld();
   const wait = { taskId: 5, kind: "review", item: { repo: "app", number: 7 }, since: iso(NOW - H), reasons: [{ login: "mira", takes: true, why: null, text: "may take it", numbers: null, runners: [{ slots: 4, busy: 0, skip: null }] }] };
@@ -180,6 +218,22 @@ test("a failed read of the monitor's records or the health checks is named in th
   assert.ok(report.findings.some((f) => f.detector === "step-failing"));
   await runEval(w.db, { repo: "app", by: { operator: OPERATOR } }, () => {}, { ...failing, now: () => NOW, checkout: async () => null, ask: async () => null });
   assert.ok([...(await loadEvalCauses(w.db)).keys()].some((k) => k.startsWith("task-failed:update:")));
+});
+
+test("a reader who is not staff does not read the health checks or Task Runner waits, and none of them shows in unread", async () => {
+  const w = await newWorld();
+  const calls = { checks: 0, runnerWaits: 0 };
+  const counting = {
+    ...sources,
+    checks: async () => { calls.checks++; throw new Error("no answer"); },
+    runnerWaits: async () => { calls.runnerWaits++; throw new Error("no answer"); },
+  };
+  const other = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: false, sources: counting });
+  assert.deepEqual(calls, { checks: 0, runnerWaits: 0 });
+  assert.deepEqual(other.unread, []);
+  const staff = await findProblems(w.db, { nowMs: NOW, repos: ["app"], staff: true, sources: counting });
+  assert.deepEqual(calls, { checks: 1, runnerWaits: 1 });
+  assert.deepEqual(staff.unread, ["health", "runner-waits"]);
 });
 
 test("the investigation of a cause keyed by a private repo does not get its name", async () => {
@@ -226,7 +280,7 @@ test("progress stops and ends that found no room are no infrastructure failures"
     ...noFacts(),
     taskRuns: [1, 2, 3, 4].map((id) => ({
       id, taskId: id, kind: "fix", repo: "app", number: id, try: 1, claimedAt: iso(NOW - 30 * M), endedAt: iso(NOW - 10 * M), endKind: id === 4 ? "outcome" : "infra", outcome: id === 4 ? "pushed" : null,
-      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null,
+      layer: id === 4 ? null : layer, error: id === 4 ? null : error, workspaceId: null, firstCallId: null, taskState: "done",
     })),
   });
   assert.deepEqual(keys(noMonitor(), ends("pod", "the pod went away")), ["infra:pod"]);
@@ -271,7 +325,7 @@ test("a running job, task or call is stalled only past the bound its own history
     ...noFacts(),
     taskRuns: Array.from({ length: 10 }, (_, i) => ({
       id: i + 1, taskId: i + 1, kind: "fix", repo: "app", number: i + 1, try: 1, claimedAt: iso(NOW - 20 * H), endedAt: iso(NOW - 15 * H), endKind: "outcome", outcome: "pushed",
-      layer: null, error: null, workspaceId: null, firstCallId: null,
+      layer: null, error: null, workspaceId: null, firstCallId: null, taskState: "done",
     })),
   };
   const task = (claimedMin: number): MonitorFacts["liveTasks"][number] => ({ id: 20, repo: "app", number: 20, kind: "fix", state: "running", createdAt: iso(NOW - 8 * H), infraFailures: 0, headAtStart: null, runId: 21, runClaimedAt: iso(NOW - claimedMin * M) });
@@ -317,4 +371,56 @@ test("the text report says when its notes are from the newest pieces only, and a
   assert.ok(text.includes("notes of the newest 10 of 25 pieces:"), text);
   assert.ok(/child:covered.*\n/.test(text) && !/child:covered[^\n]*also blocks/.test(text), text);
   assert.ok(/child:apart[^\n]*also blocks app#9 and 2 more/.test(text), text);
+});
+
+test("your work names the build task a running task waits on and why no environment takes it, not the finished call's runner; every reader gets the Task Runner line, staff with each user's runners", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', 1, 'pr', 'working', 'mae', ?, 'github', 5, ?)", ago(600), ago(520));
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 1, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const task = (await w.rows("SELECT id FROM tasks WHERE repo = 'app' AND number = 1"))[0]!;
+  // The run was claimed on another maintainer's Task Runner, whose model call ended; its gate's lint waits for a toolchain no environment has.
+  const call = (await w.db.prepare(`INSERT INTO remote_calls (step, stage, prompt_id, prompt_version, tier, effort, asked_model, bundle, state, repo, since, seen_at, queued_since, max_attempts, timeout_ms)
+    VALUES ('fix', 1, 'p', '1', 'top', 'high', 'opus', '{}', 'done', 'app', 0, 0, 0, 2, 60000) RETURNING id`).get())!.id;
+  await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, call_id, turns, cost) VALUES (?, 1, 'rowan', ?, ?, 0, 0)", Number(task.id), ago(550), String(call));
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES ('gate-lint', 'app', 1, 'h1', 'b', ?, 0, '[]', 'queued', ?)", JSON.stringify({ toolchains: ["rust"] }), ago(519));
+  const caps = JSON.stringify({ os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 100, display: false, gpu: false, toolchains: [] });
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, last_seen_at, created_at) VALUES ('pods', 'Pods', 'remote', 1, 4, 'k', ?, ?, ?)", caps, ago(0), ago(9000));
+  // The other maintainer's ready Task Runner, which takes anyone's work.
+  await run("INSERT INTO access (login, role) VALUES ('rowan', 'maintainer')");
+  await run("INSERT INTO mcp_tokens (id, login, token_hash, created_at, expires_at, kind, can_run) VALUES (1, 'rowan', 'h1', ?, ?, 'runner', 1)", ago(9000), new Date(now + 86_400_000).toISOString());
+  await run("INSERT INTO remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, slots, busy, idle_claim_at) VALUES (1, 'rowan', 'ready', 'claude', ?, '{}', ?, 8, 0, ?)", JSON.stringify({ top: "opus", mid: "sonnet", small: "haiku" }), now, now);
+
+  const viewer = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: false, nowMs: now });
+  assert.equal(viewer.items.length, 1);
+  const line = viewer.items[0]!.now;
+  assert.match(line, /build task \d+ \(gate-lint\)/, "the wait is the queued build task");
+  assert.match(line, /no build environment takes it: .*toolchain rust/, "with the claim's reason");
+  assert.doesNotMatch(line, /rowan|model call/, "not the model call that already ended, nor the Task Runner that ran it");
+  assert.ok(viewer.room && viewer.room.shared.runners === 1 && viewer.room.shared.free > 0 && viewer.room.shared.users === undefined, "the shared runner and its free slots are counted, with no user named");
+  const text = roomLines(viewer.room!).join("\n");
+  assert.match(text, /no runner of your own/);
+  assert.doesNotMatch(text, /rowan/);
+  const staff = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: true, nowMs: now });
+  assert.deepEqual(staff.room?.shared.users?.map((u) => u.login), ["rowan"]);
+});
+
+test("your work lists an item the reader asked a live task for although another person started it, only in the repo asked for, and its total says when it is a lower bound", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  await w.pr(2);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  for (const n of [1, 2]) await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', ?, 'pr', 'working', 'rowan', ?, 'github', 5, ?)", n, ago(600), ago(520));
+  // Only the second has a live task mae asked for: the first is no work of mae's.
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const o = { repos: ["app"], quiet: new Set<string>(), staff: false, nowMs: now };
+  const mine = await yourWork(w.db, "mae", o);
+  assert.deepEqual(mine.items.map((i) => i.item), ["app#2"]);
+  assert.equal(mine.total, 1);
+  assert.equal(mine.capped, false);
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "other" })).items, [], "the repo argument filters the reader's work too");
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "app" })).items.map((i) => i.item), ["app#2"]);
 });

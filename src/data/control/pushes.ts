@@ -32,11 +32,17 @@ export async function ownPushLanded(db: Db, p: { repo: string; number: number; t
 export async function loadMadePushes(db: Db, keys: KeySource): Promise<Map<RefKey, MadePush[]>> {
   const out = new Map<RefKey, MadePush[]>();
   if (isEmptyKeys(keys)) return out;
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.own_pushes as p").innerJoin(keysJoin(db, keys), (j) => j.onRef("kk.repo", "=", "p.repo").onRef("kk.number", "=", "p.number"))
-    .select(["p.repo as repo", "p.number as number", "p.from_oid as from_oid", "p.to_oid as to_oid", "p.action as action", "p.at as at", "p.lines as lines", "p.landed_at as landed_at"]).orderBy("p.at"));
-  for (const r of rows) {
-    const ref = `${r.repo}#${r.number}`;
+  return madePushesFrom(await queryDb(db).all(madePushesQuery(db, keys)), out);
+}
+
+/** loadMadePushes' statement. */
+export const madePushesQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("main.own_pushes as p").innerJoin(keysJoin(db, keys), (j) => j.onRef("kk.repo", "=", "p.repo").onRef("kk.number", "=", "p.number"))
+  .select(["p.repo as repo", "p.number as number", "p.from_oid as from_oid", "p.to_oid as to_oid", "p.action as action", "p.at as at", "p.lines as lines", "p.landed_at as landed_at"]).orderBy("p.at");
+
+/** Adds the rows of madePushesQuery to `out`, by ref, in row order. */
+export function madePushesFrom(rows: readonly unknown[], out = new Map<RefKey, MadePush[]>()): Map<RefKey, MadePush[]> {
+  for (const r of rows as { repo: string; number: number; from_oid: string; to_oid: string; action: string; at: string; lines: number | null; landed_at: string | null }[]) {
+    const ref = `${r.repo}#${Number(r.number)}`;
     (out.get(ref) ?? out.set(ref, []).get(ref)!).push({ from: r.from_oid, to: r.to_oid, action: r.action, at: r.at, lines: r.lines === null ? null : Number(r.lines), landed: r.landed_at !== null, landedAt: r.landed_at });
   }
   return out;

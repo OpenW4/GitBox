@@ -23,7 +23,9 @@ import { wakeWaiters } from "../data/build/index.ts";
 import { loadStaleTasks, pruneCiRuns } from "../data/build/index.ts";
 import { freshConfig, pruneWebErrors, SETTINGS } from "../data/control/index.ts";
 import { pruneBench } from "../nightly/index.ts";
-import { drainCommands, pruneCommands } from "../github/commands.ts";
+import { drainCommands, pruneCommands, type CommandDeps } from "../github/commands.ts";
+import { hasCommandWork } from "../data/github/index.ts";
+import type { Querier } from "../mirror.ts";
 import { checkPendingUpdate } from "../build/worker-update.ts";
 import { now, pruneJobs, scrub } from "./jobs.ts";
 import { noteStopped, noteStopping, reclaimExpired, recoverJobs } from "./lifecycle.ts";
@@ -57,6 +59,7 @@ import { AUTO_RULE } from "../item/contract.ts";
 import { loadSyncState, hasSyncRequests } from "../data/mirror/index.ts";
 import { refreshReadIdentity } from "../github/read.ts";
 import type { Db } from "../db/index.ts";
+import { isFenced } from "../db/fence.ts";
 import { parsePoolSteps, pooledStep } from "./pool-steps.ts";
 import { JobHost } from "./job-host.ts";
 
@@ -78,6 +81,17 @@ export const WEBHOOK_DRAIN_MS = 5_000;
 /** How long one webhook drain reads items from GitHub at most, and how many rows it takes at most. */
 const WEBHOOK_BUDGET_MS = 20_000;
 const WEBHOOK_ROWS = 100;
+/** How often the command loop looks for commands in comments to carry out (commandTick). */
+const COMMANDS_EVERY_MS = 2_000;
+/**
+ * How often the runner checks GitHub's list of webhook deliveries (deliveryTick): every DELIVERY_HOT_EVERY_MS while a check found a
+ * failed delivery within DELIVERY_HOT_FOR_MS, else every DELIVERY_EVERY_MS.
+ */
+const DELIVERY_EVERY_MS = 30_000;
+const DELIVERY_HOT_EVERY_MS = 5_000;
+const DELIVERY_HOT_FOR_MS = 10 * 60_000;
+/** How often a webhook drain first checks GitHub for new items the mirror lacks (mirror.ts queueNewItems). */
+export const NEW_ITEMS_EVERY_MS = 60_000;
 /** How often the runner checks for a repo due for its daily reconcile. */
 export const RECONCILE_CHECK_MS = 5 * 60_000;
 /** How often AutoCraft CI's pass runs (src/autoci); the module's CI_EVERY_MS, kept here so the tick does not load it. */
@@ -130,6 +144,11 @@ export type RunnerOptions = {
    * take-back of expired leases leave them alone, as the runner's own.
    */
   alsoMine?: (id: number) => boolean;
+  /**
+   * GitHub for the webhook drain and the command loop (tests): `client` makes each one's querier (default a mirror Client keeping
+   * SYNC_RESERVE), `commands` stands in for the command loop's other GitHub reads (CommandDeps).
+   */
+  github?: { client?: () => Querier; commands?: Omit<Partial<CommandDeps>, "querier" | "log"> };
 };
 
 /** An error as the health check shows it: one scrubbed line. */
@@ -157,8 +176,17 @@ export class Runner {
   /** Runs the jobs this runner claims and supervises them until they end. */
   private readonly host: JobHost;
   private webhookAt = 0;
+  private newItemsAt = 0;
   private webhooking: Promise<void> | null = null;
-  private webhookClient: import("../mirror.ts").Client | null = null;
+  private webhookClient: Querier | null = null;
+  private commandAt = 0;
+  private commanding: Promise<void> | null = null;
+  private commandClient: Querier | null = null;
+  /** When deliveryTick last looked whether a check is due, and when it last checked. */
+  private deliveryAt = 0;
+  private deliveryCheckedAt = 0;
+  private delivering: Promise<void> | null = null;
+  private readonly github: NonNullable<RunnerOptions["github"]>;
   private reconcileAt = 0;
   private reconciling: Promise<void> | null = null;
   private ciAt = 0;
@@ -191,7 +219,7 @@ export class Runner {
   /** Planner passes that failed in a row (their detection, or queueing what it found), and when the planner runs again for it. */
   private planRetry: { times: number; at: number } | null = null;
   private readonly planThread: OffThread;
-  private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin" | "workers" | "alsoMine">> & { lockFile: string | null; workers?: number };
+  private readonly o: Required<Omit<RunnerOptions, "db" | "lockFile" | "detect" | "maxMin" | "graceMs" | "noProgressMin" | "workers" | "alsoMine" | "github">> & { lockFile: string | null; workers?: number };
   private readonly alsoMine: ((id: number) => boolean) | null;
   /** The setting job_host as the last start read read it: under `workers` the start pass dispatches, and the runner runs no job. */
   private jobHost: "runner" | "workers" = "runner";
@@ -207,6 +235,7 @@ export class Runner {
     this.planThread = new OffThread(this.o.dbTarget);
     this.detect = opts.detect ?? ((t) => this.planThread.plan(t));
     this.alsoMine = opts.alsoMine ?? null;
+    this.github = opts.github ?? {};
     this.host = new JobHost({
       db: this.db, dbTarget: this.o.dbTarget, logs: this.o.logs, killAfterMs: this.o.killAfterMs, log: this.o.log,
       ...(this.o.workers !== undefined && { workers: this.o.workers }), ...(opts.maxMin && { maxMin: opts.maxMin }),
@@ -375,6 +404,8 @@ export class Runner {
         this.webhookTick(hooks);
       }
     } catch (e) { this.fault("webhooks", e); }
+    this.commandTick();
+    this.deliveryTick();
     this.reconcileTick();
     this.ciTick();
     await section("prune", () => this.pruneTick());
@@ -508,31 +539,92 @@ export class Runner {
     return { jobs, live, on: cfg.pipelineEnabled, draining: cfg.pipelineDraining, cap: cfg.stepParallel, room, limits: { sessionCapMinutes: cfg.sessionCapMinutes } satisfies DeadlineLimits, poolSteps: parsePoolSteps(cfg.runnerPoolSteps), admit: this.admitCfg, jobHost: cfg.jobHost, workerRoom };
   }
 
+  /** A querier the runner keeps for its life: the test's, else a mirror Client keeping SYNC_RESERVE. */
+  private async newClient(): Promise<Querier> {
+    if (this.github.client) return this.github.client();
+    const { Client, SYNC_RESERVE } = await import("../mirror.ts");
+    return new Client(SYNC_RESERVE);
+  }
+
   /**
-   * Reads the items GitHub App webhooks named again from GitHub, then carries out the commands in comments (each drain reads its
-   * own rows and stops at once when none wait), off the tick, for at most WEBHOOK_BUDGET_MS of reads. It runs beside a sync run:
-   * both write an item under its item domain (writePage), so a webhook's item never waits for the poll. The poll covers any that fail.
+   * Every NEW_ITEMS_EVERY_MS first queues the new items the mirror lacks (queueNewItems), so an item whose webhook delivery was lost
+   * is read within about that time. Then reads the items GitHub App webhooks named again from GitHub, off the tick, for at most
+   * WEBHOOK_BUDGET_MS of reads. It runs beside a sync run: both write an item under its item domain (writePage), so a webhook's item
+   * never waits for the poll. The poll covers any that fail. Commands in comments run on their own loop beside it (commandTick).
    */
   private webhookTick(requests: boolean): void {
     this.webhooking = rootSection("webhooks", async () => {
-      const { Client, SYNC_RESERVE } = await import("../mirror.ts");
-      const c = this.webhookClient = await this.seedRate(this.webhookClient ?? new Client(SYNC_RESERVE));
+      const { SYNC_RESERVE, queueNewItems } = await import("../mirror.ts");
+      const c = this.webhookClient = await this.seedRate(this.webhookClient ?? await this.newClient());
+      if (Date.now() - this.newItemsAt >= NEW_ITEMS_EVERY_MS && (c.remaining === null || c.remaining >= SYNC_RESERVE)) {
+        this.newItemsAt = Date.now();
+        // A failed check never keeps this tick's re-reads back; the next one is a minute on.
+        const added = await section("new items", () => queueNewItems(this.db, c, new Date(), this.o.log)).catch((e: unknown): string[] => {
+          if (isFenced(e)) throw e;
+          this.o.log(`webhooks: new items not checked: ${(e as Error).message}`);
+          return [];
+        });
+        if (added.length) {
+          this.o.log(`webhooks: queued ${added.length} new items the mirror lacked: ${added.slice(0, 10).join(" ")}`);
+          requests = true;
+        }
+      }
       if (requests) {
         const { drainSyncRequests } = await import("../github/webhooks.ts");
         const n = await section("reads", () => drainSyncRequests(this.db, c, { limit: WEBHOOK_ROWS, budgetMs: WEBHOOK_BUDGET_MS, log: this.o.log }));
         if (n) this.o.log(`webhooks: read ${n} items again`);
       }
-      // Commands in comments after the re-reads, so the item is read at its current head.
-      const k = await section("commands", () => drainCommands(this.db, { querier: c, log: this.o.log }));
-      if (k) this.o.log(`webhooks: carried out ${k} commands from comments`);
     }).catch((e) => this.o.log(`webhooks: ${(e as Error).message}`)).finally(() => (this.webhooking = null));
+  }
+
+  /**
+   * Carries out the commands in comments (drainCommands), off the tick, one drain at a time, every COMMANDS_EVERY_MS, beside the
+   * webhook drain: a command never waits behind its re-reads. A command that needs its PR read since the comment reads that one
+   * item itself, with a client of its own, so the two loops never share one client's rate figures. With no command to carry out
+   * or answer to post, a drain is one database read.
+   */
+  private commandTick(): void {
+    if (this.commanding || this.stopping || Date.now() - this.commandAt < COMMANDS_EVERY_MS) return;
+    this.commandAt = Date.now();
+    this.commanding = rootSection("commands", async () => {
+      if (await hasCommandWork(this.db)) {
+        const c = this.commandClient = await this.seedRate(this.commandClient ?? await this.newClient());
+        const k = await drainCommands(this.db, { ...this.github.commands, querier: c, log: this.o.log });
+        if (k) this.o.log(`commands: carried out ${k} commands from comments`);
+      }
+      this.passed("commands");
+    }).catch((e) => this.fault("commands", e)).finally(() => (this.commanding = null));
+  }
+
+  /**
+   * Checks GitHub's list of the app's webhook deliveries and asks for the failed ones again (src/github/deliveries.ts), off the
+   * tick, one check at a time: every DELIVERY_HOT_EVERY_MS while a check found a failed delivery in the last DELIVERY_HOT_FOR_MS,
+   * so a command in a comment whose delivery failed arrives within seconds, else every DELIVERY_EVERY_MS. Only with the app's
+   * secrets and a webhook secret; each sync run checks too, as the backstop.
+   */
+  private deliveryTick(): void {
+    const t = Date.now();
+    if (this.delivering || this.stopping || t - this.deliveryAt < DELIVERY_HOT_EVERY_MS) return;
+    this.deliveryAt = t;
+    this.delivering = rootSection("deliveries", async () => {
+      const { readAppSecrets } = await import("../github/install-token.ts");
+      const app = readAppSecrets();
+      if (!app?.webhookSecret) return;
+      const failedAt = Date.parse((await loadSyncState(this.db)).deliveries_failed_at ?? "");
+      const hot = Number.isFinite(failedAt) && t - failedAt < DELIVERY_HOT_FOR_MS;
+      if (!hot && t - this.deliveryCheckedAt < DELIVERY_EVERY_MS) return;
+      this.deliveryCheckedAt = t;
+      const { checkDeliveries } = await import("../github/deliveries.ts");
+      await checkDeliveries(this.db, app, Date.now(), { log: this.o.log });
+      this.passed("webhook deliveries");
+    }).catch((e) => this.fault("webhook deliveries", e)).finally(() => (this.delivering = null));
   }
 
   /**
    * Seeds a client the runner keeps for its life with the last sync's rate reading, so the reserve holds from its first read.
    * Below the reserve nothing is read until the limit resets; the sync's reading is newer than ours when it is the later one.
    */
-  private async seedRate(c: import("../mirror.ts").Client): Promise<import("../mirror.ts").Client> {
+  private async seedRate<C extends Querier>(c: C): Promise<C> {
     const state = await loadSyncState(this.db);
     const seen = state.rate_remaining ?? NaN;
     const reset = Date.parse(state.rate_reset_at ?? "");
@@ -696,20 +788,22 @@ export class Runner {
    * Starts queued jobs: security first (priority 2), then the path to merge (priority 1: the item core's jobs, the merge train's
    * among them, then `task` jobs in claim order, the merge path's first), then the rest by id; `task` jobs only while JOBS_OTHER
    * processes stay free and, under task_admission `inflight`, while fewer task runs than its limit are in flight (src/runner/admission.ts).
-   * A job whose step calls Claude (under `inflight`, one that is not a task job) starts only while a Task Runner
-   * user who would take its calls (its repo, its step's task and, for a lane job, its item; the people whose started work it is
-   * first) has a slot left after the queued calls that user would take (src/remote/room.ts jobRoom), so processes do not sit
-   * waiting for slots, unless no job of its step runs. Calls no free runner takes hold nobody's room. A job without a repo param
-   * spans repos and is asked about none. Such a job with a repo starts only while a Task Runner may take its calls (the taker
-   * rule, src/remote/takers.ts); a job no Task Runner may take waits queued. The room is read once per pass; each start, and each
-   * Claude job still preparing its call, holds a slot of one user who would take it.
+   * A job whose step calls Claude (but a task job under `inflight`, and a resumed task job under `jobs`, whose run is bound
+   * already: roomGated) starts only while a Task Runner user who would take its calls (its repo, its step's task and, for a lane
+   * job, its item; the people whose started work it is first) has a slot left after the queued calls that user would take
+   * (src/remote/room.ts jobRoom), so processes do not sit waiting for slots, unless no job of its step runs. Calls no free runner
+   * takes hold nobody's room. A job without a repo param spans repos and is asked about none. Such a job with a repo starts only
+   * while a Task Runner may take its calls (the taker rule, src/remote/takers.ts); a job no Task Runner may take waits queued. The
+   * room is read once per pass; each start that needed room, and each such Claude job still preparing its call, holds a slot of
+   * one user who would take it.
    *
    * Under job_host `workers` the pass starts nothing: each job it would start is dispatched to the job workers (dispatchJobs), which
    * claim them in this pass's order. Its job processes are the fresh workers' room (loadDispatchRoom), not the job cap, and with no
-   * ceiling of its own: task runs keep the in-flight limit under `inflight`. The running jobs, and the dispatched jobs no worker has
-   * claimed yet, take that room. A job already dispatched (a woken or resumed one keeps its dispatch) passes the room check and only
-   * takes its place in the order; each unclaimed Claude one holds a slot of the model queue's room, as a start does, and each new
-   * unclaimed task job is in flight. One whose step this build lacks is failed.
+   * ceiling of its own: task runs keep the in-flight limit under `inflight`. That room counts a draining or over-limit worker's
+   * running jobs and none of its free room. The running jobs, and the dispatched jobs no worker has claimed yet, take that room. A
+   * job already dispatched (a woken or resumed one keeps its dispatch) passes the room check and only takes its place in the order;
+   * each unclaimed Claude one that needs room holds a slot of the model queue's room, as a start does, and each new unclaimed task
+   * job is in flight. One whose step this build lacks is failed.
    */
   private async startJobs(read: TickReads): Promise<void> {
     this.admissionIdle = null;
@@ -762,7 +856,7 @@ export class Runner {
     // A dispatched job whose step this build lacks is failed here: no worker claims it, and the loop below skips dispatched jobs.
     const gone = new Set(workers ? queued.filter((q) => q.dispatched && !steps.has(q.step)).map((q) => q.id) : []);
     // Under `workers`: the dispatched jobs no worker has claimed yet run soon, so they count as running for the block rules and the
-    // room, beside the running jobs this runner does not run (the workers').
+    // room, beside the running jobs this runner does not run (the workers', a draining worker's among them, which the room includes).
     const unclaimed = workers ? queued.filter((q) => q.dispatched && !gone.has(q.id)) : [];
     for (const q of unclaimed) running.push({ id: q.id, step: q.step, state: "running", repo: q.repo, number: numberOfParams(q.params), params: q.params, items: null, requested_by: q.requested_by, resumes: q.resumes, cancel_requested_at: null, started_at: null, pid: null });
     let busy = workers ? running.filter((j) => !this.running.has(j.id)).length : 0;
@@ -779,7 +873,7 @@ export class Runner {
         // A new task job is in flight from its dispatch; taskCounts counts a queued one only once it has resumed.
         admitted(adm, { task: q.step === "task", resumed: q.resumes > 0 });
         const step = steps.get(q.step);
-        if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task")) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
+        if (step && isClaude(step, q.params) && roomGated(adm, q.step === "task", q.resumes > 0)) rooms.take(step.priority ?? 0, jobCalls(q.step, q.repo, q.params));
       }
     } else {
       // Claude jobs still preparing their call hold a slot the queue does not show yet, of a Task Runner that would take it, as this pass's starts do.
@@ -787,7 +881,7 @@ export class Runner {
       for (const j of running) {
         const r = this.running.get(j.id), step = steps.get(j.step);
         if (!r || calling.get(j.id) !== false || nowMs - r.startedAt > PREPARING_MS || !step) continue;
-        if (isClaude(step, j.params) && roomGated(adm, j.step === "task")) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
+        if (isClaude(step, j.params) && roomGated(adm, j.step === "task", j.resumes > 0)) rooms.take(step.priority ?? 0, jobCalls(j.step, j.repo, j.params));
       }
     }
     const pids: Promise<unknown>[] = [];
@@ -802,8 +896,8 @@ export class Runner {
         // Already dispatched: it keeps its dispatch and gets its place in this pass's order (see the finally).
         if (workers && q.dispatched) continue;
         if (draining || (q.requested_by === AUTOPILOT_USER && !on)) continue;
-        // Woken right after it parked: its earlier process has not been reaped yet.
-        if (this.running.has(q.id)) continue;
+        // Woken right after it parked: its earlier process has not been reaped, or its end not recorded, yet.
+        if (this.host.mine(q.id)) continue;
         const job = { task: q.step === "task", resumed: q.resumes > 0, serving: leased.has(q.id) };
         // A running task job holds a process (pod waits and builds included unless it parks): the other-work share stays free for
         // readings, commands and the core's other short jobs.
@@ -832,8 +926,8 @@ export class Runner {
           if (why) failed.push({ id: q.id, error: why });
           continue;
         }
-        // Nothing of the step runs: it starts anyway, and takes a slot of the room.
-        const gated = claude && roomGated(adm, job.task);
+        // Nothing of the step runs: it starts anyway, and takes a slot of the room. A resumed task job takes none (roomGated).
+        const gated = claude && roomGated(adm, job.task, job.resumed);
         if (gated && running.some((j) => j.step === step.name) && rooms.room(cls, calls) <= 0) continue;
         if (workers) {
           picked.add(q.id);

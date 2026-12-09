@@ -18,17 +18,19 @@ import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
 import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
+import { editedBody } from "./edited-body.ts";
 import { knownOwner, ownerOf, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { currentJobId } from "../agents/call.ts";
 import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
 import { resumedRun } from "../runner/resuming.ts";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { filterSeq, forEachSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, SECONDARY_LIMIT } from "../data/control/index.ts";
+import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
@@ -50,8 +52,8 @@ type AnyGrant = Guarded | Grant | GuardedFiling;
 /** A grant covers writes to its own repo (and, for a PR or item grant, its own number); a write elsewhere is a bug. */
 function covers(g: AnyGrant, repo: string, number?: number, o: { closeOwn?: true } = {}): void {
   if (g.repo !== repo || (number !== undefined && "number" in g && g.number !== number)) throw new Error(`the guard covers ${g.repo}${"number" in g ? `#${g.number}` : ""}, not ${repo}${number === undefined ? "" : `#${number}`}`);
-  // A close-own grant passes every switch, so it makes no other write.
-  if (g.scope === "repo" && g.need === "close-own" && !o.closeOwn) throw new Error("a grant to close AutoCraft's own pull request allows no other write");
+  // A close-own grant passes every switch, so it makes no write but the cleanup ones that ask for it.
+  if (g.scope === "repo" && g.need === "close-own" && !o.closeOwn) throw new Error("a grant to clean up AutoCraft's own work allows no other write");
 }
 
 /** A push to the pipeline's own branch and a new PR are made only under the grants of the steps that open the pipeline's own PRs. */
@@ -128,7 +130,7 @@ async function laneGit(w: Writer, g: Guarded | Grant, git: Pick<Git, "git">, sco
 async function laneQuery(w: Writer, g: Guarded | Grant, q: Querier, kind: WriteKind = "other", scope?: TokenScope): Promise<Querier> {
   if (!await inAppLane(w, g, kind)) return q;
   return {
-    query: async (query, variables) => (w.appClient ?? ((env) => new Client(0, env)))(await appEnv(w, g, scope)).query(query, variables),
+    query: async (query, variables) => (w.appClient ?? ((env) => new Client(0, env, { waits: false })))(await appEnv(w, g, scope)).query(query, variables),
     get spent() { return q.spent; },
     get remaining() { return q.remaining; },
   };
@@ -185,13 +187,203 @@ export async function pipelineWriteWaits(db: Db, action: string, repos: readonly
 export const budgetLine = (at: number): string => `GitHub write budget: retry at ${new Date(at).toISOString().slice(11, 16)} UTC`;
 /** When a paced write may be tried again (ms). */
 export const pacedAt = (e: WritePacedError, now: number = Date.now()): number => now + e.waitMs;
-/** Adds the `started` row when the key is under budget (the module counts the key's rows of the last hour under the key's lock); else how long to wait before the window frees. */
+/**
+ * The pacing budget of one round of outbox sends (src/effects/outbox.ts): per key, the writes booked at once by reservePace, at
+ * the key's first paced write of the round, for as many of the round's `targets` (the audit targets of the writes it expects)
+ * as fall under the key. A write that takes a slot is audited without a pacing check of its own; one that finds none left takes
+ * the usual way (beginWrite). A booking is used only inside the minute window it counts in for every other writer. `release`
+ * deletes the bookings once the round is over: the writes made on them count through their own audit rows.
+ */
+export type WriteBudget = {
+  take(pace: WritePace, now: number): Promise<boolean>;
+  /** GitHub answered a write of the key with its secondary rate limit: the round makes no more writes of it on its booking. */
+  spoil(pace: { identity: string; owner: string }): void;
+  /**
+   * How long the key is paused by a secondary-limit failure another writer of it recorded since the booking (0: not paused).
+   * Read from the audit rows at most once per PAUSE_CHECK_MS per key, so a write on a slot costs no statement of its own.
+   */
+  pausedFor(pace: { identity: string; owner: string }, now: number): Promise<number>;
+  release(): Promise<void>;
+};
+
+/**
+ * How long a booking is used before it is booked again. Its rows count for every other writer from the booking until it is
+ * released: in the minute window for 60 s, and in the hourly window until releasePace runs (a renewal releases the old booking
+ * first, the round's end the last). reservePace may take the key's whole remaining room, so a booking can leave other writers
+ * of the key little or no room for the round.
+ */
+const BOOKING_MS = 45_000;
+/** How long a read of a key's secondary-limit pause (WriteBudget.pausedFor) holds for the writes on its booking. */
+const PAUSE_CHECK_MS = 1000;
+/** The latest booking time per key in this process, so two rounds never book a key at the same time (releasePace deletes by it). */
+const bookedAt = new Map<string, number>();
+
+/** A write the round expects: its audit target, and whether it is a bulk write (BULK_ACTIONS). */
+export type BudgetTarget = { target: string; bulk?: boolean };
+
+/** `targets`: read once, at the first paced write of the round. */
+export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget[]>): WriteBudget {
+  type Booking = { at: string; reserved: number; bulk: number; used: number; usedBulk: number };
+  const keys = new Map<string, Promise<Booking | null>>();
+  const spoiled = new Set<string>();
+  const made: { pace: { identity: string; owner: string }; at: string }[] = [];
+  // Per key, the writes the round has asked a slot for: what a renewal no longer books.
+  const asked = new Map<string, { normal: number; bulk: number }>();
+  let expected: Promise<readonly BudgetTarget[]> | undefined;
+  const checked = new Map<string, { at: number; wait: Promise<number> }>();
+  const book = async (pace: WritePace, now: number, old: Booking | null): Promise<Booking | null> => {
+    const key = `${pace.identity}\t${pace.owner}`;
+    try {
+      // The old booking's writes count through their own audit rows: it is released first, so a renewal does not count it twice.
+      if (old?.reserved) {
+        await releasePace(db, pace, old.at);
+        const i = made.findIndex((m) => m.pace.identity === pace.identity && m.pace.owner === pace.owner && m.at === old.at);
+        if (i >= 0) made.splice(i, 1);
+      }
+      // A read that failed is made again by the next booking.
+      expected ??= targets().catch((err) => { expected = undefined; throw err; });
+      const mine = (await expected).filter((x) => paceOwner(pace.identity, x.target) === pace.owner);
+      const spent = asked.get(key) ?? { normal: 0, bulk: 0 };
+      const want = { normal: mine.filter((x) => !x.bulk).length - spent.normal, bulk: mine.filter((x) => x.bulk).length - spent.bulk };
+      const t = Math.max(now, (bookedAt.get(key) ?? 0) + 1);
+      bookedAt.set(key, t);
+      const at = new Date(t).toISOString();
+      const r = want.normal > 0 || want.bulk > 0 ? await reservePace(db, pace, want, at) : { reserved: 0, bulk: 0 };
+      if (r.reserved) made.push({ pace: { identity: pace.identity, owner: pace.owner }, at });
+      return { at, ...r, used: 0, usedBulk: 0 };
+    } catch (e) {
+      // The write goes the usual way, which reports the failure if it lasts.
+      console.error(`github: no write budget booked for ${pace.identity} on ${pace.owner || "all owners"}: ${oneLine(String((e as Error).message ?? e))}`);
+      return null;
+    }
+  };
+  return {
+    async take(pace, now) {
+      const key = `${pace.identity}\t${pace.owner}`;
+      if (spoiled.has(key)) return false;
+      let known = keys.get(key);
+      let b = known ? await known : null;
+      // None yet, or too old to use: booked again. A booking that failed is not tried again this round.
+      if (!known || (b && now - Date.parse(b.at) >= BOOKING_MS)) {
+        // A worker that held the same old booking may have renewed it while this one waited: its booking is used, not another.
+        const current = keys.get(key);
+        if (current && current !== known) known = current;
+        else {
+          known = book(pace, now, b);
+          keys.set(key, known);
+        }
+        b = await known;
+      }
+      const spent = asked.get(key) ?? asked.set(key, { normal: 0, bulk: 0 }).get(key)!;
+      if (pace.bulk) spent.bulk++; else spent.normal++;
+      if (!b || spoiled.has(key) || b.used >= b.reserved || (pace.bulk && b.usedBulk >= b.bulk)) return false;
+      b.used++;
+      if (pace.bulk) b.usedBulk++;
+      return true;
+    },
+    spoil(pace) {
+      spoiled.add(`${pace.identity}\t${pace.owner}`);
+    },
+    async pausedFor(pace, now) {
+      const key = `${pace.identity}\t${pace.owner}`;
+      let c = checked.get(key);
+      if (!c || now - c.at >= PAUSE_CHECK_MS || now < c.at) {
+        const wait = secondaryPause(db, pace, now);
+        c = { at: now, wait };
+        checked.set(key, c);
+      }
+      try {
+        return Math.max(0, await c.wait - (now - c.at));
+      } catch (e) {
+        // A read that failed is made again by the next write.
+        if (checked.get(key) === c) checked.delete(key);
+        throw e;
+      }
+    },
+    async release() {
+      const all = made.splice(0);
+      keys.clear();
+      // Each booking is deleted even when an earlier delete failed; the first failure is thrown after.
+      let failure: { e: unknown } | undefined;
+      for (const m of all) {
+        try {
+          await releasePace(db, m.pace, m.at);
+        } catch (e) {
+          failure ??= { e };
+        }
+      }
+      if (failure) throw failure.e;
+    },
+  };
+}
+
+/**
+ * What the outbox gives the writes of one effect's send (withEffectSend): whether an earlier send of it may have reached GitHub
+ * (src/effects/outbox.ts mayHaveSent; when not, no write looks for an earlier run's), the round's pacing budget, and `held`:
+ * the final details of the writes the send made, which the outbox records in the write that settles the effect (writeHeld).
+ */
+export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites };
+/** Writes finished but not yet recorded: each stays in flight (stopWrites waits for it) until releaseHeld. */
+export type HeldWrites = { id: number; details: Details }[];
+
+const sending = new AsyncLocalStorage<EffectSend>();
+
+/** Runs one effect's send with its context (EffectSend). */
+export const withEffectSend = <T>(ctx: EffectSend, fn: () => Promise<T>): Promise<T> => sending.run(ctx, fn);
+
+/** Records the held writes' final details, inside the caller's transaction: one statement each. releaseHeld follows once it commits. */
+export async function writeHeld(db: Db, held: HeldWrites): Promise<void> {
+  for (const h of held) await finishWrite(db, h.id, h.details);
+}
+
+/** The held writes are recorded: they leave the writes in flight. */
+export function releaseHeld(held: HeldWrites): void {
+  for (const h of held.splice(0)) untrack(h.id);
+}
+
+/**
+ * Records the held writes on their own (a send that ended without its settle), each in a statement of its own and released once
+ * recorded, so a failure of one leaves the others recorded. The first failure is thrown after all were tried.
+ */
+export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
+  let failure: { e: unknown } | undefined;
+  for (const h of held.splice(0)) {
+    try {
+      await finishWrite(db, h.id, h.details);
+    } catch (e) {
+      failure ??= { e };
+    } finally {
+      untrack(h.id);
+    }
+  }
+  if (failure) throw failure.e;
+}
+
+/**
+ * Adds the `started` row of a write, when the key is under budget. A write on a slot of the round's booking (EffectSend budget)
+ * is inserted at once, with no count: the key's budget was checked when the slot was booked. The key's secondary-limit pause is read
+ * again (WriteBudget.pausedFor), as another writer may have started one since. Any other write of a paced key is
+ * added after counting the key's rows of the last hour under the key's lock; else it returns how long to wait before the window frees.
+ */
 async function tryBegin(w: Writer, action: string, target: string, details: Details, now: number, ownerArg?: string | null): Promise<{ id: number; paceOwner: string | null; unpaced?: boolean } | { wait: number }> {
   const identity = String(details.identity ?? "");
   const owner = paceOwner(identity, target, ownerArg);
   const unpaced = !CONTENT_ACTIONS.has(action);
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
-  const r = await beginWrite(w.db, { at: new Date(now).toISOString(), login: w.login, action, target, details, pace });
+  const at = new Date(now).toISOString();
+  // A slot of the outbox round's booking: the key's budget was checked when it was booked.
+  const budget = sending.getStore()?.budget;
+  if (pace && budget) {
+    // The booking checked the key's room once; another writer of the key may have hit the secondary limit since. The write
+    // then waits as an unbooked one does (and takes no slot), and is left paced if the pause outlasts the wait.
+    const wait = await budget.pausedFor(pace, now);
+    if (wait > 0) return { wait };
+  }
+  if (pace && budget && await budget.take(pace, now)) {
+    const r = await beginWrite(w.db, { at, login: w.login, action, target, details: { ...details, paceOwner: owner }, pace: null });
+    return "id" in r ? { id: r.id, paceOwner: owner } : r;
+  }
+  const r = await beginWrite(w.db, { at, login: w.login, action, target, details, pace });
   // An unpaced write keeps its key so a secondary-limit failure can still pause it (finish).
   return "id" in r && unpaced && !identity.startsWith("user:") ? { ...r, paceOwner: owner, unpaced } : r;
 }
@@ -287,31 +479,55 @@ async function begin(w: Writer, action: string, target: string, details: Details
   const clock = w.now ?? Date.now;
   const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const t0 = clock();
+  // An effect's send parked here records the writes it made before (held, EffectSend) first, so they leave the writes in flight.
+  const held = sending.getStore()?.held;
+  const cleanup = async (): Promise<void> => {
+    if (held) await flushHeld(w.db, held);
+    await beforePark?.();
+  };
   for (;;) {
-    if (g.stoppedWhy !== null) return await park(beforePark);
+    if (g.stoppedWhy !== null) return await park(cleanup);
     const now = clock();
     const r = await tryBegin(w, action, target, details, now, owner);
     if ("id" in r) {
       // Checked and tracked in one turn of the event loop: stopWrites either waits for this write, or it is not made.
       const id = r.id;
-      if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await beforePark?.(); });
+      if (g.stoppedWhy !== null) return await park(async () => { await abandonWrites(w.db, [id]); await cleanup(); });
       track(id, r.paceOwner, r.unpaced);
       return id;
     }
     if (now - t0 + r.wait > PACE_MAX_WAIT_MS) throw new WritePacedError(`${String(details.identity)} on ${paceOwner(String(details.identity), target, owner) || "all owners"}`, r.wait);
+    // The wait may outlast a stop's patience (stopWrites): the send's held writes are recorded first and leave the writes in flight.
+    if (held?.length) await flushHeld(w.db, held);
     await sleep(r.wait);
   }
 }
 
-/** Marks the row done or failed. `owes`: the caller may record what the write did next (false for all but the last row of a batch). */
+/**
+ * Marks the row done or failed. `owes`: the caller may record what the write did next (false for all but the last row of a batch).
+ * In an effect's send (EffectSend) the final details are held for the outbox's settle, which records them, and the write stays in
+ * flight until then; a failure naming a secondary rate limit is recorded at once, as it pauses the key for every writer.
+ */
 async function finish(w: Writer, id: number, details: Details, error?: string, owes = true): Promise<void> {
   const d = error === undefined ? { ...details, state: "done" } : { ...details, state: "failed", error };
   // The pacing key's owner, set by begin(), stays on the row.
   const g = gate();
   const f = g.inFlight.get(id);
   const owner = f && (!f.unpaced || (error !== undefined && SECONDARY_LIMIT.test(error))) ? f.owner : null;
+  const final = owner === null ? d : { ...d, paceOwner: owner };
+  const send = sending.getStore();
+  if (send) {
+    const limited = owner !== null && error !== undefined && SECONDARY_LIMIT.test(error);
+    if (limited) send.budget?.spoil({ identity: String(details.identity ?? ""), owner });
+    // Recorded now: a write begun outside this send (not tracked), and a secondary-limit failure, whose row pauses the key
+    // for every writer (paceWait) and so cannot wait for the settle.
+    if (f && !limited) {
+      send.held.push({ id, details: final });
+      return;
+    }
+  }
   try {
-    await finishWrite(w.db, id, owner === null ? d : { ...d, paceOwner: owner });
+    await finishWrite(w.db, id, final);
   } finally {
     if (owes) g.owed++;
     untrack(id);
@@ -382,7 +598,8 @@ async function madeBefore(w: Writer, action: string, target: string, once: Pick<
  */
 async function started<T>(w: Writer, identity: string, action: string, target: string, details0: Details, once?: Once<T>, owner?: string): Promise<{ was: T } | { id: number; details: Details }> {
   let repeats: number | undefined;
-  if (once) {
+  // An effect no earlier send can have reached GitHub with (EffectSend) has no earlier write to look for.
+  if (once && sending.getStore()?.mayHaveSent !== false) {
     const before = await madeBefore(w, action, target, once);
     if (before && "done" in before) {
       console.log(`${action} on ${target}: made by an earlier run, not made again`);
@@ -413,7 +630,9 @@ async function started<T>(w: Writer, identity: string, action: string, target: s
 }
 
 /**
- * Records the row first, runs the write, then marks the row done with `view`'s extra details or failed with the error.
+ * Records the row first, runs the write, then marks the row done with `view`'s extra details or failed with the error. In an
+ * effect's send (EffectSend) the final details are held for the outbox's settle instead, which records them (finish), except a
+ * failure naming a secondary rate limit, which is recorded at once.
  * With `once`, a write the job's earlier run made is not made again: its recorded result, or what GitHub shows of it, is returned.
  * An error from before the request is marked unsent; one of the bookkeeping after it is not.
  */
@@ -493,7 +712,9 @@ const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullReque
 export function addLabelsMutation(count: number): string {
   const ks = Array.from({ length: count }, (_, k) => k);
   const decl = ks.flatMap((k) => [`$i${k}: ID!`, `$l${k}: [ID!]!`]);
-  const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { clientMutationId }`);
+  // The item as the write left it, so the mirror can take the change without reading the item again (src/labels/github.ts).
+  const after = "updatedAt labels(first: 100) { nodes { name } }";
+  const body = ks.map((k) => `m${k}: addLabelsToLabelable(input: {labelableId: $i${k}, labelIds: $l${k}}) { labelable { ... on Issue { ${after} } ... on PullRequest { ${after} } } }`);
   return `mutation(${decl.join(", ")}) { ${body.join("\n")} }`;
 }
 
@@ -584,8 +805,11 @@ export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: s
 
 export type LabelWrite = { number: number; id: string; labelIds: string[]; names: string[]; /** The guard that let this item's labels through (an item grant, or the repo grant of a conversation card). */ g: GuardedItem | GuardedRepo };
 
-/** Adds labels to several items in one request. One row per item: labelled with the names, or the failure. Returns the numbers that succeeded. */
-export async function addLabels(w: Writer, q: Querier, repo: string, items: LabelWrite[], retry: Retry = direct, details: Details = {}): Promise<number[]> {
+/** An item whose labels were added, with its labels and update time as GitHub answered the write (null when it gave none). */
+export type LabelApplied = { number: number; labels: string[] | null; updatedAt: string | null };
+
+/** Adds labels to several items in one request. One row per item: labelled with the names, or the failure. Returns the items that succeeded. */
+export async function addLabels(w: Writer, q: Querier, repo: string, items: LabelWrite[], retry: Retry = direct, details: Details = {}): Promise<LabelApplied[]> {
   for (const it of items) covers(it.g, repo, it.number);
   // Items of different lanes go out in separate requests, each with its own token.
   const app = await filterSeq(items, async (it) => await inAppLane(w, it.g));
@@ -618,10 +842,12 @@ export async function addLabels(w: Writer, q: Querier, repo: string, items: Labe
     await forEachSeq(items, async (it, k) => await finish(w, ids[k]!, await det(it), msg, k === items.length - 1));
     throw e;
   }
-  const done: number[] = [];
+  const done: LabelApplied[] = [];
   await forEachSeq(items, async (it, k) => {
-    if (d && d[`m${k}`] !== null && d[`m${k}`] !== undefined) {
-      done.push(it.number);
+    const m = d?.[`m${k}`] as { labelable?: { updatedAt?: unknown; labels?: { nodes?: ({ name?: unknown } | null)[] } } | null } | null | undefined;
+    if (m !== null && m !== undefined) {
+      const l = m.labelable;
+      done.push({ number: it.number, labels: Array.isArray(l?.labels?.nodes) ? l.labels.nodes.flatMap((x) => (typeof x?.name === "string" ? [x.name] : [])) : null, updatedAt: typeof l?.updatedAt === "string" ? l.updatedAt : null });
       await finish(w, ids[k]!, await det(it), undefined, k === items.length - 1);
     } else await finish(w, ids[k]!, await det(it), "GitHub did not apply the labels", k === items.length - 1);
   });
@@ -681,47 +907,11 @@ export async function ghEditIssue(w: Writer, g: Grant, exec: Exec, action: strin
     ["issue", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
 }
 
-/** A PR description's text as compared: line ends as `\n`. */
-const lf = (s: string): string => s.replace(/\r\n?/g, "\n");
-
-/** Where `text` (whatever line ends it has) is in `body`, as far as the second place: none, one, or more than one. */
-function placesOf(body: string, text: string): { at: number; len: number }[] {
-  const re = new RegExp(lf(text).split("\n").map((l) => l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("(?:\\r\\n|\\r|\\n)"), "g");
-  const first = re.exec(body);
-  if (!first) return [];
-  const at = { at: first.index, len: first[0].length };
-  re.lastIndex = first.index + 1;
-  const second = re.exec(body);
-  return second ? [at, { at: second.index, len: second[0].length }] : [at];
-}
-
-/**
- * The body after `edits`, spliced into the body as it is (its line ends and every text no edit touches stay): each edit's `old`
- * found exactly once is replaced, its new text written with the body's line ends. An edit already made counts as made: its new
- * text is there and its `old` is gone or inside it (a resend after the edit), or it deletes text that is no longer there. An
- * edit that cannot be placed is left out and named in `skipped` (its number and why); the others are made.
- */
-export function editedBody(body: string, edits: readonly { old: string; new: string }[]): { body: string; skipped: string[] } {
-  const eol = body.includes("\r\n") ? "\r\n" : "\n";
-  const skipped: string[] = [];
-  let out = body;
-  for (const [i, e] of edits.entries()) {
-    const now = lf(e.new);
-    if (!e.old) { skipped.push(`edit ${i + 1}: it has no text to replace`); continue; }
-    const olds = placesOf(out, e.old);
-    if (now && placesOf(out, now).length && (!olds.length || now.includes(lf(e.old)))) continue;
-    if (olds.length === 1) { out = `${out.slice(0, olds[0]!.at)}${now.replace(/\n/g, eol)}${out.slice(olds[0]!.at + olds[0]!.len)}`; continue; }
-    if (!olds.length && !now) continue;
-    skipped.push(`edit ${i + 1}: its text is ${olds.length ? "in the description more than once" : "not in the description"}`);
-  }
-  return { body: out, skipped };
-}
-
 /**
  * Edits the title and description of one of AutoCraft's own PRs (a fix's description-only parts, effect `pr-description`). The PR
  * is read live first: one whose author is not AutoCraft's is refused. An edit whose text is not in the body once is left out
- * (editedBody) and named in `left`; the other edits and the title are still made, and when none can be made the call is refused.
- * The rest of the body, its note line and line ends included, stays as it is, and only the new texts are scrubbed; an edit
+ * (editedBody, src/github/edited-body.ts) and named in `left`; the other edits and the title are still made, and when none can
+ * be made the call is refused. The rest of the body, its note line and line ends included, stays as it is, and only the new texts are scrubbed; an edit
  * already made is not made again, and with nothing left to change nothing is sent. Audited as `core-pr-description`.
  */
 export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { repo: string; number: number; title?: string; edits: readonly { old: string; new: string }[] }, details: Details = {}): Promise<(ExecResult & { left?: string[] }) | { refused: string } | { unchanged: string }> {
@@ -1028,15 +1218,16 @@ const RUN_OPEN = new Set(["queued", "in_progress", "waiting", "requested", "pend
 const COMPLETED: ExecResult = { code: 0, stdout: "completed", stderr: "" };
 
 /**
- * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that completed between the read and the cancel
- * (GitHub answers HTTP 409 "Cannot cancel a workflow run that is completed") counts as done, recorded with `completed: true` and no
- * error; `completed` says so. Every other failure is recorded as failed.
+ * Cancels one workflow run, made once per job (`ci-cancel`, keyed by the run). A run that ended between the read and the cancel
+ * counts as done, recorded with `completed: true` and no error; `completed` says so. GitHub answers that race with HTTP 409 in one of
+ * two wordings: "Cannot cancel a workflow run that is completed" or "Cannot cancel a workflow run that is not in progress". Every other
+ * failure is recorded as failed.
  */
 async function cancelRun(w: Writer, identity: string, exec: Exec, o: { repo: string; target: string; runId: number; head: string }, details: Details): Promise<{ r: ExecResult; completed: boolean }> {
   const r = await recorded(w, identity, "ci-cancel", o.target, { ...details, run: o.runId, head: o.head },
     async () => {
       const x = await exec("gh", ["api", "-X", "POST", `repos/${slugOf(o.repo)}/actions/runs/${o.runId}/cancel`], identity === "legacy" ? { inherit: true } : undefined);
-      return x.code !== 0 && httpStatus(x) === 409 && /completed/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
+      return x.code !== 0 && httpStatus(x) === 409 && /completed|not in progress/i.test(`${x.stderr} ${x.stdout}`) ? COMPLETED : x;
     },
     (x) => (x === COMPLETED ? { completed: true } : {}),
     (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
@@ -1143,7 +1334,8 @@ const checkRunIdOf = (r: ExecResult): string | null => {
  * so the write always takes an installation token, whatever the instance's identity. `checkRunId` of the result: the run's id.
  */
 export async function ghCheckRun(w: Writer, g: Guarded<"merge"> | GuardedRepo, exec: Exec, action: string, o: CheckRunWrite, details: Details = {}): Promise<ExecResult & { checkRunId: string | null }> {
-  covers(g, o.repo, g.scope === "pr" ? o.number : undefined);
+  // In progress is the one check write of a close-own grant: it takes back a success of AutoCraft's own.
+  covers(g, o.repo, g.scope === "pr" ? o.number : undefined, o.status === "in_progress" ? { closeOwn: true } : {});
   if (!/^[0-9a-f]{40,64}$/.test(o.head)) throw new Error("a check run needs a full commit id");
   const update = !!o.checkRunId && /^\d+$/.test(o.checkRunId);
   const body = {

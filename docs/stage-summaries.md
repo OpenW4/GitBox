@@ -60,7 +60,7 @@
 
 ## Label
 
-**What.** Writes each settled type and flag to GitHub.
+**What.** Writes each settled type and flag, and the priority of pull requests, to GitHub.
 
 **When.** In batches, for repos that are On.
 
@@ -68,7 +68,7 @@
 
 **You see.** Labels on the GitHub item.
 
-**Can go wrong.** In an Off repo, the stage only plans. A label a person set is skipped and reported.
+**Can go wrong.** In an Off repo, the stage only plans. An item with a type label a person set gets no type label or flags and is reported, though a pull request still gets its priority label.
 
 ## Item work
 
@@ -108,9 +108,9 @@
 
 ## Post-merge review
 
-**What.** Reviews what landed when AutoCraft changed the code after the approval, or merged by the automatic rule. Each defect becomes a follow-up issue.
+**What.** Reviews the pull request before the merge, beside CI, when AutoCraft changed the code after the approval or merges by the automatic rule; after the merge it reviews only what the merge landed beyond the head that review read. Each defect becomes a follow-up issue.
 
-**When.** After such a merge. A pull request that merged as a person approved it gets none.
+**When.** Before such a merge, and after it only when the merge landed more than was reviewed (or no review covered the head). A pull request that merged as a person approved it, with no change by AutoCraft after, gets none.
 
 **Model.** Opus.
 

@@ -23,6 +23,16 @@ export async function loadTasks(db: Db, ids: IdSource, opt?: { patch?: boolean }
   return new Map(rows.map((r) => [r.id, opt?.patch ? { ...toTask(r as TaskDbRow), patch: (r as { patch?: string | null }).patch ?? null } : toTask(r as TaskDbRow)]));
 }
 
+/** loadTasks' statement without the patch. */
+export const buildTasksQuery = (db: Db, ids: IdSource) =>
+  queryDb(db).k.selectFrom("build_tasks as t").select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)]).where((eb) => idsIn(db, eb, "t.id", ids)).orderBy("t.id");
+
+/** buildTasksQuery's rows by id, as loadTasks gives them. */
+export const buildTasksFrom = (rows: readonly unknown[], out = new Map<number, TaskRecord>()): Map<number, TaskRecord> => {
+  for (const r of rows) { const t = toTask(r as TaskDbRow); out.set(t.id, t); }
+  return out;
+};
+
 /** State, step and end time per task id. 1 statement. */
 export async function loadTaskStates(db: Db, ids: IdSource): Promise<Map<number, TaskStateRow>> {
   if (Array.isArray(ids) && ids.length === 0) return new Map();
@@ -153,13 +163,20 @@ export async function loadLiveTaskRefs(db: Db): Promise<{ id: number; repo: stri
     .map((r) => ({ id: Number(r.id), repo: r.repo, number: r.number === null ? null : Number(r.number) }));
 }
 
-/** Tasks of one step for the items, newest first per item, keyed `repo#number` (at most `perItem` each). 1 statement. */
-export async function loadStepTasks(db: Db, step: string, refs: RefSource, perItem = 20): Promise<Map<string, TaskRecord[]>> {
+/** Tasks of one step for the items, newest first per item, keyed `repo#number` (at most `perItem` each; only those at `headSha`, when given). 1 statement. */
+export async function loadStepTasks(db: Db, step: string, refs: RefSource, perItem = 20, headSha?: string): Promise<Map<string, TaskRecord[]>> {
   if (Array.isArray(refs) && refs.length === 0) return new Map();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("build_tasks as t")
-    .innerJoin(resolveKeys(db, refs, "kk"), (j) => j.onRef("kk.repo", "=", "t.repo").onRef("kk.number", "=", "t.number"))
-    .select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)]).where("t.step", "=", step).orderBy("t.id", "desc"), { label: "build.loadStepTasks" });
+  return stepTasksFrom(await q.all(stepTasksQuery(db, step, refs, headSha), { label: "build.loadStepTasks" }), perItem);
+}
+
+/** loadStepTasks' statement: the step's tasks of `refs`, newest first. */
+export const stepTasksQuery = (db: Db, step: string, refs: RefSource, headSha?: string) => queryDb(db).k.selectFrom("build_tasks as t")
+  .innerJoin(resolveKeys(db, refs, "kk"), (j) => j.onRef("kk.repo", "=", "t.repo").onRef("kk.number", "=", "t.number"))
+  .select((eb) => [...TASK_COLUMNS, hasPatchExpr(eb)]).where("t.step", "=", step).$if(headSha !== undefined, (b) => b.where("t.head_sha", "=", headSha!)).orderBy("t.id", "desc");
+
+/** stepTasksQuery's rows by `repo#number`, at most `perItem` each, as loadStepTasks gives them. */
+export function stepTasksFrom(rows: readonly unknown[], perItem = 20): Map<string, TaskRecord[]> {
   const out = new Map<string, TaskRecord[]>();
   for (const r of rows) {
     const t = toTask(r as TaskDbRow);

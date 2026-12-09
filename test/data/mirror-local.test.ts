@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { applyLocal, closeGoneItems, fillItemHashes, loadChecks, loadItems, saveChecks, saveDiffFacts, saveItems } from "../../src/data/mirror/index.ts";
+import { applyLocal, bindAuthors, closeGoneItems, fillItemHashes, loadChecks, loadItems, saveChecks, saveDiffFacts, saveItems } from "../../src/data/mirror/index.ts";
 import type { ItemEntry } from "../../src/data/mirror/index.ts";
 import type { Db } from "../helpers/raw-db.ts";
 import { both, bothFlat, comment, entry, seedItems } from "./mirror-fixture.ts";
@@ -109,8 +109,8 @@ both("saveItems keeps a known mergeable at the same head and writes the text ref
 
 both("saveItems binds an author id once, and leaves the login alone when it has id-less merged history", async (db) => {
   await seedItems(db, "app", [9], { author: "old", author_id: null, state: "MERGED" });
-  await saveItems(db, [entry("app", 1, { author: "new", author_id: 7 }), entry("app", 2, { author: "old", author_id: 8 })], { readAt: "2026-01-01T00:00:00.000Z" });
-  await saveItems(db, [entry("app", 3, { author: "new", author_id: 99 })], { readAt: "2026-01-02T00:00:00.000Z" });
+  await bindAuthors(db, (await saveItems(db, [entry("app", 1, { author: "new", author_id: 7 }), entry("app", 2, { author: "old", author_id: 8 })], { readAt: "2026-01-01T00:00:00.000Z" })).authors);
+  await bindAuthors(db, (await saveItems(db, [entry("app", 3, { author: "new", author_id: 99 })], { readAt: "2026-01-02T00:00:00.000Z" })).authors);
   const ids = await db.all(db.k.selectFrom("main.author_ids").select(["login", "id"]).orderBy("login"));
   assert.deepEqual(ids.map((r) => [r.login, Number(r.id)]), [["new", 7]]);
   return ids.map((r) => [r.login, Number(r.id)]);

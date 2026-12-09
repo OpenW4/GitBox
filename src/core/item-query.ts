@@ -3,21 +3,24 @@
 // comma list of values matches any of them, a leading `-` negates it, and `"quoted text"` keeps spaces in a value or a phrase.
 // Words that are no qualifier are the full-text search; `#123` matches the number. `items:craft-libs/3217,designcraft/12` lists
 // items by `[owner/]repo/number`: exactly those items, and none for a repo that is not tracked. `wait:ci,runner` matches waiting items by
-// what they wait on; `unmoved:2h` matches items in an open state (working, waiting, asking, on hold) whose item has not been updated for that long (any write to its state row counts). Qualifiers this file does not know
-// are returned in `unknown`, so the page can say they were not applied.
+// what they wait on; `unmoved:2h` matches items in an open state (working, waiting, asking, on hold) whose item has not been updated for that long (any write to its state row counts).
+// `updated:>=2026-11-02` matches items GitHub last updated on or after that UTC day (`>`, `<=` and `<` compare the same way; a bare
+// day is that day), and `sort:activity` lists items by that time, newest first; `sort:updated` is the latest state change, not
+// GitHub's update. Qualifiers this file does not know are returned in `unknown`, so the page can say they were not applied.
 
 import { WAIT_KINDS } from "../item/contract.ts";
 
 export type QueryKey =
   | "type" | "state" | "label" | "priority" | "area" | "author" | "repo" | "kind" | "size" | "discord" | "has" | "ci" | "review" | "autocraft" | "step" | "flag" | "items"
-  | "wait" | "unmoved";
+  | "wait" | "unmoved" | "updated";
 
 /** One qualifier: all its values are alternatives; `not` negates the whole term. Values are normalised (see VALUES). */
 export type QueryTerm = { key: QueryKey; values: string[]; not: boolean };
-export type SortKey = "updated" | "created" | "comments" | "priority" | "discord";
+/** `updated`: the latest state change of the item; `activity`: GitHub's last update of it. */
+export type SortKey = "updated" | "created" | "comments" | "priority" | "discord" | "activity";
 export type ItemQuery = { terms: QueryTerm[]; text: string; numbers: number[]; sort: { by: SortKey; asc: boolean; given?: boolean }; unknown: string[] };
 
-export const SORTS: readonly SortKey[] = ["updated", "created", "comments", "priority", "discord"];
+export const SORTS: readonly SortKey[] = ["updated", "created", "comments", "priority", "discord", "activity"];
 export const DEFAULT_SORT: SortKey = "updated";
 
 /** `is:` flags beyond type and state. `draft`: an open draft pull request; `ready`: an open pull request that is not a draft (`draft:true` and `draft:false` are the same terms); `outside`: the author is not an owner, member or collaborator; `mine`: I started, approved, held or answered it; `stuck` and `stale`: the liveness check's verdicts. */
@@ -69,7 +72,8 @@ export const CI_STATES = ["green", "red", "pending"] as const;
 const MAX_VALUES = 20;
 /** Items one `items:` term lists: as many as one command takes. */
 export const MAX_ITEMS = 100;
-const MAX_TOKENS = 40;
+/** The words and qualifiers of a query the parser reads; the rest are dropped. */
+export const MAX_TOKENS = 40;
 const OWNER_PART = "[A-Za-z0-9][A-Za-z0-9-]{0,38}";
 const ITEM_VALUE = new RegExp(`^(?:(${OWNER_PART})/)?([A-Za-z0-9._-]{1,100})[/#](\\d{1,9})$`);
 
@@ -78,6 +82,33 @@ export function itemOfValue(v: string): { owner: string | null; repo: string; nu
   const m = ITEM_VALUE.exec(v.trim());
   const number = m ? Number(m[3]) : 0;
   return m && number > 0 ? { owner: m[1] ?? null, repo: m[2]!, number } : null;
+}
+
+/** Whether `s` is a day that exists, YYYY-MM-DD. */
+export function isDay(s: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const t = Date.parse(`${s}T00:00:00Z`);
+  return Number.isFinite(t) && new Date(t).toISOString().slice(0, 10) === s;
+}
+
+// Bounds are compared as text, and the year after 9999 is written `+010000`, before every digit: the day after the last one is
+// written as a text that sorts after all of it.
+const nextDay = (day: string) => (day === "9999-12-31" ? "9999-12-32" : new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10));
+
+/**
+ * An `updated:` value as a half-open range of ISO times: at or after `gte`, before `lt`. A bare day is that UTC day; `>` and `<=`
+ * take the next day as their bound.
+ */
+export function updatedRange(v: string): { gte?: string; lt?: string } {
+  const m = /^(>=|>|<=|<)?(.+)$/.exec(v)!;
+  const day = m[2]!;
+  switch (m[1]) {
+    case ">=": return { gte: day };
+    case ">": return { gte: nextDay(day) };
+    case "<": return { lt: day };
+    case "<=": return { lt: nextDay(day) };
+    default: return { gte: day, lt: nextDay(day) };
+  }
 }
 
 /** The longest query the parser reads. */
@@ -129,6 +160,10 @@ function value(key: QueryKey, raw: string): string | null {
       const n = h ? Number(h[1]) : 0;
       return n >= 1 && n <= UNMOVED_MAX_HOURS ? `${n}h` : null;
     }
+    case "updated": {
+      const d = /^(>=|>|<=|<)?(\d{4}-\d{2}-\d{2})$/.exec(v);
+      return d && isDay(d[2]!) ? `${d[1] ?? ""}${d[2]}` : null;
+    }
     case "area": return lower === "none" ? "none" : v;
     case "items": {
       const i = itemOfValue(v);
@@ -160,6 +195,7 @@ function isTerm(v: string): { key: QueryKey; value: string } | null {
 const ALIASES: Record<string, QueryKey> = {
   type: "type", state: "state", label: "label", priority: "priority", area: "area", author: "author", repo: "repo", kind: "kind", size: "size",
   discord: "discord", has: "has", ci: "ci", review: "review", autocraft: "autocraft", step: "step", items: "items", wait: "wait", unmoved: "unmoved",
+  updated: "updated",
 };
 
 export function parseItemQuery(q: string): ItemQuery {
