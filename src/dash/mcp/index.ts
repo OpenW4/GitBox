@@ -75,6 +75,8 @@ import * as pipelineApi from "../api/pipeline.ts";
 import * as buildApi from "../api/build.ts";
 import * as runnersApi from "../api/runners.ts";
 import { canSeeInternals } from "../api/staff.ts";
+import { semanticSearch, SEMANTIC_QUERY_MAX } from "../api/similar.ts";
+import type { VectorIndex } from "../../embed/vectors.ts";
 import { BUILD_FEATURES } from "../../build/features.ts";
 import type { PromptDiffLine, PromptRevisionInfo, PromptSaveReply } from "../../../web/src/api/types.ts";
 
@@ -95,7 +97,7 @@ export type McpEnv = {
   mayUseWorkspaces?: boolean;
   /** The calling token's id and expiry: a token it makes ends no later, and is revoked with it. */
   token?: { id: number; expiresAt: string };
-  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items, a page of export_items); the number of seconds to wait when it has none left, else 0. */
+  /** Spends one of the token's expensive calls (list_repos, list_merge_queue, read_item, search_items, find_related_items, a page of export_items); the number of seconds to wait when it has none left, else 0. */
   expensive: () => number;
   /** Spends `n` from the login's command-item budget (command and run_skill, dry runs too; shared with the dashboard's selected rows); the number of seconds to wait when it has too few left, else 0. */
   commandItems: (n: number) => number;
@@ -103,6 +105,8 @@ export type McpEnv = {
   run?: { canWrite: (repo: string) => Promise<boolean> };
   /** Set for a tools/call: the workspace tools, read_item's refresh and get_item's read of a missing item wait with it. */
   wait?: McpWait;
+  /** The dashboard's item vectors, which find_related_items ranks; without them the tool answers that it is unavailable. */
+  vectors?: VectorIndex;
 };
 
 /** A long tool call's wait: `signal` is the client going away, `tick` keeps the HTTP reply open (src/dash/server waitingJson). */
@@ -116,7 +120,7 @@ export type ToolResult = { text: string; isError?: boolean; images?: readonly To
 const INSTRUCTIONS = `AutoCraft's MCP Connector. AutoCraft carries GitHub issues and pull requests of the tracked repos through review, fix-ups, implementation and merge. A maintainer starts or approves work with a command in plain words, the same on GitHub, Discord and the dashboard. You act as the signed-in dashboard user who made this token, with their role and permissions. An item is an issue or pull request, written repo#number.
 
 The loop:
-1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title), export_items gives a repository's open items and those closed since a time in large pages; list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
+1. Find work: my_items lists your user's items and the ones waiting for an answer, search_items lists issues and PRs as the Items page does (by view, state, step, label, author, since or words in the title), find_related_items ranks them by how close their meaning is to a plain-language intent, export_items gives a repository's open items and those closed since a time in large pages; list_repos gives an overview, stats the counts and the work of the last days, overview whether AutoCraft is healthy or stuck, monitor what is wrong right now and where, list_merge_queue shows the merge queue.
 2. Read one: get_item gives an item's state, the open recommendation, who it asks and how to answer it; item_history gives its whole history, or with github its GitHub conversation; read_item gives it as GitHub shows it (body, comments, CI), with refresh or max_age_minutes read from GitHub again first.`;
 
 /** Steps 3 and 4 of the loop, for a credential that sends commands. */
@@ -159,7 +163,7 @@ const MODEL_PICK_INSTRUCTIONS = ` pick_model_call reserves a call for your user'
 // ---- arguments ------------------------------------------------------------
 
 class BadArgs extends Error {}
-type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts" | "head";
+type Kind = "reserve" | "count" | "call" | "number" | "repos" | "repo" | "id" | "text" | "steer" | "body" | "rev" | "limit" | "cursor" | "item" | "items" | "flag" | "parts" | "head" | "intent";
 const REPO = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 /** A pull request's head as get_item gives it: a full commit id. */
 const HEAD = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -223,6 +227,8 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     if (t === "head" && !HEAD.test(s)) throw new BadArgs(`"${k}" must be the full commit id get_item gave as head`);
     if ((t === "id" || t === "cursor" || t === "item") && (s.length > 300 || /[\0-\x1f]/.test(s))) throw new BadArgs(`"${k}" is not valid`);
     if (t === "text" && s.length > COMMAND_TEXT_MAX) throw new BadArgs(`"${k}" is ${s.length} characters, over the ${COMMAND_TEXT_MAX} characters a command takes`);
+    // Counted in characters (code points), as the schema's maxLength counts them; a character is at most two UTF-16 units.
+    if (t === "intent" && (!s.trim() || s.length > 2 * SEMANTIC_QUERY_MAX || [...s].length > SEMANTIC_QUERY_MAX)) throw new BadArgs(`"${k}" must be a text of 1 to ${SEMANTIC_QUERY_MAX} characters`);
     if (t === "steer" && (!s.trim() || s.length > STEER_TEXT_MAX)) throw new BadArgs(`"${k}" must be a message of 1 to ${STEER_TEXT_MAX} characters`);
     if (t === "body" && Buffer.byteLength(s) > BODY_MAX_BYTES) throw new BadArgs(`"${k}" is larger than ${BODY_MAX_BYTES / 1000} KB`);
     out[k] = s;
@@ -327,6 +333,19 @@ export const TOOLS = [
         since: { type: "string", description: "Only items GitHub updated on or after this day, YYYY-MM-DD (UTC), as the query's updated:>= qualifier; lists them newest GitHub update first unless the query or view sets a sort. For a viewer, quiet pull requests are left out after the page is cut, so a page can hold fewer rows than limit while `next` leads on." },
         limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
         cursor: { type: "string", description: "The next value of the previous page, with the same other arguments." },
+      },
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "find_related_items",
+    description: "The tracked issues and pull requests you may see whose meaning is closest to a plain-language intent, best first, from the item embeddings (semantic search): each with the item, kind, title, GitHub state and why it was closed, and a score that only ranks them. Candidates only: it starts nothing. After choosing one, get_item gives its workflow, and command or run_skill with dry_run shows what would run on it. An empty list means nothing matched; when the embeddings or the model are not available the call says so.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["intent"],
+      properties: {
+        intent: { type: "string", minLength: 1, maxLength: SEMANTIC_QUERY_MAX, description: "What you are looking for, in plain words, e.g. \"exported images lose their colour profile\"." },
+        repo: { type: "string", description: "Only this repository, e.g. photocraft. Default: every repository you can see." },
+        limit: { type: "integer", minimum: 1, maximum: LIST_MAX, description: "At most this many (default 10)." },
       },
     },
     annotations: { readOnlyHint: true },
@@ -1270,7 +1289,7 @@ function helpText(): ToolResult {
   const lines = listed().map((e) => `${e.usage}${e.kind === "skill" && e.answer ? " (answer to a plan only)" : ""}: ${t(e.does)} ${t(e.back)} Example: ${e.example}`);
   return { text: [t("Reply to go ahead with an open recommendation, or write what to do instead. AutoCraft waits for an unambiguous instruction."), ...lines, "",
     "To see what a command or a skill would run without sending it, add dry_run to command or run_skill (--dry-run on autocraft do and autocraft skill). run_skill with only the item (autocraft skill <item>) lists the skills that fit it now, with their arguments and an example each.",
-    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. export_items, which no page does, gives a repository's items in large pages to a dashboard that mirrors AutoCraft. The tools your user's role and credential may not use are not listed."].join("\n") };
+    "The other tools do what the dashboard's pages do: get_item, item_history, read_item and mark_notes_read for an item; my_items, search_items, find_related_items, list_repos, stats, overview, monitor and list_merge_queue to find work; get_merge_report for a repository's merge report; set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check and resume_breaker for a repository's settings; list_jobs, cancel_job, list_tasks and cancel_task for pipeline jobs and build tasks; list_prompts, get_prompt, check_prompt and edit_prompt for prompts; my_settings and the model call tools for Task Runners; list_tokens, create_token and revoke_token for your user's tokens; list_runners, rename_runner, set_runner_settings and revoke_runner for their Task Runners. export_items, which no page does, gives a repository's items in large pages to a dashboard that mirrors AutoCraft. The tools your user's role and credential may not use are not listed."].join("\n") };
 }
 
 async function setRepoSwitch(env: McpEnv, raw: unknown): Promise<ToolResult> {
@@ -1747,6 +1766,31 @@ async function searchItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
   const skipped = page.unknown.length ? ` ${page.unknown.length} term${page.unknown.length === 1 ? " was" : "s were"} not applied (notApplied).` : "";
   const header = `${items.length} item${items.length === 1 ? "" : "s"} from the Items page's search q.${skipped}${more} read_item reads one as GitHub shows it.`;
   return show(header, "items", { q, items, notApplied: page.unknown, next: page.next });
+}
+
+const NO_VECTORS = "Finding related items is not available on this server: it has no semantic search index.";
+
+/**
+ * find_related_items: semantic search (GET /api/search?mode=semantic) over the items the user may see, in one repo or every
+ * visible one; a viewer gets no quiet PR from either. Suggestions only: it reads the mirror and the embeddings.
+ */
+async function findRelatedItems(env: McpEnv, raw: unknown): Promise<ToolResult> {
+  const a = args(raw, { intent: "intent", repo: "repo", limit: "limit" }, ["intent"]);
+  const intent = (a.intent as string).trim();
+  const repo = a.repo as string | undefined;
+  spend(env);
+  const req = reqOf(await env.user(false), { query: { q: intent, repo, limit: String((a.limit as number | undefined) ?? 10) } });
+  if (repo !== undefined) await needVisible(env.db, req, repo);
+  if (!env.vectors) throw new HttpError(503, NO_VECTORS);
+  const hits = await semanticSearch(env.db, req, env.vectors, undefined, { hideQuietEverywhere: true });
+  // The search has no score threshold, so an empty answer for a repo none of whose items is embedded yet is no judgement on the intent.
+  if (!hits.length && repo !== undefined && !env.vectors.hasRepo(repo)) throw new HttpError(503, `No item of ${repo} is embedded yet, so it cannot be searched by meaning; try again once the embed step has run.`);
+  const items = hits.map((h) => ({ item: refText(h), kind: h.kind, title: h.title, state: h.state, stateReason: h.stateReason, score: h.score }));
+  const where = repo === undefined ? "the repositories you can see" : repo;
+  const header = items.length
+    ? `${items.length} item${items.length === 1 ? "" : "s"} in ${where} closest in meaning to the intent, best first; score only ranks them. get_item gives one's workflow; command or run_skill with dry_run shows what would run on it.`
+    : `No item in ${where} matches the intent.`;
+  return show(header, "related items", { items });
 }
 
 /** An ISO day or time with its zone: a bare day is UTC midnight. */
@@ -2231,6 +2275,7 @@ async function callTool(env: McpEnv, name: unknown, raw: unknown): Promise<ToolR
       case "list_repos": args(raw, {}); return await listRepos(env);
       case "read_item": return await readItem(env, raw);
       case "search_items": return await searchItems(env, raw);
+      case "find_related_items": return await findRelatedItems(env, raw);
       case "export_items": return await exportItems(env, raw);
       case "get_item": return await getWorkflowItem(env, raw);
       case "my_items": return await myItems(env, raw);

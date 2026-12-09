@@ -45,6 +45,8 @@ import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
+import { localEmbedder } from "../../embed/model.ts";
+import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
 import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
@@ -128,15 +130,16 @@ export type AppOptions = {
   live?: LiveOptions;        // GET /api/live timing; defaults suit production
   githubUserId?: (login: string) => Promise<number | null>; // numeric GitHub id of a login for new access entries; default: GitHub's API
   githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: api.github.com
+  vectors?: VectorIndex;     // the item vectors the MCP connector's find_related_items ranks; without them the tool is unavailable. createApp gives them only to the connector: startServer shares them with the default routes (defaultRoutes), a caller with its own routes passes the same index to its apiRoutes
   commandItems?: TokenBucket; // the per-login command-item budget (tests give one that does not refill); default: 120 a minute, burst 200
 };
 
 type Compiled = Route & { parts: string[] };
 
 
-export async function defaultRoutes(githubUserId?: AppOptions["githubUserId"]): Promise<Route[]> {
+export async function defaultRoutes(githubUserId?: AppOptions["githubUserId"], vectors?: VectorIndex): Promise<Route[]> {
   const { apiRoutes } = await import("../api/index.ts");
-  return apiRoutes({ ...(githubUserId && { githubUserId }) });
+  return apiRoutes({ ...(githubUserId && { githubUserId }), ...(vectors && { vectors }) });
 }
 
 function compile(routes: Route[]): Compiled[] {
@@ -894,6 +897,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
       db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
+      ...(opts.vectors && { vectors: opts.vectors }),
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
@@ -1273,7 +1277,9 @@ const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname
 const REQUEST_STATEMENTS_LOGGED = 100;
 
 export async function startServer(opts: AppOptions): Promise<{ server: Server; url: string; app: Awaited<ReturnType<typeof createApp>>; close(): Promise<void> }> {
-  const app = await createApp({ ...opts, routes: opts.routes ?? (await defaultRoutes(opts.githubUserId)) });
+  // With the default routes, semantic search and the connector's find_related_items share one index and its embedding gate.
+  const vectors = opts.vectors ?? (opts.routes ? undefined : new VectorIndex(localEmbedder({ threads: 2 })));
+  const app = await createApp({ ...opts, ...(vectors && { vectors }), routes: opts.routes ?? (await defaultRoutes(opts.githubUserId, vectors)) });
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, (req, res) => void app.handle(req, res));
   // Job processes expire user-local leases only while this process stamps that it serves (src/remote/liveness.ts). The
   // stamp uses the helper routes' short busy timeout: a busy database skips a tick rather than stalling the event loop.
