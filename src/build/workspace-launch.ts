@@ -1146,8 +1146,18 @@ export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {})
   return (await measured(repo, sha, o)).bytes;
 }
 
-/** `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). */
-export type RepairOpts = { fetch?: RepairFetch };
+/**
+ * `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). `commitFetch`: how a commit the
+ * clone lacks is fetched into it as `refs/workspace/<ref>` (cloneWith; default from GitHub); it throws when the fetch fails.
+ */
+export type RepairOpts = { fetch?: RepairFetch; commitFetch?: CommitFetch };
+/** Fetches commit `sha` of `repo` into AutoCraft's clone `g` as `refs/workspace/<ref>`. */
+export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Promise<void>;
+
+/** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
+const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
+  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
+};
 
 /**
  * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
@@ -1155,7 +1165,7 @@ export type RepairOpts = { fetch?: RepairFetch };
  * missing after it throw CloneIncompleteError.
  */
 async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
-  const g = await cloneWith(repo, sha);
+  const g = await cloneWith(repo, sha, "base", o.commitFetch);
   let r = await treeBytes(g, sha);
   if (typeof r !== "number") {
     const repaired = await repairClone(g, repo, sha, o);
@@ -1253,12 +1263,10 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
 }
 
 /** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
-async function cloneWith(repo: string, sha: string, ref = "base"): Promise<Git> {
+async function cloneWith(repo: string, sha: string, ref = "base", fetchCommit: CommitFetch = githubCommitFetch): Promise<Git> {
   const g = new Git(exec, fixupDir(), repo);
   await g.init();
-  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) {
-    await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
-  }
+  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) await fetchCommit(g, repo, sha, ref);
   return g;
 }
 

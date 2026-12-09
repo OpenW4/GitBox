@@ -812,7 +812,7 @@ autocraft-server tasks enqueue-test --env-requires linux --repo NAME --sha SHA
 
 `tasks mem` prints, per repo and step name, the number of steps with a memory measurement, their median and maximum peak memory in GB and the number killed for running out of memory (default: tasks that ended in the last 30 days). Use it to size build nodes.
 
-`tasks enqueue-test` queues a harmless smoke test for a tracked public repo (`uname -a; nproc; free -g` with no network, then `cargo --version`).
+`tasks enqueue-test` queues a harmless smoke test for a tracked repo (`uname -a; nproc; free -g` with no network, then `cargo --version`). A repo that is not public gets its source from AutoCraft's clone, as every build task of such a repo does (below).
 
 ### Adding a step
 
@@ -847,7 +847,7 @@ After a change to a stage in `src/stages/registry.ts`, run `npm run docs`.
 
 ## Running a worker
 
-A worker runs untrusted build tasks for the coordinator (the runner process). It holds no GitHub token, no Claude login and no database access: it downloads public source tarballs anonymously, runs each plan step in a fresh container, and sends logs, results and artifacts back, all of which the coordinator treats as untrusted data.
+A worker runs untrusted build tasks for the coordinator (the runner process). It holds no GitHub token, no Claude login and no database access: it downloads a public repo's source tarball anonymously, runs each plan step in a fresh container, and sends logs, results and artifacts back, all of which the coordinator treats as untrusted data. GitHub refuses that anonymous download for every commit of a repo that is not public, so for a repo the database does not store as public (an unknown visibility included) the task says `source: "clone"` and the worker reads the commit's tar from the coordinator with its own key instead (`GET /worker/tasks/<id>/source`, only for a task it is running): the coordinator streams `git archive` of AutoCraft's clone at the task's head, as a workspace is seeded, fetching a commit the clone lacks first and repairing an incomplete clone. Only the archive reaches the worker, never a credential, and it is unpacked under the same size limit and rules as a download. A commit GitHub does not have ends as a source refusal (`source refused: source not found …`), a source over the repo's size limit as the usual size refusal. In a Kubernetes environment the task pod, which holds the pod key on the `api` network, writes the tar to the task's volume and the source pod unpacks it; the key is replaced before the source pod starts, as for every task. A worker of an earlier release ignores the field and still downloads from GitHub, which fails for such a repo.
 
 ```
 autocraft-server worker serve [--config FILE]     # default: $AUTOCRAFT_WORKER_CONFIG

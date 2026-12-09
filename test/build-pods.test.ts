@@ -5,7 +5,8 @@
 // producer's pod gets the cache's write credentials and the signing key only where it needs them, and only it takes warm builds;
 // a running step's output reaches the task log while it runs, each line once across a runner restart.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
@@ -16,7 +17,8 @@ import { podLimits, podRequest } from "../src/build/capacity.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
 import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared } from "../src/build/pods.ts";
-import { claim, createTask, getTask, warmKeyOf } from "../src/build/tasks.ts";
+import { claim, createTask, getTask, sourceRefusalOf, warmKeyOf } from "../src/build/tasks.ts";
+import { podPhase } from "../src/worker/pod.ts";
 import { clearBuildSize, setBuildSize, setWarmTarget } from "../src/build/sizing.ts";
 import { stepLines } from "../src/autoci/report.ts";
 import { changeWarmRepos, queueWarm, recordWarmBytes, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
@@ -1426,6 +1428,160 @@ test("every pod of a task uses the AutoCraft image its first pod had, though a d
   await run();
   assert.deepEqual(appImages(k.only(next)), ["autocraft@sha256:new"], "a task started after the deploy takes the new image");
   await d.close();
+});
+
+// ---- the source of a repo that is not public: AutoCraft's clone, never GitHub's anonymous download ----------------------------
+
+const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
+
+/** A fetch for the pod phases that fails the test on any request to GitHub and passes the rest (the worker API) through. */
+const noGithub = (async (input: string | URL | Request, init?: RequestInit) => {
+  const url = typeof input === "object" && "url" in input ? input.url : String(input);
+  if (/(^|\.)github\.com$/.test(new URL(url).hostname)) assert.fail(`the source was read from GitHub: ${url}`);
+  return await fetch(input, init);
+}) as typeof fetch;
+
+/** A database with `repos` tracked at their stored visibility, a Kubernetes environment and AutoCraft's clones under `fixups`. */
+async function cloneSetup(name: string, repos: Record<string, string>) {
+  const root = join(dir, name);
+  const fixups = join(root, "fixups");
+  mkdirSync(fixups, { recursive: true });
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  for (const [repo, visibility] of Object.entries(repos)) {
+    await d.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${repo}', 1)`);
+    await putRepos(d, { name: repo, visibility });
+  }
+  await createEnv(d, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube();
+  const st = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  const task = async (repo: string, head: string) => await createTask(d, { step: "smoke-test", repo, headSha: head, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+  const was = process.env.AUTOCRAFT_FIXUP_DIR;
+  process.env.AUTOCRAFT_FIXUP_DIR = fixups;
+  const close = async () => {
+    if (was === undefined) delete process.env.AUTOCRAFT_FIXUP_DIR;
+    else process.env.AUTOCRAFT_FIXUP_DIR = was;
+    await d.close();
+    await watchRepoOwners(db);
+  };
+  return { root, fixups, d, k, run, task, close };
+}
+
+/** The task and source phases of a task's pods on a scratch volume, as the task and source pods run them; the source pod's report. */
+async function podPhases(root: string, key: string, url: string) {
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  const message = join(root, "message");
+  const env = { AUTOCRAFT_POD_WORK: work, AUTOCRAFT_POD_MESSAGE: message };
+  assert.equal(await podPhase("task", { ...env, AUTOCRAFT_POD_KEY: key, AUTOCRAFT_WORKER_URL: url }, noGithub), 0, "the task pod reads its task");
+  const rc = await podPhase("source", env, noGithub);
+  return { work, rc, message: readFileSync(message, "utf8") };
+}
+
+test("a task of an internal repo gets its source from AutoCraft's clone, never from GitHub, and runs its first step", async () => {
+  const s = await cloneSetup("clone-source", { inner: "internal" });
+  try {
+    // AutoCraft's clone holds the commit: a file in a subdirectory and a relative symlink to it.
+    const src = join(s.root, "src");
+    mkdirSync(join(src, "sub"), { recursive: true });
+    gitIn(src, "init", "-q");
+    writeFileSync(join(src, "sub", "a.txt"), "inside\n");
+    symlinkSync("sub/a.txt", join(src, "link"));
+    gitIn(src, "add", "-A");
+    gitIn(src, "commit", "-qm", "c");
+    const head = gitIn(src, "rev-parse", "HEAD");
+    gitIn(s.root, "clone", "-q", "--bare", src, join(s.fixups, "inner"));
+
+    const id = await s.task("inner", head);
+    await s.run();
+    const taskPod = s.k.only(id);
+    const key = envOf(taskPod.spec.containers[0]).AUTOCRAFT_POD_KEY!;
+    const never = async () => assert.fail("the clone has the commit: nothing is fetched");
+    const w = await startWorkerServer({ db: s.d, listen: "127.0.0.1:0", repair: { fetch: never, commitFetch: never } });
+    let phases;
+    try {
+      phases = await podPhases(s.root, key, w.url);
+    } finally {
+      await w.close();
+    }
+    assert.equal(phases.rc, 0, phases.message);
+    assert.equal(readFileSync(join(phases.work, "src", "sub", "a.txt"), "utf8"), "inside\n", "the tree is unpacked at the volume's src, nothing stripped");
+    assert.ok(lstatSync(join(phases.work, "src", "link")).isSymbolicLink());
+    assert.deepEqual(readdirSync(phases.work).filter((f) => f.startsWith("source")), [], "the tar is gone once unpacked");
+
+    s.k.end(taskPod);
+    await s.run();
+    const sourcePod = s.k.only(id);
+    assert.equal(sourcePod.metadata.labels!["craft.build/stage"], "1");
+    s.k.end(sourcePod, { source: { exitCode: phases.rc, message: phases.message } });
+    await s.run();
+    const step = s.k.only(id);
+    assert.deepEqual(step.spec.containers.map((c: { name: string }) => c.name), ["step-0"], "the first step pod was created");
+    assert.equal((await getTask(s.d, id))!.state, "running");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a private repo's commit that GitHub does not have ends the task as a source refusal of a missing commit", async () => {
+  const s = await cloneSetup("clone-missing", { secret: "private" });
+  try {
+    const head = "d".repeat(40);
+    const id = await s.task("secret", head);
+    await s.run();
+    const taskPod = s.k.only(id);
+    const asked: string[] = [];
+    const gone = async (_g: unknown, _repo: string, sha: string) => {
+      asked.push(sha);
+      throw new Error(`git fetch failed: fatal: remote error: upload-pack: not our ref ${sha}`);
+    };
+    const w = await startWorkerServer({ db: s.d, listen: "127.0.0.1:0", repair: { fetch: async () => assert.fail("no repair of a commit the clone lacks"), commitFetch: gone } });
+    let phases;
+    try {
+      phases = await podPhases(s.root, envOf(taskPod.spec.containers[0]).AUTOCRAFT_POD_KEY!, w.url);
+    } finally {
+      await w.close();
+    }
+    assert.deepEqual(asked, [head], "the clone fetched the commit first");
+    assert.equal(phases.rc, 1);
+    s.k.end(taskPod);
+    await s.run();
+    s.k.end(s.k.only(id), { source: { exitCode: phases.rc, message: phases.message } });
+    await s.run();
+    const t = (await getTask(s.d, id))!;
+    assert.equal(t.state, "failed");
+    assert.deepEqual(t.results, []);
+    const refusal = sourceRefusalOf(t);
+    assert.ok(refusal?.missing, t.summary ?? "");
+    assert.equal(s.k.pods.size, 0, "no step pod");
+  } finally {
+    await s.close();
+  }
+});
+
+test("only a public repo's task downloads its source from GitHub; a pod key reads only its own task's clone source", async () => {
+  const s = await cloneSetup("clone-which", { "open-lib": "public", inner: "internal", secret: "private" });
+  try {
+    const ids = { "open-lib": await s.task("open-lib", SHA), inner: await s.task("inner", SHA), secret: await s.task("secret", SHA) };
+    await s.run();
+    const w = await startWorkerServer({ db: s.d, listen: "127.0.0.1:0" });
+    try {
+      const keyOf = (id: number) => envOf(s.k.only(id).spec.containers[0]).AUTOCRAFT_POD_KEY!;
+      const read = async (id: number, path: string) => await fetch(`${w.url}${path}`, { headers: { authorization: `Bearer ${keyOf(id)}` } });
+      const taskOf = async (id: number) => (await (await read(id, "/worker/pod/task")).json()) as { source?: string; sourceUrl: string };
+      const open = await taskOf(ids["open-lib"]);
+      assert.equal(open.source, undefined);
+      assert.match(open.sourceUrl, /^https:\/\/codeload\.github\.com\//);
+      assert.equal((await taskOf(ids.inner)).source, "clone");
+      assert.equal((await taskOf(ids.secret)).source, "clone");
+      assert.equal((await read(ids.inner, `/worker/tasks/${ids.secret}/source`)).status, 403, "another task's source");
+    } finally {
+      await w.close();
+    }
+  } finally {
+    await s.close();
+  }
 });
 
 test("the worker preference joins a pod's anti-affinity and required node terms instead of replacing them", () => {

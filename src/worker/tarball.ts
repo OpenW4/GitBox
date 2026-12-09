@@ -1,7 +1,7 @@
-// Anonymous source download and a tar.gz extractor that cannot write outside
-// its destination. Own parser instead of `tar`: the rules (no absolute paths,
-// no `..`, links only inside the tree, no devices, no special mode bits) are
-// then the same on every host and testable without a tar binary.
+// A build task's source: the anonymous tarball download of a public repo, or the tar of AutoCraft's clone that the coordinator
+// streams to the worker's key for a repo that is not public (src/build/clone-source.ts), and a tar extractor that cannot write
+// outside its destination. Own parser instead of `tar`: the rules (no absolute paths, no `..`, links only inside the tree, no
+// devices, no special mode bits) are then the same on every host and testable without a tar binary.
 import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
 import { join, posix, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -339,6 +339,30 @@ export async function extractTar(src: AsyncIterable<Buffer>, dest: string, limit
   }
   return files.size;
 }
+
+/**
+ * The coordinator's answer to a clone source it did not stream (src/build/clone-source.ts): the HTTP status (0 when no answer came,
+ * or the stream was cut), its error, and `refused` when the source is refused for good: `missing` (GitHub has no such commit; the
+ * error begins SOURCE_MISSING) or `size` (the tree measured `bytes`, over `limitBytes`).
+ */
+export type CloneSourceAnswer = { status: number; error: string; refused?: "missing" | "size"; bytes?: number; limitBytes?: number };
+
+/** The error a clone source the coordinator did not stream ends in, which sourceFailure words as a download's. */
+export function cloneSourceError(a: CloneSourceAnswer): TarError {
+  const error = String(a.error ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
+  if (a.refused === "missing" && error.startsWith(SOURCE_MISSING)) return new SourceRefused(error);
+  if (a.refused === "size" && typeof a.bytes === "number" && typeof a.limitBytes === "number" && a.bytes > a.limitBytes) return new SourceOverLimit(a.bytes, a.limitBytes);
+  return new TarError(`source download failed: ${a.status ? `HTTP ${a.status}: ` : ""}${error || "no answer"}`);
+}
+
+/**
+ * The most bytes a clone source's tar (`git archive`, uncompressed) of a tree within `limits` can take: its file data and, per
+ * entry, a header, its padding and a pax record for a long name.
+ */
+export const cloneTarCap = (limits: ExtractLimits): number => limits.maxBytes + (limits.maxEntries + 2) * 2048;
+
+/** Unpacks a clone source's tar into `dest`: `git archive` writes the tree at the archive's root, so nothing is stripped. */
+export const extractCloneSource = async (src: AsyncIterable<Buffer>, dest: string, limits: ExtractLimits): Promise<number> => await extractTar(src, dest, limits, 0);
 
 /** Downloads `url` without credentials (cap on the compressed size) and unpacks it into `dest`. */
 export async function downloadAndExtract(url: string, dest: string, maxBytes: number, limits = DEFAULT_EXTRACT_LIMITS, fetchImpl: typeof fetch = fetch): Promise<number> {
