@@ -20,7 +20,7 @@ import { loadCommandWork, loadNudges, pruneCommands as pruneCommandRows, queueCo
 import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";
-import { SYNC_RESERVE, type Querier } from "../mirror.ts";
+import { SYNC_RESERVE, backgroundWritesApplied, type Querier } from "../mirror.ts";
 import { readItemNow, type ItemReadNow } from "./item-read.ts";
 import { LOGIN } from "../access.ts";
 import { ownedBy, ownerOf, slugOf } from "../owners.ts";
@@ -449,6 +449,10 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   // retries cannot fill the limit drain after drain either.
   const rows = await loadCommandWork(db, { limit: DRAIN_ROWS, retryBefore: new Date(t0.getTime() - RETRY_MS).toISOString() });
   if (!rows.length) return 0;
+  // The webhook drain runs beside this one on the same handle and writes items in the background: its `items` row is stored before
+  // the item core applies the events (an `opened` creates the core row). Wait for those, so a command on an item just read finds
+  // its core row instead of being refused as unknown.
+  await backgroundWritesApplied(db);
   const readNow = deps.readNow ?? ((ref: { repo: string; number: number }) => readItemNow(db, deps.querier, ref, { reserve: SYNC_RESERVE, log: deps.log }));
   const d: Drain = { settled: new Map(), closing: openPrsClosing };
   let settled = 0, calls = 0;
