@@ -56,7 +56,7 @@ import { CacheReporter } from "./caches.ts";
 import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
-  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
+  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, toolchainOf, missingNamesOf, packagesMissingText, uploadPod, uploadStage,
   stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, copyRoom, parallelRun, parallelRuns, type RunCap, planCpu, shrunkCpu, shrunkMemory, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
@@ -101,7 +101,8 @@ export const MAX_RESTARTS = 3;
 type Run = PodRun;
 type TaskRow = { id: number; step: string; state: string; env_id: string | null; repo: string; number: number | null; priority: number; plan: string; requires: string; log_bytes: number; warm_key: string | null };
 type EnvRow = { id: string; enabled: boolean; slots: number; settings: unknown; health: EnvRecord["health"] };
-type Kept = Prepared & { image: string };
+/** `toolchain`: the name of the toolchain whose image the run took (absent for a run of before it was kept). */
+type Kept = Prepared & { image: string; toolchain?: string };
 
 export type LauncherDeps = {
   db: Db;
@@ -276,7 +277,7 @@ const keptOf = (s: string | null): Kept | null => {
   const o = json<Record<string, unknown> | null>(s, null);
   if (!o || typeof o !== "object" || typeof o.image !== "string") return null;
   const r = parsePrepared(JSON.stringify({ ...o, ok: true }));
-  return r.ok ? { ...r.prepared, image: o.image } : null;
+  return r.ok ? { ...r.prepared, image: o.image, ...(typeof o.toolchain === "string" && { toolchain: o.toolchain }) } : null;
 };
 /**
  * The AutoCraft image of the run's pods: the one fixed when its first pod was created, so a deploy that moves the runner's own
@@ -718,6 +719,17 @@ function publishedBytes(message: string | undefined): number {
   } catch {
     return 0;
   }
+}
+/**
+ * The task's summary when the packages check names packages the toolchain image lacks (packagesMissingText): the run's
+ * toolchain and kept image with the names. Null when its message names none, or the run kept no image.
+ */
+function packagesFailure(c: EnvCtx, run: Run, t: TaskRow, message: string | undefined): string | null {
+  const packages = missingNamesOf(message);
+  const kept = keptOf(run.prepared);
+  if (!packages || !kept) return null;
+  const toolchain = kept.toolchain ?? toolchainOf(c.s, json<Requires>(t.requires, {}).toolchains)?.name;
+  return toolchain ? packagesMissingText({ toolchain, image: kept.image, packages }) : null;
 }
 /** The summary in a phase's termination message (JSON with `summary`, or plain text). */
 function reported(message: string | undefined): string {
@@ -1603,9 +1615,9 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
     if (!term || (term.exitCode !== 0 && !term.message?.trim())) return lose(c, run, `The source pod stopped without a report (${term ? term.reason ?? `exit ${term.exitCode}` : podFailure(pod)})`);
     const r = parsePrepared(term.message);
     if (term.exitCode !== 0 || !r.ok) return finish(c, run, r.ok ? `source failed (exit ${term.exitCode})` : r.summary);
-    const image = toolchainImage(c.s, json<Requires>(t.requires, {}).toolchains);
-    if (!image) return finish(c, run, `no toolchain image for ${json<Requires>(t.requires, {}).toolchains?.join(", ") || "this task"}`);
-    const kept: Kept = { ...r.prepared, image };
+    const tc = toolchainOf(c.s, json<Requires>(t.requires, {}).toolchains);
+    if (!tc) return finish(c, run, `no toolchain image for ${json<Requires>(t.requires, {}).toolchains?.join(", ") || "this task"}`);
+    const kept: Kept = { ...r.prepared, image: tc.image, toolchain: tc.name };
     run.prepared = JSON.stringify(kept);
     await patchRun(db, run.task_id, { prepared: run.prepared });
     return next(c, run, t, FIRST_GROUP);
@@ -1630,7 +1642,8 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
         if (!warmLog) await podLog(c, run, name, "environment");
         // Why the server did not come up is in its own output.
         if (name === POSTGRES_WAIT_CONTAINER) await podLog(c, run, POSTGRES_CONTAINER, "environment");
-        failed = (name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback;
+        failed = (name === PACKAGES_CONTAINER ? packagesFailure(c, run, t, term.message) : null)
+          ?? ((name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback);
       }
     }
     // The pod's regular containers (a parallel run's steps, or its last step) all ran: each one's log and result are kept, and

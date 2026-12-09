@@ -2,7 +2,7 @@
 // result is one of the five variants, and a wait always names its kind, ref and start.
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import { AUTO_RULE, INFRA_RECHECK_MS, itemId, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
+import { AUTO_RULE, INFRA_RECHECK_MS, itemId, OWN_CI_BACKOFF_MS, OWN_CI_RERUNS, WAIT_KINDS, type Facts, type IssueFacts, type ItemRow, type Next, type PrFacts, type Question } from "../src/item/contract.ts";
 import { causeHolds, keptBeside, next, queuedHold } from "../src/item/next.ts";
 import { sameQuestion } from "../src/item/questions.ts";
 import { CI_CHECK_NAME } from "../src/autoci/report.ts";
@@ -167,6 +167,16 @@ describe("next() on a pull request", () => {
     assert.ok(infra.type === "wait" && infra.wait.kind === "infra" && reruns(infra) === 0, JSON.stringify(infra));
     assert.ok(infra.wait.detail.until !== undefined && infra.wait.detail.until > NOW && infra.wait.detail.until <= late, "the wait names the end of the hour");
     assert.ok(reruns(noEnv(late)) === 1);
+    // A build whose toolchain image lacks packages the CI gate installs waits on the packages wait while that image stands, past
+    // its reruns too, and runs exactly once more when the image changes.
+    const packages = { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] };
+    const lacking = (tries: number, image: string) => decide({ ...at({ ...ownFailing, rerunsAtHead: tries, ownCiUnrun: { reason: "The build could not run", at: ended, tries, layer: "pod", layerHealthy: true, packages } }), now: late, toolchainImages: { "rust-stable": [image] } });
+    for (const tries of [0, OWN_CI_RERUNS + OWN_CI_BACKOFF_MS.length + 1]) {
+      const held = lacking(tries, "rust:1");
+      assert.ok(held.type === "wait" && held.wait.kind === "paused" && held.wait.ref === `packages:${REPO}` && reruns(held) === 0, JSON.stringify(held));
+    }
+    const changed = lacking(OWN_CI_RERUNS + OWN_CI_BACKOFF_MS.length + 1, "rust:2");
+    assert.ok(changed.type === "wait" && changed.wait.kind === "ci" && reruns(changed) === 1, JSON.stringify(changed));
     // Another check's real failure beside it gets its CI fix, which leaves AutoCraft CI out.
     const withReal = unrun(0, NOW, {
       transient: false, failingRunIds: ["r1", "autocraft-ci"], failingChecks: ["AutoCraft CI", "test"], failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }, { id: "check:test", check: "test" }],
@@ -2055,6 +2065,31 @@ describe("a task whose seed AutoCraft's clone could not complete", () => {
     assert.ok(moved === "harness" || moved.ref !== `clone:${REPO}`, JSON.stringify(moved));
     const issueMoved = queuedHold(task("implement"), issue({ tries: { implement: clone("fff0000", "default") }, github: { ...issue().github, defaultHead: "eee1111" } }));
     assert.ok(issueMoved === "harness" || issueMoved.ref !== `clone:${REPO}`, JSON.stringify(issueMoved));
+  });
+});
+
+describe("a task whose toolchain image lacked packages the CI gate installs", () => {
+  const lacked = { head: "aaa1111", since: null, work: 0, infra: 0, lastPackages: { toolchain: "rust-stable", image: "rust:1", packages: ["ffmpeg"] } };
+  const held = (images?: Record<string, string[]>) => queuedHold(task("review"), pr({ tries: { review: lacked }, ...(images && { toolchainImages: images }) }));
+
+  test("holds on the packages wait while the toolchain's image is the one the run saw, naming the packages, with no time", () => {
+    const h = held({ "rust-stable": ["rust:1"] });
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `packages:${REPO}`, JSON.stringify(h));
+    assert.ok(h.detail.by === "packages" && h.detail.image === "rust:1" && h.detail.packages.includes("ffmpeg"), JSON.stringify(h.detail));
+    assert.equal(h.until, undefined, "no time ends it");
+  });
+
+  test("keeps holding while any environment still gives the toolchain the image the run saw", () => {
+    const h = held({ "rust-stable": ["rust:1", "rust:2"] });
+    assert.ok(h !== "harness" && h.kind === "paused" && h.ref === `packages:${REPO}`, JSON.stringify(h));
+  });
+
+  test("goes on once no environment gives the toolchain that image, or when no image of the toolchain is known", () => {
+    const cases: (Record<string, string[]> | undefined)[] = [{ "rust-stable": ["rust:2"] }, { "rust-stable": ["rust:2", "rust:3"] }, { "node-24": ["node:24"] }, undefined];
+    for (const images of cases) {
+      const h = held(images);
+      assert.ok(h === "harness" || h.ref !== `packages:${REPO}`, JSON.stringify({ images, h }));
+    }
   });
 });
 

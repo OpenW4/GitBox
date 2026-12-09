@@ -7,6 +7,7 @@ import type { Call, Interactions } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { forgetReporter } from "./file-issue.ts";
 import { forgetVerifyRows } from "../data/discord/index.ts";
+import { removeRestricted } from "../remote/restricted.ts";
 import { forgetLink, loginOf, mayCommand, redeemLinkCode } from "./links.ts";
 import { t } from "../i18n/index.ts";
 import type { ReadDeps } from "../commands/read.ts";
@@ -129,6 +130,7 @@ function helpSections(): string[] {
       t("`/autocraft account action:optout` stops recording your messages and deletes the records"),
       t("`/autocraft account action:optin` records them again"),
       t("Contributor role: press Verify in the role channel (needs a merged pull request)"),
+      t("`/autocraft runner setup` (where an operator allows it): connect your own Task Runner, which reviews your own pull requests and issues"),
     ],
     [
       `**${t("Privacy")}**`,
@@ -216,8 +218,10 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     const n = call.userId ? await forgetLink(db, keys, call.userId) : 0;
     const signedIn = call.userId ? await forgetReporter(db, keys.hash("author", call.userId)) : false;
     const verify = call.userId ? await forgetVerifyRows(db, keys.hash("author", call.userId)) : 0;
-    if (n || signedIn || verify) await audit(db, "discord", "discord-unlink", null, { by: "discord", link: n > 0, signedIn, verify });
-    await call.edit({ content: n || signedIn || verify ? "Unlinked." : "This Discord account is not linked." });
+    // A restricted Task Runner holds only while its Discord account stays linked: it goes, with its posting authorization.
+    const runners = call.userId ? (await removeRestricted(db, keys.hash("author", call.userId))).length : 0;
+    if (n || signedIn || verify || runners) await audit(db, "discord", "discord-unlink", null, { by: "discord", link: n > 0, signedIn, verify, runners });
+    await call.edit({ content: n || signedIn || verify || runners ? "Unlinked." : "This Discord account is not linked." });
   });
   ix.autocomplete("autocraft status", async (call) => {
     if (call.focused()?.name !== "repo") return [];

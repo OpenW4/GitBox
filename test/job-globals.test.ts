@@ -147,6 +147,8 @@ const ALLOWED: Record<string, string> = {
   "github/read.ts:watching": SETUP,
   "github/slugs.ts:remembered": CACHE,
   "github/unsent.ts:unsent": KEYED,
+  // The vault per database connection and secrets file, reached by the writer of a review posted as its author (effects/writers.ts ownReview).
+  "github/user-lane.ts:memo": CACHE,
   "github/write.ts:earlier": CACHE,
   "github/write.ts:sending": ALS,
   "github/write.ts:bookedAt": PROCESS,

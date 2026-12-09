@@ -921,6 +921,22 @@ export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: 
   return o.stored ? { ...r, before } : r;
 }
 
+/**
+ * Posts a review that ran on its author's own restricted Task Runner as that author (src/remote/restricted.ts): only under a grant
+ * made as the author (`user:<login>`) and only on the user transport the caller supplies (`userExec`: the author's GitHub App user
+ * token as GH_TOKEN and none of the box's or the app's, src/github/user-lane.ts laneOf), never the app's or the box account's, under
+ * either GitHub identity. Refused, unsent, without one. The audit row records the author's identity.
+ */
+export async function ghOwnReview(w: Writer, g: CommentGrant, userExec: Exec | null, action: string, o: { repo: string; number: number; pr: boolean }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo, o.number);
+  const identity = identityFor(g, "own-review");
+  if (!identity.startsWith("user:")) throw markUnsent(new Error(`${o.repo}#${o.number}: a review run on its author's Task Runner is posted only as its author`));
+  if (!userExec) throw markUnsent(new Error(`${o.repo}#${o.number}: no posting authorization of ${identity.slice(5)}`));
+  const body = posted(note, text);
+  return viaGh(w, identity, userExec, action, refOf(o.repo, o.number), { ...details, text: body },
+    [o.pr ? "pr" : "issue", "comment", String(o.number), "--repo", `${slugOf(o.repo)}`, "--body-file", "-"], body);
+}
+
 /** Replaces the body of a comment we posted (`commentId` is the number in its `#issuecomment-` URL). */
 export async function ghEditComment(w: Writer, g: CommentGrant, exec: Exec, action: string, o: { repo: string; number: number; commentId: string }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {
   covers(g, o.repo, o.number);

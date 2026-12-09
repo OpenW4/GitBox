@@ -7,13 +7,15 @@
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
 import { effectMarker, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
+import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
 import { itemId, type ItemKey } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
@@ -60,7 +62,75 @@ export type WriterDeps = {
   labelled: () => Set<string>;
   /** The repos whose follow-up label the job could not make: it is not tried again. */
   unlabelled: () => Set<string>;
+  /**
+   * The transport of a login's own GitHub App user token (src/github/user-lane.ts), for a review posted as its author (ownReview):
+   * null without a usable authorization, "transient" when the vault could not refresh it now. Tests replace it.
+   */
+  userLane?: (db: Db, login: string) => Promise<{ exec: Exec } | null | "transient">;
 };
+
+/** The author's user transport from the vault (WriterDeps.userLane). */
+async function vaultLane(db: Db, login: string): Promise<{ exec: Exec } | null | "transient"> {
+  const deps = await defaultLaneDeps(db);
+  if (!deps.vault) return null;
+  const t = await deps.vault.userToken(login);
+  if (!t.ok) return t.needsSignIn ? null : "transient";
+  return laneOf(deps, login, t.access);
+}
+
+/** The line a poster gets when their review was not posted for want of their posting authorization. */
+const authorizeLine = (ref: string): string => {
+  const base = envVar("BASE_URL")?.replace(/\/+$/, "");
+  const url = base ? `${base}/verify/runner` : t("AutoCraft's /verify/runner page");
+  return t("The review of {ref} on your own Task Runner was not posted: AutoCraft has no authorization to post it as you. Authorize it at {url}; your next reviews are then posted as you.", { ref, url });
+};
+
+/**
+ * A review that ran on its author's own restricted Task Runner (Effect `comment` with `own`, src/remote/restricted.ts), posted as that
+ * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft. With no usable token,
+ * or one GitHub refuses, nothing is posted anywhere, the poster is told how to authorize where they asked (`own.replyRef`), and the
+ * effect ends: the next review after an authorization is posted. Only a review that was posted is also sent to the Discord request
+ * (the bot's reply carries the text only after it went out as its author).
+ */
+async function ownReview(db: Db, d: WriterDeps, e: Of<"comment">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
+  const reads = readsOf(db, batch);
+  const g = await grants(db, e, reads);
+  if (!e.as) throw new Error(`${itemId(e.item)}: a review run on its author's Task Runner names no author`);
+  const tell = async (body: string, what: string): Promise<void> => {
+    if (!e.own?.replyRef) return;
+    await reply(db, d, { item: e.item, as: null, key: null, kind: "reply", via: "discord", ref: e.own.replyRef, body }, row, batch)
+      .catch((x: unknown) => console.error(`effects: the ${what} for ${itemId(e.item)} was not sent: ${x instanceof Error ? x.message : String(x)}`));
+  };
+  // The last piece is posted last: when it is on GitHub, every piece is.
+  if (mayHaveSent(row)) {
+    const found = await postedComment(d, e.item, e.more?.length ? pieceRow(row, e.more.length + 1) : row);
+    if (found) return found;
+  }
+  const unauthorized = async (): Promise<unknown> => {
+    await tell(authorizeLine(itemId(e.item)), "authorize line");
+    return { posted: false, as: e.as, why: "no posting authorization" };
+  };
+  const lane = await (d.userLane ?? vaultLane)(db, e.as);
+  if (lane === "transient") throw new InfraError("github", `${itemId(e.item)}: ${e.as}'s posting authorization could not be refreshed now`);
+  if (!lane) return await unauthorized();
+  // The pieces of a review over the comment limit (`more`) go out one after the other; a resend finds the ones posted by their markers.
+  let url: string | null | undefined;
+  for (const [i, text] of [e.body, ...(e.more ?? []).map((m, j) => `${m}\n\n${effectMarker(pieceRow(row, j + 2))}`)].entries()) {
+    const found = mayHaveSent(row) ? await postedComment(d, e.item, i ? pieceRow(row, i + 1) : row) : null;
+    if (found) { url ??= found.url; continue; }
+    const r = await ghOwnReview({ db, login: ACTOR }, g.item, lane.exec, "core-own-review", { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, noteOf(e), text, { effect: row.id });
+    if (r.code !== 0) {
+      // A token GitHub refuses (expired, revoked, or without access to the item) is no authorization: the poster is told, not retried.
+      const refused = authFailure(new Error(`${r.stderr} ${r.stdout}`));
+      if (refused === "waiting-token" || refused === "waiting-permission") return i ? { posted: false, as: e.as, why: "no posting authorization" } : await unauthorized();
+      throw failed(`${itemId(e.item)}: the review was not posted as ${e.as}`, r);
+    }
+    url ??= r.stdout.trim().split("\n").pop() ?? null;
+  }
+  if (url === undefined) return { url: null, as: e.as };
+  await tell([e.body, ...(e.more ?? [])].join("\n"), "review text");
+  return { url, as: e.as };
+}
 
 type Of<K extends Effect["kind"]> = Extract<Effect, { kind: K }>;
 
@@ -109,16 +179,27 @@ async function postedComment(d: WriterDeps, item: ItemKey, row: EffectRow): Prom
   return line === undefined ? null : { url: line.split(" ").pop() ?? null };
 }
 
-/** Posts `body` on the item; `body` carries the row's marker (effectMarker), by which a resend finds the comment instead. */
-async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow, reads: GuardReads): Promise<{ url: string | null }> {
+/** The row as the one that sent piece `n` (2 or more) of a split comment: its marker names the piece. */
+const pieceRow = (row: EffectRow, n: number): EffectRow => ({ ...row, effect: { ...row.effect, key: `${row.effect.key ?? `id-${row.id}`}:${n}` } });
+
+/**
+ * Posts `body` on the item, then each of `more` (a text too long for one comment, split by commentPieces) as a comment of its own,
+ * in that order, so the pieces never come out of order and a failed one stops the rest. `body` carries the row's marker
+ * (effectMarker); each later piece carries the marker of its own number. A resend finds the pieces it posted by their markers
+ * and posts only the others. Returns the first comment's URL.
+ */
+async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow, reads: GuardReads, more: readonly string[] = []): Promise<{ url: string | null }> {
   const g = await grants(db, e, reads);
-  if (mayHaveSent(row)) {
-    const found = await postedComment(d, e.item, row);
-    if (found) return found;
+  let first: { url: string | null } | null = null;
+  for (const [i, text] of [body, ...more.map((m, j) => `${m}\n\n${effectMarker(pieceRow(row, j + 2))}`)].entries()) {
+    const sent = i ? pieceRow(row, i + 1) : row;
+    const found = mayHaveSent(row) ? await postedComment(d, e.item, sent) : null;
+    if (found) { first ??= found; continue; }
+    const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, note, text, { effect: row.id });
+    if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
+    first ??= { url: r.stdout.trim().split("\n").pop() ?? null };
   }
-  const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, note, body, { effect: row.id });
-  if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
-  return { url: r.stdout.trim().split("\n").pop() ?? null };
+  return first ?? { url: null };
 }
 
 const noteOf = (e: Of<"comment">): Note => (e.note ? { by: "model", kind: e.note.kind, model: e.note.model } : { by: "fixed" });
@@ -299,7 +380,7 @@ async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow, batc
 }
 
 async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
-  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row, readsOf(db, batch));
+  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row, readsOf(db, batch), e.more);
 }
 
 async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
@@ -411,6 +492,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     followUpJudge: deps?.followUpJudge ?? modelFollowUpDupeJudge,
     labelled: deps?.labelled ?? labelledRepos,
     unlabelled: deps?.unlabelled ?? unlabelledRepos,
+    ...(deps?.userLane && { userLane: deps.userLane }),
     notice: deps?.notice ?? (() => {
       if (notice) return notice;
       const k = d.discordKeys();
@@ -419,7 +501,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
   };
   return {
-    comment: (db, e, row, batch) => comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch)),
+    comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch) : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more)),
     "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
     "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),

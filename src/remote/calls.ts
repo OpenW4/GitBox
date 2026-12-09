@@ -144,6 +144,8 @@ export type NewCall = {
   workspaceId?: number;
   /** A discord.* call: repos its data comes from beyond its items (the repo a person files in), for the repos it requires (enqueueCall). */
   dataRepos?: string[];
+  /** With forLogin: a turn of a restricted review's run, which that user's restricted Task Runner may lease (src/remote/restricted.ts). */
+  restricted?: boolean;
 };
 
 /** The domain a call queued now for `promptId` is inserted under (its job's calls), for a caller that declares it with other domains. */
@@ -237,6 +239,7 @@ export type Caller = { tokenId: number; login: string; role: Role };
  */
 async function mayTake(caller: Caller, c: Cand, canWrite: (repo: string) => Promise<boolean>): Promise<boolean> {
   if (c.forLogin !== null && !sameLogin(c.forLogin, caller.login) && !runners.takeableBound(c.prompt_id)) return false;
+  if (c.restricted === true) return false;
   if (!roleFits(caller.role, c)) return false;
   for (const repo of c.repos) if (!(await canWrite(repo))) return false;
   return true;
@@ -295,8 +298,14 @@ function titleOf(promptId: string, refs: ItemRef[]): string {
  */
 export const leaseTurnover = async (db: Db, login: string): Promise<string> => (await runners.loadLeaseTurnover(db, [login])).get(login.toLowerCase()) ?? "0:";
 
+/**
+ * Whether a call is for work `login` started or approved, or names `login` as its fallback (started.ts), bound to a user or not: the
+ * ownership test of startedBy, which a restricted Task Runner's claim also checks its owner's bound calls with (restricted.ts).
+ */
+export const ownsStarted = (s: StartedCalls, r: Pick<Cand, "refs" | "fallbackLogin">, login: string): boolean => s.owners(r.refs, r.fallbackLogin).has(login.toLowerCase());
+
 /** Whether the queued call is for work the caller started or approved, or names the caller as its fallback (started.ts): never a call bound to a user. */
-const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && s.owners(r.refs, r.fallbackLogin).has(login.toLowerCase());
+const startedBy = (s: StartedCalls, r: Cand, login: string): boolean => r.forLogin === null && ownsStarted(s, r, login);
 
 /** What the claim order reads of the caller: Manual only, skipped tasks, item filter; whose calls are whose; whose picks count; the runners (`view`). */
 /** `pickRunners`: the login's runner tokens whose status is fresh and that are not cooling off (the runners a pick of the login counts for). */
@@ -348,7 +357,7 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   const sessions = new Set(sessionIds);
   // A follow-up goes with the session that holds its parent, by no repo choice: the parent already passed the caller's rules
   // (a started item's call bypasses My repos, and its fix turn must too).
-  const allFollowUps = q.followUps.filter((r) => sessions.has(r.parent_id!) && sameLogin(r.sticky_login, caller.login) && live(r) && !released(r) && tiers.has(r.tier));
+  const allFollowUps = q.followUps.filter((r) => sessions.has(r.parent_id!) && sameLogin(r.sticky_login, caller.login) && live(r) && !released(r) && tiers.has(r.tier) && !r.restricted);
   // The caller's own picks count for it; other pickers' while they can take them.
   const counts = (r: Cand): boolean => pickCounts(r, nowMs, (who) => who === login || pickers.has(who));
   const picker = (r: Cand): string | null => (r.pickedBy !== null && counts(r) ? r.pickedBy : null);
@@ -361,7 +370,8 @@ function claimOrderAll(q: ReturnType<typeof orderedOf>, reads: OrderReads, calle
   // With them a call whose fallback is the caller (NewCall.fallbackLogin: the reading of their message, the check of their turn)
   // when they picked it, or nobody did and no shared runner has room for it: in the own lane where the runner has one, outside every limit.
   const fallback = (r: Cand): boolean => r.forLogin === null && r.fallbackLogin === login && (picker(r) === login || (picker(r) === null && !room(r)));
-  const own = q.ordered.filter((r) => (r.forLogin === login || fallback(r)) && live(r) && !released(r) && tiers.has(r.tier) && fast(r));
+  // A restricted review's call is its restricted Task Runner's alone (claimRestricted, src/remote/restricted.ts), never an ordinary runner's of the same login.
+  const own = q.ordered.filter((r) => (r.forLogin === login || fallback(r)) && live(r) && !released(r) && tiers.has(r.tier) && fast(r) && !r.restricted);
   for (const r of own) if (r.forLogin === null) fallbacks.add(r.id);
   if (bound === "only") return [...allFollowUps.filter((r) => r.forLogin === login && !r.boundSlot), ...own.filter((r) => !r.boundSlot)];
   const followUps = bound === "without" ? allFollowUps.filter((r) => r.forLogin === null || r.boundSlot) : allFollowUps;
@@ -700,7 +710,7 @@ const RENEWAL_SAME_MS = 60_000;
  * the caller started, approved or took (started.ts); `tiered`: for that work or a call bound to another person, the credentials that
  * serve its tier (started.ts tierTokens); null for other work.
  */
-async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
+async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs: number | null, caps: { perRunner: number | null; interactive: number | null }, started: boolean, tiered: readonly number[] | null, clearIdle: boolean, live: () => boolean, restricted = false): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
   const source = await runners.loadLeaseSource(db, r.id);
   if (!source) return null;
   const bundle = JSON.parse(source.bundle) as Omit<TaskBundle, "callId">;
@@ -718,9 +728,20 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
     id: r.id, caller: { tokenId: caller.tokenId, login: caller.login, role: caller.role, claimId: claim.requestId },
     claim: { harness: claim.harness, harnessVersion: claim.harnessVersion, root: claim.root ?? null, requestId: claim.requestId, ownLane: claim.ownLane === true, steer: steerable(claim, bundle) && SETTINGS.callSteering.read(await setting(db, SETTINGS.callSteering.name)) },
     model: claim.tiers[r.tier]!, now: Date.now(), caps, started, ...(tiered && { tierTokens: tiered }), clearIdle, timeoutMs, source, prompt, rewrite: rewritten ? { bundle: JSON.stringify(bundle), baseStdin: base } : null, live,
+    ...(restricted && { restricted: true }),
   });
   if (l === null || l === "limit" || l === "gone") return l;
   return { id: l.id, secret: l.secret, title: titleOf(source.promptId, source.items), requiredHelper: REQUIRED_HELPER };
+}
+
+/**
+ * Leases call `r` to a restricted Task Runner (src/remote/restricted.ts claimRestricted, which checked the call): only while the call
+ * is a restricted review's and bound to the caller (the lease statement checks both), within `perRunner` leases, never steered.
+ * `timeoutMs`: the time limit the lease is cut to (the room the runner's harness login has, as leaseOne), null for the call's own.
+ */
+export async function leaseRestricted(db: Db, caller: { tokenId: number; login: string }, claim: Claim, r: Cand, perRunner: number, timeoutMs: number | null = null): Promise<Extract<ClaimReply, { lease: object }>["lease"] | "limit" | "gone" | "old" | null> {
+  const { steer: _steer, ...unsteered } = claim;
+  return await leaseOne(db, { tokenId: caller.tokenId, login: caller.login, role: "viewer" }, unsteered, r, timeoutMs, { perRunner, interactive: null }, false, null, false, () => true, true);
 }
 
 /**

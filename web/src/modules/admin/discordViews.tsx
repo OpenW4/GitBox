@@ -7,6 +7,7 @@ import { DiscordUsageBlock } from "./DiscordUsageBlock";
 import { DiscordFilingBlock } from "./DiscordFilingBlock";
 import { DiscordOfferBlock } from "./DiscordOfferBlock";
 import { DiscordRoleBlock } from "./DiscordRoleBlock";
+import { DiscordRunnerBlock } from "./DiscordRunnerBlock";
 import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
@@ -49,7 +50,7 @@ export function DiscordView(_: ViewProps) {
   const api = useApi();
   const write = useWrite();
   const [showAll, setShowAll] = useRememberedOpen("discord-channels");
-  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.defaultRepo !== null) : [];
+  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.runner || c.defaultRepo !== null) : [];
   const shown = data ? (showAll ? data.channels : inUse) : [];
   const guilds = [...new Set(shown.map((c) => c.guildId))];
   return (
@@ -69,7 +70,7 @@ export function DiscordView(_: ViewProps) {
           </Block>
           <Block className="mt-4" title="Channels" aside={t("{watched} watched, {review} review", { watched: data.channels.filter((c) => c.watched).length, review: data.channels.filter((c) => c.review).length })} flush>
             {data.channels.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">The bot has reported no channels.</div>}
-            {data.channels.length > 0 && !showAll && inUse.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">{t("No channel is watched, a review channel or has a default repo.")}</div>}
+            {data.channels.length > 0 && !showAll && inUse.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">{t("No channel is watched, a review channel, allows Task Runners or has a default repo.")}</div>}
             <div id="discord-channel-list">
             {guilds.map((g) => (
               <GuildSection key={`${g}:${showAll}`} guildId={g} name={data.channels.find((c) => c.guildId === g)?.guildName ?? "Server"} count={data.channels.filter((c) => c.guildId === g).length} defaultOpen={!showAll}>
@@ -103,6 +104,10 @@ export function DiscordView(_: ViewProps) {
                         <span className="text-2xs text-ink/70" aria-hidden="true">{t("Review")}</span>
                         <Switch on={c.review} label={t("Review channel #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `review:${c.channelId}`} onChange={(on) => void write.run(`review:${c.channelId}`, () => api.discord.setChannelReview(c.channelId, on)).then(() => refetch())} />
                       </span>
+                      <span className="inline-flex items-center gap-x-5">
+                        <span className="text-2xs text-ink/70" aria-hidden="true">{t("Task Runner")}</span>
+                        <Switch on={c.runner} label={t("Task Runners connect in #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `runner:${c.channelId}`} onChange={(on) => void write.run(`runner:${c.channelId}`, () => api.discord.setChannelRunner(c.channelId, on)).then(() => refetch())} />
+                      </span>
                     </li>
                     </Fragment>
                   ))}
@@ -119,6 +124,7 @@ export function DiscordView(_: ViewProps) {
           <DiscordOfferBlock offer={data.offer} filingCount={data.filingRepos.length} onSet={(r, on) => api.discord.setOffer(r, on).then(() => refetch())} />
           <DiscordFilingBlock repos={data.filingRepos} onAdd={(r) => api.discord.addFilingRepo(r).then((x) => { void refetch(); return x; })} onRemove={(r) => api.discord.removeFilingRepo(r).then(() => refetch())} />
           <DiscordRoleBlock panel={data.rolePanel} channels={data.channels} onSave={(p) => api.discord.setRolePanel(p).then(() => refetch())} />
+          <DiscordRunnerBlock guilds={data.runnerRoles} channels={data.channels} onSave={(g, ids) => api.discord.setRunnerRoles(g, ids).then(() => refetch())} />
           <DiscordUsageBlock usage={data.usage} />
           <LinksBlock links={data.links} busy={write.busy} onRemove={(id) => write.run(id, () => api.discord.removeLink(id)).then(() => refetch())} />
           <Block className="mt-4" title="Reactions">
