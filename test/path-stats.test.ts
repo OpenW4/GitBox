@@ -137,6 +137,28 @@ test("a path whose queue age stays over its target warns once that has lasted th
   });
 });
 
+test("a path over its target for longer than the minutes the checks first read shows when the run began; one longer than the longest read says at least", async () => {
+  const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
+  const { PATHS_WINDOW_MS, PATHS_LONG_WINDOW_MS } = await import("../src/data/views/health.ts");
+  const { PATHS } = await import("../src/db/path-meter.ts");
+  await withDb("sqlite", async (db) => {
+    const nowMs = Date.now();
+    const check = async (id: string) => (await computeChecks(db, nowMs)).find((c) => c.id === id);
+    const long = Math.ceil(PATHS_WINDOW_MS / 60_000) * 2, longest = Math.ceil(PATHS_LONG_WINDOW_MS / 60_000) + 5;
+    await minutes(db, "rereads", long, PATHS.rereads!.targetMs! * 2, nowMs);
+    await minutes(db, "new-items", longest, PATHS["new-items"]!.targetMs! * 2, nowMs);
+    const a = await check("path-queue:rereads");
+    assert.equal(a?.state, "fail");
+    assert.ok(a.since && nowMs - Date.parse(a.since) >= long * 60_000, "since is where the run began, not where the first read stopped");
+    assert.ok(nowMs - Date.parse(a.since) >= THRESHOLDS.pathQueueFailMs);
+    assert.doesNotMatch(a.text, /at least/);
+    const b = await check("path-queue:new-items");
+    assert.equal(b?.state, "fail");
+    assert.ok(b.since && nowMs - Date.parse(b.since) >= PATHS_LONG_WINDOW_MS - 60_000 && nowMs - Date.parse(b.since) < longest * 60_000, "no further back than the longest read");
+    assert.match(b.text, /at least/);
+  });
+});
+
 test("a path whose round trips per unit stay over twice its budget warns once that has lasted the trips time; within it, or for a run too short, it does not", async () => {
   const { computeChecks, THRESHOLDS } = await import("../src/health-checks.ts");
   const { PATHS } = await import("../src/db/path-meter.ts");
