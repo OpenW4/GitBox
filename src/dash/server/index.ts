@@ -12,7 +12,8 @@ import type { AddressInfo } from "node:net";
 import { LOGIN, checkGithubId, getAccess } from "../../access.ts";
 import { audit, auditRefusedSignIn } from "../audit.ts";
 import type { Res, Role, Route, User } from "../types.ts";
-import { isLoopbackHost, type Config } from "./config.ts";
+import { readBranding, type Branding } from "../branding.ts";
+import { ConfigError, isLoopbackHost, type Config } from "./config.ts";
 import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
@@ -66,7 +67,7 @@ import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
-import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate } from "./util.ts";
+import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate, useBranding } from "./util.ts";
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
 import type { Db } from "../../db/index.ts";
@@ -91,7 +92,6 @@ const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ?
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
 const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
-const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
   png: "image/png", ico: "image/x-icon", woff2: "font/woff2", json: "application/json",
@@ -267,6 +267,30 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   bindSecrets(config.secrets, dbAppKeys);
   useAppKeys(dbAppKeys);
   useTranscriptSealer(box);
+  // The pages and session-free files follow the branding the build this server serves records, read at startup (a record it
+  // cannot read stops the server) and again at each request, so a build made in place with the other branding is followed.
+  let branding: Branding;
+  try { branding = readBranding(config.webDist); } catch (e) { throw new ConfigError((e as Error).message); }
+  useBranding(branding);
+  let publicFiles = new Set(branding.publicFiles);
+  let brandingFault = "";
+  const followBranding = (): void => {
+    let now: Branding;
+    try {
+      now = readBranding(config.webDist);
+    } catch (e) {
+      // A record that went bad while running: keep the branding in use, and say so once.
+      const message = (e as Error).message;
+      if (message !== brandingFault) console.error(`dashboard branding: ${message}; keeping ${branding.name}`);
+      brandingFault = message;
+      return;
+    }
+    brandingFault = "";
+    if (now.name === branding.name) return;
+    branding = now;
+    useBranding(now);
+    publicFiles = new Set(now.publicFiles);
+  };
   // Without the runner's disk, build artifacts are asked of the runner (src/remote/runner-client.ts).
   const runnerBase = runnerUrl();
   useRunnerClient(runnerBase ? { url: runnerBase, sessionKey: config.secrets.sessionKey } : null);
@@ -668,6 +692,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
    * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
    */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    followBranding();
     const pathname = (req.url ?? "").split("?")[0] ?? "";
     if (pathname === "/api/live") return await serve(req, res);
     const t = Date.now();
@@ -768,7 +793,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
       }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
-      if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
+      if (method === "GET" && publicFiles.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);
       // A read request's handler shares what is read with its session.
       const isRead = method === "GET" && url.pathname.startsWith("/api/") && url.pathname !== "/api/live";
