@@ -234,7 +234,10 @@ test("a lint step the change made fail, or cargo stopping before it built, is a 
   assert.ok(u.kind === "infra-failed" && u.infra === "network", "an unreachable registry is no finding for the model");
   const staleOnBase = await lintTask(source);
   await failFetch(staleOnBase, STALE);
-  assert.equal((await readLint(db, staleOnBase)).kind, "infra-failed", "a lock file the change did not touch is not the change's failure");
+  const onBase = await readLint(db, staleOnBase);
+  assert.equal(onBase.kind, "infra-failed", "a lock file the change did not touch is not the change's failure");
+  assert.ok(onBase.kind === "infra-failed" && onBase.staleLock === true, "a lock file stale at the base is marked as such");
+  assert.notEqual(onBase.kind === "infra-failed" ? onBase.infra : undefined, "network", "a lock file stale at the base is no network failure to retry");
 
   const lost = await lintTask();
   await finishTask(db, env, lost, { results: [], summary: "the pod was evicted", failed: true });

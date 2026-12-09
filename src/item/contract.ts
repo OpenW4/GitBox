@@ -494,7 +494,12 @@ export type QuestionKind = (typeof QUESTION_KINDS)[number];
  * same base did too (src/task/build-check.ts): another try stops the same way. `detail` names the step, the cap and the tasks. A
  * yes, new code released after it was asked (the cap is AutoCraft's) or a new head tries again (next.ts causeHolds).
  */
-export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout";
+/**
+ * `stale-lock`: cargo refused the gate lint's dependency fetch under `--locked` because Cargo.lock at the pod's base does not
+ * match its manifests, and the change touches no Cargo.toml or Cargo.lock (src/task/build-check.ts), so no session can fix it.
+ * `detail` names the base and cargo's refusal. A new head or a new default-branch head tries again (next.ts causeHolds).
+ */
+export type CannotRule = "repin-failed" | "human-review" | "protected-file" | "approver-access" | "base-not-default" | "cannot-push" | "fork-workflows" | "ci-silent" | "ci-stuck" | "ci-unrun" | "ci-undiagnosed" | "ci-unread" | "diff-unread" | "infra-repeats" | "package-sources" | "base-unbuildable" | "lint-timeout" | "stale-lock";
 /** The phrase of a repin-failed reason whose upstream's lockfile rebuild failed the same way for more than one target commit. */
 export const REPIN_MANY_TARGETS = "fails the same way for more than one target commit";
 
@@ -537,7 +542,7 @@ export type Cause =
    * `taskId`: the task whose end found it (`FailedEnd.cannot`); absent for a rule the merge facts found, except `base-unbuildable`,
    * which names the conflict task that found the base. `too-large`: a rule no
    * longer asked (a change too large to review, before every change was reviewed), kept so stored questions still read.
-   * `defaultHead`: on a PR's `package-sources` and `base-unbuildable`, the default branch's head when it was asked.
+   * `defaultHead`: on a PR's `package-sources`, `stale-lock` and `base-unbuildable`, the default branch's head when it was asked.
    * `base`: on `base-unbuildable`, the merge train car base that takes no resolution. `carry`: on a `fork-workflows` or
    * `cannot-push` refusal that a person's yes carries to a pull request of AutoCraft's own (src/item/reduce.ts carryOnYes): a yes
    * accepts the refused head, which carrying needs; the question recommends it. `onHead`: on a `fork-workflows` refusal of a

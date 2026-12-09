@@ -1124,7 +1124,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
-      if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
+      if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
         || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
         || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
@@ -1143,6 +1143,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until the head or the default branch's head moves: the sources are the default branch's, which only a person changes.
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head or the default branch's head moves: a person updates Cargo.lock at either.
+        case "stale-lock": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
           && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);

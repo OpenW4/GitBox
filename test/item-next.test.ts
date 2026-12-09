@@ -276,17 +276,21 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, at(found, { defaultHead: "m2" })), false, "the default branch moved");
   });
 
-  test("a PR's package-sources question, the default branch's sources, ends when the default branch's head moves", () => {
-    const at = (defaultHead: string) => pr({ row: approved(), github: { ...pr().github, defaultHead } });
+  for (const cannot of [
+    { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" },
+    { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa does not match its manifests under --locked" },
+  ]) test(`a PR's ${cannot.rule} question, which the default branch may hold, ends when the head or the default branch's head moves`, () => {
+    const at = (defaultHead: string, head = pr().github.head) => pr({ row: approved(), github: { ...pr().github, defaultHead, head } });
     const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
-    const cannot = { rule: "package-sources" as const, detail: "the default branch already names package sources AutoCraft does not fetch with" };
     const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
     const it = applyIntent(approved(), ended, { facts: at("m1"), task: task("ci-fix", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    assert.equal(it.asks.length, 1, JSON.stringify(it.asks));
     const ask = it.asks[0];
-    assert.ok(ask?.cause.kind === "cannot" && ask.cause.rule === "package-sources", JSON.stringify(it.asks));
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.rule === cannot.rule && ask.cause.defaultHead === "m1", JSON.stringify(it.asks));
     const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
     assert.equal(causeHolds(q, at("m1")), true, "it holds while both heads stay");
     assert.equal(causeHolds(q, at("m2")), false, "a new default-branch head ends it");
+    assert.equal(causeHolds(q, at("m1", "f".repeat(40))), false, "a new head ends it");
   });
 
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {

@@ -398,7 +398,9 @@ const formatPaths = (diff: string): string[] => [...new Set([...diff.matchAll(/^
  * `clippy` problem; each goes back to the session. A change with no `.rs` file passes. Only a task that could not run its steps
  * is the lint layer's failure; a step stopped at its time cap is too the first time, so a busy node gets one backoff, but when an
  * earlier lint task of the item at the same pod base and PR head was stopped for time as well (earlierLintTimeout), another try stops the
- * same way, and the gate ends with GateCannot rule `lint-timeout` for a person. A Node repo
+ * same way, and the gate ends with GateCannot rule `lint-timeout` for a person. A dependency fetch cargo refused because
+ * Cargo.lock at the pod base does not match its manifests, when the change touches no Cargo file, ends it with GateCannot rule
+ * `stale-lock` instead of a network retry. A Node repo
  * runs its check and lint scripts instead (nodeLintOnPod). A change too large for a build task is a `too-large` problem.
  */
 export async function lintOnPod(db: Db, input: GateInput, tree: TreeReader): Promise<GateProblem[]> {
@@ -426,6 +428,9 @@ async function lint(db: Db, input: GateInput, tree: TreeReader): Promise<GatePro
       throw new GateCannot({ rule: "lint-timeout", detail: `the ${r.timedOut.step} step of lint task ${id} hit its ${capText(r.timedOut.timeoutSec)} at ${at}, as lint task ${earlier} did before`.slice(0, 1000) });
     }
   }
+  // A lock file stale at the pod's base, which the change did not touch, is refused the same way on every try: a person updates it.
+  if (r.kind === "infra-failed" && r.staleLock)
+    throw new GateCannot({ rule: "stale-lock", detail: `Cargo.lock at ${podBaseOf(input).slice(0, 8)} does not match its manifests under --locked, and the change does not touch it, so cargo refused the dependency fetch of lint task ${id}: ${r.reason}`.slice(0, 1000) });
   if (r.kind === "infra-failed") throw notRun(r.infra === "network" ? "network" : "lint", `lint task ${id}: ${r.reason}`, r.source);
   const out: GateProblem[] = [];
   for (const path of r.formatDiff ? formatPaths(r.formatDiff) : [])
