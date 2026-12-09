@@ -363,7 +363,11 @@ export type TaskResult = {
    */
   uncovered?: string[];
   /** `needs-decision`: the one question with its options. */
-  question?: { kind: "decision" | "author-work"; text: string; recommendation: Command[]; options: { label: string; commands: Command[] }[] };
+  question?: {
+    kind: "decision" | "author-work"; text: string; recommendation: Command[]; options: { label: string; commands: Command[] }[];
+    /** A full or issue review's recommendation text whose commands did not read: the posted review's closing line shows it. */
+    unread?: string;
+  };
   /** Review (goal review, issue review): the recommendation a yes runs. */
   recommendation?: { text: string; commands: Command[] };
   /** Review delta: whether the new commits are accepted. */

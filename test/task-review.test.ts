@@ -113,7 +113,7 @@ test("an issue review's recommendation is one decision: a close beside the imple
   assert.ok(mixed.end === "outcome" && mixed.outcome === "failed", "work beside a backlog is no single decision: the review runs again");
 });
 
-test("an issue review whose recommendation does not read fails the try instead of coming back as a question", () => {
+test("an issue review whose recommended commands do not read asks a maintainer with its text; one without a recommendation or text fails the try", () => {
   const issueTask: Task = { ...task, scope: "issue", trigger: {}, headAtStart: null };
   const report = (recommendation?: unknown) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "The bug is real.", ...(recommendation !== undefined && { recommendation }) })) as SessionReport;
   const plain = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document" }));
@@ -122,10 +122,18 @@ test("an issue review whose recommendation does not read fails the try instead o
   const thenMerge = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement: store it per document, then merge" }));
   assert.ok(thenMerge.end === "outcome" && thenMerge.outcome === "replied", "words after the colon are the instructions, however they read");
   assert.deepEqual(thenMerge.result?.recommendation?.commands.map((c) => c.word), ["implement"]);
-  const unread = reviewKind.end(issueTask, report({ text: "Implement it.", commands: "implement it, maybe later" }));
-  assert.ok(unread.end === "outcome" && unread.outcome === "failed", "an implement the parser cannot read runs the review again");
-  assert.match(unread.end === "outcome" ? unread.result?.summary ?? "" : "", /bug is real/, "the summary is kept");
-  assert.equal(unread.end === "outcome" && unread.outcome === "failed" ? unread.why : "", "an issue review gave no recommendation whose commands read: `implement it, maybe later`");
+  const asks = reviewKind.end(issueTask, report({ text: "Ask which version they run.", commands: "ask author Which version do you run?" }));
+  assert.ok(asks.end === "outcome" && asks.outcome === "replied");
+  assert.deepEqual(asks.result?.recommendation?.commands, [{ word: "ask-author", words: "Which version do you run?" }], "the words after ask author go to the reporter");
+  const unread = reviewKind.end(issueTask, report({ text: "Implement the smaller fix first.", commands: "implement it, maybe later" }));
+  assert.ok(unread.end === "outcome" && unread.outcome === "needs-decision", "an implement the parser cannot read asks a maintainer");
+  assert.match(unread.result?.summary ?? "", /bug is real/, "the summary is kept");
+  const q = unread.result?.question;
+  assert.ok(q?.text.includes("Implement the smaller fix first.") && q.text.includes("`implement it, maybe later`"), "the question shows the text and the commands as written");
+  assert.deepEqual(q?.recommendation, [], "a yes runs nothing");
+  assert.deepEqual(q?.options.map((o) => o.commands.map((c) => c.word)), [["ask-author"], ["implement"], ["backlog"], ["close"]]);
+  const said = (unread.result?.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
+  assert.match(said, /Implement the smaller fix first/, "the posted review ends with the recommendation's text");
   const noText = reviewKind.end(issueTask, report({ commands: "implement" }));
   assert.ok(noText.end === "outcome" && noText.outcome === "failed", "a recommendation without text runs the review again");
   assert.equal(noText.end === "outcome" && noText.outcome === "failed" ? noText.why : "", "an issue review's recommendation had no text", "the reason does not blame commands that read");
@@ -133,7 +141,7 @@ test("an issue review whose recommendation does not read fails the try instead o
   assert.ok(none.end === "outcome" && none.outcome === "failed", "an issue review with no recommendation runs again");
 });
 
-test("a full review whose recommendation does not read fails the try instead of coming back as a plain merge", () => {
+test("a full review whose recommended commands do not read asks a maintainer with its text instead of coming back as a plain merge", () => {
   const fullTask: Task = { ...task, scope: "full", trigger: {} };
   const report = (o: Record<string, unknown>) => JSON.parse(JSON.stringify({ outcome: "replied", summary: "One small finding.", ...o })) as SessionReport;
   const at = (goal: "review" | "merge") => ({ standing: { goal, started: null, approved: null }, parts: [], ownerStatements: [] }) as unknown as SessionInput;
@@ -147,9 +155,19 @@ test("a full review whose recommendation does not read fails the try instead of 
   assert.ok(approved.end === "outcome" && approved.outcome === "replied", "a merge goal asks nothing from the recommendation");
   const clean = end({ outcome: "nothing-to-do" });
   assert.ok(clean.end === "outcome" && clean.outcome === "replied", "a clean review may leave it out");
-  const unread = end({ recommendation: { text: "Fix it.", commands: "fix it, maybe later" } });
-  assert.ok(unread.end === "outcome" && unread.outcome === "failed");
-  assert.match(unread.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
+  const waits = "Once lib#12 merges, point the rev at it";
+  const waitsFor = end({ recommendation: { text: "Wait for the library fix.", commands: `ask author ${waits}` } });
+  assert.ok(waitsFor.end === "outcome" && waitsFor.outcome === "replied");
+  assert.deepEqual(waitsFor.result?.recommendation?.commands, [{ word: "ask-author", words: waits }], "the words after ask author go to the author");
+  const unread = end({ recommendation: { text: "Fix the bound before the merge.", commands: "fix it, maybe later" } });
+  assert.ok(unread.end === "outcome" && unread.outcome === "needs-decision");
+  const q = unread.result?.question;
+  assert.ok(q?.text.includes("Fix the bound before the merge.") && q.text.includes("`fix it, maybe later`"), "the question shows the text and the commands as written");
+  assert.deepEqual(q?.options.map((o) => o.commands.map((c) => c.word)), [["ask-author"], ["fix", "merge"], ["close"]]);
+  assert.match((unread.result?.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "", /Fix the bound before the merge/);
+  const noText = end({ recommendation: { commands: "fix it, maybe later" } });
+  assert.ok(noText.end === "outcome" && noText.outcome === "failed", "without text nothing says what the review recommends: it runs again");
+  assert.match(noText.why, /^a full review gave no recommendation whose commands read/, "the reason names the full review");
   const asks = end({ outcome: "needs-decision", question: { text: "Keep the new format?", options: [{ label: "Keep it", commands: "merge" }, { label: "Close", commands: "close" }] } });
   assert.ok(asks.end === "outcome" && asks.outcome === "needs-decision", "a decision needs no recommendation");
 });
