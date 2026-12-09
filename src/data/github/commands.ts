@@ -45,6 +45,13 @@ export async function loadCommandWork(db: Db, o: { limit: number; retryBefore?: 
     .limit(o.limit)) as CommandRow[];
 }
 
+/** When the oldest queued command's comment was created (null: none queued), whatever its retry delay or place in the drain. */
+export async function oldestQueuedCommandAt(db: Db): Promise<string | null> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom(T).select((eb) => eb.fn.min<string | null>("created_at").as("at")).where("state", "=", "queued"));
+  return row?.at ?? null;
+}
+
 /** Existence probe for the runner tick. */
 export async function hasCommandWork(db: Db): Promise<boolean> {
   const q = queryDb(db);

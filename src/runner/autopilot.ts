@@ -32,6 +32,8 @@ import { refreshOutsideHolds } from "../outside.ts";
 import { loadTriage, triageRefusal } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 import { atomically, retryRows } from "../db/rows.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
+import type { StatRow } from "../data/jobs/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -603,8 +605,14 @@ export type PlanOptions = { lanes?: Lane[]; nowMs?: number; log?: (line: string)
 
 /** A job the detection pass wants queued; `params` include the `limit` the gate set. */
 export type Proposal = { lane: string; step: string; params: Params; fp?: string };
-/** `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each step without a proposal is not starting. */
-export type Detected = { proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string> };
+/**
+ * `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each step without a proposal is not starting.
+ * `paths`: the per-path rows of the thread that detected (src/db/path-meter.ts takePaths), which the runner writes with its own.
+ */
+export type Detected = { proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string>; paths?: StatRow[] };
+
+/** The path of a lane's detection: `planner:<lane>`. */
+const PLANNER_PATH = "planner:";
 
 /** The fewest proposals of one lane: one per repo, in order, so that when the first is refused at enqueue the next repo's goes in. */
 const PROPOSALS_PER_LANE = 3;
@@ -691,7 +699,12 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     try {
       // A lane whose steps cannot start is not worth detecting.
       if (lane.steps && !(await Promise.all(lane.steps.map(async (s) => !!await gate(s, {}, undefined, false, true)))).some(Boolean)) continue;
-      const candidates = await lane.detect(db, ctx);
+      // One `planner:<lane>` round (src/db/path-meter.ts): the lane's detection, its candidates as units.
+      const candidates = await metered(db, `${PLANNER_PATH}${lane.name}`, async () => {
+        const found = await lane.detect(db, ctx);
+        noteUnits(found.length);
+        return found;
+      });
       if (!candidates.length) { for (const s of lane.steps ?? []) note(s, "nothing to do"); continue; }
       const scope = new Set(await reposFor(db, ctx, lane.scope ?? "work"));
       let taken = 0;

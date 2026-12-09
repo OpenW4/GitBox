@@ -3401,15 +3401,21 @@ CREATE TABLE IF NOT EXISTS lane_state (
   at TEXT NOT NULL,
   PRIMARY KEY (kind, step, repo)
 ) WITHOUT ROWID;
--- Database statements, round trips and time per process scope (runner-tick, claim, dashboard, planner-pass) and UTC minute
--- (`YYYY-MM-DDTHH:MM`), added up by each process's flush.
+-- One row per path (commands, rereads, core-inbox, merge:<repo>, dashboard, ...; src/db/path-meter.ts PATHS), per process
+-- (`process:<role>`) or per failed webhook status (`webhook-failed:<code>`) and UTC minute (`YYYY-MM-DDTHH:MM`): the database
+-- statements, round trips and time of the path's rounds, added up by each process's one flush a minute.
 CREATE TABLE IF NOT EXISTS db_stats (
   scope TEXT NOT NULL,
   minute TEXT NOT NULL,
   statements INTEGER NOT NULL DEFAULT 0,
   round_trips INTEGER NOT NULL DEFAULT 0,
   ms INTEGER NOT NULL DEFAULT 0,
-  calls INTEGER NOT NULL DEFAULT 0,
+  calls INTEGER NOT NULL DEFAULT 0,   -- rounds of the path
+  units INTEGER NOT NULL DEFAULT 0,   -- what its rounds handled (commands, items, events, requests; failed deliveries)
+  queue_p95_ms INTEGER NOT NULL DEFAULT 0,    -- p95 of how long the units handled had waited; the largest any process wrote
+  queue_oldest_ms INTEGER NOT NULL DEFAULT 0, -- the oldest unit a round left waiting; the largest written
+  loop_use INTEGER NOT NULL DEFAULT 0,        -- process rows: event-loop use over the minute, per mille; the largest written
+  idle_rtt_ms INTEGER NOT NULL DEFAULT 0,     -- process rows: one `SELECT 1` sent while the process ran no other statement
   PRIMARY KEY (scope, minute)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS db_stats_minute ON db_stats(minute);

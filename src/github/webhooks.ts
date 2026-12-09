@@ -10,6 +10,7 @@ import { queueCommand } from "./commands.ts";
 import { ONE_QUERY, Transient, backgroundWritesApplied, writeItemNodes, type Querier } from "../mirror.ts";
 import { mapLimit } from "../async-seq.ts";
 import { isFenced } from "../db/fence.ts";
+import { noteUnits } from "../db/path-meter.ts";
 import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadStoredUpdates, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
@@ -284,6 +285,10 @@ export async function drainSyncRequests(db: Db, client: Querier, opts: { limit?:
       opts.log?.(`webhook re-reads: not all stored: ${String((e as Error)?.message ?? e).slice(0, 120)}`);
     }
     await removeSyncRequests(db, gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at })));
+    // The `rereads` round (src/runner/runner.ts webhookTick): the items read, aged from their request; the oldest left queued.
+    const ageOf = (r: SyncRequestRow): number => now.getTime() - Date.parse(r.requested_at);
+    const left = due.filter((r) => !gone.includes(r));
+    noteUnits(read.length, { ages: read.map((x) => ageOf(x.r)), oldest: left.length ? Math.max(...left.map(ageOf)) : null });
     if (low || transient) break;
   }
   // The last batch's events (an `opened` creates the item's core row) are applied in the background: wait, so the commands the

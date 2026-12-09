@@ -7,7 +7,8 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { inboxKey } from "./inbox-key.ts";
 
-export type InboxRow = { id: number; event: Event; tries: number; nextAt: string };
+/** `createdAt`: when the row was stored, where the reader read it (claimDueInbox). */
+export type InboxRow = { id: number; event: Event; tries: number; nextAt: string; createdAt?: string };
 
 /**
  * Stores events, one row per event (its key, inboxKey): an event that has a row already, a failed one waiting for its retry or a
@@ -104,12 +105,12 @@ export async function retryInbox(db: Db, id: number, o: { tries: number; nextAt:
 export async function claimDueInbox(db: Db, now: string, leaseUntil: string, limit: number): Promise<InboxRow[]> {
   const q = queryDb(db);
   return await db.write(async () => {
-    const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at"])
+    const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at", "created_at"])
       .where("failed_at", "is", null).where("next_at", "<=", now).orderBy("id").limit(limit));
     const out: InboxRow[] = [];
     for (const r of rows) {
       const hit = await q.run(q.k.updateTable("main.item_event_inbox").set({ next_at: leaseUntil }).where("id", "=", r.id).where("next_at", "=", r.next_at));
-      if (hit.changes > 0) out.push({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: leaseUntil });
+      if (hit.changes > 0) out.push({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: leaseUntil, createdAt: r.created_at });
     }
     return out;
   });

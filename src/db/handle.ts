@@ -339,17 +339,34 @@ export const testing = (): boolean => process.env.NODE_TEST_CONTEXT !== undefine
 
 /** The handles with a meter, a transaction or a `together` scope open, with how many: the ones an effect may concern. */
 const busy = new Map<Handle, number>();
+/** The same without the meters: the handles with a transaction or a `together` scope open. */
+const holding = new Map<Handle, number>();
+/** The statements sent to a connection and not answered yet, in this process (thread). */
+let inFlight = 0;
 
-async function whileBusy<T>(h: Handle, fn: () => Promise<T>): Promise<T> {
-  busy.set(h, (busy.get(h) ?? 0) + 1);
+const bump = (m: Map<Handle, number>, h: Handle, by: 1 | -1): void => {
+  const n = (m.get(h) ?? 0) + by;
+  if (n) m.set(h, n);
+  else m.delete(h);
+};
+
+async function whileBusy<T>(h: Handle, fn: () => Promise<T>, meter = false): Promise<T> {
+  bump(busy, h, 1);
+  if (!meter) bump(holding, h, 1);
   try {
     return await fn();
   } finally {
-    const n = busy.get(h)! - 1;
-    if (n) busy.set(h, n);
-    else busy.delete(h);
+    bump(busy, h, -1);
+    if (!meter) bump(holding, h, -1);
   }
 }
+
+/**
+ * Whether a statement of this process (thread) may be waiting for a connection or its answer: one is in flight, or a transaction
+ * or a `together` scope is open. A meter alone does not count: a job's whole step runs in one, and only the statements it sends
+ * keep the connection busy.
+ */
+export const dbBusy = (): boolean => inFlight > 0 || holding.size > 0;
 
 /** The transaction or `together` wave open in this async context, on any handle, as text; `count` counts an effect in its meters. */
 export function busyScopes(count: boolean): string | undefined {
@@ -497,7 +514,13 @@ export class Handle implements QueryDb {
 
   /** Runs `fn`, the sending of one statement, with its round trips counted under `key` (a meter's site), when given. */
   #underSite<T>(key: string | undefined, fn: () => Promise<T>): Promise<T> {
-    return key === undefined ? fn() : this.#tripSite.run(key, fn);
+    inFlight++;
+    try {
+      return (key === undefined ? fn() : this.#tripSite.run(key, fn)).finally(() => { inFlight--; });
+    } catch (e) {
+      inFlight--;
+      throw e;
+    }
   }
 
   /** The open transaction of this async context; a closed one is a call that outlived it. */
@@ -813,7 +836,7 @@ export class Handle implements QueryDb {
     const parent = this.#meters.getStore();
     const stats: DbStats = { statements: 0, roundTrips: 0, rows: 0, ms: 0, effects: 0, sites: new Map() };
     try {
-      const value = await whileBusy(this, () => this.#meters.run(stats, fn));
+      const value = await whileBusy(this, () => this.#meters.run(stats, fn), true);
       return { value, stats: { ...stats, sites: new Map([...stats.sites].map(([key, s]) => [key, { ...s }])) } };
     } finally {
       if (parent) {

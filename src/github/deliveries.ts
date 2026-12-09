@@ -13,6 +13,7 @@ import { loadRedeliveries, loadSyncState, noteRedelivery, saveSyncState } from "
 import type { Db } from "../db/index.ts";
 import { appJwt, callPage, GITHUB_API } from "./app.ts";
 import { redeliverWebhook } from "./write.ts";
+import { metered, noteCount, noteUnits, WEBHOOK_FAILED_PREFIX } from "../db/path-meter.ts";
 
 /** `id` is the exact decimal text: GitHub delivery ids exceed 2^53, which a JS number rounds. */
 export type Delivery = { id: string; guid: string; delivered_at: string; status_code: number; event: string };
@@ -66,8 +67,18 @@ export type DeliveryDeps = {
   log?: (line: string) => void;
 };
 
-/** Checks the deliveries since the last check and asks for the failed ones again. */
+/**
+ * Checks the deliveries since the last check and asks for the failed ones again: one `delivery-check` round (src/db/path-meter.ts),
+ * which also counts the failed deliveries it found by status (`webhook-failed:<status>`) for the health check.
+ */
 export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(), deps: DeliveryDeps = {}): Promise<DeliveryCheck> {
+  return await metered(db, "delivery-check", async () => {
+    noteUnits(1);
+    return await check(db, app, now, deps);
+  });
+}
+
+async function check(db: Db, app: AppSecrets, now: number, deps: DeliveryDeps): Promise<DeliveryCheck> {
   const log = deps.log ?? console.log;
   const list = deps.list ?? (async (cursor: string | null): Promise<DeliveryPage> => {
     const r = await callPage(GITHUB_API, cursor ?? `/app/hook/deliveries?per_page=${PAGE}`, appJwt(app), parseDeliveries);
@@ -114,6 +125,8 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
   let redelivered = 0;
   /** The latest status of each failed delivery, by status: the log line names them, so a pattern (an edge refusing, timeouts) shows. */
   const statuses = new Map<string, number>();
+  /** The same, for the failure counts (src/db/path-meter.ts): a delivery counts once, at its first failed attempt, and not on a check that leaves it for the next. */
+  const counted = new Map<string, number>();
   for (const all of failedInSpan) {
     const latest = all[0]!;
     const row = asked.get(latest.guid);
@@ -128,14 +141,20 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     statuses.set(status, (statuses.get(status) ?? 0) + 1);
     // Every answer but a 2xx is sent again, a 4xx too: an edge in front of the receiver may refuse a delivery the receiver would take.
     const tries = Math.max(all.length, 1 + (row?.asked ?? 0));
+    const count = (): void => {
+      if (tries === 1) counted.set(status, (counted.get(status) ?? 0) + 1);
+    };
     if (tries >= MAX_ATTEMPTS) {
       log(`webhook delivery ${latest.guid} (${latest.event}) failed with ${status}; not sent again`);
       continue;
     }
     if (redelivered >= MAX_REDELIVER) {
+      // Left for the next check, which counts it.
       holdAt(before(latest.delivered_at));
       continue;
     }
+    // A refused redelivery is noted too (noteRedelivery), so the next check sees the delivery as tried again and does not count it.
+    count();
     let accepted = false;
     try {
       await redeliver(latest);
@@ -148,6 +167,7 @@ export async function checkDeliveries(db: Db, app: AppSecrets, now = Date.now(),
     await noteRedelivery(db, latest.guid, accepted, nowIso, iso(now - KEPT_MS));
   }
   await saveSyncState(db, { deliveries_checked_at: checkpoint > since ? checkpoint : since, ...(failed || gap ? { deliveries_failed_at: nowIso } : {}) });
+  for (const [status, n] of counted) noteCount(`${WEBHOOK_FAILED_PREFIX}${status}`, n);
   if (failed) {
     const codes = [...statuses].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([code, n]) => `${n}× ${code}`).join(", ");
     log(`webhook deliveries: ${failed} failed (${codes}), ${redelivered} asked for again`);

@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
+import { noteUnits } from "../../db/path-meter.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
@@ -598,9 +599,12 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
   const after = o?.after;
-  let timed = q.k.selectFrom("item_state").select(["repo", "number"]).where("state", "=", "waiting").where("wait_until", "is not", null).where("wait_until", "<=", now);
+  let timed = q.k.selectFrom("item_state").select(["repo", "number", "wait_until"]).where("state", "=", "waiting").where("wait_until", "is not", null).where("wait_until", "<=", now);
   if (after !== undefined) timed = timed.where("wait_until", ">", after);
-  const out: ItemKey[] = (await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"))).map((r) => ({ repo: r.repo, number: Number(r.number) }));
+  const rows = await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"));
+  // In the item step's `core-item` round (src/db/path-meter.ts): how long each wait has been due.
+  noteUnits(0, { ages: rows.map((r) => Date.parse(now) - Date.parse(r.wait_until as string)).filter(Number.isFinite) });
+  const out: ItemKey[] = rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
   if (after !== undefined) {
     const infra = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "infra"));
     const nowMs = Date.parse(now);

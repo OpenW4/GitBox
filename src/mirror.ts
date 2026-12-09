@@ -27,6 +27,7 @@ import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
+import { metered, noteUnits, startPathFlush } from "./db/path-meter.ts";
 import { section } from "./loop-sections.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
@@ -536,7 +537,7 @@ async function readRepoSince(db: Db, client: Querier, name: string, cutoff: stri
       let sentAt = iso(new Date());
       for await (const nodes of untilCutoff(fetchPages(client, kind, detail, name, states, stop), cutoff)) {
         if (pollSeen) noteMissed(await loadStoredUpdates(db, nodes.map((n: Node) => ({ repo: name, number: n.number }))), nodes.map((n: Node) => ({ repo: name, n })));
-        await writePage(db, name, kind, detail, nodes, false, sentAt, client);
+        await pageRound(db, "poll-page", nodes.length, () => writePage(db, name, kind, detail, nodes, false, sentAt, client));
         sentAt = iso(new Date());
         count += nodes.length;
         for (const n of nodes) if (n.updatedAt > newest) newest = n.updatedAt;
@@ -832,6 +833,10 @@ export async function syncBySearch(db: Db, client: Querier, tracked: string[], s
 
   // One write transaction per page; when an item cannot be stored the run fails with the page's mark unrecorded (writeEach).
   async function write(nodes: Node[], mark: string | null): Promise<void> {
+    await pageRound(db, "poll-page", nodes.length, () => writeSearchPage(nodes, mark));
+  }
+
+  async function writeSearchPage(nodes: Node[], mark: string | null): Promise<void> {
     const items: NodeWrite[] = [];
     for (const n of nodes) {
       if (n?.updatedAt && n.updatedAt > (out.newest ?? "")) out.newest = n.updatedAt;
@@ -1296,7 +1301,7 @@ const NEW_ITEMS_PER_KIND = 10;
 
 /** The numbers of the newest issues and pull requests of `count` repos of one owner (`$owner`, `$r0` …): one aliased field per repo. */
 export function newItemsQuery(count: number): string {
-  const newest = `(first: ${NEW_ITEMS_PER_KIND}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number } }`;
+  const newest = `(first: ${NEW_ITEMS_PER_KIND}, orderBy: { field: CREATED_AT, direction: DESC }) { nodes { number createdAt } }`;
   const vars = Array.from({ length: count }, (_, i) => `, $r${i}: String!`).join("");
   const repos = Array.from({ length: count }, (_, i) => `    r${i}: repository(name: $r${i}) { issues${newest} pullRequests${newest} }`).join("\n");
   return `query($owner: String!${vars}) {\n  rateLimit { cost remaining resetAt }\n  repositoryOwner(login: $owner) {\n${repos}\n  }\n}`;
@@ -1315,19 +1320,35 @@ export async function queueNewItems(db: Db, client: Querier, now: Date = new Dat
     if (owner) byOwner.set(owner, [...(byOwner.get(owner) ?? []), name]);
   }
   const seen: { repo: string; number: number }[] = [];
+  const created = new Map<string, string>();
   for (const [owner, names] of byOwner) {
     try {
       const data = await client.query(newItemsQuery(names.length), { owner, ...Object.fromEntries(names.map((n, i) => [`r${i}`, n])) });
       names.forEach((repo, i) => {
         const r = data.repositoryOwner?.[`r${i}`];
-        for (const n of [...(r?.issues?.nodes ?? []), ...(r?.pullRequests?.nodes ?? [])]) if (typeof n?.number === "number") seen.push({ repo, number: n.number });
+        for (const n of [...(r?.issues?.nodes ?? []), ...(r?.pullRequests?.nodes ?? [])]) {
+          if (typeof n?.number !== "number") continue;
+          seen.push({ repo, number: n.number });
+          if (typeof n.createdAt === "string") created.set(`${repo}#${n.number}`, n.createdAt);
+        }
       });
     } catch (e) {
       if (isFenced(e)) throw e;
       log(`new items: ${owner} not checked: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
     }
   }
-  return await queueUnmirrored(db, seen, "new-item", iso(now));
+  const queued = await queueUnmirrored(db, seen, "new-item", iso(now));
+  // The `new-items` round (src/runner/runner.ts webhookTick): each item queued, aged from its creation on GitHub.
+  noteUnits(queued.length, { ages: queued.flatMap((k) => { const at = Date.parse(created.get(k) ?? ""); return Number.isFinite(at) ? [now.getTime() - at] : []; }) });
+  return queued;
+}
+
+/** Stores one page read from GitHub as a round of `path` (src/db/path-meter.ts): `units`, the page's items. */
+async function pageRound(db: Db, path: "poll-page" | "reconcile-page", units: number, store: () => Promise<void>): Promise<void> {
+  await metered(db, path, async () => {
+    await store();
+    noteUnits(units);
+  });
 }
 
 /** Writes one item read by number (a webhook re-read) like the sync does. False for a null, deleted or transferred item: the daily reconcile handles those. */
@@ -1358,7 +1379,7 @@ export async function reconcileRepo(db: Db, client: Querier, name: string, now: 
   for (const kind of ["issue", "pr"] as const) {
     let sentAt = iso(new Date());
     for await (const nodes of fetchPages(client, kind, "full", name, ["OPEN"])) {
-      await writePage(db, name, kind, "full", nodes, false, sentAt, client);
+      await pageRound(db, "reconcile-page", nodes.length, () => writePage(db, name, kind, "full", nodes, false, sentAt, client));
       sentAt = iso(new Date());
       for (const n of nodes) listed.add(`${kind}\t${n.number}`);
     }
@@ -1634,10 +1655,13 @@ async function sync(args: string[]): Promise<void> {
   if (!release) return;
   // Chores still running past their limit; the process cannot wait for them to end on their own.
   const stuck: string[] = [];
+  let paths: ReturnType<typeof startPathFlush> | null = null;
   try {
     // The periodic container runs this command in a loop.
     setDbRole("periodic");
     const db = await openDb();
+    // Its paths' minutes (poll pages, delivery checks), written once a minute and at the end of the run.
+    paths = startPathFlush(db, "sync");
     const client = new Client(reserve);
     if (restart) await saveSyncState(db, { full_sync_cursor: null });
     const querier = opts.full ? lowPriority(client, { busy: () => lockHeld(lockPath()), minRemaining: keep }) : client;
@@ -1660,9 +1684,10 @@ async function sync(args: string[]): Promise<void> {
     const chores = !opts.full && !opts.only.length ? syncChores(db, querier, client, mainCi) : [];
     await syncPass(db, querier, opts, { reason: async () => asked ? "asked" : await whyPoll(db), chores, afterPoll: () => clearInterval(mainCiTimer), stuck, deadline: choreDeadline });
   } finally {
+    await paths?.stop();
     release();
   }
-  await endRun(stuck.length ? 1 : 0);
+  await endRun(stuck.length ? 1 : 0, stuck.length ? paths : null);
 }
 
 /** The mode of a run's row when no poll was due: the webhooks keep the mirror current. */
@@ -1813,11 +1838,13 @@ const CLOSE_MS = 5_000;
  * Ends the sync process once its run is done. Whatever still holds the event loop is logged first: nothing should, so a
  * line here names a handle some code left open. A chore left running past its limit is one of them.
  */
-async function endRun(code: number): Promise<never> {
+async function endRun(code: number, paths: { stop: () => Promise<void> } | null = null): Promise<never> {
   const open = process.getActiveResourcesInfo();
   if (open.length) console.log(`sync: open at the end of the run: ${open.join(", ")}`);
   let t: NodeJS.Timeout | undefined;
-  await Promise.race([closeDb().catch(() => undefined), new Promise((r) => { t = setTimeout(r, CLOSE_MS); })]);
+  // Chores left running past their limit go on recording path rounds: they are written once more, just before the connection
+  // closes. Rounds they end after that are lost with the process.
+  await Promise.race([(async () => { await paths?.stop().catch(() => undefined); await closeDb().catch(() => undefined); })(), new Promise((r) => { t = setTimeout(r, CLOSE_MS); })]);
   clearTimeout(t);
   process.exit(code);
 }
