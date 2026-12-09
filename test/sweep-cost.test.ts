@@ -7,7 +7,8 @@ import { afterEach, test } from "node:test";
 import type { DbStats } from "../src/db/index.ts";
 import { installFactsDeps, shadowFacts } from "../src/item/facts.ts";
 import { sweep, type SweepReport } from "../src/item/sweep.ts";
-import { T0, T1, world, type World } from "./world-db.ts";
+import { settled } from "./helpers/core-cost.ts";
+import { T1, type World } from "./world-db.ts";
 
 /** Statements of one locked reducer step with the facts statement (test/facts-cost.test.ts BUDGET.one.step). */
 const STEP = 18;
@@ -20,33 +21,7 @@ const STEP_TRIPS = 8;
 // The budgets count one way's statements: the shadow check loads the facts both ways and is left off here.
 shadowFacts(null);
 
-let current: World[] = [];
-afterEach(() => { for (const w of current) w.close(); current = []; installFactsDeps({}); });
-
-/**
- * Tracked repo "app" with open PRs 1..n against the default branch, CI running at their heads, each approved for merge and
- * working; then swept until a sweep changes nothing: each waits for a workspace for its final review.
- */
-async function settled(n: number): Promise<World> {
-  const w = await (await world()).repo();
-  current.push(w);
-  installFactsDeps({ sensitive: async () => [], readHead: async () => ({ kind: "skip", why: "not read in this test" }), oneQuery: true });
-  for (let i = 1; i <= n; i++) {
-    const head = `${i}`.padEnd(40, "a");
-    await w.pr(i, { head, author: `dev${i}`, ci: "pending" });
-    await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(i);
-    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
-      VALUES ('app', ?, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`).run(i, T0, head, T0);
-  }
-  // The first sweeps queue the reviews and write the waits; one whose statements repeat the last one's took no step that writes.
-  let prev = -1;
-  for (let round = 0; round < 6; round++) {
-    const { value, stats } = await w.db.meter(() => sweep(w.db, T1));
-    if (!value.corrected.length && stats.statements === prev) return w;
-    prev = stats.statements;
-  }
-  throw new Error(`the sweeps of ${n} PRs did not settle`);
-}
+afterEach(() => { installFactsDeps({}); });
 
 const shown = (s: DbStats): string => `${s.statements} statements${s.roundTrips ? `, ${s.roundTrips} round trips` : ""}`;
 const metered = (w: World): Promise<{ value: SweepReport; stats: DbStats }> => w.db.meter(() => sweep(w.db, T1));
