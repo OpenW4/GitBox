@@ -12,7 +12,7 @@
 //
 // A path whose cost a change cuts lowers its budget in the same change, so the next one cannot spend it again.
 import assert from "node:assert/strict";
-import { after } from "node:test";
+import { after, mock } from "node:test";
 import type { Db } from "../../src/db/index.ts";
 import { testRedirect } from "../../src/db/role.ts";
 import { withSettingsSnapshot } from "../../src/data/control/index.ts";
@@ -108,8 +108,16 @@ async function sized(unit: (k: number) => Promise<BudgetUnit>, k: number): Promi
   try {
     const h = await measuredHandle(u);
     try {
-      await u.warm?.(h.db);
-      return { ...(await measure(h.db, () => u.run(h.db))), delayed: h.delayed };
+      // The clock stands still for the run: the caches that age by wall time (a few seconds, src/runner/core-route.ts AHEAD_KEEP_MS,
+      // src/data/control/settings.ts) would otherwise read again as often as the run is slow, and a Postgres run through the proxy
+      // takes minutes. The statements counted are then those of the path, not of the machine's speed. `wallMs` is not Date's.
+      mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      try {
+        await u.warm?.(h.db);
+        return { ...(await measure(h.db, () => u.run(h.db))), delayed: h.delayed };
+      } finally {
+        mock.timers.reset();
+      }
     } finally {
       await h.close();
     }
