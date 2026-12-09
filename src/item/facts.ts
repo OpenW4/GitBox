@@ -226,10 +226,10 @@ const ruleApprovedMerge = (row: ItemRow): boolean => row.kind === "pr" && row.go
  * rule-approved merge, or `ruleMayApprove` when the step itself is the rule taking the PR up. A failed read leaves the head
  * unread, and the next step reads again.
  */
-export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null } = {}): Promise<void> {
+export async function prefetchSensitive(db: Db, item: ItemKey, o: { ruleMayApprove?: boolean; deps?: Partial<FactsDeps>; now?: string; pre?: Preload | null; share?: PrefetchShare } = {}): Promise<void> {
   // The item's row and PR head from the step's load before its transaction, when it found the item tracked; else read here.
   const g = o.pre?.g;
-  const [rows, prs] = g ? [g.rows, g.prs] : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
+  const [rows, prs] = g ? [g.rows, g.prs] : o.share ? await prefetchRows(db, item, o.share) : await db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item])]));
   const row = rows.get(keyOf(item));
   if (row ? !(ruleApprovedMerge(row) || (o.ruleMayApprove && row.kind === "pr")) : !o.ruleMayApprove) return;
   const pr = prs.get(keyOf(item))?.item;
@@ -284,16 +284,14 @@ function sensitiveOf(item: ItemKey, head: string, triesSince: string | null): No
  * default-branch head holds, whether CI tested that head (`fromDefault`). Failures, diffs and containment land in the
  * loader's caches; every head reading is returned, by `headReadKey`, for the step's loader (`FactsDeps.headRead`).
  */
-export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<FactsDeps>; pre?: Preload | null } = {}): Promise<Map<string, Reading>> {
+export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<FactsDeps>; pre?: Preload | null; share?: PrefetchShare } = {}): Promise<Map<string, Reading>> {
   // The step's load before its transaction made these reads itself, outside any transaction (preloadFacts).
   if (o.pre) return o.pre.headRead;
   const out = new Map<string, Reading>();
   if (db.inTransaction()) return out;
   const deps: FactsDeps = { ...realDeps(), ...o.deps };
   const key = keyOf(item);
-  const [rows, prs, approvals, repos] = await db.together(() => Promise.all([
-    loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo]),
-  ]));
+  const [rows, prs, approvals, repos] = await prefetchRows(db, item, o.share ?? {});
   const row = rows.get(key), pr = prs.get(key)?.item, head = pr?.head_oid;
   if (row?.kind !== "pr" || !pr || !head || pr.state !== "OPEN") return out;
   const readHead: HeadRead = async (d, repo, h) => {
@@ -319,6 +317,26 @@ export async function prefetchReads(db: Db, item: ItemKey, o: { deps?: Partial<F
   return out;
 }
 
+/**
+ * What the two prefetches of one step share (prefetchSensitive, prefetchReads): the item's row, PR mirror row, run approvals and
+ * repo row, read in one wave by the first of them that needs them.
+ */
+export type PrefetchShare = { read?: ReturnType<typeof readPrefetchRows> };
+
+function readPrefetchRows(db: Db, item: ItemKey) {
+  return db.together(() => Promise.all([loadItemRows(db, [item]), loadPrMirror(db, [item]), loadRunApprovals(db, [item]), shared.repoRows(db, [item.repo])]));
+}
+
+/** The rows the prefetches read of `item`, once per `share`; a failed read is read again by the next. */
+function prefetchRows(db: Db, item: ItemKey, share: PrefetchShare): ReturnType<typeof readPrefetchRows> {
+  if (!share.read) {
+    const read = readPrefetchRows(db, item);
+    share.read = read;
+    void read.catch(() => { if (share.read === read) delete share.read; });
+  }
+  return share.read;
+}
+
 /** The reads of a facts load that no item's lock covers, which a step's load before its transaction hands to the loads inside it. */
 export type KeptReads = { ahead: AheadView; envs: EnvRecord[]; pool: Awaited<ReturnType<typeof workspacePool>> };
 
@@ -342,16 +360,20 @@ export async function preloadFacts(db: Db, item: ItemKey, now: string, o: Preloa
   return (await preloadFactsMany(db, [item], now, o))?.pre ?? null;
 }
 
-/** `readLater`: takes the reads the load leaves for after the step (FactsDeps.readLater); the caller runs them. */
-type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">>; readLater?: FactsDeps["readLater"] };
+/**
+ * `readLater`: takes the reads the load leaves for after the step (FactsDeps.readLater); the caller runs them. `page`: load also
+ * without the facts statement, with a statement per loader (a page of events, src/item/reduce.ts reduceBatch: one load for all
+ * its items costs less than a load per item either way).
+ */
+type PreloadOptions = { pins?: ReadonlyMap<string, string | null>; deps?: Partial<Omit<FactsDeps, "readLater">>; readLater?: FactsDeps["readLater"]; page?: boolean };
 
 /**
- * preloadFacts for many items at once (the task routing's facts): their facts, and the load as the Preload of a step of any of
- * them. Null without the facts statement, and inside a transaction.
+ * preloadFacts for many items at once (the task routing's facts, a page of events): their facts, and the load as the Preload of a
+ * step of any of them. Null without the facts statement unless `page`, and inside a transaction.
  */
 export async function preloadFactsMany(db: Db, items: ItemKey[], now: string, o: PreloadOptions = {}): Promise<{ facts: Map<string, Facts>; pre: Preload } | null> {
   const deps: FactsDeps = { ...realDeps(), ...o.deps, ...(o.pins?.size ? { pins: o.pins } : {}), ...(o.readLater ? { readLater: o.readLater } : {}) };
-  if (!items.length || !deps.oneQuery || db.inTransaction()) return null;
+  if (!items.length || !(deps.oneQuery || o.page) || db.inTransaction()) return null;
   const headRead = new Map<string, Reading>();
   const readHead: HeadRead = async (d, repo, h) => {
     const r = await deps.readHead(d, repo, h);
@@ -1770,10 +1792,14 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
     }
   }
   const facts = await assembleRounds(g, deps, needReader(db, g, deps, repoReads));
-  // One item's facts can be assembled again after a step's own writes (refreshFacts): only its own rows are read again.
-  if (g.present.length === 1 && facts.size === 1) {
-    const k = g.present[0]!, key = keyOf(k);
-    const refresh = async (dbNow: Db, row: ItemRow): Promise<Facts | null> => {
+  // One item's facts can be assembled again after a step's own writes (refreshFacts): only its own rows are read again. Of a load
+  // of many items (a page of events, src/item/reduce.ts reduceBatch) each item's, on the shared reads of the whole load.
+  for (const k of g.present) {
+    const key = keyOf(k), f = facts.get(key);
+    if (!f) continue;
+    const refresh = async (dbNow: Db, row: ItemRow, readLater?: FactsDeps["readLater"]): Promise<Facts | null> => {
+      // The reads a refresh defers go to the caller's, not to the load's: a page's load has the page's, which no step runs.
+      const own: FactsDeps = readLater ? { ...deps, readLater } : deps;
       // A row change the shared reads depend on, or an ejection whose reading follows the item's tasks, needs them read again.
       if (keyOf(row.item) !== key || !sameShared(g.rows.get(key)!, row) || g.aloneOf.has(key)) return null;
       const head = row.kind === "pr" ? g.prs.get(key)?.item.head_oid ?? null : null;
@@ -1789,14 +1815,18 @@ export async function gather(db: Db, items: ItemKey[], now: string, deps: FactsD
       const repinList = repinsOf([...liveList, ...row.requests]);
       // The autorepins' upstreams were read for the tasks before the writes: others need the shared reads again.
       if (JSON.stringify(repinList) !== JSON.stringify(g.repinOf.get(key) ?? [])) return null;
+      // The item alone is assembled again; the other items of a many-item load keep what the load read of them.
+      const openQuestions = new Map(g.openQuestions);
+      if (question) openQuestions.set(key, question);
+      else openQuestions.delete(key);
       const again: Gathered = {
-        ...g, rows: new Map([[key, row]]), live: new Map([[key, liveList]]), openQuestions: new Map(question ? [[key, question]] : []),
-        ownTasks: new Map([[key, tasks]]), ownEffects: new Map([[key, effects]]), tries: new Map([[key, t]]), later: repoWideNeeds(g.later),
+        ...g, present: [k], rows: new Map([...g.rows, [key, row]]), live: new Map([...g.live, [key, liveList]]), openQuestions,
+        ownTasks: new Map([...g.ownTasks, [key, tasks]]), ownEffects: new Map([...g.ownEffects, [key, effects]]), tries: new Map([...g.tries, [key, t]]), later: repoWideNeeds(g.later),
         ...(g.round ? { round: repoWideRound(g.round) } : {}),
       };
-      return (await assembleRounds(again, deps, needReader(dbNow, again, deps, repoReads))).get(key) ?? null;
+      return (await assembleRounds(again, own, needReader(dbNow, again, own, repoReads))).get(key) ?? null;
     };
-    for (const f of facts.values()) refreshers.set(f, refresh);
+    refreshers.set(f, refresh);
   }
   return { g, facts };
 }
@@ -2604,8 +2634,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
   return out;
 }
 
-/** How each single-item load assembles its item again after the step's writes (refreshFacts). */
-const refreshers = new WeakMap<Facts, (db: Db, row: ItemRow) => Promise<Facts | null>>();
+/** How each load assembles each of its items again after the step's writes (refreshFacts). */
+const refreshers = new WeakMap<Facts, (db: Db, row: ItemRow, readLater?: FactsDeps["readLater"]) => Promise<Facts | null>>();
 
 /**
  * The fields of an item's row that loadFactsMany's shared reads depend on: which mirror rows, links, autorepin upstreams, author
@@ -2617,14 +2647,15 @@ function sameShared(a: ItemRow, b: ItemRow): boolean {
 }
 
 /**
- * The facts of the item `prior` (a single-item loadFacts in this step) after the step's own writes, with its new row: its live
- * tasks, open question, task window, effects and tries are read again in one wave and the item assembled again over the shared
- * reads `prior` was built from. Null when those reads must be made again (a row change they depend on, other autorepins, an
- * ejection, facts that were not loaded so): the caller loads the facts in full.
+ * The facts of the item `prior` (from a loadFacts of this step, or one item of a many-item load, a page of events) after the
+ * step's own writes, with its new row: its live tasks, open question, task window, effects and tries are read again in one wave
+ * and the item assembled again over the shared reads `prior` was built from. `readLater` takes the reads the refresh leaves for
+ * after the step (FactsDeps.readLater), in place of the load's own. Null when those reads must be made again (a row change they
+ * depend on, other autorepins, an ejection, facts that were not loaded so): the caller loads the facts in full.
  */
-export async function refreshFacts(db: Db, prior: Facts, row: ItemRow): Promise<Facts | null> {
+export async function refreshFacts(db: Db, prior: Facts, row: ItemRow, readLater?: FactsDeps["readLater"]): Promise<Facts | null> {
   const refresh = refreshers.get(prior);
-  return refresh ? await refresh(db, row) : null;
+  return refresh ? await refresh(db, row, readLater) : null;
 }
 
 /** How many of an item's newest tasks the facts read of a pull request. */

@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Event } from "../../item/contract.ts";
-import { batches } from "../../db/kx.ts";
+import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
 export type InboxRow = { id: number; event: Event; tries: number; nextAt: string };
@@ -25,7 +25,7 @@ export async function addInbox(db: Db, events: readonly Event[], at: string, nex
     // A write may run again (src/db/write-mode.ts): nothing of a try that rolled back is kept.
     ids.length = 0;
     // The ids follow the order of the rows, as in the deferred insert.
-    for (const part of batches(events)) {
+    for (const part of kx.batches(events)) {
       const rows = await q.all(q.k.insertInto("main.item_event_inbox").values(part.map((e) => ({ event: JSON.stringify(e), tries: 0, next_at: nextAt, created_at: at }))).returning("id"));
       ids.push(...rows.map((r) => Number(r.id)).sort((a, b) => a - b));
     }
@@ -37,6 +37,15 @@ export async function removeInbox(db: Db, id: number): Promise<void> {
   const q = queryDb(db);
   // One row by id: a row write, so the reducer's applied events never wait for the writer lock.
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where("id", "=", id))));
+}
+
+/** removeInbox for the rows of a page the reducer applied together, in one statement. */
+export async function removeInboxMany(db: Db, ids: readonly number[]): Promise<void> {
+  if (!ids.length) return;
+  if (ids.length === 1) return await removeInbox(db, ids[0]!);
+  const q = queryDb(db);
+  // Rows by id: a row write, as removeInbox.
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.deleteFrom("main.item_event_inbox").where(kx.inList(db, "id", [...ids], "bigint")))));
 }
 
 /** A failed application: tried again at `nextAt`, or failed for good when `nextAt` is null. */
