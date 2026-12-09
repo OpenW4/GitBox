@@ -1,0 +1,169 @@
+// A thread that follows several items shows their work in one status message, edited in place; it gets a new post only for a
+// question (once per text) and for a finish.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, test } from "node:test";
+import { insertQuestion, loadItemRow, openQuestion, withdrawQuestion, writeItemRow } from "../src/data/item/index.ts";
+import type { Goal, State } from "../src/item/contract.ts";
+import { DiscordKeys } from "../src/discord/keys.ts";
+import { ThreadResults } from "../src/discord/results.ts";
+import { RestError, UNKNOWN_MESSAGE, type EditBody, type MessageBody } from "../src/discord/rest.ts";
+import { follow, threadTarget } from "../src/discord/threads.ts";
+import { SCRATCH } from "./scratch.ts";
+import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
+import { coreOn, coreRows } from "./helpers/core.ts";
+
+mkdirSync(SCRATCH, { recursive: true });
+const dir = mkdtempSync(join(SCRATCH, "discord-thread-results-"));
+const db = await connectDb(join(dir, "d.db"));
+const keys = new DiscordKeys("k".repeat(40));
+after(async () => {
+  await db.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+class FakeRest {
+  created: { id: string; channelId: string; body: MessageBody }[] = [];
+  edits: { channelId: string; messageId: string; body: EditBody }[] = [];
+  /** Message ids Discord no longer has. */
+  gone = new Set<string>();
+  async createMessage(channelId: string, body: MessageBody) {
+    const id = `m${this.created.length + 1}`;
+    this.created.push({ id, channelId, body });
+    return { id };
+  }
+  async editMessage(channelId: string, messageId: string, body: EditBody) {
+    if (this.gone.has(messageId)) throw new RestError(404, "Unknown Message", UNKNOWN_MESSAGE);
+    this.edits.push({ channelId, messageId, body });
+  }
+}
+
+const REPO = "texturecraft";
+const at = (): string => new Date().toISOString();
+/** Puts the item in `state` toward `goal`; with `q`, asks it a question recommending to fix `fix` and with those blocking parts. */
+const put = async (number: number, state: State, o: { goal?: Goal; q?: { fix: number[]; blocking: number[] } } = {}): Promise<void> => {
+  const item = { repo: REPO, number }, q = o.q;
+  const row = (await loadItemRow(db, item))!;
+  const parts = [1, 2, 3].map((n) => ({ n, title: `Part ${n}`, source: "review" as const, blocking: q?.blocking.includes(n) ?? false, state: "planned" as const }));
+  const goal = ["merged", "closed"].includes(state) ? null : o.goal ?? "review";
+  assert.ok(await writeItemRow(db, { ...row, state, goal, started: { login: "nora", at: at(), via: "discord" }, wait: null, parked: null, parts }, row.version));
+  const open = await openQuestion(db, item);
+  if (open) await withdrawQuestion(db, open.id, "reseeded", at());
+  if (q) await insertQuestion(db, {
+    item, kind: "recommendation", text: "Recommendation", recommendation: [{ word: "fix", parts: q.fix }, { word: "merge", fullReview: false }], options: [],
+    cause: { kind: "recommendation", head: `sha${number}`, taskId: null }, taskId: null, askedAt: at(), inbox: ["nora"],
+  });
+};
+
+let thread = 0;
+/** A new thread that follows `numbers`, and the thread results with their fake rest. */
+const followed = async (numbers: number[]): Promise<{ rest: FakeRest; results: ThreadResults; channelId: string }> => {
+  const channelId = `th${++thread}`;
+  await follow(db, keys, {
+    targetHash: threadTarget(keys, channelId), channelHash: keys.hash("channel", "c1"), target: { kind: "thread", guildId: "g1", channelId, messageId: `cmd${thread}` },
+    author: keys.hash("author", "u1"), items: numbers.map((number) => ({ repo: REPO, number })), command: "review", login: "nora", at: at(),
+  });
+  const rest = new FakeRest();
+  return { rest, results: new ThreadResults({ db, keys, rest, log: (l) => assert.fail(l), summarize: async () => null }), channelId };
+};
+const text = (b: { content?: string | null }): string => b.content ?? "";
+
+before(async () => {
+  await coreOn(db);
+  await db.run(db.k.insertInto("tracked_repos").values([{ name: REPO }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: REPO, owner: "storytold", visibility: "public" }]);
+  for (const n of [1, 2, 3, 4, 5, 6]) {
+    await db.run(db.k.insertInto("items").values({ repo: REPO, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/${REPO}/pull/${n}` }));
+  }
+  await coreRows(db);
+});
+
+test("status changes of several items edit one status message and post nothing new", async () => {
+  for (const n of [1, 2, 3]) await put(n, "working");
+  const { rest, results } = await followed([1, 2, 3]);
+  await results.sync();
+  assert.equal(rest.created.length, 1, "the first pass posts the status message");
+  const status = rest.created[0]!;
+  for (const n of [1, 2, 3]) assert.ok(text(status.body).includes(`${REPO}#${n}`), text(status.body));
+
+  const steps: [number, State][] = [[1, "asking"], [2, "asking"], [1, "working"], [3, "asking"], [2, "working"]];
+  let edits = 0;
+  for (const [n, state] of steps) {
+    await put(n, state);
+    await results.sync();
+    assert.equal(rest.created.length, 1, `no new message after #${n} turns ${state}`);
+    assert.ok(rest.edits.length > edits, `the status message is edited after #${n} turns ${state}`);
+    edits = rest.edits.length;
+  }
+  assert.ok(rest.edits.every((e) => e.messageId === status.id));
+  const last = text(rest.edits.at(-1)!.body);
+  assert.equal(last.split("\n").length, 3, last);
+  assert.notEqual(last, text(status.body), "the edits carry the current lines");
+
+  // Discord no longer has the message: it is posted anew, and that one is edited after.
+  rest.gone.add(status.id);
+  await put(1, "asking");
+  await results.sync();
+  assert.equal(rest.created.length, 2);
+  await put(1, "working");
+  await results.sync();
+  assert.equal(rest.created.length, 2);
+  assert.equal(rest.edits.at(-1)!.messageId, rest.created[1]!.id);
+});
+
+test("a question is posted once; asked again unchanged it posts nothing, changed it posts again", async () => {
+  await put(4, "working");
+  const { rest, results } = await followed([4]);
+  await results.sync();
+  const statusPosts = rest.created.length;
+  const questions = () => rest.created.slice(statusPosts);
+
+  const q = { fix: [1, 2, 3], blocking: [1] };
+  await put(4, "asking", { q });
+  await results.sync();
+  assert.equal(questions().length, 1, "the question is posted");
+  const post = text(questions()[0]!.body);
+  assert.ok(post.includes("Part 1") && !post.includes("Part 2"), `the blocking part is listed, the rest counted: ${post}`);
+  assert.ok(post.includes("2 follow-ups"), post);
+
+  // Back to work, then the same question again.
+  await put(4, "working");
+  await results.sync();
+  await put(4, "asking", { q });
+  await results.sync();
+  assert.equal(questions().length, 1, "the same question is not posted again");
+
+  // A changed recommendation, then changed blocking parts: each is a new post.
+  await put(4, "asking", { q: { ...q, fix: [1, 2] } });
+  await results.sync();
+  assert.equal(questions().length, 2);
+  await put(4, "asking", { q: { fix: [1, 2], blocking: [1, 2] } });
+  await results.sync();
+  assert.equal(questions().length, 3);
+  await results.sync();
+  assert.equal(questions().length, 3);
+});
+
+test("a merge posts once, however the merged item's status changes after", async () => {
+  await put(5, "working");
+  await put(6, "working");
+  const { rest, results } = await followed([5, 6]);
+  await results.sync();
+  const before = rest.created.length;
+  await put(5, "merged");
+  await results.sync();
+  await results.sync();
+  await put(6, "asking");
+  await results.sync();
+  const posts = rest.created.slice(before);
+  assert.equal(posts.length, 1, posts.map((p) => text(p.body)).join(" | "));
+  assert.ok(text(posts[0]!.body).includes(`${REPO}#5`));
+
+  // A thread that starts following an item already merged posts no finish for it.
+  const late = await followed([5]);
+  await late.results.sync();
+  await late.results.sync();
+  assert.equal(late.rest.created.length, 1, "only the status message");
+});

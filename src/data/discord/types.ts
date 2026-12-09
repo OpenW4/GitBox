@@ -27,6 +27,8 @@ export type FollowRow = { targetHash: string; repo: string; number: number; kind
  * thread sends it as the head seen, and commits after it get a delta review.
  */
 export type FollowPost = { targetHash: string; repo: string; number: number; statusHash: string; resultKey: string; resultHash: string; linkHash: string; sealed: string; head: string; at: string };
+/** A target's one status message (src/discord/results.ts): its id sealed with the target, and a hash of what it shows. */
+export type FollowStatus = { targetHash: string; sealed: string; contentHash: string; at: string };
 
 export type Alerter = { userHash: string; sealed: string; createdAt: string; login: string };
 export type SentAlert = { userHash: string; workflowId: number; recAt: string; sentAt: string };
