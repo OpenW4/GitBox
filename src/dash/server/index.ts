@@ -45,7 +45,8 @@ import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
+import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
@@ -285,7 +286,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
   const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
-  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
+  // A restricted Task Runner's posting authorization is kept as the login's GitHub App user token (src/remote/restricted.ts).
+  const keepTokens = async (login: string, githubId: number, tokens: Tokens): Promise<void> => await saveUserTokens(db, box, login, githubId, tokens);
+  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck(), keepTokens: () => keepTokens };
   const writeLimitSession = new RateLimiter(share(120), 60_000);
   const writeLimitIp = new RateLimiter(share(600), 60_000);
   const imageIndex = new ImageIndex(db);
@@ -712,7 +715,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (Date.now() - lastPrune > 3_600_000) {
         lastPrune = Date.now();
         await pruneExpired(db);
-        await pruneTokens(db);
+        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
         apart(() => void vault.sweepRevocations().catch(() => {}));
       }
       // Dev auth lets anyone who reaches the port sign in as any login, so
@@ -847,6 +850,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
     if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
+    if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, "this Task Runner has no agent access; tick Agent access for it on the dashboard's Connect page"));
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
@@ -929,15 +934,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (req.method !== method) return reply(405, { error: `use ${method}` }, { allow: method });
     const tooMany = (): void => reply(429, { error: "too many requests; wait a minute" }, { "retry-after": "60" });
     const db = rdb;
-    /** The runner credential's caller, or null once the refusal is sent. */
-    const runner = async (): Promise<McpCaller | null> => {
+    /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
+    const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
       const caller = await loadToken(db, bearer);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
         else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
-      if (caller.kind === "runner") return caller;
+      if (caller.kind === "runner" || isRestricted(caller)) return caller;
       reply(403, { error: "MCP Connector tokens cannot run tasks; log the Task Runner in with autocraft login" });
       return null;
     };
@@ -965,6 +970,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         res.once("close", () => { if (!res.writableEnded) gone.abort(); });
         if (req.socket.destroyed) gone.abort();
         const claim = remote.parseClaim(await readRemoteJson(req));
+        // A restricted Task Runner leases only its owner's review-channel reviews (src/remote/restricted.ts), with no permission read.
+        if (isRestricted(caller)) {
+          const out = await claimRestricted(db, caller, claim, Date.now());
+          return reply(200, { ...out, encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies ClaimReply);
+        }
         // The permission reader's session read runs with the claim's first reads, which also read the mode: in the server mode the claim takes nothing.
         let errors: Map<string, string> | null = null;
         const perm = claimPermission(caller.login, caller.role).then((p) => (errors = p.errors, p));

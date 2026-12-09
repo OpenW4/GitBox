@@ -161,7 +161,7 @@ export function investigationLines(inv: Investigation): string[] {
 }
 
 /** An investigation task that ended with its report. */
-const ended = (t: Task): boolean => t.kind === "review" && t.scope === "investigate" && t.state === "done" && t.outcome === "replied" && !!t.result?.investigation;
+const ended = (t: Task): boolean => t.kind === "review" && t.scope === "investigate" && t.state === "done" && t.outcome === "replied" && !!t.result?.investigation && !t.restricted;
 
 /** The newest investigation among `tasks` (before task `beforeId` when given), whatever its verdict; null when none ended. */
 export function newestInvestigation(tasks: readonly Task[], beforeId?: number): { taskId: number; investigation: Investigation } | null {

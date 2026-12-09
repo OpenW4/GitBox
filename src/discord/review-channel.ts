@@ -15,10 +15,12 @@
 // mirror has not read yet. Not started
 // again when a review of it is queued or running, or one ended at its current head (data/task reviewAtHead): the reply links it.
 // Each sender starts at most `discord_reviews_per_day` reviews in 24 hours (`discord_review_starts`, keyed by the sender's keyed
-// hash, counted and its starts reserved one sender at a time); past it the reply says when the next one is possible. A message
+// hash, counted and its starts reserved one sender at a time); past it the reply says when the next one is possible. A sender whose
+// own restricted Task Runner is connected and ready (src/remote/restricted.ts) has no limit on as many reviews as it has free calls: those run there. A message
 // that started nothing gets its refusal lines for at most ITEM_REFUSAL_MESSAGES messages per sender per REFUSAL_GAP_MS. A review starts as request() with one structured `review` and
 // `reviewOnly` (no write check, no merge approval; refused on an item whose work or question a maintainer looks after), by the
-// linked login, from Discord, and runs on shared Task Runners like any review a person asked for.
+// linked login, from Discord, and runs on the sender's own restricted Task Runner when it has room, else on shared Task Runners like any
+// review a person asked for.
 //
 // Answer: one reply, in a public thread started on the post (or in the thread it was sent in), which then follows the items that
 // started, so their result and link come there when the review ends (threads.ts answerAndFollow, results.ts). Each start and
@@ -43,6 +45,7 @@ import { publicShown, replyRef, shownOf } from "./request-v2.ts";
 import { itemViews } from "./results.ts";
 import { trackedRepos } from "./store.ts";
 import { answerAndFollow, type ThreadRest } from "./threads.ts";
+import { restrictedRunnerRoom } from "../remote/restricted.ts";
 import { WindowLimits } from "./window-limit.ts";
 
 const THREAD_PERMS = CREATE_PUBLIC_THREADS | SEND_MESSAGES_IN_THREADS | READ_MESSAGE_HISTORY;
@@ -203,15 +206,19 @@ export class ReviewChannel {
       }
       eligible.push({ item, head });
     }
-    // The daily limit: the reviews this sender started in the last 24 hours, then the ones this message would start. The sender's
-    // jobs run one at a time (#serial), so what is counted here is written before the next message counts.
+    // The daily limit: the reviews this sender started on shared Task Runners in the last 24 hours, then the ones this message would
+    // start. The sender's jobs run one at a time (#serial), so what is counted here is written before the next message counts. The
+    // reviews that go to the sender's own restricted Task Runner (connected, fresh, ready: src/remote/restricted.ts) have no limit, but
+    // only as many as it has free calls now; the others of the message go to shared runners and count.
+    // The room is what it has free now less the queued reviews an earlier message sent there that it has not claimed yet (the running ones hold leased calls already).
+    const own = eligible.length > 0 ? Math.min(eligible.length, Math.max(0, await restrictedRunnerRoom(db, login, nowMs) - await dc.uncountedInFlight(db, author, now))) : 0;
     const max = SETTINGS.discordReviewsPerDay.read(await setting(db, SETTINGS.discordReviewsPerDay.name));
-    const times = eligible.length ? await dc.reviewStartsSince(db, author, now) : [];
-    const room = Math.max(0, max - times.length);
+    const times = eligible.length > own ? await dc.reviewStartsSince(db, author, now) : [];
+    const room = own + Math.max(0, max - times.length);
     const start = eligible.slice(0, room);
     if (eligible.length > room) {
       // The start that frees a slot for the next review: with this message's starts counted, the one `max` places from the newest.
-      const counted = [...times, ...start.map(() => now)];
+      const counted = [...times, ...start.slice(own).map(() => now)];
       const at = max > 0 ? Math.ceil((Date.parse(counted[counted.length - max]!) + dc.REVIEW_WINDOW_MS) / 1000) : 0;
       for (const x of eligible.slice(room)) {
         const ref = refOf(x.item);
@@ -222,27 +229,34 @@ export class ReviewChannel {
     }
     const ran: ItemKey[] = [];
     if (start.length) {
-      const result = await request(db, {
-        actor: { login, githubId: null }, on: null, items: start.map((x) => x.item), text: "review", commands: [{ word: "review" }], via: "discord",
-        replyTo: replyRef({ guildId: m.guild_id ?? where.guildId, channelId: m.channel_id, messageId: m.id }), replyAuthor: author,
-        ...(start.length === 1 && start[0]!.head ? { head: start[0]!.head } : {}),
-      }, { reviewOnly: true, readers: false });
-      const shown = shownOf(result);
+      // The request and the items' review-channel marks are one write: the mark (a review of the item runs on the sender's restricted Task
+      // Runner only while this start holds) is there when the queued review is first routed, and a routing pass never sees one without it.
+      const { shown, marked } = await db.write(async () => {
+        const marked: ItemKey[] = [];
+        const result = await request(db, {
+          // Stamped with this message's time, which the items' review-channel marks carry too (restrictedStarter compares them).
+          actor: { login, githubId: null }, on: null, items: start.map((x) => x.item), text: "review", commands: [{ word: "review" }], via: "discord", at: now,
+          replyTo: replyRef({ guildId: m.guild_id ?? where.guildId, channelId: m.channel_id, messageId: m.id }), replyAuthor: author,
+          ...(start.length === 1 && start[0]!.head ? { head: start[0]!.head } : {}),
+        }, { reviewOnly: true, readers: false });
+        const shown = shownOf(result);
+        for (const s of shown.items) {
+          const n = start.findIndex((e) => e.item.repo === s.repo && e.item.number === s.number);
+          if (s.outcome !== "run" || n < 0) continue;
+          const x = start[n]!;
+          await dc.addReviewStart(db, { author, repo: x.item.repo, number: x.item.number, head: x.head, at: now, shared: n >= own, login });
+          await audit(db, login, "discord-review", refOf(x.item), { head: x.head });
+          marked.push(x.item);
+        }
+        return { shown, marked };
+      });
+      ran.push(...marked);
       const shownLines = await publicShown(db, shown);
       const many = items.length > 1;
       if (shown.items.length) {
         for (const [i, s] of shown.items.entries()) lines.push({ item: s, line: shown.items.length === 1 && many && !shownLines[i]!.includes(`#${s.number}`) ? t("{ref}: {line}", { ref: refOf(s), line: shownLines[i]! }) : shownLines[i]! });
       } else {
         lines.push(...shownLines.map((line) => ({ item: start[0]!.item, line })));
-      }
-      for (const s of shown.items) {
-        const x = start.find((e) => e.item.repo === s.repo && e.item.number === s.number);
-        if (s.outcome !== "run" || !x) continue;
-        await db.write(async () => {
-          await dc.addReviewStart(db, { author, repo: x.item.repo, number: x.item.number, head: x.head, at: now });
-          await audit(db, login, "discord-review", refOf(x.item), { head: x.head });
-        });
-        ran.push(x.item);
       }
       for (const s of shown.items) if (s.outcome !== "run") refusals.push({ target: refOf(s), why: "request" });
       if (!shown.items.length) for (const x of start) refusals.push({ target: refOf(x.item), why: "request" });

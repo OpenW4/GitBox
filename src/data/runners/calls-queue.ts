@@ -114,7 +114,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
   const parentIds = [...new Set(calls.flatMap((c) => (c.parentId === undefined ? [] : [c.parentId])))];
   const [jobs, parents] = await db.together(async () => await Promise.all([
     jobIds.length ? loadJobs(db, jobIds) : Promise.resolve(new Map<number, { resumes: number; started_at: string | null }>()),
-    parentIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "user_login", "for_login", "bound_slot", "lane"]).where(inList(db, "id", parentIds, "bigint"))) : Promise.resolve([]),
+    parentIds.length ? q.all(q.k.selectFrom("main.remote_calls").select(["id", "user_login", "for_login", "bound_slot", "lane", "restricted"]).where(inList(db, "id", parentIds, "bigint"))) : Promise.resolve([]),
   ]));
   const parentRow = new Map(parents.map((r) => [Number(r.id), r]));
   const ids: (number | null)[] = [];
@@ -133,12 +133,14 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
         const forLogin = c.forLogin ?? parent?.for_login ?? null;
         const boundSlot = forLogin !== null && (c.forLogin !== undefined ? c.boundSlot === true : Number(parent?.bound_slot) === 1);
         const lane = c.lane ?? (parent ? parent.lane : laneOfPrompt(c.promptId));
+        // Only a bound call is a restricted review's; a follow-up keeps its parent's mark.
+        const restricted = forLogin !== null && (c.restricted ?? (parent ? Number(parent.restricted) === 1 : false));
         return {
           job_id: c.job.jobId, step: c.job.step, stage: c.job.stage, prompt_id: c.promptId, prompt_version: c.promptVersion, tier: c.tier, effort: c.effort, asked_model: c.askedModel,
           bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
           since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
           sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
-          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null, item_session: c.bundle.itemSession ? 1 : 0,
+          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null, item_session: c.bundle.itemSession ? 1 : 0, restricted: restricted ? 1 : 0,
           repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
         };
       });

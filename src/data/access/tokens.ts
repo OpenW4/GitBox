@@ -24,7 +24,7 @@ export class TokenLimitError extends Error {
   }
 }
 
-const TOKEN_COLS = ["id", "login", "label", "kind", "can_answer", "can_agent", "can_run", "created_at", "last_used_at", "expires_at"] as const;
+const TOKEN_COLS = ["id", "login", "label", "kind", "can_answer", "can_agent", "can_run", "created_at", "last_used_at", "expires_at", "restricted"] as const;
 const iso = (ms: number): string => new Date(ms).toISOString();
 
 /** A person's live tokens, newest first. */
@@ -61,11 +61,11 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   return inserted ?? null;
 }
 
-/** Updates the scopes of a runner token. */
+/** Updates the scopes of a runner token; a restricted runner's never change (it has none). */
 export async function setRunnerScopes(db: Db, login: Login, id: number, scopes: TokenScopes): Promise<boolean> {
   const q = queryDb(db);
   return Number((await q.run(q.k.updateTable("mcp_tokens").set({ can_agent: scopes.canAgent ? 1 : 0, can_answer: scopes.canAnswer ? 1 : 0 })
-    .where("id", "=", id).where("login", "=", login).where("kind", "=", "runner").where("expires_at", ">", iso(Date.now())))).changes) === 1;
+    .where("id", "=", id).where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 0).where("expires_at", ">", iso(Date.now())))).changes) === 1;
 }
 
 /**
@@ -117,11 +117,11 @@ async function deleteDescendants(db: Db, parents: number[]): Promise<void> {
 }
 
 /** Admin revoke: delete returning. */
-export async function revokeAnyToken(db: Db, id: number): Promise<{ login: string; kind: string } | null> {
+export async function revokeAnyToken(db: Db, id: number): Promise<{ login: string; kind: string; restricted: boolean } | null> {
   const q = queryDb(db);
-  const gone = (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", id).returning(["login", "kind"]))) ?? null;
+  const gone = (await q.get(q.k.deleteFrom("mcp_tokens").where("id", "=", id).returning(["login", "kind", "restricted"]))) ?? null;
   if (gone) await deleteDescendants(db, [id]);
-  return gone;
+  return gone ? { login: gone.login, kind: gone.kind, restricted: Number(gone.restricted) === 1 } : null;
 }
 
 /** Batched delete: every token of the logins. */
@@ -139,12 +139,12 @@ export async function endAnswerTokens(db: Db, login: Login): Promise<number> {
     + Number((await q.run(q.k.updateTable("mcp_tokens").set({ can_answer: 0 }).where("login", "=", login).where("can_answer", "=", 1).where("kind", "=", "runner"))).changes));
 }
 
-/** Joins `access` for the role and the workspaces permission (granted, or turned off); moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
+/** Joins `access` for the role and the workspaces permission (never a restricted runner's credential: loadRestrictedCaller) (granted, or turned off); moves `last_used_at`, and a runner's expiry, forward at most once a minute. */
 export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
   const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)));
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
   if (!row) return null;
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")
@@ -154,16 +154,84 @@ export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null
   return { ...row, role: row.role as Role };
 }
 
+// ---- restricted Task Runners (src/remote/restricted.ts) ------------------------------------------------------------------------
+
+/** A restricted runner's credential as the caller check reads it. */
+export type RestrictedRow = { id: number; login: string; discordUser: string; expiresAt: string };
+
+/**
+ * The live restricted runner credential of `hash`, while the Discord account that connected it is still linked to its login (a
+ * removed link ends it); its use moves `last_used_at` and its expiry forward at most once a minute, as loadCaller does.
+ */
+export async function loadRestrictedCaller(db: Db, hash: string): Promise<RestrictedRow | null> {
+  const q = queryDb(db);
+  const nowMs = Date.now();
+  const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("main.discord_links as l", "l.user_hash", "t.discord_user")
+    .select(["t.id", "t.login", "t.discord_user", "t.expires_at", "t.last_used_at", "l.login as linked"])
+    .where("t.token_hash", "=", hash).where("t.kind", "=", "runner").where("t.restricted", "=", 1).where("t.expires_at", ">", iso(nowMs)));
+  if (!row || row.discord_user === null || row.linked.toLowerCase() !== row.login.toLowerCase()) return null;
+  if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
+    await q.run(q.k.updateTable("mcp_tokens").set({ last_used_at: iso(nowMs), expires_at: iso(nowMs + RUNNER_TOKEN_TTL) }).where("id", "=", row.id));
+  }
+  return { id: Number(row.id), login: row.login, discordUser: row.discord_user, expiresAt: row.expires_at };
+}
+
+/** The live restricted runner credential of a login, or null. One per login (approveRestrictedLogin). */
+export async function loadRestrictedOf(db: Db, login: Login): Promise<{ id: number; discordUser: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("mcp_tokens").select(["id", "discord_user"]).where("login", "=", login).where("kind", "=", "runner")
+    .where("restricted", "=", 1).where("expires_at", ">", iso(Date.now())).orderBy("id", "desc").limit(1));
+  return r ? { id: Number(r.id), discordUser: r.discord_user } : null;
+}
+
+/**
+ * Atomic: approves the pending runner login of `code` as `login`'s restricted runner credential, with no agent, answering or command
+ * scope whatever the runner asked for, bound to the Discord user (keyed hash) who approved it. One write. Null when no such login is
+ * pending; "taken" when the login already has a live restricted runner (nothing written).
+ */
+export async function approveRunnerLoginRestricted(db: Db, login: Login, discordUser: string, code: string, nowMs: number): Promise<{ token: McpTokenRow; machine: string | null; helperVersion: string | null } | "taken" | null> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const r = await loadPendingLogin(db, code, nowMs);
+    if (!r) return null;
+    const live = await q.get(q.k.selectFrom("mcp_tokens").select("id").where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 1).where("expires_at", ">", iso(nowMs)));
+    if (live) return "taken";
+    const token = await q.get(q.k.insertInto("mcp_tokens").values({
+      login, token_hash: r.secret_hash, label: r.label, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
+      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, discord_user: discordUser,
+    }).returning(TOKEN_COLS));
+    if (!token) return null;
+    await q.run(q.k.updateTable("runner_logins").set({ state: "approved", login, token_id: token.id }).where("id", "=", r.id));
+    return { token, machine: r.machine, helperVersion: r.helper_version };
+  });
+}
+
+/** The login of the live restricted runner credential the Discord user (keyed hash) connected, or null. */
+export async function loadRestrictedLoginOf(db: Db, discordUser: string): Promise<string | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("mcp_tokens").select("login").where("discord_user", "=", discordUser).where("kind", "=", "runner")
+    .where("restricted", "=", 1).where("expires_at", ">", iso(Date.now())).orderBy("id", "desc").limit(1));
+  return r?.login ?? null;
+}
+
+/** Deletes the restricted runner credentials the Discord user (keyed hash) connected; returns their ids and logins. */
+export async function revokeRestrictedOf(db: Db, discordUser: string): Promise<{ id: number; login: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.deleteFrom("mcp_tokens").where("discord_user", "=", discordUser).where("restricted", "=", 1).returning(["id", "login"]));
+  return rows.map((r) => ({ id: Number(r.id), login: r.login }));
+}
+
 /**
  * Deletes expired tokens and runner logins an hour past expiry; one `rows` write: the deletes need no other row and are safe to
  * run again, so it takes no writer lock and does not meet the pipeline's serializable writes. retryRows runs it again after a
- * deadlock.
+ * deadlock. Returns the logins of the restricted runner credentials that went, whose posting authorization goes with them.
  */
-export async function pruneTokens(db: Db, now: number): Promise<void> {
+export async function pruneTokens(db: Db, now: number): Promise<string[]> {
   const q = queryDb(db);
-  await retryRows(db, () => db.write(async () => {
-    await q.run(q.k.deleteFrom("mcp_tokens").where("expires_at", "<=", iso(now)));
+  return await retryRows(db, () => db.write(async () => {
+    const gone = await q.all(q.k.deleteFrom("mcp_tokens").where("expires_at", "<=", iso(now)).returning(["login", "restricted"]));
     await q.run(q.k.deleteFrom("runner_logins").where("expires_at", "<=", now - LOGIN_KEEP_MS));
+    return [...new Set(gone.filter((r) => Number(r.restricted) === 1).map((r) => r.login))];
   }, { rows: true }));
 }
 
