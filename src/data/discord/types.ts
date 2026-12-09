@@ -9,8 +9,8 @@ export type ChannelReport = {
   channelId: string; guildId: string; guildName: string | null; name: string | null; parentId?: string | null; position?: number | null;
   categoryId?: string | null; viewable?: boolean;
 };
-export type ChannelRow = { channelId: string; guildId: string; guildName: string | null; name: string | null; watched: boolean; defaultRepo: string | null; category: string | null };
-export type ChannelBrief = { channelId: string; guildName: string | null; name: string | null; watched: boolean };
+export type ChannelRow = { channelId: string; guildId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean; defaultRepo: string | null; category: string | null };
+export type ChannelBrief = { channelId: string; guildName: string | null; name: string | null; watched: boolean; review: boolean; runner: boolean };
 export type CategoryRow = { categoryId: string; guildId: string; name: string; position: number };
 export type StatusRow = { state: string; detail: string | null; at: string };
 

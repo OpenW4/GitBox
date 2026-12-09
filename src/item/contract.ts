@@ -5,7 +5,7 @@ import type { Command, ReadRecord } from "../commands/contract.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX, type Break, type DescriptionEdit, type FindingClass, type HealthLayer, type InfraLayer, type Investigation, type Placement, type Plan, type PlanSize, type ReviewScope, type Severity, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import type { CarChange as BatchChange, CarPlace, MergeCall, MergeEvent as TrainEvent } from "../merge/train/events.ts";
-import type { CloseWait } from "../merge/train/types.ts";
+import type { QueueWait } from "../merge/train/types.ts";
 
 /** What the merge train tells the item core (src/merge/train/events.ts). */
 export type MergeEvent = TrainEvent;
@@ -228,7 +228,7 @@ type WaitBase<K extends WaitKind, D> = { kind: K; ref: WaitRefs[K]; since: strin
  */
 export type CiWait = WaitBase<"ci", {
   head: string; running: number; total: number; batch?: number; held?: string; until?: string; reruns?: number; reportBy?: string; settleBy?: string; stuck?: string[]; restart?: true; spent?: true; build?: true;
-  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: CloseWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
+  main?: { sha: string; checks: string[]; redMainPr?: true }; close?: QueueWait; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } };
 }>;
 /**
  * Why a runner wait waits: `busy` means no slot of a ready runner is free; `at-limit` that its runners have free slots but their
@@ -1067,7 +1067,10 @@ export type ReviewFacts = {
   recommendation: Recommendation | null;
   /** The full review `recommendation` comes from; null with it. */
   recommendationTaskId: number | null;
-  /** A fix after that review made parts, so its words describe code that changed since. */
+  /**
+   * A fix after that review made parts, or a push `do` that answered its recommendation was checked (fixCheck), so its words
+   * describe code that changed since.
+   */
   fixedSince?: true;
   /** The newest review is a delta review after that one: others' commits followed the code it judged. */
   pushedSince?: true;
@@ -1089,8 +1092,18 @@ export type ReviewFacts = {
    * merge goes on and the post-merge review reads only what the merge lands beyond it (src/item/reduce.ts).
    */
   preMerge?: { due: boolean; covered: boolean };
-  /** AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks it. */
-  fixCheck?: { fixTask: number; parts: number[] };
+  /**
+   * AutoCraft's own fix-up on the way to the head that no fix-check has read yet: the fix task and the parts it targeted. next() checks
+   * it. Also a push `do` that answered a recommendation (TaskTrigger.questionId): `doHead` is the head it pushed, and `parts` the
+   * parts it answered.
+   */
+  fixCheck?: { fixTask: number; parts: number[]; doHead?: string };
+  /**
+   * The newest push of a task a person asked for (requestedBy other than the automatic rule) that the head is reached from
+   * through AutoCraft's own pushes: the task, who asked, its kind, the head it started at, the commit it pushed and when it ended.
+   * Such work runs beside an open question; a question asked before `at` is checked against the new head (causeHolds, next()).
+   */
+  personPush?: { taskId: number; login: string; kind: TaskKind; from: string; to: string; at: string };
 };
 
 /**
@@ -1224,6 +1237,12 @@ export function personOf(row: Pick<ItemRow, "approved" | "started">): string | n
 
 /** Whether a person (not the automatic merge rule) started or approved the item. */
 export const startedByPerson = (row: Pick<ItemRow, "approved" | "started">): boolean => personOf(row) !== null;
+
+/**
+ * Whether a person asked for a task or request (requestedBy other than the automatic merge rule). A person's pushing work runs
+ * beside an open question (next() common, src/task/gate.ts itemLease); AutoCraft's own waits for the answer.
+ */
+export const askedByPerson = (spec: Pick<TaskSpec, "requestedBy">): boolean => spec.requestedBy !== null && spec.requestedBy.login !== AUTO_RULE;
 
 /** A pending effect GitHub's limit held back (src/effects/outbox.ts): its key, the limit's wait ref, and when it is sent again. */
 export type PacedEffect = { key: string; ref: "rate-limit" | `budget:${string}`; until: string };
@@ -1666,8 +1685,10 @@ export type View = {
    */
   queue: { place: number; of: number; batch: number | null; car?: { index: number; of: number; minutesLeft: number | null; pr?: { number: number; url: string } } } | null;
   /**
-   * The waiting task's place in the queue of the resource it waits for (src/sched/wait-line.ts), read only when views() is asked
-   * (ViewOptions.waits), else null: `text` for every reader, `order` the dispatcher's order key for staff. Never part of `line`,
+   * What the item's work waits on now (src/sched/wait-line.ts), read only when views() is asked (ViewOptions.waits), else null: the
+   * waiting task's place in the queue of the resource it waits for, a build task no environment takes and why (no place), or a
+   * running task's activity (what runs for it, or that nothing live does; no queue, so `order` is empty). `text` for every reader,
+   * `order` the dispatcher's order key for staff. Never part of `line`,
    * `headline` or `public`, which the status comment shows: it would be edited at every move of the queue.
    */
   wait: { resource: "runner" | "call" | "build" | "workspace" | "github"; text: string; order: string } | null;

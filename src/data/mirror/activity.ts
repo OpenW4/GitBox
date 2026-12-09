@@ -110,21 +110,28 @@ export async function loadActivity(db: Db, keys: KeySource, o: { kinds?: string[
 
 /** Commits of each PR by commit time (the earlier of the commit and first-seen times), then oid. */
 export async function loadCommits(db: Db, keys: KeySource): Promise<Map<RefKey, CommitRow[]>> {
-  const q = queryDb(db);
+  return group(await queryDb(db).all(commitsQuery(db, keys)));
+}
+
+/** loadCommits' statement. */
+export function commitsQuery(db: Db, keys: KeySource) {
   const at = (eb: kx.AnyEb) => kx.least<string>(db, ["c.committed_at", eb.fn.coalesce("c.first_seen_at", "c.committed_at")], "text");
-  const rows = await q.all(q.k.selectFrom("main.pr_commits as c").innerJoin(resolveKeys(db, keys, "kk"), onKeys("c"))
-    .select(kx.cols("pr_commits", "c")).orderBy((eb) => at(eb)).orderBy("c.oid"));
-  return group(rows);
+  return queryDb(db).k.selectFrom("main.pr_commits as c").innerJoin(resolveKeys(db, keys, "kk"), onKeys("c"))
+    .select(kx.cols("pr_commits", "c")).orderBy((eb) => at(eb)).orderBy("c.oid");
 }
 
 /** Files at the item's current head, by path. */
 export async function loadFiles(db: Db, keys: KeySource): Promise<Map<RefKey, FileRow[]>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.pr_files as f").innerJoin(resolveKeys(db, keys, "kk"), onKeys("f"))
-    .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
-    .select(kx.cols("pr_files", "f")).orderBy("f.repo").orderBy("f.number").orderBy("f.path"));
-  return group(rows);
+  return group(await queryDb(db).all(filesQuery(db, keys)));
 }
+
+/** loadFiles' statement. */
+export const filesQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("main.pr_files as f").innerJoin(resolveKeys(db, keys, "kk"), onKeys("f"))
+  .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+  .select(kx.cols("pr_files", "f")).orderBy("f.repo").orderBy("f.number").orderBy("f.path");
+
+/** loadCommits' and loadFiles' rows by ref, in row order. */
+export const rowsByRef = <T extends { repo: string; number: number }>(rows: readonly unknown[]): Map<RefKey, T[]> => group(rows as T[]);
 
 /** Event, commit and file counts and the newest times for each key that has any; one statement. */
 export async function loadActivityStats(db: Db, keys: KeySource): Promise<Map<RefKey, ActivityStats>> {

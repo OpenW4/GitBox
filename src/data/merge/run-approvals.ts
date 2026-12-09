@@ -31,12 +31,18 @@ const parse = <T>(text: string | null | undefined, fallback: T): T => {
 
 /** Waiting and approved runs of the items in `keys`, per head. 1 statement. */
 export async function loadRunApprovals(db: Db, keys: KeySource): Promise<Map<HeadRef, RunApproval>> {
-  const q = queryDb(db);
-  const rows = await q.all((q.k as any).selectFrom("ci_run_approvals as a")
-    .innerJoin(resolveKeys(db, keys, "kk"), (j: any) => j.onRef("kk.repo", "=", "a.repo").onRef("kk.number", "=", "a.number"))
-    .select(["a.repo", "a.number", "a.head_oid", "a.runs", "a.approved", "a.reread", "a.failed", "a.cross_repo", "a.checked_at", "a.approved_at"])) as
-    { repo: string; number: number; head_oid: string; runs: string; approved: string; reread: number; failed: string; cross_repo: number; checked_at: string; approved_at: string | null }[];
-  return new Map(rows.map((r) => [headOf(r.repo, r.number, r.head_oid), {
+  return runApprovalsFrom(await queryDb(db).all(runApprovalsQuery(db, keys)));
+}
+
+/** loadRunApprovals' statement. */
+export const runApprovalsQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("ci_run_approvals as a")
+  .innerJoin(resolveKeys(db, keys, "kk"), (j) => j.onRef("kk.repo", "=", "a.repo").onRef("kk.number", "=", "a.number"))
+  .select(["a.repo", "a.number", "a.head_oid", "a.runs", "a.approved", "a.reread", "a.failed", "a.cross_repo", "a.checked_at", "a.approved_at"]);
+
+/** The rows of runApprovalsQuery by head. */
+export function runApprovalsFrom(raw: readonly unknown[]): Map<HeadRef, RunApproval> {
+  const rows = raw as { repo: string; number: number; head_oid: string; runs: string; approved: string; reread: number; failed: string; cross_repo: number; checked_at: string; approved_at: string | null }[];
+  return new Map(rows.map((r) => [headOf(r.repo, Number(r.number), r.head_oid), {
     head: r.head_oid, runs: parse<WaitingRun[]>(r.runs, []), approved: parse<number[]>(r.approved, []), reread: !!r.reread, failed: parse<Record<string, number>>(r.failed, {}),
     crossRepo: !!r.cross_repo, checkedAt: r.checked_at, approvedAt: r.approved_at,
   } satisfies RunApproval]));

@@ -7,7 +7,7 @@ import { runsAs, type ItemRow, type MergeStarted } from "../item/contract.ts";
 import { loadJobs } from "../data/jobs/index.ts";
 import { loadLanding, type Resolution } from "../data/landing/index.ts";
 import { latestInstructions, mergePausedRows, mergeQueueRows } from "../data/item/index.ts";
-import { getBatch } from "../data/merge/index.ts";
+import { getBatch, loadBatches } from "../data/merge/index.ts";
 import { loadGates } from "../data/mirror/index.ts";
 import { ACTIVE_BATCH } from "../data/merge/types.ts";
 import { queueLease, release, take } from "../runner/leases.ts";
@@ -143,13 +143,24 @@ export async function runTrainPass(p: { db: Db; repo: string; job: MergeJob; app
  */
 export async function mergeCallLive(db: Db, started: MergeStarted): Promise<boolean> {
   const call = started.call;
-  if (call.by === "job") {
-    const j = (await loadJobs(db, [call.job.id])).get(call.job.id);
-    return !!j && j.state === "running" && Number(j.resumes) === call.job.resumes;
-  }
+  return mergeCallLiveOf(started, call.by === "job" ? (await loadJobs(db, [call.job.id])).get(call.job.id) : undefined, call.by === "job" ? undefined : await getBatch(db, call.batch));
+}
+
+/** mergeCallLive of many started calls, in their order: their jobs and cars read in one wave (the sweep's invariant check). */
+export async function mergeCallsLive(db: Db, started: readonly MergeStarted[]): Promise<boolean[]> {
+  if (!started.length) return [];
+  const jobIds = [...new Set(started.flatMap((s) => (s.call.by === "job" ? [s.call.job.id] : [])))];
+  const carIds = [...new Set(started.flatMap((s) => (s.call.by === "job" ? [] : [s.call.batch])))];
+  const [jobs, cars] = await db.together(() => Promise.all([loadJobs(db, jobIds), loadBatches(db, carIds)]));
+  return started.map((s) => (s.call.by === "job" ? mergeCallLiveOf(s, jobs.get(s.call.job.id), undefined) : mergeCallLiveOf(s, undefined, cars.get(s.call.batch))));
+}
+
+/** mergeCallLive of the call's job row (a `job` call) or car row (a `batch` call), as read. */
+export function mergeCallLiveOf(started: MergeStarted, job: { state: string; resumes: number | string } | undefined, car: { state: string } | undefined): boolean {
+  const call = started.call;
+  if (call.by === "job") return !!job && job.state === "running" && Number(job.resumes) === call.job.resumes;
   // A car lands from an active state; once it ended, the call's result is in the car row (merged) or it is lost.
-  const b = await getBatch(db, call.batch);
-  return !!b && ACTIVE_BATCH.includes(b.state);
+  return !!car && (ACTIVE_BATCH as readonly string[]).includes(car.state);
 }
 
 /**

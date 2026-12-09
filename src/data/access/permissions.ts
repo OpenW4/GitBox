@@ -1,4 +1,5 @@
 // Cached repo permissions and the act rule (M03 access-a).
+import type { AliasedExpression } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -24,8 +25,19 @@ export async function loadPermissions(db: Db, pairs: readonly { login: Login; re
   for (const part of kx.chunks(pairs)) {
     const rows = await q.all(q.k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"])
       .where(kx.tupleIn(db, ["login", "repo"], part.map((p) => [p.login, p.repo]), ["citext", "text"])));
-    for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission, checkedAt: r.checked_at });
+    permissionsFrom(rows, out);
   }
+  return out;
+}
+
+/** The cached permission of each login in `logins` (a table named `w` with columns login and repo) on its repo; rows as loadPermissions reads them. */
+export const permissionsOfQuery = (db: Db, logins: AliasedExpression<{ login: string | null; repo: string | null }, "w">) =>
+  queryDb(db).k.selectFrom("main.repo_permissions as p").innerJoin(logins, (j) => j.onRef("w.repo", "=", "p.repo").on((eb) => kx.ciEq(db, "w.login", "p.login")))
+    .select(["p.login", "p.repo", "p.permission", "p.checked_at"]);
+
+/** Adds loadPermissions' rows to `out`, by permKey. */
+export function permissionsFrom(rows: readonly { login: string; repo: string; permission: string; checked_at: string }[], out = new Map<PermKey, PermEntry>()): Map<PermKey, PermEntry> {
+  for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission as PermEntry["permission"], checkedAt: r.checked_at });
   return out;
 }
 
@@ -102,7 +114,6 @@ export async function endPermissions(db: Db, logins: Login[]): Promise<number> {
  */
 export async function loadPermissionDenials(db: Db, logins: Login[] | { runners: true } | KeySource, nowMs: number): Promise<Map<PermKey, PermEntry>> {
   const out = new Map<PermKey, PermEntry>();
-  const nowIso = new Date(nowMs).toISOString();
   const since = new Date(nowMs - PERM_READ_TTL).toISOString();
   const q = queryDb(db);
   const base = () => q.k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"]).where("checked_at", ">", since)
@@ -110,10 +121,7 @@ export async function loadPermissionDenials(db: Db, logins: Login[] | { runners:
   const keep = (rows: { login: string; repo: string; permission: string; checked_at: string }[]): void => {
     for (const r of rows) out.set(permKey(r.login, r.repo), { permission: r.permission, checkedAt: r.checked_at });
   };
-  if (!Array.isArray(logins) && "runners" in logins) {
-    keep(await q.all(base().where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", nowIso))));
-    return out;
-  }
+  if (!Array.isArray(logins) && "runners" in logins) return runnerDenialsOf(await q.all(runnerDenialsQuery(db, nowMs)));
   if (Array.isArray(logins) && logins.every((l) => typeof l === "string")) {
     for (const part of kx.chunks(logins as Login[])) keep(await q.all(base().where(kx.inList(db, "login", part, "citext"))));
     return out;
@@ -121,6 +129,21 @@ export async function loadPermissionDenials(db: Db, logins: Login[] | { runners:
   const keys = logins as KeySource;
   if (Array.isArray(keys) && !keys.length) return out;
   keep(await q.all(base().where((eb) => eb("repo", "in", eb.selectFrom(resolveKeys(db, keys, "kr")).select("kr.repo")))));
+  return out;
+}
+
+/** The query of loadPermissionDenials for `{ runners: true }`, for a statement that reads it beside its own; runnerDenialsOf maps its rows. */
+export function runnerDenialsQuery(db: Db, nowMs: number) {
+  const nowIso = new Date(nowMs).toISOString();
+  return queryDb(db).k.selectFrom("main.repo_permissions").select(["login", "repo", "permission", "checked_at"]).where("checked_at", ">", new Date(nowMs - PERM_READ_TTL).toISOString())
+    .where("permission", "not in", [...WRITE_PERMISSIONS])
+    .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", nowIso));
+}
+
+/** The denials of runnerDenialsQuery's rows, as loadPermissionDenials gives them. Pure. */
+export function runnerDenialsOf(rows: readonly Record<string, unknown>[]): Map<PermKey, PermEntry> {
+  const out = new Map<PermKey, PermEntry>();
+  for (const r of rows) out.set(permKey(r.login as string, r.repo as string), { permission: r.permission as string, checkedAt: r.checked_at as string });
   return out;
 }
 

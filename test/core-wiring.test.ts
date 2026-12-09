@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { testDatabase } from "./test-db.ts";
 import { runScenario } from "./sim/run.ts";
 import { SMOKE_EXPECT, smokeScenario } from "./sim/smoke.ts";
-import { simWorld } from "./sim/world.ts";
+import { SIM_MENTION, simWorld } from "./sim/world.ts";
 import { itemId } from "../src/item/contract.ts";
 import { coreSimDeps } from "./core-sim.ts";
 import type { Db } from "../src/db/index.ts";
@@ -23,17 +23,24 @@ import { replyRef } from "../src/discord/request-v2.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
-import { emit } from "../src/item/events.ts";
-import { loadItemRow } from "../src/data/item/index.ts";
+import { drainInbox, emit } from "../src/item/events.ts";
+import { addInbox, loadItemRow, questionsOf, removeInbox, retryInbox } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
-import type { KindModule, RunEnd } from "../src/task/contract.ts";
-import { sessionDeps, TaskStoppedError } from "../src/task/session.ts";
+import type { CannotBlock, KindModule, RunEnd } from "../src/task/contract.ts";
+import { parseReport, sessionDeps, TaskStoppedError } from "../src/task/session.ts";
 import { StoppedError } from "../src/agents/call.ts";
 import { loadEvalFacts } from "../src/data/eval/index.ts";
 import { detect } from "../src/eval/detect.ts";
 import { queryDb } from "../src/db/query-db.ts";
+import { computeChecks, THRESHOLDS } from "../src/health-checks.ts";
+
+/** The event inbox's rows, oldest first. */
+async function inboxRows(db: Db): Promise<{ id: number; tries: number; error: string | null }[]> {
+  const q = queryDb(db);
+  return (await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "tries", "error"]).orderBy("id"))).map((r) => ({ id: Number(r.id), tries: Number(r.tries), error: r.error }));
+}
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -116,6 +123,93 @@ test("a run whose end was written but whose event was lost still ends its task",
     assert.equal((await loadTask(db, task.id))?.state, "running");
     await taskStep(db, START, {}, { taskId: task.id });
     assert.notEqual((await loadTask(db, task.id))?.state, "running");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a do run that ends failed with a cannot of no detail asks a question with text, not a null one", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "do", scope: "push", pushes: true, instruction: "Fix the export", trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    // A run end as written while do still kept any cannot: here a rule whose text is its detail, and no detail.
+    const cannot = { rule: "human-review" } as CannotBlock;
+    assert.ok(await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "the session stopped", result: { summary: "the session stopped" }, cannot }, { at: START }));
+    await taskStep(db, START, {}, { taskId: task.id });
+    assert.notEqual((await loadTask(db, task.id))?.state, "running");
+    // The question is asked with the run's why (the test PR has no accepted head, so its cause ends it again at once).
+    const question = (await questionsOf(db, item)).find((x) => x.kind === "cannot" && x.taskId === task.id);
+    assert.ok(question?.text, `no question with text: ${JSON.stringify(question)}`);
+    assert.match(question.text, /the session stopped/);
+    assert.deepEqual(await inboxRows(db), []);
+
+    // A do report's cannot other than a protected file with its detail ends as a plain failed try.
+    for (const text of ['{"outcome":"failed","summary":"x","cannot":{"rule":"lint-timeout"}}', '{"outcome":"failed","summary":"x","cannot":{"rule":"protected-file","detail":" "}}']) {
+      const parsed = parseReport(text);
+      assert.ok("report" in parsed, text);
+      const end = KINDS.do.end(task, parsed.report);
+      assert.ok(end.end === "outcome" && end.outcome === "failed" && !end.cannot, `${text}: ${JSON.stringify(end)}`);
+    }
+    const kept = parseReport('{"outcome":"failed","summary":"x","cannot":{"rule":"protected-file","detail":".github/workflows/ci.yml"}}');
+    assert.ok("report" in kept);
+    const end = KINDS.do.end(task, kept.report);
+    assert.ok(end.end === "outcome" && end.outcome === "failed" && end.cannot?.detail === ".github/workflows/ci.yml");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an event the reducer keeps failing on stays one inbox row and shows in health", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    assert.ok(await endRun(db, run.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "nothing to change" } }, { at: START }));
+    // Every application of the run's end fails: its history line is refused.
+    const raw = await t.open();
+    await raw.script("CREATE TRIGGER refuse_end BEFORE INSERT ON item_events WHEN NEW.kind = 'run-ended' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    const coreInboxes = async (nowMs: number) => (await computeChecks(db, nowMs)).filter((c) => c.id === "core-inbox" || c.id.startsWith("core-inbox:"));
+    const coreInbox = async (nowMs: number) => (await coreInboxes(nowMs)).find((c) => c.repo === item.repo || c.state === "ok");
+    // Resends alone, however many, use up none of the row's retries.
+    await taskStep(db, START, {}, { taskId: task.id });
+    const sent = await inboxRows(db);
+    for (let i = 0; i < 4; i++) await taskStep(db, START, {}, { taskId: task.id });
+    assert.deepEqual(await inboxRows(db), sent);
+    let tries = 0;
+    for (let i = 0; i < 3; i++) {
+      // The task step sends the lost end again, and the drain retries the row past its backoff.
+      await taskStep(db, START, {}, { taskId: task.id });
+      await drainInbox(db, "2999-01-01T00:00:00.000Z");
+      const rows = await inboxRows(db);
+      assert.equal(rows.length, 1, JSON.stringify(rows));
+      assert.ok(rows[0]!.tries > tries, `tries did not grow: ${JSON.stringify(rows)}`);
+      tries = rows[0]!.tries;
+    }
+    assert.equal((await loadTask(db, task.id))?.state, "running");
+    const now = Date.now();
+    assert.equal((await coreInbox(now))?.state, "warn");
+    const late = await coreInbox(now + THRESHOLDS.inboxStuckFailMs + 1);
+    assert.equal(late?.state, "fail");
+    assert.match(late?.text ?? "", /app#1/);
+    assert.match(late?.text ?? "", /refused/);
+
+    // An older stuck event of another repo has a check of its own, so a viewer who cannot see that repo still sees this one.
+    const old = new Date(0).toISOString();
+    const [other] = await db.write(() => addInbox(db, [{ item: { repo: "other", number: 2 }, at: old, kind: "closed", by: null }], old, old));
+    await retryInbox(db, other!, { tries: 1, nextAt: old, at: old, error: "refused" });
+    assert.deepEqual((await coreInboxes(now)).map((c) => c.repo).sort(), [item.repo, "other"].sort());
+    await removeInbox(db, other!);
+
+    await raw.script("DROP TRIGGER refuse_end");
+    await taskStep(db, START, {}, { taskId: task.id });
+    assert.notEqual((await loadTask(db, task.id))?.state, "running");
+    assert.deepEqual(await inboxRows(db), []);
+    assert.equal((await coreInbox(Date.now()))?.state, "ok");
   } finally {
     await t.close();
   }
@@ -524,6 +618,61 @@ test("review runs cancelled during their try leave the next review's infra count
     const end = (await loadRun(db, run.id))?.end;
     assert.deepEqual(end?.end === "infra" ? [end.end, end.layer] : end, ["infra", "runner"]);
     assert.ok(((await reviewAt())?.infra ?? 0) > (after?.infra ?? 0), "a switched-off pipeline's stop counts as an infra failure");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a maintainer's update pushes beside an open question, which is then checked at the new head; AutoCraft's own work waits for the answer", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const db = await t.open({ app: true });
+    const world = simWorld(db, START);
+    await coreSimDeps(world);
+    const MIN = 60_000;
+    let pr: ItemKey | null = null;
+    const pushesOn = () => world.github.writes().filter((w) => w.kind === "push" && w.item && itemId(w.item) === itemId(pr!)) as { at: string; askedBy?: string; head?: string }[];
+    const q = queryDb(db);
+    const questions = () => q.all(q.k.selectFrom("main.questions").select(["id", "text", "asked_at", "answered_at", "withdrawn_at", "state"]).where("repo", "=", pr!.repo).where("number", "=", pr!.number).orderBy("id"));
+    let waited: { pushes: number; open: number } | null = null;
+    const r = await runScenario(world, {
+      name: "update beside a question",
+      repos: ["app"],
+      maintainers: ["mira"],
+      settleMs: 3 * 60 * MIN,
+      steps: [
+        { atMs: 0, act: async (w) => {
+          await w.runners.connect("mira", { slots: 4 });
+          pr = await w.github.openPr({ repo: "app", author: "contributor" });
+          await w.github.mergeable(pr, "conflicting");
+          w.runners.script(pr, "review", [{ outcome: "needs-decision", summary: "Scope.", question: { kind: "decision", text: "Keep the second change?", recommendation: [{ word: "hold" }], options: [] } }]);
+        } },
+        { atMs: 1 * MIN, act: async (w) => { await w.github.comment(pr!, "mira", `${SIM_MENTION} review and merge`); } },
+        // An hour with the question open: AutoCraft's own conflict work waits for the answer.
+        { atMs: 61 * MIN, act: async () => { waited = { pushes: pushesOn().length, open: (await questions()).filter((x) => x.state === "open").length }; } },
+        { atMs: 62 * MIN, act: async (w) => { await w.github.comment(pr!, "mira", `${SIM_MENTION} update`); } },
+      ],
+    });
+    const detail = `\nviolations: ${JSON.stringify(r.violations)}\nwrites: ${JSON.stringify(pushesOn())}\nquestions: ${JSON.stringify(await questions())}`;
+    assert.deepEqual(waited, { pushes: 0, open: 1 }, `nothing pushed while the question was open, before the update${detail}`);
+    const all = await questions();
+    const first = all[0]!;
+    // The update is queued with no wait for the answer.
+    const lines = await q.all(q.k.selectFrom("main.item_events").select("line").where("repo", "=", pr!.repo).where("number", "=", pr!.number).where("line", "like", "%Queued%"));
+    assert.ok(lines.some((l) => /Queued: /.test(l.line) && !/until question/.test(l.line)), `a plain Queued line${detail}\n${JSON.stringify(lines)}`);
+    // The person's push went through while the question was open and unanswered.
+    const mine = pushesOn().find((w) => w.askedBy === "mira");
+    assert.ok(mine, `the update pushed${detail}`);
+    assert.ok(first.asked_at < mine.at && first.answered_at === null && (first.withdrawn_at === null || first.withdrawn_at >= mine.at), `pushed beside the open question${detail}`);
+    // Then the question was withdrawn, or an open one names the new head.
+    const short = mine.head!.slice(0, 7);
+    assert.ok(first.withdrawn_at !== null || all.some((x) => x.state === "open" && x.text.includes(short)), `the question checked at the new head${detail}`);
+    // No push of AutoCraft's own work fell inside an open question's time.
+    for (const w of pushesOn().filter((p) => p.askedBy === undefined)) {
+      assert.ok(!all.some((x) => x.asked_at < w.at && (x.answered_at ?? x.withdrawn_at ?? "9999") > w.at), `AutoCraft's push at ${w.at} while a question was open${detail}`);
+    }
+    assert.deepEqual(r.violations, [], detail);
+    assert.equal(r.sweepCorrections, 0, detail);
   } finally {
     await t.close();
   }

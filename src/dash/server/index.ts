@@ -17,6 +17,8 @@ import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
 import { visibleTo } from "../api/visible.ts";
+import { t } from "../../i18n/index.ts";
+import { ITEMS_MAX } from "../api/v2/request.ts";
 import { allowedImage, ImageProxy, imageTokenSource, registerImageRepos } from "./images.ts";
 import { TokenBucket } from "./limits.ts";
 import { dbReady, serveHealth } from "../../health.ts";
@@ -45,7 +47,8 @@ import * as sessions from "../../data/access/index.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
+import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
@@ -69,6 +72,7 @@ import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safe
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
 import type { Db } from "../../db/index.ts";
+import { notePath } from "../../db/path-meter.ts";
 
 export const SESSION_COOKIE = "__Host-craft_session";
 /** `oauth_states.return_to` of an "act as you" authorization, which the shared sign-in callback tells apart from a sign-in by this prefix. */
@@ -127,6 +131,7 @@ export type AppOptions = {
   githubUserId?: (login: string) => Promise<number | null>; // numeric GitHub id of a login for new access entries; default: GitHub's API
   githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: api.github.com
   vectors?: VectorIndex;     // the item vectors of semantic search, shared by the routes and the MCP connector; without it the connector's find_related_items is unavailable
+  commandItems?: TokenBucket; // the per-login command-item budget (tests give one that does not refill); default: 120 a minute, burst 200
 };
 
 type Compiled = Route & { parts: string[] };
@@ -284,7 +289,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
   const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
-  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
+  // A restricted Task Runner's posting authorization is kept as the login's GitHub App user token (src/remote/restricted.ts).
+  const keepTokens = async (login: string, githubId: number, tokens: Tokens): Promise<void> => await saveUserTokens(db, box, login, githubId, tokens);
+  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck(), keepTokens: () => keepTokens };
   const writeLimitSession = new RateLimiter(share(120), 60_000);
   const writeLimitIp = new RateLimiter(share(600), 60_000);
   const imageIndex = new ImageIndex(db);
@@ -302,6 +309,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   // The Inbox MCP server (POST /mcp): calls per login and failed authentications per client address, and feedback posts per login as on the dashboard.
   const mcpLimitToken = new RateLimiter(share(240), 60_000);
   const mcpLimitIp = new RateLimiter(share(300), 60_000);
+  // Items a login applies commands to, through command and run_skill on /mcp (dry runs too) and the dashboard's selected rows:
+  // each item costs a refusal check, a facts read and a write, so the budget counts items, not calls. 120 a minute, which
+  // halves the 240 one-item calls a minute that the MCP limit above allows (the dashboard's writes were 120 a minute), and a
+  // burst of one full batch. The refill is divided between replicas but the burst is not, so a batch still fits one replica:
+  // a login that reaches every replica can spend up to 200 on each at once.
+  const commandItems = opts.commandItems ?? new TokenBucket(ITEMS_MAX, shareRate(2));
+  const tooManyItems = (wait: number): string => t("Too many command items for this login; wait {wait} seconds.", { wait });
   // Per helper token, sized for a helper with 16 slots and its fast-lane slot: each idle slot claims every CLAIM_RETRY_S
   // and again at once after a call ends, with retries on errors; status reports come on every change.
   const remoteClaimLimit = new RateLimiter(share(600), 60_000);
@@ -446,11 +460,18 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (wait) return out({ status: 429, json: { error: "too many requests; wait a moment" }, headers: { "retry-after": String(wait) } });
     }
     if (route.operator && session.role !== "operator") return out(apiError(403, "operators only"));
+    // Charged before the handler, so a selection over the budget applies none of its items.
+    if (writes && route.items) {
+      const wait = commandItems.take(session.login.toLowerCase(), route.items(json));
+      if (wait) return out({ status: 429, json: { error: tooManyItems(wait) }, headers: { "retry-after": String(wait) } });
+    }
     const run = async (): Promise<Res> => await route.handler(db, {
       method, path: url.pathname, params: params!, query: url.searchParams, form: new URLSearchParams(), json,
       user: makeUser(db, box, provider, session, writes, await githubIdentity(db) === "app", read?.permissions),
       scope: route.scoped && !writes ? scopeOf(req) : null,
       csrf: session.csrf, ip: clientIp(req), nonce,
+      // The items a request's text lists are counted when it reads them (request()), beyond the ones charged above.
+      ...(writes && route.items && { spendItems: (n: number) => { const wait = commandItems.take(session.login.toLowerCase(), n); if (wait) throw new HttpError(429, tooManyItems(wait)); } }),
     });
     // A read request takes its settings from one reading of the table, as a planner pass does, its parts share the rows
     // they read alike (the item row, the repo lists) until one of them writes, and the reads they issue side by side go out as one.
@@ -645,10 +666,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return role === "operator" || role === "maintainer";
   };
 
-  /** One request, counted by the database meter; a request that ran many statements is logged. The live stream is not a request-sized unit. */
+  /**
+   * One request, counted by the database meter as one unit of the `mcp` path (the MCP routes) or the `dashboard` path (the rest;
+   * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
+   */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if ((req.url ?? "").split("?")[0] === "/api/live") return await serve(req, res);
+    const pathname = (req.url ?? "").split("?")[0] ?? "";
+    if (pathname === "/api/live") return await serve(req, res);
+    const t = Date.now();
     const { stats } = await db.meter(() => serve(req, res));
+    notePath(isMcpPath(pathname) ? "mcp" : "dashboard", stats, { units: 1 }, t);
     if (stats.statements > REQUEST_STATEMENTS_LOGGED) {
       console.log(`${req.method} ${(req.url ?? "").split("?")[0]}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database`);
     }
@@ -691,7 +718,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (Date.now() - lastPrune > 3_600_000) {
         lastPrune = Date.now();
         await pruneExpired(db);
-        await pruneTokens(db);
+        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
         apart(() => void vault.sweepRevocations().catch(() => {}));
       }
       // Dev auth lets anyone who reaches the port sign in as any login, so
@@ -826,6 +853,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
     if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
+    if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, "this Task Runner has no agent access; tick Agent access for it on the dashboard's Connect page"));
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
@@ -841,7 +870,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const waiting = m.method === "tools/call" ? waitingJson(res) : null;
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
-      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
+      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
+      commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
@@ -908,15 +938,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (req.method !== method) return reply(405, { error: `use ${method}` }, { allow: method });
     const tooMany = (): void => reply(429, { error: "too many requests; wait a minute" }, { "retry-after": "60" });
     const db = rdb;
-    /** The runner credential's caller, or null once the refusal is sent. */
-    const runner = async (): Promise<McpCaller | null> => {
+    /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
+    const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
       const caller = await loadToken(db, bearer);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
         else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
-      if (caller.kind === "runner") return caller;
+      if (caller.kind === "runner" || isRestricted(caller)) return caller;
       reply(403, { error: "MCP Connector tokens cannot run tasks; log the Task Runner in with autocraft login" });
       return null;
     };
@@ -944,6 +974,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         res.once("close", () => { if (!res.writableEnded) gone.abort(); });
         if (req.socket.destroyed) gone.abort();
         const claim = remote.parseClaim(await readRemoteJson(req));
+        // A restricted Task Runner leases only its owner's review-channel reviews (src/remote/restricted.ts), with no permission read.
+        if (isRestricted(caller)) {
+          const out = await claimRestricted(db, caller, claim, Date.now());
+          return reply(200, { ...out, encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies ClaimReply);
+        }
         // The permission reader's session read runs with the claim's first reads, which also read the mode: in the server mode the claim takes nothing.
         let errors: Map<string, string> | null = null;
         const perm = claimPermission(caller.login, caller.role).then((p) => (errors = p.errors, p));
@@ -1209,6 +1244,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
 type RequestReads = { settings?: SettingsSnapshot; permissions?: CachedPermissions };
 
 const settled = <T>(r: PromiseSettledResult<T>): T | undefined => (r.status === "fulfilled" ? r.value : undefined);
+
+/** Whether a request is one of an MCP server's (`/mcp`, and a remote call's tools under ROUTES.mcp): the `mcp` path, else `dashboard`. */
+const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname.startsWith(`${ROUTES.mcp}/`);
 
 /** A request that runs more statements than this is logged with its counts. */
 const REQUEST_STATEMENTS_LOGGED = 100;

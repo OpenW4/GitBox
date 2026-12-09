@@ -3,7 +3,7 @@ import type { ItemRow, Question, Wait } from "./contract.ts";
 import { CI_READ_PER_REPO, delayedAfter, OFF_DEFAULT_MOVES, OFF_DEFAULT_RECHECK_MS, UPSTREAM_POLL_MS } from "./contract.ts";
 import { DEPS_GIVE_UP_FAILS } from "../deps/policy.ts";
 import type { Command } from "../commands/contract.ts";
-import type { CloseWait } from "../merge/train/types.ts";
+import type { QueueWait } from "../merge/train/types.ts";
 import type { Task } from "../task/contract.ts";
 import { locale as activeLocale, setLocale, t } from "../i18n/index.ts";
 
@@ -206,9 +206,12 @@ export function waitLine(wait: Wait, locale?: string): string {
 }
 
 /** A PR in the merge queue: what the close rule waits for before a car takes it (CiWait `close`), when the train told it. */
-function queueSaid(close: CloseWait | undefined): Draft {
+function queueSaid(close: QueueWait | undefined): Draft {
   const head = t("Waiting in the landing queue for the next car");
   if (!close) return said(t("Waiting in the landing queue for the next car; ends when a car takes it."), head);
+  if (close.kind === "unreadable") {
+    return said(t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) }), t("Waiting in the landing queue: its head could not be read"));
+  }
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
     : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");

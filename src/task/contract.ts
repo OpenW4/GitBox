@@ -16,8 +16,8 @@ export type TaskKind = (typeof TASK_KINDS)[number];
  * `investigate`: the issue review of a bug (task.investigate): it reproduces the bug at the default branch's head, finds its root
  * cause and writes a test that fails there. It is an issue review in every other respect (isIssueReview).
  * `pre-merge`: the post-merge review's prompt and model on an approved PR's diff at its head, run before the merge beside CI
- * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, which reads only that
- * fix's diff and the parts it targeted (TaskTrigger.fixTask).
+ * (src/item/next.ts); the merge waits for it. `fix-check`: the narrow check of one of AutoCraft's own fix-ups, or of a push `do` that answered a
+ * review's recommendation (TaskTrigger.doHead), which reads only that push's diff and the parts it targeted (TaskTrigger.fixTask).
  */
 export const REVIEW_SCOPES = ["full", "delta", "final", "post-merge", "issue", "investigate", "pre-merge", "fix-check"] as const;
 export type ReviewScope = (typeof REVIEW_SCOPES)[number];
@@ -79,7 +79,10 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
-  /** `fix`: the parts to make. */
+  /**
+   * `fix`: the parts to make. A push `do` that answers a review's recommendation (src/commands/apply.ts): the open parts that
+   * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
+   */
   parts?: number[];
   /** `ci-fix`: the failing checks and tests at the head. */
   failingChecks?: string[];
@@ -112,6 +115,11 @@ export type TaskTrigger = {
   reviewed?: string;
   /** `review` fix-check: the fix task whose own diff it reads; `parts` are the parts that fix targeted. */
   fixTask?: number;
+  /**
+   * `review` fix-check of a push `do` that answered a recommendation (not a fix-up): the head that `do` pushed, at which the check's
+   * end marks the parts it finds made fixed (src/item/reduce.ts fixCheckEnds).
+   */
+  doHead?: string;
   /** `review` delta: the commits since the accepted head. */
   from?: string;
   /** The review task whose findings a fix makes, or the question an answer came from. */
@@ -451,6 +459,12 @@ export type TaskResult = {
   steeredTo?: string;
   /** `fix` (pushed, nothing-to-do): the change to the pull request's title or description its description-only parts ask for. */
   description?: DescriptionChange;
+  /**
+   * `fix` (nothing-to-do): the targeted parts whose file is not in the pull request's own diff at the task's head
+   * (src/task/pr-scope.ts), found from the push check's out-of-scope refusals of files outside that diff. The reducer lists those
+   * parts as non-blocking follow-ups (listNotInPr), and the end counts as no try.
+   */
+  notInPr?: number[];
 };
 
 /**
@@ -493,6 +507,11 @@ export type Task = {
   sessionId: number | null;
   createdAt: string;
   endedAt: string | null;
+  /**
+   * A review that runs, or ran, on its starter's restricted Task Runner (src/remote/restricted.ts; tasks.restricted): set at each claim
+   * by the route it took. Its result is used for no decision (src/item/facts.ts readCode, src/item/reduce.ts restrictedEnds).
+   */
+  restricted?: true;
 };
 
 // ---- runs and their end (3.4, 3.5) ----------------------------------------------------------------------------------------
@@ -653,7 +672,7 @@ export type TaskRun = {
   /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
   costUnreported?: number;
   transcript: string | null;
-  /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
+  /** The default-branch head an update, conflict or ci-fix run pinned for its executions, which they take as the head to merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. A merge-train car's conflict merges the car's base, and a ci-fix merges the commit CI names when the branch holds it, in place of the pin. */
   mergedDefault?: string;
   /**
    * What the failing checks' logs a ci-fix run's session was given showed: the checks with no readable log, or null when a log
@@ -931,6 +950,11 @@ export type KindModule = {
    * restart cut off, or a run going on from a stop, calls it again only when the run kept a record (PassContext.saved).
    */
   passes?(db: Db, c: PassContext): Promise<PassPlan | null>;
+  /**
+   * What a fresh try after an infrastructure end goes on from, of the plan state an earlier run saved (PassContext.save). Null:
+   * nothing in it is worth keeping, so the passes are planned anew. A kind without it keeps nothing.
+   */
+  carryPasses?(saved: unknown): unknown;
 };
 
 /**
@@ -941,7 +965,8 @@ export type KindModule = {
  * the report asked again of its harness session when the reply was read; only a key with no call, or one whose call ended, asks
  * afresh. `ms`: the turn's time. A `sibling` turn is a read-only call beside other siblings in the workspace, routed to any
  * runner that takes the task (src/task/session.ts). `saved`: the plan state `save` kept on the run, which a try a restart cut
- * off or a run going on from a progress stop gets back (null for a fresh try): the kind rebuilds its plan from it.
+ * off or a run going on from a progress stop gets back, and of which a fresh try after an infrastructure end gets what
+ * KindModule.carryPasses keeps (null for any other fresh try): the kind rebuilds its plan from it.
  */
 export type PassContext = {
   task: Task; input: SessionInput;
@@ -973,7 +998,8 @@ export type PassPlan = { prompt: string; kind: KindModule; as?: TurnAs; onTurn?(
  * with the Task Runner login and model a sibling was routed to; and whether the tree was put back at the seed after the passes
  * (`restored`), and found changed.
  */
-export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true };
+/** `restricted`: the run ran on its starter's restricted Task Runner (src/remote/restricted.ts), so a trusted try does not go on from its plan. */
+export type PassRecord = { plan: unknown; calls: Record<string, { call: string; login?: string; model?: string }>; restored?: true; treeChanged?: true; restricted?: true };
 
 /**
  * How a review run kept through someone else's push was steered to the new head (task_runs.steer_record, src/task/review/steer.ts):

@@ -11,6 +11,7 @@ import { Gateway } from "./gateway.ts";
 import { Interactions } from "./interactions.ts";
 import { AtCommands } from "./at-commands.ts";
 import { Pings } from "./pings.ts";
+import { ReviewChannel } from "./review-channel.ts";
 import { Signals, dropSignalTexts } from "./signals.ts";
 import { deleteRepliesOf } from "./replies.ts";
 import { RestClient } from "./rest.ts";
@@ -20,6 +21,8 @@ import { addFilingRepo, filingReposWithMode, FilingRepoError, offerState, remove
 import { forgetLink } from "./links.ts";
 import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
+import { installRunnerCommands } from "./runner-connect.ts";
+import { removeRestricted } from "../remote/restricted.ts";
 import { Alerts, installAlertCommands } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
 import { dropIssueTexts, installIssueNew } from "./issue-new.ts";
@@ -29,7 +32,7 @@ import { DiscordConfigError, readKeyFile, readTokenFile, type DiscordKeys } from
 import { forgetAuthor, forgetMessages, handleDispatch, setStatus } from "./store.ts";
 import { forgetFollowsOf } from "./threads.ts";
 import { ThreadResults } from "./results.ts";
-import { forgetVerifyRows, listChannelBriefs, markWatched, removeChannelTree, saveCategories, saveChannels, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
+import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 
@@ -47,12 +50,15 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
   const reviewGuild = async (guildId: string): Promise<void> => {
     await setViewable(db, guildPerms.channelIds(guildId).map((channelId) => ({ channelId, viewable: guildPerms.viewable(guildId, channelId) })));
   };
+  // The guild's role list, for picking the roles that allow connecting a Task Runner by name (src/discord/runner-connect.ts).
+  const named = (r: Role): { roleId: string; name: string; position: number } => ({ roleId: r.id, name: r.name ?? r.id, position: r.position ?? 0 });
   if (type === "READY") {
     guildPerms.botId = x.user?.id ?? null;
   } else if (type === "GUILD_ROLE_CREATE" || type === "GUILD_ROLE_UPDATE") {
-    if (x.guild_id && x.role) { guildPerms.setRole(x.guild_id, x.role); await reviewGuild(x.guild_id); }
+    // @everyone (the role whose id is the guild's) is not stored, as the guild snapshot leaves it out: allowing it would let nobody connect.
+    if (x.guild_id && x.role) { guildPerms.setRole(x.guild_id, x.role); if (x.role.id !== x.guild_id) await saveGuildRole(db, { guildId: x.guild_id, ...named(x.role) }); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_ROLE_DELETE") {
-    if (x.guild_id && x.role_id) { guildPerms.deleteRole(x.guild_id, x.role_id); await reviewGuild(x.guild_id); }
+    if (x.guild_id && x.role_id) { guildPerms.deleteRole(x.guild_id, x.role_id); await removeGuildRole(db, x.guild_id, x.role_id); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_MEMBER_UPDATE") {
     if (x.guild_id && x.user?.id && x.user.id === guildPerms.botId) { guildPerms.setBotRoles(x.guild_id, (x as { roles?: string[] }).roles ?? []); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_CREATE" && x.id) {
@@ -60,6 +66,7 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
     const guildId = x.id;
     const channels = x.channels ?? [];
     await db.write(async () => {
+      if (x.roles) await saveGuildRoles(db, guildId, x.roles.filter((r) => r.id !== guildId).map(named));
       await saveCategories(db, channels.filter((c) => c.type === CATEGORY).map((c) => category(guildId, c)));
       await saveChannels(db, [
         ...channels.filter((c) => c.type !== CATEGORY && (c.type === undefined || LISTED.has(c.type)))
@@ -136,6 +143,7 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   const interactions = new Interactions(rest, log);
   installSearchCommands(interactions, { db, keys, search });
   installAccountCommands(interactions, { db, keys });
+  installRunnerCommands(interactions, { db, keys, baseUrl: envVar("BASE_URL") ?? null });
   installPanel(interactions, db, installIssueNew(interactions, { db, keys, search, log }));
   installAlerts(db, keys, rest, interactions, signal, log);
   installRolePanel(interactions, { db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null });
@@ -143,7 +151,8 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   watchRoleGrants(db, keys, rest, log, signal);
   const results = new ThreadResults({ db, keys, rest, log });
   results.start(signal);
-  const pings = new Pings({ db, keys, rest, search, log, commands: new AtCommands({ db, keys, rest, log, followed: () => void results.sync() }) });
+  const review = new ReviewChannel({ db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null, followed: () => void results.sync() });
+  const pings = new Pings({ db, keys, rest, search, log, review, commands: new AtCommands({ db, keys, rest, log, followed: () => void results.sync() }) });
   const signals = new Signals({ db, keys, log });
   const reactor = new Reactor({ db, rest, log });
   // A crash during a call can leave the question in a recorded prompt.
@@ -161,6 +170,9 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
 const USAGE = `usage: autocraft-server discord forget --message <message link or id> | --user <user id>
        autocraft-server discord channels
        autocraft-server discord watch <channel id> | unwatch <channel id>
+       autocraft-server discord review <channel id> | unreview <channel id>
+       autocraft-server discord runner-channel <channel id> on|off
+       autocraft-server discord runner-roles [<guild id>] | runner-role add|remove <guild id> <role id> | roles [<guild id>]
        autocraft-server discord panel post <channel id>
        autocraft-server discord role-panel | role-panel set <channel id> <role id> | role-panel off
        autocraft-server discord filing list | add <owner/name> | remove <owner/name>
@@ -208,16 +220,39 @@ async function discord(args: string[]): Promise<void> {
       const links = await forgetLink(db, keys, id);
       const signedIn = await forgetReporter(db, keys.hash("author", id));
       const verify = await forgetVerifyRows(db, keys.hash("author", id));
-      await audit(db, "cli", "discord-forget", "user", { rows: n, follows, links, signedIn, verify });
+      const reviews = await forgetReviewStarts(db, keys.hash("author", id));
+      const runners = await removeRestricted(db, keys.hash("author", id));
+      await audit(db, "cli", "discord-forget", "user", { rows: n, follows, links, signedIn, verify, reviews, runners: runners.length });
       console.log(`deleted ${n} mention ${n === 1 ? "row" : "rows"}, ${follows} thread ${follows === 1 ? "row" : "rows"} and ${links} ${links === 1 ? "link" : "links"}${signedIn ? " and the GitHub sign-in" : ""}`);
     }
   } else if (sub === "channels") {
     for (const c of await listChannelBriefs(db))
-      console.log(`${c.watched ? "watched " : "-       "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
+      console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.runner ? "runner " : "-      "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
+  } else if (sub === "runner-channel" && a && (b === "on" || b === "off")) {
+    if (!await markRunner(db, a, b === "on")) die("no such channel; the bot has not reported it");
+    await audit(db, "cli", b === "on" ? "discord-runner-channel" : "discord-unrunner-channel", a);
+    // Switched on, it lets nobody connect until a role of the channel's server is allowed.
+    const guild = b === "on" ? (await loadRunnerChannels(db, [a])).get(a)?.guildId : undefined;
+    const allowed = guild !== undefined && (await loadRunnerRoles(db, guild)).length > 0;
+    console.log(b === "off" ? `no Task Runner may be connected in ${a}` : allowed ? `Task Runners may be connected in ${a}` : `the Task Runner switch of ${a} is on, but no role of its server is allowed: nobody can connect one yet`);
+  } else if (sub === "runner-roles") {
+    const roles = await loadRunnerRoles(db, a);
+    if (!roles.length) console.log("no role allows connecting a Task Runner: nobody can connect one");
+    for (const r of roles) console.log(`${r.guildId} ${r.roleId} ${r.name ?? "?"}`);
+  } else if (sub === "runner-role" && (a === "add" || a === "remove") && b && /^\d+$/.test(b) && args[3] && /^\d+$/.test(args[3])) {
+    const changed = await changeRunnerRole(db, b, args[3], a === "add");
+    if (changed) await audit(db, "cli", a === "add" ? "discord-runner-role-add" : "discord-runner-role-remove", args[3], { guild: b });
+    console.log(changed ? `role ${args[3]} ${a === "add" ? "allows" : "no longer allows"} connecting a Task Runner` : "nothing changed");
+  } else if (sub === "roles") {
+    for (const r of (await listGuildRoles(db)).filter((x) => !a || x.guildId === a)) console.log(`${r.guildId} ${r.roleId} ${r.name}`);
   } else if ((sub === "watch" || sub === "unwatch") && a) {
     if (!await markWatched(db, a, sub === "watch")) die("no such channel; the bot has not reported it");
     await audit(db, "cli", sub === "watch" ? "discord-watch" : "discord-unwatch", a);
     console.log(`${sub === "watch" ? "watching" : "no longer watching"} ${a}`);
+  } else if ((sub === "review" || sub === "unreview") && a) {
+    if (!await markReview(db, a, sub === "review")) die("no such channel; the bot has not reported it");
+    await audit(db, "cli", sub === "review" ? "discord-review-channel" : "discord-unreview-channel", a);
+    console.log(`${sub === "review" ? "reviewing posted items in" : "no longer reviewing posted items in"} ${a}`);
   } else if (sub === "panel" && a === "post" && b) {
     const tokenFile = envVar("DISCORD_TOKEN_FILE");
     if (!tokenFile) die("AUTOCRAFT_DISCORD_TOKEN_FILE is not set");
@@ -266,5 +301,5 @@ async function discord(args: string[]): Promise<void> {
 }
 
 export const commands = {
-  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | panel post | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
+  discord: { summary: "Discord mentions: forget --message|--user | channels | watch | unwatch | review | unreview | runner-channel | runner-roles | runner-role add|remove | roles | panel post | role-panel [set|off] | filing list|add|remove | offer list|hide|show", run: (args: string[]) => discord(args) },
 };

@@ -1,8 +1,10 @@
 // Kubernetes build environments: settings, the stages of a task and the pod and volume specs.
 //
 // A task runs as a sequence of pods that share one volume (PVC) on a build node:
-//   stage 0  task     AutoCraft image, network `api`: fetches the task with the pod key, writes /work/task.json
-//   stage 1  source   AutoCraft image, network `fetch`: source tarball, patch, CI gate inputs; reports them in its termination message
+//   stage 0  task     AutoCraft image, network `api`: fetches the task with the pod key, writes /work/task.json; for a repo that is
+//                     not public also the tar of its commit from AutoCraft's clone (src/build/clone-source.ts), with the same key
+//   stage 1  source   AutoCraft image, network `fetch`: source (the public tarball, or unpacks the clone's tar), patch, CI gate
+//                     inputs; reports them in its termination message
 //   stage 2+ steps    toolchain image, one pod per run of consecutive plan steps with the same network mode (`fetch`, `mirror` or `none`);
 //                     each step is a container (ordered init containers, the last one the pod's container), so the runner
 //                     reads exit codes, OOM kills and times from pod status and output from the pod log. A parallel run (offline

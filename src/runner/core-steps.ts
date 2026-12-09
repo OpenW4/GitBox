@@ -2,6 +2,7 @@
 // sweep. Each does nothing while the core_v2 setting is off. Registered as steps item, task, merge, effects, status and sweep
 // (src/runner/steps.ts) and queued by the core's schedule (src/runner/core-schedule.ts).
 import type { Db } from "../db/index.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
 import { sessionDeps as realSessionDeps, runTask, sweepSessions, type SessionDeps } from "../task/session.ts";
 import { cancelGateBuildTasks } from "../task/stop.ts";
 import { gate, gateDeps as realGateDeps, type GateDeps } from "../task/gate.ts";
@@ -18,10 +19,11 @@ import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, typ
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
-import { recheckItem, reduce, reduceItem } from "../item/reduce.ts";
+import { prepareStep, recheckItem, reduce, reduceItem } from "../item/reduce.ts";
 import { applyPlaces, type PlaceEvent } from "../item/place.ts";
-import { loadFacts, loadFactsMany, poolTakes, sessionEnvironments, workspacePool, workspaceSlotFree } from "../item/facts.ts";
+import { loadFacts, loadFactsMany, poolTakes, preloadFactsMany, sessionEnvironments, workspacePool, workspaceSlotFree, type Preload } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
+import { cancelOrphanTasks, type EnvRecord } from "../data/build/index.ts";
 import { workspaceSlotsOf } from "../build/envs.ts";
 import { queuedHold } from "../item/next.ts";
 import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.ts";
@@ -37,12 +39,12 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { endedRunsOfRunningTasks, endRun, insertRun, liveRuns, loadPassRecord, loadTask, moveTask, pruneStages, takeOverRun } from "../data/task/index.ts";
-import { freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
+import { claimRun, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
+import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, routeOn, routeRunnable, slotBudgetOf, type SlotBudget } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, queuedCandsOf, routeOn, routeRunnable, slotBudgetOf, type RouteView, type SlotBudget } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -85,6 +87,8 @@ export type StepOptions = {
    * sweep step re-runs no further item.
    */
   timeUp?: () => Promise<boolean>;
+  /** When the task job was queued (its request): a claim's queue age counts from it (the `task-claim` path, src/db/path-meter.ts). */
+  queuedAt?: string;
 };
 
 const OFF: StepReport = { did: 0, note: "the core is off" };
@@ -109,13 +113,18 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o
   // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
   await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
   const flips = await healthFlips(db, now, deps);
-  // Events a commit stored and never applied (a crash, a failed reduce whose retry came due).
-  const drained = await drainInbox(db, now);
+  // Events a commit stored and never applied (a crash, a failed reduce whose retry came due): one `core-inbox` round (src/db/path-meter.ts).
+  const drained = await metered(db, "core-inbox", () => drainInbox(db, now));
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
   if (mark !== null && mark >= now) return { did: flips + drained };
-  const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
-  await writeSetting(db, SETTINGS.coreDueAt.name, now);
-  return { did: out.filter((r) => r.changed).length + flips + drained };
+  // One `core-item` round: the items re-checked; waitsDue ages each timed wait from when it came due.
+  const changed = await metered(db, "core-item", async () => {
+    const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
+    await writeSetting(db, SETTINGS.coreDueAt.name, now);
+    noteUnits(out.length);
+    return out.filter((r) => r.changed).length;
+  });
+  return { did: changed + flips + drained };
 }
 
 /**
@@ -195,24 +204,31 @@ const runnableKept = new Map<number, { at: number; yes: boolean }>();
  * The facts of `items` by item id, null for one whose facts could not be read: one batch read, and when it fails, each item on its
  * own, so one item's failure leaves the others' tasks routable. A failed item's tasks wait for a runner pass that can read it.
  */
-async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<Map<string, Facts | null>> {
-  const out = new Map<string, Facts | null>();
+async function factsOf(db: Db, items: readonly ItemKey[], now: string, view?: RouteView): Promise<Map<string, Loaded>> {
+  const out = new Map<string, Loaded>();
   try {
-    const got = await loadFactsMany(db, [...items], now);
-    for (const k of items) out.set(itemId(k), got.get(itemId(k)) ?? null);
+    // With the facts statement the load is also what a claim of any of the items reads before its write (prepareStep), and it is
+    // handed the routing view `view` the caller read just now; a view the pass kept within AHEAD_KEEP_MS (cachedAhead) takes
+    // precedence over it. Without the statement the view is not handed in: the facts read the kept one or their own.
+    const loaded = await preloadFactsMany(db, [...items], now, view ? { deps: { kept: { view } } } : {});
+    const got = loaded?.facts ?? await loadFactsMany(db, [...items], now);
+    for (const k of items) out.set(itemId(k), { facts: got.get(itemId(k)) ?? null, pre: loaded?.pre ?? null });
     return out;
   } catch {
     for (const k of items) {
       try {
-        out.set(itemId(k), await loadFacts(db, k, now));
+        out.set(itemId(k), { facts: await loadFacts(db, k, now), pre: null });
       } catch (e) {
         console.error(`core: facts of ${itemId(k)} not read for task routing: ${e instanceof Error ? e.message : String(e)}`);
-        out.set(itemId(k), null);
+        out.set(itemId(k), { facts: null, pre: null });
       }
     }
     return out;
   }
 }
+
+/** An item's facts for the task routing, and the load they came from when a claim may read it (factsOf). */
+type Loaded = { facts: Facts | null; pre: Preload | null };
 
 /**
  * Every queued model task a Task Runner may claim now with the login it is bound to, in claim order (core-route.ts claimOrder: the
@@ -222,24 +238,30 @@ async function factsOf(db: Db, items: readonly ItemKey[], now: string): Promise<
  * layer, holds no runner's room ahead of the tasks behind it. Automatic work a switch pauses, and tasks the workspace pool holds
  * (poolCands), are left out before any facts are read; the other holds are read for the tasks the pass would bind, and kept
  * RUNNABLE_KEEP_MS. Each item's facts read the workspace slots as if no other task took one, so the pass also binds no more tasks
- * than the session environment has free slots for (slotBudget), read once per call: a task past them waits for this pass only,
+ * than the session environment has free slots for (slotBudget, of poolCands' read), read once per call: a task past them waits for this pass only,
  * never kept, and the tasks behind it get its runner room. claim checks the slot again. The schedule reads it and passes each
  * task's login to the task's job, which checks only its own task there (claimableOn); a job queued without a login reads the same
  * order over all queued tasks, so it claims only what this order gives its task.
  */
-async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Task; login: string }>> {
+async function routedTasks(db: Db, now: string): Promise<{ routes: Map<number, { task: Task; login: string; restricted?: true }>; fresh: Map<string, Loaded> }> {
+  // The facts this call read, by item id: claimable reads again only the items whose answer came from runnableKept.
+  const fresh = new Map<string, Loaded>();
   const queued = await queuedCands(db, now);
-  if (!queued.length) return new Map();
+  if (!queued.length) return { routes: new Map(), fresh };
   const nowMs = Date.parse(now);
-  const cands = await poolCands(db, queued, nowMs);
-  const [view, slots] = await db.together(() => Promise.all([loadRouteView(db, nowMs), slotBudget(db, nowMs)]));
+  const { cands, slots } = await poolCands(db, queued, nowMs);
+  const view = await loadRouteView(db, nowMs);
+  // The view the facts are handed is as read, not the pass's copy that counts its claims (they use it only where no kept view
+  // takes precedence, and only with the facts statement: factsOf).
+  const asRead: RouteView = { ...view, pending: new Map(view.pending), interactivePending: new Map(view.interactivePending) };
   for (const [id, k] of runnableKept) if (nowMs - k.at >= RUNNABLE_KEEP_MS || nowMs < k.at) runnableKept.delete(id);
   const runnable = async (batch: readonly { task: Task }[]): Promise<Set<number>> => {
-    const fresh = batch.filter(({ task }) => !runnableKept.has(task.id));
-    if (fresh.length) {
-      const facts = await factsOf(db, [...new Map(fresh.map(({ task }) => [itemId(task.item), task.item] as const)).values()], now);
-      for (const { task } of fresh) {
-        const f = facts.get(itemId(task.item));
+    const unkept = batch.filter(({ task }) => !runnableKept.has(task.id));
+    if (unkept.length) {
+      const facts = await factsOf(db, [...new Map(unkept.map(({ task }) => [itemId(task.item), task.item] as const)).values()], now, asRead);
+      for (const [id, f] of facts) fresh.set(id, f);
+      for (const { task } of unkept) {
+        const f = facts.get(itemId(task.item))?.facts;
         const hold = f ? queuedHold(task, f) : null;
         runnableKept.set(task.id, { at: nowMs, yes: !!hold && hold !== "harness" && hold.kind === "runner" });
       }
@@ -247,34 +269,36 @@ async function routedTasks(db: Db, now: string): Promise<Map<number, { task: Tas
     return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
   };
   const routes = await routeRunnable(view, cands, runnable, (ahead) => keepAhead(db, nowMs, ahead), slots);
-  return new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login }] as const] : []; }));
+  return { routes: new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login, ...(r.restricted && { restricted: true as const }) }] as const] : []; })), fresh };
 }
 
 /**
- * The free workspace slots a routing pass may hand out, as podsOf counts them (src/item/facts.ts workspacePool): undefined
- * without exactly one session environment, where every task waits for a pod or an infra wait anyway.
+ * The free workspace slots a routing pass may hand out, as podsOf counts them (src/item/facts.ts workspacePool), of the session
+ * environment in `envs` and its `pool`: undefined without exactly one session environment, where every task waits for a pod or
+ * an infra wait anyway. Pure.
  */
-async function slotBudget(db: Db, nowMs: number): Promise<SlotBudget | undefined> {
-  const envs = await sessionEnvironments(db, nowMs);
+function slotBudget(envs: readonly EnvRecord[], pool: { active: number; holders: ReadonlySet<string> }): SlotBudget | undefined {
   const session = sessionEnvs(envs);
   if (session.length !== 1) return undefined;
-  const pool = await workspacePool(db, envs, nowMs);
-  const slots = workspaceSlotsOf(session[0]!);
-  return slotBudgetOf(slots, pool.active, pool.holders);
+  return slotBudgetOf(workspaceSlotsOf(session[0]!), pool.active, pool.holders);
 }
 
 /**
  * The tasks of `cands` the workspace pool takes now (src/item/facts.ts poolTakes, one read of the environments and the pool): a
  * task it holds would wait `pod` in queuedHold, so it takes no runner's room and needs no facts. Every one when the read fails.
+ * `slots`: the routing pass's slot budget (slotBudget) from the same read; when that read failed, the budget is read again on
+ * its own, and a failure then fails the pass.
  */
-async function poolCands<C extends { task: Task }>(db: Db, cands: readonly C[], nowMs: number): Promise<readonly C[]> {
+async function poolCands<C extends { task: Task }>(db: Db, cands: readonly C[], nowMs: number): Promise<{ cands: readonly C[]; slots: SlotBudget | undefined }> {
   try {
     const envs = await sessionEnvironments(db, nowMs);
-    const takes = poolTakes(envs, await workspacePool(db, envs, nowMs));
-    return cands.filter(({ task }) => takes(task));
+    const pool = await workspacePool(db, envs, nowMs);
+    const takes = poolTakes(envs, pool);
+    return { cands: cands.filter(({ task }) => takes(task)), slots: slotBudget(envs, pool) };
   } catch (e) {
     console.error(`core: workspace pool not read for task routing: ${e instanceof Error ? e.message : String(e)}`);
-    return cands;
+    const envs = await sessionEnvironments(db, nowMs);
+    return { cands, slots: slotBudget(envs, await workspacePool(db, envs, nowMs)) };
   }
 }
 
@@ -283,14 +307,16 @@ async function poolCands<C extends { task: Task }>(db: Db, cands: readonly C[], 
  * when absent), each whose hold is still the runner wait on facts read now (the routing may reuse an answer some seconds old).
  * Harness tasks are claimed by the reducer itself.
  */
-async function claimable(db: Db, now: string, only?: number): Promise<{ task: Task; login: string }[]> {
-  const routed = [...(await routedTasks(db, now)).values()].filter(({ task }) => only === undefined || task.id === only);
+async function claimable(db: Db, now: string, only?: number): Promise<Claimable[]> {
+  const { routes, fresh } = await routedTasks(db, now);
+  const routed = [...routes.values()].filter(({ task }) => only === undefined || task.id === only);
   if (!routed.length) return [];
-  const facts = await factsOf(db, [...new Map(routed.map(({ task }) => [itemId(task.item), task.item] as const)).values()], now);
-  return routed.filter(({ task }) => {
+  const stale = [...new Map(routed.filter(({ task }) => !fresh.has(itemId(task.item))).map(({ task }) => [itemId(task.item), task.item] as const)).values()];
+  const facts = stale.length ? new Map([...fresh, ...await factsOf(db, stale, now)]) : fresh;
+  return routed.flatMap(({ task, login, restricted }) => {
     const f = facts.get(itemId(task.item));
-    const hold = f ? queuedHold(task, f) : null;
-    return !!hold && hold !== "harness" && hold.kind === "runner";
+    const hold = f?.facts ? queuedHold(task, f.facts) : null;
+    return !!hold && hold !== "harness" && hold.kind === "runner" ? [{ task, login, pre: f?.pre ?? null, ...(restricted && { restricted }) }] : [];
   });
 }
 
@@ -299,16 +325,55 @@ async function claimable(db: Db, now: string, only?: number): Promise<{ task: Ta
  * (queuedCands: no backoff, no switch pausing it, a pushing task's item working or waiting for a runner), `login` still a route
  * for it with room (routeOn: its settings or its user's part in the item, its runners' readiness, models and free slots less the
  * runs bound to it), and its hold the runner wait on facts read now (a pause, an infra or pod wait or an upstream holds it).
- * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass.
+ * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass. `known`: the
+ * task as the job read it; while it is queued, its item lets the whole check be read with the item's facts (claimRead).
  */
-async function claimableOn(db: Db, now: string, taskId: number, login: string): Promise<{ task: Task; login: string }[]> {
+async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null): Promise<Claimable[]> {
+  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead).
+  if (known?.state === "queued") {
+    const read = await claimRead(db, now, known, login);
+    if (read) return read;
+  }
   const [cand] = await queuedCands(db, now, { taskId });
   if (!cand) return [];
-  const route = routeOn(await loadRouteView(db, Date.parse(now)), cand, login);
+  const view = await loadRouteView(db, Date.parse(now));
+  const route = routeOn(view, cand, login);
   if (!route) return [];
-  const f = (await factsOf(db, [cand.task.item], now)).get(itemId(cand.task.item));
+  // With the facts statement, the facts are handed the routing view read here (a kept one within AHEAD_KEEP_MS takes precedence),
+  // and their load is what the claim's preload starts from; without it the claim loads its own.
+  const f = (await factsOf(db, [cand.task.item], now, view)).get(itemId(cand.task.item));
+  const hold = f?.facts ? queuedHold(cand.task, f.facts) : null;
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: f?.pre ?? null, ...(route.restricted && { restricted: route.restricted }) }] : [];
+}
+
+/**
+ * A task a job may claim, on `login`, with the facts load the claim's reduce reads (`pre`) and, read with it, the environments.
+ * `restricted`: the route is its starter's restricted Task Runner (core-route.ts restrictedRoute).
+ */
+type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRecord[]; restricted?: true };
+
+/**
+ * claimableOn over one facts load of `task`'s item (preloadFactsMany), whose context statement also reads the task's candidate
+ * row (queuedRouteCands), the routing view and the environments afresh; the tracked repos and the pipeline switch come from
+ * that context, the quiet pull requests from the facts. The facts' conditional rows may take more statements. Null without the
+ * facts statement or when the read fails: the caller reads as claimableOn does.
+ */
+async function claimRead(db: Db, now: string, task: Task, login: string): Promise<Claimable[] | null> {
+  const loaded = await preloadFactsMany(db, [task.item], now, { deps: { with: { carry: { cand: queuedRouteCandsQuery(db, { taskId: task.id }) }, fresh: ["route", "envs"] } } })
+    .catch((e: unknown) => {
+      console.error(`core: claim read of task ${task.id} failed: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    });
+  if (!loaded) return null;
+  const g = loaded.pre.g;
+  if (!g?.withRead?.route) return [];
+  const [cand] = queuedCandsOf(queuedRouteCandsOfColumn(g.withRead.rows.cand), now, g.tracked, g.cfg.pipelineEnabled, g.quiet);
+  if (!cand) return [];
+  const route = routeOn(g.withRead.route, cand, login);
+  if (!route) return [];
+  const f = loaded.facts.get(itemId(task.item));
   const hold = f ? queuedHold(cand.task, f) : null;
-  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login }] : [];
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: loaded.pre, ...(g.withRead.envs ? { envs: g.withRead.envs } : {}), ...(route.restricted && { restricted: route.restricted }) }] : [];
 }
 
 /**
@@ -331,47 +396,64 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string): 
  * them, and the next job loses the run.
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
-  if (!(await coreOn(db))) return OFF;
+  // A task job reads its task, the task's runs and the core switch in one statement. What it reads after a write of its own (a
+  // lost end sent again, a run lost) it reads again.
+  const first = o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null;
+  if (!(first ? configOf(first.settings).coreV2 : await coreOn(db))) return OFF;
   if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const work: { task: Task; run: TaskRun }[] = [];
   let lost = 0;
+  let wrote = false;
+  const taskOf = async (id: number): Promise<Task | null> => (first && !wrote && first.task?.id === id ? first.task : await loadTask(db, id));
 
   // A run whose end was written but not applied (the reducer's event was lost): its end goes to the reducer again.
-  for (const run of await endedRunsOfRunningTasks(db, o.taskId !== undefined ? { taskId: o.taskId } : undefined)) {
+  for (const run of first ? first.ended : await endedRunsOfRunningTasks(db)) {
     if (executing.has(run.id) || !run.end) continue;
-    const task = await loadTask(db, run.taskId);
+    const task = await taskOf(run.taskId);
     if (!task) continue;
     const at = run.endedAt ?? clock();
+    wrote = true;
     await emit(db, endEvent(task, run.id, run.end, at));
     await readMoved(db, task, run.end, at);
     lost++;
   }
 
-  for (const run of await liveRuns(db)) {
-    if (executing.has(run.id) || (o.taskId !== undefined && run.taskId !== o.taskId)) continue;
-    const task = await loadTask(db, run.taskId);
+  for (const run of first && !wrote ? first.live : await liveRuns(db, o.taskId !== undefined ? { taskId: o.taskId } : undefined)) {
+    if (executing.has(run.id)) continue;
+    const task = await taskOf(run.taskId);
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
     const harness = run.runner === null && HARNESS_KINDS.includes(task.kind);
     const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
       || (await openCallLeft(db, run, deps) && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
-    else if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
+    else {
+      wrote = true;
+      if (await lose(db, task, run, clock(), "the job that ran it ended")) lost++;
+    }
   }
 
   const own = o.taskId;
   const claims = own === undefined ? await claimable(db, now)
     : work.some(({ task }) => task.id === own) ? []
-    : o.login !== undefined ? await claimableOn(db, now, own, o.login)
-    : (await loadTask(db, own))?.state === "queued" ? await claimable(db, now, own) : [];
-  for (const { task: routed, login } of claims) {
+    : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own))
+    : (await taskOf(own))?.state === "queued" ? await claimable(db, now, own) : [];
+  for (const { task: routed, login, pre, envs, restricted } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
-    const task = await loadTask(db, routed.id);
+    const task = await taskOf(routed.id);
     if (!task) continue;
     try {
-      const claimed = await claim(db, task, login, clock());
+      // One `task-claim` round (src/db/path-meter.ts): a task claimed, aged from when it could be claimed (its job's request, or
+      // its creation or backoff end when later).
+      const claimed = await metered(db, "task-claim", async () => {
+        const at = clock();
+        const c = await claim(db, task, login, at, pre, envs, restricted === true);
+        const from = Math.max(...[o.queuedAt, task.createdAt, task.notBefore].map((t) => Date.parse(t ?? "")).filter(Number.isFinite));
+        if (c) noteUnits(1, { ages: Number.isFinite(from) ? [Date.parse(at) - from] : [] });
+        return c;
+      });
       if (claimed) work.push(claimed);
     } catch (e) {
       log(`task ${task.id} (${task.kind}) on ${itemId(task.item)}: not claimed: ${e instanceof Error ? e.message : String(e)}`);
@@ -418,25 +500,41 @@ async function openCallLeft(db: Db, run: TaskRun, deps: Partial<CoreDeps> | unde
  * item working, or none of it (I2). The workspace slot is checked inside that transaction, as claimable() read it before
  * other task jobs claimed: with none free the task stays queued, and the item is reduced again into its pod wait. The
  * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
- * wait only for each other's slot check and take. The environments are read before it, as no claim changes them.
+ * wait only for each other's slot check and take. The environments are read before it, as no claim changes them (`read`: as the
+ * claim's check read them just before, claimRead), and so is what the claim's reduce reads outside the item's rows (prepareStep).
  */
-export async function claim(db: Db, task: Task, login: string, at: string): Promise<{ task: Task; run: TaskRun } | null> {
+export async function claim(db: Db, task: Task, login: string, at: string, given?: Preload | null, read?: EnvRecord[], restricted = false): Promise<{ task: Task; run: TaskRun } | null> {
   let full = false;
-  const envs = await sessionEnvironments(db, Date.parse(at));
+  const envs = read ?? await sessionEnvironments(db, Date.parse(at));
+  const pre = await prepared(db, task.item, at, given);
   const run = await db.write(async () => {
     full = false;
     if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs))) {
       full = true;
       return null;
     }
-    if (!(await moveTask(db, task.id, ["queued"], { state: "running", at }))) return null;
-    const r = await insertRun(db, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
-    await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login });
+    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    if (!r) return null;
+    // The route decides whether this try runs on the starter's restricted Task Runner (src/remote/restricted.ts).
+    if (restricted || task.restricted) await setTaskRestricted(db, task.id, restricted);
+    await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login }, undefined, { pre });
     return r;
-  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS] });
+  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS], pipeline: true });
   if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
-  return { task: { ...task, state: "running" }, run };
+  const { restricted: _was, ...rest } = task;
+  return { task: { ...rest, state: "running", ...(restricted && { restricted: true as const }) }, run };
+}
+
+/**
+ * prepareStep for a reduce inside a claim's or a run end's write, over `given` (the routing's load) when there is one; when it
+ * fails, the reduce reads everything itself.
+ */
+async function prepared(db: Db, item: ItemKey, at: string, given?: Preload | null): Promise<Preload | null> {
+  return await prepareStep(db, item, at, { ...(given ? { pre: given } : {}) }).catch((e: unknown) => {
+    console.error(`core: facts of ${itemId(item)} not read before the write: ${e instanceof Error ? e.message : String(e)}`);
+    return null;
+  });
 }
 
 /** Runs one claimed run to its end through the item session and hands its end to the reducer. */
@@ -501,11 +599,25 @@ async function lose(db: Db, task: Task, run: TaskRun, at: string, why: string): 
  * never decides an implementation's pushed end.
  */
 async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
+  // One `task-finish` round (src/db/path-meter.ts): a run ended.
+  return await metered(db, "task-finish", async () => {
+    const ended = await finishRun(db, task, runId, given, at, again);
+    if (ended) noteUnits(1);
+    return ended;
+  });
+}
+
+async function finishRun(db: Db, task: Task, runId: number, given: RunEnd, at: string, again?: () => Promise<RunEnd>): Promise<boolean> {
   let end = given;
   let event = endEvent(task, runId, end, at);
   // An implementation that opened a PR hands it the instructions that came since its push's hand-over, in the same write as its end.
   const opened = task.kind === "implement" && end.end === "outcome" && end.outcome === "pushed" ? end.result.openedPr : undefined;
   const locks = [itemDomain(task.item), ...(opened === undefined ? [] : [itemDomain({ repo: task.item.repo, number: opened })])];
+  // What the reduce reads outside the item's rows, and GitHub, is read before the write.
+  const loaded = await prepared(db, task.item, at);
+  // Not its workspace pool: the run's end frees a slot, which a pool read before the write still counts, and a task the step
+  // queues would wait for a pod with none to wake it. The reduce in the write reads the pool afresh.
+  const pre = loaded?.kept ? { ...loaded, kept: { ahead: loaded.kept.ahead, envs: loaded.kept.envs } } : loaded;
   try {
     const wrote = await db.write(async () => {
       if (again) {
@@ -514,15 +626,15 @@ async function finish(db: Db, task: Task, runId: number, given: RunEnd, at: stri
       }
       const ended = opened === undefined ? end : await handLate(db, task.item, end, at);
       if (!(await endRun(db, runId, ended, { at }))) return false;
-      await reduceItem(db, event);
+      await reduceItem(db, event, undefined, { pre });
       return true;
-    }, { locks });
+    }, { locks, pipeline: true });
     if (wrote) await readMoved(db, task, end, at);
     return wrote;
   } catch (e) {
     console.error(`core: event ${event.kind} on ${itemId(task.item)} not applied with its run's end: ${e instanceof Error ? e.message : String(e)}`);
     if (!(await endAlone(db, task, runId, end, at, opened, locks))) return false;
-    // The event reads the run's end as written (loadRun), so the parts the retried hand-over handed reach the issue's reduce.
+    // The event reads the run's end as written (loadTaskRuns), so the parts the retried hand-over handed reach the issue's reduce.
     try {
       await emit(db, event);
     } finally {
@@ -577,7 +689,7 @@ function endEvent(task: Task, runId: number, end: RunEnd, at: string): ItemEvent
  */
 export async function taskWork(db: Db, now: string): Promise<{ task: Task; login: string | null }[]> {
   const out = new Map<number, { task: Task; login: string | null }>();
-  for (const r of (await routedTasks(db, now)).values()) out.set(r.task.id, r);
+  for (const r of (await routedTasks(db, now)).routes.values()) out.set(r.task.id, r);
   for (const run of [...(await liveRuns(db)), ...(await endedRunsOfRunningTasks(db))]) {
     if (out.has(run.taskId)) continue;
     const task = await loadTask(db, run.taskId);
@@ -616,7 +728,8 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
-  const wakes = await runOutbox(db, now, { send: wake, kinds: { only: MERGE_WAKE_KINDS } });
+  // Counted as `effects` rounds (src/db/path-meter.ts), like the other effects' (effectsStep).
+  const wakes = await metered(db, "effects", () => runOutbox(db, now, { send: wake, kinds: { only: MERGE_WAKE_KINDS } }));
   let did = wakes.sent + wakes.failed + wakes.retried;
   const marks = await loadLaneState(db, ["mark"]);
   const faults = await loadPassFaults(db, marks);
@@ -679,16 +792,18 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   let stopped: StoppedError | null = null;
   const passOf = async (repo: string): Promise<void> => {
     try {
-      await withSharedReads(db, async () => {
+      // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass, its events and batch moves as units.
+      await metered(db, `merge:${repo}`, () => withSharedReads(db, async () => {
         // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
         // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
         const flush = () => flushPlaces(repo);
         let pass: Awaited<ReturnType<typeof merge.run>>;
         try { pass = await merge.run(db, repo, job, apply, { flush, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
         did += pass.events.length + pass.batches.length;
+        noteUnits(pass.events.length + pass.batches.length);
         if (pass.left) unread.push({ pass: "merge", repo });
         await emitPass(db, pass, clock());
-      });
+      }));
     } catch (e) {
       // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
       if (e instanceof StoppedError) { stopped ??= e; return; }
@@ -783,7 +898,8 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const send = deps?.send ?? sendEffect;
   const log = o.log ?? (() => {});
   const timeUp = o.timeUp;
-  const sent = await runOutbox(db, now, { send, kinds: { not: MERGE_WAKE_KINDS }, ...(timeUp && { timeUp }) });
+  // One `effects` round (src/db/path-meter.ts): the outbox reports the effects it sends, aged from when each came due.
+  const sent = await metered(db, "effects", () => runOutbox(db, now, { send, kinds: { not: MERGE_WAKE_KINDS }, ...(timeUp && { timeUp }) }));
   if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
   return { did: sent.sent + sent.failed + sent.retried };
 }
@@ -875,6 +991,11 @@ export async function statusDue(db: Db, nowMs: number, status: Pick<JobRow, "id"
  */
 export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
+  // One `core-sweep` round (src/db/path-meter.ts): the items it checked as units.
+  return await metered(db, "core-sweep", () => sweepRound(db, now, o));
+}
+
+async function sweepRound(db: Db, now: string, o: StepOptions): Promise<StepReport> {
   const prev = await loadSweepMark(db);
   // A deploy restarts the runner, and a sweep takes minutes: a resumed sweep job goes on after the last item its earlier run saved.
   const job = o.job;
@@ -883,6 +1004,7 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
     timeUp: o.timeUp, after: prev?.resumeAfter ?? null,
     ...job ? { from, save: (c: SweepCursor) => saveSweepCursor(db, job.id, JSON.stringify(c)) } : {},
   });
+  noteUnits(r.checked);
   const log = o.log ?? (() => {});
   const kept = await earlierFaults(db, prev?.violations ?? [], r).catch((e): StoredFault[] => (log(`earlier sweep faults: ${e instanceof Error ? e.message : String(e)}`), []));
   await saveSweepMark(db, {
@@ -903,12 +1025,15 @@ export async function sweepStep(db: Db, now: string, _deps?: Partial<CoreDeps>, 
   await queueMergeCheckEffects(db, now, { sweep: true }).catch((e) => log(`merge checks: ${e instanceof Error ? e.message : String(e)}`));
   const notices = await queueNotices(db, now).catch((e) => (log(`overdue notices: ${e instanceof Error ? e.message : String(e)}`), 0));
   const sessions = await sweepSessions(db, now).catch((e) => (log(`item sessions: ${e instanceof Error ? e.message : String(e)}`), 0));
+  // Build tasks a task job queued and nobody will read: its job and its task ended before they started (a gate head the task's
+  // own end did not cancel).
+  const orphans = await cancelOrphanTasks(db).catch((e) => (log(`orphan build tasks: ${e instanceof Error ? e.message : String(e)}`), 0));
   const lost = await answerLostMessages(db, now).catch((e) => (log(`unread messages: ${e instanceof Error ? e.message : String(e)}`), 0));
   // Journal rows a run left behind (src/task/journal.ts): its end went past endRun, or a release before the journal ended it.
   await pruneStages(db, now).catch((e) => log(`task run stages: ${e instanceof Error ? e.message : String(e)}`));
   for (const c of r.corrected) log(`sweep: ${itemId(c.item)} changed (a missed event${c.waitKind ? `, wait ${c.waitKind}` : ""})`);
   for (const v of r.violations) log(`sweep: ${itemId(v.item)} ${v.invariant}: ${v.detail}`);
-  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${lost} lost readings answered` };
+  return { did: r.corrected.length + eligible, note: `${r.checked} items checked${left ? ` (${left})` : ""}, ${r.corrected.length} corrected, ${r.violations.length} invariant faults${kept.length ? ` (${kept.length} more kept from earlier parts)` : ""}, ${eligible} taken up by the automatic rule, ${notices} overdue notices, ${sessions} item sessions ended, ${orphans} orphan build tasks cancelled, ${lost} lost readings answered` };
 }
 
 type StoredFault = SweepMark["violations"][number];

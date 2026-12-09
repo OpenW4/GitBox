@@ -3,6 +3,7 @@
 // (a compare-and-set, an insert the unique index guards), run as a row write (src/db/rows.ts): it takes no writer lock, so the
 // session's turns, a park and a resume never wait for the writes of other items.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
 import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
@@ -42,17 +43,22 @@ export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" 
 }
 
 /** Moves a live session on; false when it was not live. 1 statement. */
-export async function updateSession(db: Db, id: number, patch: { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number }): Promise<boolean> {
+export async function updateSession(db: Db, id: number, patch: SessionPatch): Promise<boolean> {
   const q = queryDb(db);
-  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.updateTable("main.item_sessions").set((eb) => ({
-    ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
-    ...(patch.head !== undefined && { head: patch.head }),
-    ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
-    turns: eb("turns", "+", patch.addTurns ?? 0),
-    cost: eb("cost", "+", patch.addCost ?? 0),
-  })).where("id", "=", id).where("state", "=", "live").returning("id"))));
+  const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(sessionUpdate(db, id, patch).returning("id"))));
   return !!r;
 }
+
+type SessionPatch = { workspaceId?: string | null; head?: string | null; lastCallId?: string | null; addTurns?: number; addCost?: number };
+
+/** The statement of updateSession. */
+const sessionUpdate = (db: Db, id: number, patch: SessionPatch) => queryDb(db).k.updateTable("main.item_sessions").set((eb) => ({
+  ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
+  ...(patch.head !== undefined && { head: patch.head }),
+  ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
+  turns: eb("turns", "+", patch.addTurns ?? 0),
+  cost: eb("cost", "+", patch.addCost ?? 0),
+})).where("id", "=", id).where("state", "=", "live");
 
 /**
  * Ends a live session once: the workspace the ended row held (which a workspace request may have set after the caller read
@@ -67,17 +73,21 @@ export async function endSessionRow(db: Db, id: number, at: string): Promise<{ w
 
 /** The item's sessions, oldest first. 1 statement. */
 export async function sessionsOf(db: Db, item: ItemKey): Promise<ItemSession[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id"));
-  return rows.map(sessionOf);
+  return sessionRowsOf(await queryDb(db).all(sessionsQuery(db, item)));
 }
+
+/** The query of sessionsOf, for a statement that reads it beside its own; sessionRowsOf maps its rows. */
+export const sessionsQuery = (db: Db, item: ItemKey) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions"))
+  .where("repo", "=", item.repo).where("number", "=", item.number).orderBy("id");
 
 /** Every live session, for the sweep that ends those of closed or merged items. 1 statement. */
 export async function liveSessions(db: Db): Promise<ItemSession[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.item_sessions").selectAll().where("state", "=", "live").orderBy("id"));
-  return rows.map(sessionOf);
+  return sessionRowsOf(await queryDb(db).all(liveSessionsQuery(db)));
 }
+
+/** The query of liveSessions, for a statement that reads it beside its own; sessionRowsOf maps its rows. */
+export const liveSessionsQuery = (db: Db) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where("state", "=", "live").orderBy("id");
+export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSession[] => rows.map(sessionOf);
 
 /** Records the session a task runs in (tasks.session_id). 1 statement. */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
@@ -91,12 +101,21 @@ export async function bindTaskSession(db: Db, taskId: number, sessionId: number)
  * `from` names `to` instead, the call that ran. `firstCallId`: a call that may be the run's first but is not its call to resume
  * (a review pass's), noted in first_call_id only, never in call_id. 1 statement.
  */
-export async function noteRun(db: Db, runId: number, p: { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } }): Promise<void> {
-  if (p.callId === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return;
+export async function noteRun(db: Db, runId: number, p: RunNote): Promise<void> {
+  const stmt = runNote(db, runId, p);
+  if (!stmt) return;
   const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, async () => await q.run(stmt)));
+}
+
+type RunNote = { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
+
+/** The statement of noteRun; null when `p` notes nothing. */
+function runNote(db: Db, runId: number, p: RunNote) {
+  if (p.callId === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return null;
   const fellBack = p.fellBack;
   const firstCallId = p.callId == null && !fellBack ? p.firstCallId : undefined;
-  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set((eb) => ({
+  return queryDb(db).k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
     ...(p.callId != null && !fellBack && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
     ...(firstCallId !== undefined && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(firstCallId)) }),
@@ -107,7 +126,17 @@ export async function noteRun(db: Db, runId: number, p: { callId?: string | null
     ...(p.addCost && { cost: eb("cost", "+", p.addCost) }),
     ...(p.addCostUnreported && { cost_unreported: eb("cost_unreported", "+", p.addCostUnreported) }),
     ...(p.addLoginCuts && { login_cuts: eb("login_cuts", "+", p.addLoginCuts) }),
-  })).where("id", "=", runId).where("ended_at", "is", null))));
+  })).where("id", "=", runId).where("ended_at", "is", null);
+}
+
+/**
+ * A session turn's bookkeeping in one write: updateSession's `session` patch of live session `sessionId` and noteRun's `run`
+ * note of live run `runId`. On Postgres one round trip (a batch, BEGIN and COMMIT with it); SQLite runs them in one transaction.
+ */
+export async function recordTurn(db: Db, o: { sessionId: number; session: SessionPatch; runId: number; run: RunNote }): Promise<void> {
+  const q = queryDb(db);
+  const note = runNote(db, o.runId, o.run);
+  await retryRows(db, () => q.batch([sessionUpdate(db, o.sessionId, o.session), ...(note ? [note] : [])], { rows: true }));
 }
 
 /**
@@ -120,10 +149,15 @@ export async function takeOverRun(db: Db, runId: number, max: number): Promise<b
     .where("id", "=", runId).where("ended_at", "is", null).where("job_ends", "<", max).returning("id")))));
 }
 
+/** The query of loadPassRecord or loadSteerRecord, for a statement that reads it beside its own; runRecordOf maps its row. */
+export const runRecordQuery = (db: Db, runId: number, record: "pass_record" | "steer_record") => queryDb(db).k.selectFrom("main.task_runs").select(record).where("id", "=", runId);
+
+/** A run's record as loadPassRecord or loadSteerRecord gives it, from runRecordQuery's row (none: the run is gone). Pure. */
+export const runRecordOf = <T extends PassRecord | ReviewSteer>(r: Raw | undefined, record: "pass_record" | "steer_record"): T | null => parse<T>(r?.[record]);
+
 /** A run's passes record (task_runs.pass_record), null when it has none. 1 statement. */
 export async function loadPassRecord(db: Db, runId: number): Promise<PassRecord | null> {
-  const q = queryDb(db);
-  return parse<PassRecord>((await q.get(q.k.selectFrom("main.task_runs").select("pass_record").where("id", "=", runId)))?.pass_record);
+  return runRecordOf<PassRecord>(await queryDb(db).get(runRecordQuery(db, runId, "pass_record")), "pass_record");
 }
 
 /** Replaces a live run's passes record (null clears it). 1 statement. */
@@ -134,8 +168,7 @@ export async function savePassRecord(db: Db, runId: number, record: PassRecord |
 
 /** A review run's steer record (task_runs.steer_record), null when it has none. 1 statement. */
 export async function loadSteerRecord(db: Db, runId: number): Promise<ReviewSteer | null> {
-  const q = queryDb(db);
-  return parse<ReviewSteer>((await q.get(q.k.selectFrom("main.task_runs").select("steer_record").where("id", "=", runId)))?.steer_record);
+  return runRecordOf<ReviewSteer>(await queryDb(db).get(runRecordQuery(db, runId, "steer_record")), "steer_record");
 }
 
 /** Replaces a live run's steer record; false when the run has ended. 1 statement. */

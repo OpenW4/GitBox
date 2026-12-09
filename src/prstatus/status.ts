@@ -14,8 +14,30 @@ export const QUEUE_EXACT = 10;
 
 export type StatusText = { line: string; body: string };
 
-export const partLine = (p: Pick<Part, "n" | "title" | "state">): string =>
-  `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : p.state === "listed" ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
+/**
+ * What the item does with its parts, for their labels: `fix`, the parts the open question's fix commands name (for a fix-up, every
+ * planned part and every listed one without a placement: it leaves a part that belongs upstream to its follow-up); `merges`, a yes
+ * to it merges; `approved`, the item is approved for merge (mergeApproved). Plain data,
+ * so a Discord result carries it.
+ */
+export type PartsShown = { fix: number[]; approved: boolean; merges: boolean };
+
+export function partsShown(v: Pick<View, "kind" | "goal" | "people" | "question" | "parts">): PartsShown {
+  const runs = v.question?.yesRuns ?? [];
+  const fixes = runs.filter((c) => c.word === "fix");
+  const all = fixes.some((c) => c.parts === null);
+  const fix = all ? v.parts.filter((p) => (p.state === "listed" && !p.placement) || p.state === "planned").map((p) => p.n) : [...new Set(fixes.flatMap((c) => c.parts ?? []))];
+  return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge") };
+}
+
+/**
+ * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where it is one:
+ * on an item approved for merge, which files it at the merge, or when a yes merges without it.
+ */
+export const partLine = (p: Pick<Part, "n" | "title" | "state">, s: PartsShown): string => {
+  const followUp = p.state === "listed" && !s.fix.includes(p.n) && (s.approved || s.merges);
+  return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
+};
 
 /** A plan of more lines than this is folded under its heading. */
 export const PLAN_OPEN_LINES = 8;
@@ -153,7 +175,10 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   const people = peopleLine(v.people);
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
-  if (v.parts.length) out.push([t("Parts:"), ...v.parts.map(partLine)].join("\n"));
+  if (v.parts.length) {
+    const s = partsShown(v);
+    out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));
+  }
   if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {

@@ -25,6 +25,21 @@ export function isStatementTimeout(e: unknown): boolean {
   return pgCode(e) === "57014";
 }
 
+/**
+ * A deferred write of a pipelined write transaction (WriteOptions.pipeline) whose result was not the one it predicted: the
+ * transaction rolled back, and Db.write runs it again without the pipeline. `cause` is the server's error.
+ */
+export class DeferredMismatch extends Error {}
+
+/** The text a deferred write's check raises with (kx.deferredCheck, src/db/kx.ts; src/db/postgres.ts matches it), inside Postgres's invalid-integer error (22P02). */
+export const DEFERRED_MARK = "ac-deferred:";
+
+/** Whether `e`, or an error it was caused by, is a DeferredMismatch. */
+export function isDeferredMismatch(e: unknown): boolean {
+  for (let x = e, depth = 0; x && depth < 5; x = (x as { cause?: unknown }).cause, depth++) if (x instanceof DeferredMismatch) return true;
+  return false;
+}
+
 /** The error a statement fails with when its answer did not come within the limit (src/db/postgres.ts answerWithin): the connection is closed. */
 export class AnswerTimeout extends Error {}
 

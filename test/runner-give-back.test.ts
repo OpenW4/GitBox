@@ -22,6 +22,7 @@ import { parseStatus, storeStatus } from "../src/remote/helpers.ts";
 import { queueView } from "../src/remote/queue-view.ts";
 import { noteRoomSeen } from "../src/data/runners/calls-queue.ts";
 import { unlease } from "../src/data/runners/calls-unlease.ts";
+import { withoutListen } from "./helpers/local-notify.ts";
 
 both("giveBackCheck: repeated not-ready give-backs cool the runner's credential off; a busy runner's waiting call is not given back", async ({ db }) => {
   const q = queryDb(db);
@@ -293,7 +294,8 @@ both("a push check whose bound runner stays full until its queue limit, or is of
     const check = (task: Awaited<ReturnType<typeof running>>) => {
       const s = { done: false };
       started.push(s);
-      return askTaskRunner(db, task, PUSH_CHECK_ID,
+      // Polled: the offline rule below is made due by the clock moved by hand, which a wait on wakes (read at its fallback) does not follow.
+      return askTaskRunner(withoutListen(db), task, PUSH_CHECK_ID,
         [{ ref: `org/b#${task.item.number}`, kind: "conflict", scope: "Resolve the conflict.", title: "t", files: [{ path: "a.ts", status: "modified" }], diff: "+x\n" }], "push check")
         .then(() => null, (x: unknown) => x)
         .finally(() => { s.done = true; });

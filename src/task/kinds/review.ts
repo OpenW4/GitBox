@@ -22,7 +22,8 @@ import { classifyPostMerge } from "../review/classify.ts";
 import { findingClassOf } from "../review/blocking-ask.ts";
 import { runTask } from "../session.ts";
 import { steerTracker } from "../review/steer.ts";
-import { reviewPasses } from "../review/variant.ts";
+import { RunRows } from "../run-rows.ts";
+import { carriedReview, reviewPasses } from "../review/variant.ts";
 import { investigationOf, investigationRecommendation } from "../investigate.ts";
 
 export const FINDINGS_MAX = 30;
@@ -297,8 +298,8 @@ function classWord(c: FindingClass): string {
 }
 
 /**
- * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product and
- * ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
+ * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product (but the label
+ * line of a review run on its author's own Task Runner, restrictedLabel) and ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
  */
 export function reviewPost(task: Task, r: TaskResult): string {
   const scope = scopeOf(task);
@@ -329,7 +330,15 @@ export function reviewPost(task: Task, r: TaskResult): string {
     kept.push(l);
     used += l.length + 1;
   }
-  return [head, summary, kept.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+  return [restrictedLabel(task), head, summary, kept.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+}
+
+/**
+ * The first line of a review that ran on its author's own restricted Task Runner (src/remote/restricted.ts): what it is, so nobody
+ * takes it for AutoCraft's own review; empty for any other.
+ */
+export function restrictedLabel(task: Pick<Task, "restricted">): string {
+  return task.restricted ? t("_Automated AutoCraft review, run on the author's own Task Runner. AutoCraft does not use it for any decision; a maintainer's review runs on AutoCraft's own Task Runners._") : "";
 }
 
 /**
@@ -409,12 +418,15 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
   strip: stripReview,
   // A full review under a variant other than the baseline (setting review_variant) runs its passes first.
   passes: async (db, c) => await reviewPasses(db, c, reviewKind),
+  carryPasses: carriedReview,
   // A post-merge review's blocking findings without a class are classed before the reducer reads them. A review of a pull request
   // that someone else's push kept running is steered to the new head (src/task/review/steer.ts): its result says when it covers it.
   run: async (db, task, run, deps) => {
     if (task.scope === "post-merge" || isIssueReview(task)) return await classifyPostMerge(db, task, await runTask(db, task, run, reviewKind, deps.session));
-    const steer = steerTracker(db, task, run.id);
-    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
+    // The steering reads the run's steer record through the rows the run keeps: one look for each read.
+    const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
+    const steer = steerTracker(db, task, run.id, () => rows.steerRecord());
+    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
   },
 };
 

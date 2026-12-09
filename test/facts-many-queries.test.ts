@@ -86,17 +86,21 @@ test("each item's facts from loadFactsMany are the ones loadFacts gives it alone
   assert.ok(facts(6).tries?.["ci-fix"]?.notOurs?.length, "the not-the-PR's end carried from the older head");
 });
 
-test("an item's facts refreshed after its own writes are the ones a full load gives", async () => {
-  const w = await setup(2);
-  const k = { repo: "app", number: 2 };
-  const prior = await loadFacts(w.db, k, T1);
-  assert.ok(prior);
-  // The step's own writes: a queued task, the question answered, a new effect.
-  await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'review', 'full', 'op', 'github', 'queued', ?)").run(at(10));
-  await w.db.prepare("UPDATE questions SET state = 'answered' WHERE repo = 'app' AND number = 2").run();
-  await w.db.prepare("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at) VALUES ('app', 2, 'label', '{}', 'pending', ?, ?)").run(at(10), at(10));
-  const refreshed = await refreshFacts(w.db, prior, prior.row);
-  assert.ok(refreshed, "only the item's own rows changed: the facts are refreshed");
-  assert.notDeepEqual(refreshed, prior, "the refresh reads the writes");
-  assert.deepEqual(refreshed, await loadFacts(w.db, k, T1));
-});
+for (const oneQuery of [false, true]) for (const many of [false, true]) {
+  test(`an item's facts refreshed after its own writes are the ones a full load gives${oneQuery ? ", with the facts statement" : ""}${many ? ", from a load of several items" : ""}`, async () => {
+    const w = await setup(3);
+    installFactsDeps({ sensitive: async () => [], oneQuery });
+    const k = { repo: "app", number: 2 };
+    // A load of several items (a page of events, src/item/reduce.ts reduceBatch) refreshes each item on the shared reads.
+    const prior = many ? (await loadFactsMany(w.db, keys(3), T1)).get("app#2") : await loadFacts(w.db, k, T1);
+    assert.ok(prior);
+    // The step's own writes: a queued task, the question answered, a new effect.
+    await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'review', 'full', 'op', 'github', 'queued', ?)").run(at(10));
+    await w.db.prepare("UPDATE questions SET state = 'answered' WHERE repo = 'app' AND number = 2").run();
+    await w.db.prepare("INSERT INTO effects (repo, number, kind, payload, state, next_at, created_at) VALUES ('app', 2, 'label', '{}', 'pending', ?, ?)").run(at(10), at(10));
+    const refreshed = await refreshFacts(w.db, prior, prior.row);
+    assert.ok(refreshed, "only the item's own rows changed: the facts are refreshed");
+    assert.notDeepEqual(refreshed, prior, "the refresh reads the writes");
+    assert.deepEqual(refreshed, await loadFacts(w.db, k, T1));
+  });
+}

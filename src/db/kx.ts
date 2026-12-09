@@ -20,6 +20,7 @@ import { queryDb } from "./query-db.ts";
 import { fts5Query, tsQueryText, type Search } from "./search.ts";
 import { sql } from "./sql.ts";
 import { COLUMNS, type DB } from "./types.ts";
+import { DEFERRED_MARK } from "./errors.ts";
 
 type D = Dialect | { readonly dialect: Dialect };
 
@@ -185,9 +186,12 @@ const ident = (name: string): string => {
  * the value with `parseJsonRows`. `q` may refer to the enclosing query's tables.
  */
 export function jsonRows(d: D, q: SelectQueryBuilder<any, any, any>): RawBuilder<string | null> {
-  const pairs = sql.join(selectionNames(q).flatMap((n) => [sql.lit(n), sql.ref(`s.${n}`)]));
+  const names = selectionNames(q);
+  const pairs = sql.join(names.flatMap((n) => [sql.lit(n), sql.ref(`s.${n}`)]));
+  // Postgres functions take at most 100 arguments: a wider row goes whole (row_to_json keys it by the same column names).
+  const row = names.length > 50 ? sql`row_to_json(s)` : sql`json_build_object(${pairs})`;
   return pgOf(d)
-    ? sql`(SELECT COALESCE(json_agg(json_build_object(${pairs})), '[]'::json)::text FROM ${q} AS s)`
+    ? sql`(SELECT COALESCE(json_agg(${row}), '[]'::json)::text FROM ${q} AS s)`
     : sql`(SELECT json_group_array(json_object(${pairs})) FROM ${q} AS s)`;
 }
 
@@ -390,6 +394,14 @@ export function concat(a: Ex, b: Ex): RawBuilder<string> {
 /** `e` without any of the characters of `chars` at either end (SQLite `trim(e, chars)`, Postgres `btrim`). */
 export function trimChars(d: D, e: Ex, chars: string): RawBuilder<string | null> {
   return pgOf(d) ? sql`btrim(${x(e)}, ${chars})` : sql`trim(${x(e)}, ${chars})`;
+}
+
+/** The integer of the text `e` when it is 1 to `max` ASCII digits (as `/^\d{1,max}$/` tests it), else NULL. */
+export function digitsInt(d: D, e: Ex, max: number): RawBuilder<number | null> {
+  const n = sql.lit(max);
+  return pgOf(d)
+    ? sql`(CASE WHEN ${x(e)} ~ ${sql.lit(`^[0-9]{1,${max}}$`)} THEN (${x(e)})::bigint END)`
+    : sql`(CASE WHEN typeof(${x(e)}) = 'text' AND length(${x(e)}) BETWEEN 1 AND ${n} AND ${x(e)} NOT GLOB '*[^0-9]*' THEN CAST(${x(e)} AS INTEGER) END)`;
 }
 
 /** The size in bytes of the UTF-8 text `e`, as `Buffer.byteLength` counts it. */
@@ -658,6 +670,43 @@ export async function rowValues(db: Db, queries: readonly SelectQueryBuilder<any
 }
 
 /**
+ * Postgres: one `pg_notify(channel, payload)` select-list expression per payload, for a `selectNoFrom` that a write sends with its
+ * other statements (QueryDb.batch), so its notifications go out at that write's commit without a round trip of their own.
+ */
+export function pgNotifies(channel: string, payloads: readonly string[]): AliasedRawBuilder<null, string>[] {
+  return payloads.map((p, i) => sql<null>`pg_notify(${channel}, ${p})`.as(`n${i}`));
+}
+
+/** A query of `readColumns`; with `skip`, its column is NULL (not read) where `skip` holds. */
+export type ColumnRead = SelectQueryBuilder<any, any, any> | { query: SelectQueryBuilder<any, any, any>; skip: (eb: ExpressionBuilder<DB, never>) => Expression<SqlBool> };
+
+/**
+ * The rows of each query of `cols` in one statement: a `selectNoFrom` with a `jsonRows` column per query, all from one snapshot.
+ * Each query's rows are the ones a read of it alone gives its mapper (the same JSON a fused Postgres wave returns, booleans as
+ * 1/0); null for a query skipped. Same column limits as `jsonRows`.
+ */
+export async function readColumns<K extends string>(db: Db, cols: Readonly<Record<K, ColumnRead>>, label: string): Promise<Record<K, Record<string, unknown>[] | null>> {
+  const q = queryDb(db);
+  const names = Object.keys(cols) as K[];
+  const row = (await q.get(q.k.selectNoFrom((eb) => names.map((n) => columnOf(db, eb as unknown as ExpressionBuilder<DB, never>, cols[n]).as(n))), { alone: true, label })) as Record<string, unknown> | undefined;
+  return Object.fromEntries(names.map((n) => [n, columnRows(row?.[n])])) as Record<K, Record<string, unknown>[] | null>;
+}
+
+/** The select-list expression of one `readColumns` query, for a statement that adds it to its own columns. */
+export function columnOf(d: D, eb: ExpressionBuilder<DB, never>, c: ColumnRead): RawBuilder<string | null> {
+  if (!("skip" in c)) return jsonRows(d, c);
+  return sql<string | null>`(CASE WHEN ${c.skip(eb)} THEN NULL ELSE ${jsonRows(d, c.query)} END)`;
+}
+
+/** The rows of a `columnOf` value as `readColumns` gives them; null for a skipped (NULL) column. */
+export function columnRows(v: unknown): Record<string, unknown>[] | null {
+  if (v === null || v === undefined) return null;
+  const rows = (typeof v === "string" ? JSON.parse(v) : v) as Record<string, unknown>[];
+  for (const r of rows) for (const key in r) if (typeof r[key] === "boolean") r[key] = r[key] ? 1 : 0;
+  return rows;
+}
+
+/**
  * The expression builder a fragment twin takes from its caller's callback (`.where((eb) => quietExprFor(db, eb, "i.repo",
  * "i.number"))`). Its tables are the caller's, so the twin's column references are not checked against them.
  */
@@ -665,3 +714,17 @@ export type Eb = AnyEb;
 
 /** `e` as an expression: a string is a column reference, a value goes in as `eb.val(v)`. For twins whose arguments are `Ex`. */
 export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
+
+/**
+ * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
+ * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
+ * cannot evaluate it ahead of the CASE. The label is a parameter, so the statement's text does not change with it (the call-site
+ * counts of src/db/handle.ts textSite are keyed by text).
+ */
+export function deferredCheck(cte: string, n: number, label: string): AliasedRawBuilder<number, "ok"> {
+  const count = sql`(select count(*) from ${sql.table(cte)})`;
+  return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(cast(${`${DEFERRED_MARK} ${label}: `} as text), ${count}) as integer) end`.as("ok");
+}
+
+/** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */
+export const pgNotify = (channel: string): RawBuilder<unknown> => sql<unknown>`pg_notify(${channel}, '')`;

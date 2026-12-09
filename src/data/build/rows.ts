@@ -64,10 +64,15 @@ export function idsIn(db: Db, eb: Eb, col: string, ids: IdSource): Expression<Sq
 
 /** The step of each listed task's newest log chunk; one windowed statement. */
 export async function lastLogSteps(db: Db, ids: IdSource): Promise<Map<number, string>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom((eb) => eb.selectFrom("build_task_logs as l").select(["l.task_id", "l.step", (e) => e.fn.agg<number>("row_number").over((o) => o.partitionBy("l.task_id").orderBy("l.seq", "desc")).as("rn")])
-    .where((e) => idsIn(db, e, "l.task_id", ids)).as("w")).select(["w.task_id", "w.step"]).where("w.rn", "=", 1), { label: "build.lastLogSteps" });
+  const rows = await queryDb(db).all(lastLogStepsQuery(db, ids), { label: "build.lastLogSteps" });
   return new Map(rows.map((r) => [r.task_id, r.step]));
+}
+
+/** The query of lastLogSteps: `task_id` and the `step` of its newest log chunk. */
+export function lastLogStepsQuery(db: Db, ids: IdSource) {
+  const q = queryDb(db);
+  return q.k.selectFrom((eb) => eb.selectFrom("build_task_logs as l").select(["l.task_id", "l.step", (e) => e.fn.agg<number>("row_number").over((o) => o.partitionBy("l.task_id").orderBy("l.seq", "desc")).as("rn")])
+    .where((e) => idsIn(db, e, "l.task_id", ids)).as("w")).select(["w.task_id", "w.step"]).where("w.rn", "=", 1);
 }
 
 

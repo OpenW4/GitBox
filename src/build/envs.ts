@@ -74,8 +74,11 @@ const toEnv = (r: EnvRecord): BuildEnv => ({
 
 /** Every environment, in the order they were registered. */
 export async function listEnvs(db: Db, nowMs: number = Date.now()): Promise<BuildEnv[]> {
-  return (await loadEnvs(db, { nowMs })).map(toEnv);
+  return buildEnvsOf(await loadEnvs(db, { nowMs }));
 }
+
+/** The environments of loadEnvs' records, as listEnvs gives them. Pure. */
+export const buildEnvsOf = (records: readonly EnvRecord[]): BuildEnv[] => records.map(toEnv);
 
 export async function getEnv(db: Db, id: string, nowMs: number = Date.now()): Promise<BuildEnv | null> {
   const r = (await loadEnvs(db, { ids: [id], nowMs }))[0];

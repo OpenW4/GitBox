@@ -269,7 +269,9 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   kind TEXT NOT NULL DEFAULT 'connector', -- connector | runner
   machine TEXT,                       -- runner: JSON { hostname, platform, arch } the runner sent at login
   can_agent INTEGER NOT NULL DEFAULT 0,
-  parent_id INTEGER                   -- the token that made this one (create_token); revoking the parent revokes it
+  parent_id INTEGER,                  -- the token that made this one (create_token); revoking the parent revokes it
+  restricted INTEGER NOT NULL DEFAULT 0, -- 1: a restricted Task Runner (src/remote/restricted.ts), connected from Discord; no agent, answering or command scope
+  discord_user TEXT                   -- restricted: the keyed hash of the Discord user who connected it
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
 -- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).
@@ -639,7 +641,7 @@ CREATE TABLE IF NOT EXISTS sync_requests (
   number INTEGER NOT NULL,
   event TEXT NOT NULL,
   requested_at TEXT NOT NULL,
-  first_at TEXT,                      -- when the CI wait cap starts counting: the request time, kept by a CI delivery over a CI row; NULL (a row from requestReadsAfter or before the column): requested_at
+  first_at TEXT,                      -- the item's place in line and the start of its CI wait cap: the request time, kept by every later delivery until a read of the item; NULL (a row from requestReadsAfter or before the column): requested_at
   PRIMARY KEY (repo, number)
 ) WITHOUT ROWID;
 -- Commands a person wrote to the GitHub App in a comment (`@<app> merge queue`, `@<app> autorepin <pr>`, src/github/commands.ts), for the runner to
@@ -999,6 +1001,7 @@ CREATE TABLE IF NOT EXISTS remote_calls (
   refusals INTEGER NOT NULL DEFAULT 0, -- retries after a model's safety filter declined the call (submitCall): at most one, and none uses an attempt
   refused_token INTEGER,              -- the runner token whose model declined the call, when it was queued again for another Task Runner: not offered it again
   sched_score REAL,                   -- while queued: the scheduler's score of the call's task (src/sched/score.ts), for the model-call dispatcher; NULL: not scored
+  restricted INTEGER NOT NULL DEFAULT 0, -- 1: a call of a restricted review's run, which only then a restricted Task Runner may lease (src/remote/restricted.ts)
   steer INTEGER NOT NULL DEFAULT 0    -- whether the latest lease could be steered (protocol Claim.steer; lease ends leave it as it was, so read it only while state is leased): its heartbeats carry the call's steer messages (remote_steers)
 );
 CREATE INDEX IF NOT EXISTS remote_calls_state ON remote_calls(state, tier);
@@ -3003,7 +3006,7 @@ CREATE TABLE IF NOT EXISTS security_fix_log (
 );
 
 -- Discord mentions (optional feature, see docs/pipeline.md). Channels are what the bot reports; `watched` is the operators' choice.
--- A thread or forum post has `parent_id` set and counts under its parent's `watched`; the admin page lists parents only.
+-- A thread or forum post has `parent_id` set and counts under its parent's `watched` and `review`; the admin page lists parents only.
 CREATE TABLE IF NOT EXISTS discord_channels (
   channel_id TEXT PRIMARY KEY,
   guild_id TEXT NOT NULL,
@@ -3015,7 +3018,9 @@ CREATE TABLE IF NOT EXISTS discord_channels (
   position INTEGER,                   -- Discord's sort key within its category; NULL until the bot next connects
   category_id TEXT,                   -- the channel's category (discord_categories), not the thread parent
   panel_message TEXT,                 -- the bot's issue panel message in this channel (src/discord/panel.ts), edited in place on re-post
-  viewable INTEGER NOT NULL DEFAULT 1 -- 0 when the bot lacks View Channel there (src/discord/perms.ts); the admin page omits such channels unless watched
+  viewable INTEGER NOT NULL DEFAULT 1, -- 0 when the bot lacks View Channel there (src/discord/perms.ts); the admin page omits such channels unless watched or a review channel
+  review INTEGER NOT NULL DEFAULT 0,  -- 1: a review channel (src/discord/review-channel.ts): people without write access post their own items there to have them reviewed
+  runner INTEGER NOT NULL DEFAULT 0   -- 1: `/autocraft runner setup` and `connect` are allowed here (src/discord/runner-connect.ts)
 );
 -- Channel categories (type 4), for ordering the admin list like Discord's sidebar.
 CREATE TABLE IF NOT EXISTS discord_categories (
@@ -3090,6 +3095,46 @@ CREATE TABLE IF NOT EXISTS discord_follow_posts (
   PRIMARY KEY (target_hash, repo, number)
 ) WITHOUT ROWID;
 
+-- The reviews a review channel started (src/discord/review-channel.ts), counted against `discord_reviews_per_day` per poster. `author` is
+-- the keyed hash of the poster's Discord user id; `head` the pull request head the review started at (NULL for an issue). Rows older
+-- than a day are removed as new ones are counted, and a deletion request by user id removes the poster's rows.
+CREATE TABLE IF NOT EXISTS discord_review_starts (
+  author TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  head TEXT,
+  at TEXT NOT NULL,
+  shared INTEGER NOT NULL DEFAULT 1   -- 0: the review went to the poster's own restricted Task Runner and does not count toward the limit
+);
+CREATE INDEX IF NOT EXISTS discord_review_starts_author ON discord_review_starts (author, at);
+CREATE INDEX IF NOT EXISTS discord_review_starts_at ON discord_review_starts (at);
+
+-- The items whose review a review channel started (src/discord/review-channel.ts), by whom (the linked GitHub login) and when: a review of
+-- the item runs on that login's restricted Task Runner (src/remote/restricted.ts) only while the item's start is this one.
+CREATE TABLE IF NOT EXISTS review_channel_items (
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  login TEXT NOT NULL COLLATE NOCASE,
+  at TEXT NOT NULL,
+  PRIMARY KEY (repo, number)
+) WITHOUT ROWID;
+
+-- The roles of each guild the bot is in, as the gateway last gave them (src/discord/index.ts), for picking roles by name on the admin page.
+CREATE TABLE IF NOT EXISTS discord_roles (
+  guild_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  position INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (guild_id, role_id)
+) WITHOUT ROWID;
+-- The Discord roles that allow connecting a restricted Task Runner (src/discord/runner-connect.ts): a member needs at least one. None set:
+-- nobody can connect.
+CREATE TABLE IF NOT EXISTS discord_runner_roles (
+  guild_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  PRIMARY KEY (guild_id, role_id)
+) WITHOUT ROWID;
+
 -- Discord accounts linked to dashboard logins (src/discord/links.ts). `user_hash` is a keyed hash of the Discord user id; the id
 -- itself is never stored. `source` says how the link was made: code (a dashboard user's `/autocraft account action:link` code; only these run
 -- commands) or verify (the public /verify pages, which prove the GitHub account but give no AutoCraft login). `discord_link_codes` holds the keyed hash of each unused link code (one per login) until it is used or expires.
@@ -3132,7 +3177,9 @@ CREATE INDEX IF NOT EXISTS discord_alert_msgs_user ON discord_alert_msgs (user_h
 -- The public contributor verification at /verify (src/dash/server/verify.ts). A row of `discord_verify_flows` is one browser's
 -- sign-in, keyed by the hash of the random flow id in its cookie; `state_hash` is the hash of the current step's OAuth state, spent
 -- when its callback arrives. `step` is discord (waiting for Discord), github (waiting for GitHub), then the outcome: requested (a role
--- request was made), no-merge or unchecked (GitHub could not be asked). `user_sealed` holds the Discord user id proven by the Discord
+-- request was made), no-merge or unchecked (GitHub could not be asked); a /verify/runner flow (`purpose` runner) ends authorized (the
+-- posting authorization was kept) or not-runner (the proven Discord account has no restricted Task Runner for the proven login, so
+-- nothing was kept). `user_sealed` holds the Discord user id proven by the Discord
 -- step, sealed with the Discord key, and `user_hash` its keyed hash (to delete the rows on unlink); `login` is the GitHub login
 -- proven by the GitHub step. Unfinished flows go at their expiry. A row of `discord_role_grants` asks the runner to give
 -- the contributor role to a Discord user whose GitHub login has a merged pull request; the runner writes `result` (granted, already,
@@ -3146,7 +3193,8 @@ CREATE TABLE IF NOT EXISTS discord_verify_flows (
   user_hash TEXT,
   login TEXT,
   grant_id TEXT,
-  expires_at TEXT NOT NULL
+  expires_at TEXT NOT NULL,
+  purpose TEXT                        -- 'runner': the posting authorization of a restricted Task Runner (/verify/runner); NULL: the contributor role
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS discord_role_grants (
   id TEXT PRIMARY KEY,
@@ -3365,7 +3413,8 @@ CREATE TABLE IF NOT EXISTS sync_state (
   polled_at TEXT,                     -- start of the last finished org-wide poll
   poll_missed_at TEXT,                -- start of the last poll that found changes no webhook had brought
   poll_missed TEXT,                   -- that poll's count and first items: `<n> <repo#number> ...`
-  deliveries_checked_at TEXT          -- GitHub's list of the app's webhook deliveries was checked up to here
+  deliveries_checked_at TEXT,         -- GitHub's list of the app's webhook deliveries was checked up to here
+  deliveries_failed_at TEXT           -- the last time a delivery check found a failed delivery: the next sync run polls after it
 );
 
 -- Webhook deliveries the delivery check asked GitHub to send again (src/github/deliveries.ts), by delivery GUID. GitHub keeps
@@ -3400,15 +3449,21 @@ CREATE TABLE IF NOT EXISTS lane_state (
   at TEXT NOT NULL,
   PRIMARY KEY (kind, step, repo)
 ) WITHOUT ROWID;
--- Database statements, round trips and time per process scope (runner-tick, claim, dashboard, planner-pass) and UTC minute
--- (`YYYY-MM-DDTHH:MM`), added up by each process's flush.
+-- One row per path (commands, rereads, core-inbox, merge:<repo>, dashboard, ...; src/db/path-meter.ts PATHS), per process
+-- (`process:<role>`) or per failed webhook status (`webhook-failed:<code>`) and UTC minute (`YYYY-MM-DDTHH:MM`): the database
+-- statements, round trips and time of the path's rounds, added up by each process's one flush a minute.
 CREATE TABLE IF NOT EXISTS db_stats (
   scope TEXT NOT NULL,
   minute TEXT NOT NULL,
   statements INTEGER NOT NULL DEFAULT 0,
   round_trips INTEGER NOT NULL DEFAULT 0,
   ms INTEGER NOT NULL DEFAULT 0,
-  calls INTEGER NOT NULL DEFAULT 0,
+  calls INTEGER NOT NULL DEFAULT 0,   -- rounds of the path
+  units INTEGER NOT NULL DEFAULT 0,   -- what its rounds handled (commands, items, events, requests; failed deliveries)
+  queue_p95_ms INTEGER NOT NULL DEFAULT 0,    -- p95 of how long the units handled had waited; the largest any process wrote
+  queue_oldest_ms INTEGER NOT NULL DEFAULT 0, -- the oldest unit a round left waiting; the largest written
+  loop_use INTEGER NOT NULL DEFAULT 0,        -- process rows: event-loop use over the minute, per mille; the largest written
+  idle_rtt_ms INTEGER NOT NULL DEFAULT 0,     -- process rows: one `SELECT 1` sent while the process ran no other statement
   PRIMARY KEY (scope, minute)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS db_stats_minute ON db_stats(minute);
@@ -3762,6 +3817,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   session_id INTEGER,                 -- item_sessions.id
   created_at TEXT NOT NULL,
   ended_at TEXT,
+  restricted INTEGER NOT NULL DEFAULT 0, -- 1: a review its starter's restricted Task Runner runs or ran (src/remote/restricted.ts); never used for a decision
   CHECK ((state IN ('done', 'cancelled')) = (ended_at IS NOT NULL)),
   CHECK (outcome IS NULL OR state = 'done'),
   CHECK (kind <> 'do' OR (scope IS NOT NULL AND scope IN ('push', 'read-only'))),
@@ -4035,6 +4091,20 @@ CREATE TABLE IF NOT EXISTS item_links (
   PRIMARY KEY (repo, number, on_repo, on_number, source)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS item_links_on ON item_links(on_repo, on_number);
+
+-- Dependency links a mirror write moved, to find again once it committed (src/deps/links.ts relinkAfterMirror): stored with the
+-- write, deleted once found. The relinks chore takes the rows a process that stopped in between left behind. One row per item a
+-- write changed. Bookkeeping: no live topic.
+CREATE TABLE IF NOT EXISTS relink_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  kinds TEXT NOT NULL,                -- comma list of LinkChanges parts: relinked, first-seen, head, unmerged, moved
+  head TEXT,                          -- head: the PR's new head commit
+  why TEXT,                           -- moved: the state change, for the event key
+  at TEXT NOT NULL                    -- the write's time, which the links and event keys carry
+);
+CREATE INDEX IF NOT EXISTS relink_requests_at ON relink_requests(at);
 
 -- What a task's stage needs, per (resource, repo, kind, stage) of src/task/contract.ts KIND_STAGES, measured over the last days
 -- by the hourly `estimates` job (src/sched/estimates.ts), which replaces every row. repo '*': every repo's samples of the kind.

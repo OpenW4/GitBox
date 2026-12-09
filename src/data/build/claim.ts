@@ -19,7 +19,7 @@ export const CLAIM_CANDIDATES = 500;
  * Everything one claim pass reads, in two waves whatever the queue length: wave 1 the environment and its running count, the queued
  * candidates (without patches: `hasPatch` tells, `loadTasks` with `patch` reads the picked ones), the other enabled environments, the
  * tracked repos and the pending worker update; wave 2 what depends on the candidates: sizings, the warm
- * facts of the warm candidates' repos (when `warm` names the writer's image), the refs started in the candidates' repos and the merge
+ * facts of the warm candidates' repos (when `warm` names the writer's image), the refs of people's work in the candidates' repos (started, or with a task a person asked for) and the merge
  * batches and car repins of the candidate tasks. Feature switches come from `config(db)`. 14 statements at most.
  */
 export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm?: { version: string; rev: number; image: string | null }): Promise<ClaimInputs> {
@@ -38,7 +38,7 @@ export async function loadClaimInputs(db: Db, envId: string, nowMs: number, warm
   const [sizings, warmFacts, started, batches, repinMovers] = await db.together(async () => await Promise.all([
     repos.length ? loadSizings(db, repos) : Promise.resolve(new Map()),
     warm?.image && warmRepos.length ? loadWarmFacts(db, warmRepos, { version: warm.version, rev: warm.rev, image: warm.image }) : Promise.resolve(new Map()),
-    repos.length ? loadStartedRefs(db, { repos }) : Promise.resolve(new Set<string>()),
+    repos.length ? loadStartedRefs(db, { repos, asked: true }) : Promise.resolve(new Set<string>()),
     candidates.length ? loadBatchesByTask(db, candidates.map((t) => t.id)) : Promise.resolve(new Map()),
     candidates.length ? loadRepinMoversByTask(db, candidates.filter((t) => t.step === "merge-repin").map((t) => t.id)) : Promise.resolve(new Map<number, number[]>()),
   ]));

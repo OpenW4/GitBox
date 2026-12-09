@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { EvalFacts, MonitorFacts } from "../src/data/eval/index.ts";
 import { detectMonitor } from "../src/eval/detect-monitor.ts";
-import { findProblems, monitorLines } from "../src/eval/monitor.ts";
+import { findProblems, monitorLines, roomLines } from "../src/eval/monitor.ts";
+import { yourWork } from "../src/dash/api/v2/monitor.ts";
 import { runEval, type EvalDeps } from "../src/eval/run.ts";
 import { loadEvalCauses } from "../src/data/eval/index.ts";
 import { setEvalRepo } from "../src/eval/schedule.ts";
@@ -370,4 +371,56 @@ test("the text report says when its notes are from the newest pieces only, and a
   assert.ok(text.includes("notes of the newest 10 of 25 pieces:"), text);
   assert.ok(/child:covered.*\n/.test(text) && !/child:covered[^\n]*also blocks/.test(text), text);
   assert.ok(/child:apart[^\n]*also blocks app#9 and 2 more/.test(text), text);
+});
+
+test("your work names the build task a running task waits on and why no environment takes it, not the finished call's runner; every reader gets the Task Runner line, staff with each user's runners", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', 1, 'pr', 'working', 'mae', ?, 'github', 5, ?)", ago(600), ago(520));
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 1, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const task = (await w.rows("SELECT id FROM tasks WHERE repo = 'app' AND number = 1"))[0]!;
+  // The run was claimed on another maintainer's Task Runner, whose model call ended; its gate's lint waits for a toolchain no environment has.
+  const call = (await w.db.prepare(`INSERT INTO remote_calls (step, stage, prompt_id, prompt_version, tier, effort, asked_model, bundle, state, repo, since, seen_at, queued_since, max_attempts, timeout_ms)
+    VALUES ('fix', 1, 'p', '1', 'top', 'high', 'opus', '{}', 'done', 'app', 0, 0, 0, 2, 60000) RETURNING id`).get())!.id;
+  await run("INSERT INTO task_runs (task_id, try, runner_login, claimed_at, call_id, turns, cost) VALUES (?, 1, 'rowan', ?, ?, 0, 0)", Number(task.id), ago(550), String(call));
+  await run("INSERT INTO build_tasks (step, repo, number, head_sha, base_sha, requires, priority, plan, state, queued_at) VALUES ('gate-lint', 'app', 1, 'h1', 'b', ?, 0, '[]', 'queued', ?)", JSON.stringify({ toolchains: ["rust"] }), ago(519));
+  const caps = JSON.stringify({ os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 100, display: false, gpu: false, toolchains: [] });
+  await run("INSERT INTO build_envs (id, label, kind, enabled, slots, key_hash, capabilities, last_seen_at, created_at) VALUES ('pods', 'Pods', 'remote', 1, 4, 'k', ?, ?, ?)", caps, ago(0), ago(9000));
+  // The other maintainer's ready Task Runner, which takes anyone's work.
+  await run("INSERT INTO access (login, role) VALUES ('rowan', 'maintainer')");
+  await run("INSERT INTO mcp_tokens (id, login, token_hash, created_at, expires_at, kind, can_run) VALUES (1, 'rowan', 'h1', ?, ?, 'runner', 1)", ago(9000), new Date(now + 86_400_000).toISOString());
+  await run("INSERT INTO remote_helpers (token_id, login, readiness, harness, models, reserve, reported_at, slots, busy, idle_claim_at) VALUES (1, 'rowan', 'ready', 'claude', ?, '{}', ?, 8, 0, ?)", JSON.stringify({ top: "opus", mid: "sonnet", small: "haiku" }), now, now);
+
+  const viewer = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: false, nowMs: now });
+  assert.equal(viewer.items.length, 1);
+  const line = viewer.items[0]!.now;
+  assert.match(line, /build task \d+ \(gate-lint\)/, "the wait is the queued build task");
+  assert.match(line, /no build environment takes it: .*toolchain rust/, "with the claim's reason");
+  assert.doesNotMatch(line, /rowan|model call/, "not the model call that already ended, nor the Task Runner that ran it");
+  assert.ok(viewer.room && viewer.room.shared.runners === 1 && viewer.room.shared.free > 0 && viewer.room.shared.users === undefined, "the shared runner and its free slots are counted, with no user named");
+  const text = roomLines(viewer.room!).join("\n");
+  assert.match(text, /no runner of your own/);
+  assert.doesNotMatch(text, /rowan/);
+  const staff = await yourWork(w.db, "mae", { repos: ["app"], quiet: new Set(), staff: true, nowMs: now });
+  assert.deepEqual(staff.room?.shared.users?.map((u) => u.login), ["rowan"]);
+});
+
+test("your work lists an item the reader asked a live task for although another person started it, only in the repo asked for, and its total says when it is a lower bound", async () => {
+  const w = await newWorld();
+  await w.pr(1);
+  await w.pr(2);
+  const now = Date.now(), ago = (min: number) => new Date(now - min * M).toISOString();
+  const run = (sql: string, ...args: (string | number | null)[]) => w.db.prepare(sql).run(...args);
+  for (const n of [1, 2]) await run("INSERT INTO item_state (repo, number, kind, state, started_by, started_at, started_via, weight, updated_at) VALUES ('app', ?, 'pr', 'working', 'rowan', ?, 'github', 5, ?)", n, ago(600), ago(520));
+  // Only the second has a live task mae asked for: the first is no work of mae's.
+  await run("INSERT INTO tasks (repo, number, kind, pushes, requested_by, requested_via, state, created_at) VALUES ('app', 2, 'fix', 1, 'mae', 'github', 'running', ?)", ago(560));
+  const o = { repos: ["app"], quiet: new Set<string>(), staff: false, nowMs: now };
+  const mine = await yourWork(w.db, "mae", o);
+  assert.deepEqual(mine.items.map((i) => i.item), ["app#2"]);
+  assert.equal(mine.total, 1);
+  assert.equal(mine.capped, false);
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "other" })).items, [], "the repo argument filters the reader's work too");
+  assert.deepEqual((await yourWork(w.db, "mae", { ...o, repo: "app" })).items.map((i) => i.item), ["app#2"]);
 });
