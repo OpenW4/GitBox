@@ -286,7 +286,7 @@ test("a page's events for one item fold into one step that ends as the events ap
     assert.equal(folded.s.nextCalls.length, 1, "one next() for the three events");
     assert.deepEqual(folded.s.lines.map((l) => l.key).filter((k) => k !== null).sort(), ["comment:c1", "head:h2"], "each keyed event of the fold that changed something is recorded once");
     assert.equal(folded.s.lines.filter((l) => /now /.test(l.line)).length, 1, `the state change is told once: ${folded.s.lines.map((l) => l.line).join(" | ")}`);
-    assert.match(folded.s.lines.at(-1)!.line, /now /, "on the last line");
+    assert.match(folded.s.lines.find((l) => l.key === "head:h2")!.line, /now /, "on the push's line, which moved the item, not the comment's after it");
 
     // The page delivered again with one new push: only the push is applied.
     const lines = folded.s.lines.length;

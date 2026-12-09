@@ -2195,24 +2195,28 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const changedAny = wrote || rowWritten || started || send.length > 0 || asked !== null || lows.length > 0 || samePlaces.length > 0;
     // A place the train tells again (the same car, or only its minutes of CI left) keeps no line; only another wait does.
     const placeOnly = (e: ItemEvent) => e.kind === "merge-event" && e.event.kind === "car-place";
-    // An event's line is due when the step moved the item (the last event's), for the kinds that always keep one, for a keyed event
-    // of a step that changed anything (its key records it as applied) and for a refusal. Of a fold, the earlier events' lines
-    // tell no state change: the last one's does.
-    const lineDue = (e: ItemEvent | null, isLast: boolean, refused: string | null) =>
-      (isLast && moved) || (e !== null && LINE_KINDS.includes(e.kind) && !placeOnly(e)) || (e !== null && keyOfEvent.get(e) !== null && changedAny) || refused !== null;
+    // An event's line is due when the step moved the item (the event that moved it: of a fold, the last one that can move the item,
+    // `dropCause`, else the last), for the kinds that always keep one, for a keyed event of a step that changed anything (its key
+    // records it as applied) and for a refusal. Of a fold, the other events' lines tell no state change.
+    const lineDue = (e: ItemEvent | null, mover: boolean, refused: string | null) =>
+      (mover && moved) || (e !== null && LINE_KINDS.includes(e.kind) && !placeOnly(e)) || (e !== null && keyOfEvent.get(e) !== null && changedAny) || refused !== null;
     const lines: { line: Omit<EventLine, "id">; key: string | null }[] = [];
     for (const p of earlier) {
-      if (!lineDue(p.event, false, p.refused)) continue;
-      const after = before ?? state;
+      const mover = p.event === dropCause;
+      if (!lineDue(p.event, mover, p.refused)) continue;
+      const after = mover ? state : before ?? state;
       lines.push({
-        line: { item, at: p.event.at, kind: p.event.kind, actor: actorOf(p.event), via: viaOf(p.event), data: p.event, before, after, line: p.refused ?? p.line ?? eventLine(p.event, after, after) },
+        line: { item, at: p.event.at, kind: p.event.kind, actor: actorOf(p.event), via: viaOf(p.event), data: p.event, before, after, line: p.refused ?? p.line ?? (mover ? eventLine(p.event, before, state) : eventLine(p.event, after, after)) },
         key: p.refused ? null : keyOfEvent.get(p.event) ?? null,
       });
     }
     const refused = it.refused;
-    if (lineDue(event, true, refused)) {
-      const base = refused ?? it.line ?? (event ? eventLine(event, before, state) : recheckLine(lineKind, before, state, wait));
-      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after: state, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
+    const lastMover = event === dropCause;
+    if (lineDue(event, lastMover, refused)) {
+      // The last event of a fold that is not the one that moved the item words no state change (the mover's line has it).
+      const quiet = !lastMover && earlier.length > 0, after = quiet ? before ?? state : state;
+      const base = refused ?? it.line ?? (event ? eventLine(event, quiet ? after : before, after) : recheckLine(lineKind, before, state, wait));
+      lines.push({ line: { item, at, kind: lineKind, actor: event ? actorOf(event) : null, via: viaOf(event), data: event ?? { kind: lineKind }, before, after, line: base }, key: refused || !event ? null : keyOfEvent.get(event) ?? null });
     }
     let line: string | null = null;
     const lastLine = lines.at(-1);
