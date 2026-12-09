@@ -74,9 +74,10 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     const run = runScopedJob({ db, id: m.id, lease, logPath: m.logPath, deadlineMin: m.deadlineMin, step: m.step ?? null, settleMs, onStuck: (id) => send({ k: POOL_KIND, op: "stuck", id }) });
     jobs.set(m.id, run);
     void run.done.then(async (code) => {
-      jobs.delete(m.id);
-      // The job's per-path rows first, so the runner has them when it records the end.
+      // The job's per-path rows first, so the runner has them when it records the end. It stays in `jobs` until `ended` is sent,
+      // so a stop of the worker does not exit in between and leave a finished job to be resumed.
       await handOffPaths(null);
+      jobs.delete(m.id);
       send({ k: POOL_KIND, op: "ended", id: m.id, code });
     });
   };

@@ -413,7 +413,7 @@ export type MonitorFinding = {
   firstSeen: string; lastSeen: string; count: number; evidence: MonitorEvidence[]; link: string | null; folded: MonitorFinding[];
   outside?: { items: ItemKey[]; count: number };
 };
-/** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items, the Task Runners that can take their work or, for staff, the comment-to-command latency. */
+/** A read of the monitor that failed: the stall, rate, question and train records, the health checks, the Task Runner waits, the reader's own items, the Task Runners that can take their work or, for staff, the comment-to-command latency or the per-path costs. */
 export type MonitorUnread = "records" | "health" | "runner-waits" | "your-work" | "task-runners" | "commands" | "paths";
 /** One repo's merge train: its last landing (7 days), its open cars, since when its oldest red car is red, and the PRs ejected in 24 hours. */
 export type MonitorTrain = { repo: string; link: string; lastLanding: string | null; cars: number; oldestRed: string | null; ejections: number };

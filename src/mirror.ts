@@ -1346,8 +1346,8 @@ export async function queueNewItems(db: Db, client: Querier, now: Date = new Dat
 /** Stores one page read from GitHub as a round of `path` (src/db/path-meter.ts): `units`, the page's items. */
 async function pageRound(db: Db, path: "poll-page" | "reconcile-page", units: number, store: () => Promise<void>): Promise<void> {
   await metered(db, path, async () => {
-    noteUnits(units);
     await store();
+    noteUnits(units);
   });
 }
 
@@ -1687,7 +1687,7 @@ async function sync(args: string[]): Promise<void> {
     await paths?.stop();
     release();
   }
-  await endRun(stuck.length ? 1 : 0);
+  await endRun(stuck.length ? 1 : 0, stuck.length ? paths : null);
 }
 
 /** The mode of a run's row when no poll was due: the webhooks keep the mirror current. */
@@ -1838,11 +1838,13 @@ const CLOSE_MS = 5_000;
  * Ends the sync process once its run is done. Whatever still holds the event loop is logged first: nothing should, so a
  * line here names a handle some code left open. A chore left running past its limit is one of them.
  */
-async function endRun(code: number): Promise<never> {
+async function endRun(code: number, paths: { stop: () => Promise<void> } | null = null): Promise<never> {
   const open = process.getActiveResourcesInfo();
   if (open.length) console.log(`sync: open at the end of the run: ${open.join(", ")}`);
   let t: NodeJS.Timeout | undefined;
-  await Promise.race([closeDb().catch(() => undefined), new Promise((r) => { t = setTimeout(r, CLOSE_MS); })]);
+  // Chores left running past their limit go on recording path rounds: they are written once more, just before the connection
+  // closes. Rounds they end after that are lost with the process.
+  await Promise.race([(async () => { await paths?.stop().catch(() => undefined); await closeDb().catch(() => undefined); })(), new Promise((r) => { t = setTimeout(r, CLOSE_MS); })]);
   clearTimeout(t);
   process.exit(code);
 }

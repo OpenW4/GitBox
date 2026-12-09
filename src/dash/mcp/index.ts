@@ -1843,7 +1843,7 @@ async function monitor(env: McpEnv, raw: unknown): Promise<ToolResult> {
     ...(m.you.room ? roomLines(m.you.room) : ["Task Runners for your work: not read."]),
     ...(m.capacity ? [`capacity of all of AutoCraft: ${m.capacity.runners} connected Task Runners, ${m.capacity.slots.busy} of ${m.capacity.slots.total} call slots busy, ${m.capacity.waiting} calls waiting${m.capacity.oldestWait ? ` (oldest since ${m.capacity.oldestWait})` : ""}, build pods ${m.capacity.buildPods.inUse} of ${m.capacity.buildPods.slots}, workspace pods ${m.capacity.workspacePods.inUse} of ${m.capacity.workspacePods.slots}`] : []),
     ...(m.commands ? [`comment commands since ${m.commands.since}: ${m.commands.n} settled${m.commands.n ? `, comment to command p50 ${m.commands.p50Seconds} s, p90 ${m.commands.p90Seconds} s` : ""}`] : []),
-    ...(m.paths && m.processes ? pathLines(m.paths, m.processes, m.since ?? new Date(nowMs - 15 * 60_000).toISOString()) : [])].join("\n") };
+    ...(m.paths && m.processes ? pathLines(m.paths, m.processes, new Date(v2Monitor.pathsSince(m.since === null ? null : Date.parse(m.since), nowMs)).toISOString()) : [])].join("\n") };
 }
 
 /** How to read the monitor's text, ahead of it. */

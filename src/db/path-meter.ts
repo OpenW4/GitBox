@@ -4,7 +4,7 @@
 // Once a minute each process writes every path's finished minutes in one statement (addStats, an upsert that adds the counters
 // and keeps the largest ages), however many rounds and units ran. Job processes hand their rows to the process that started them
 // over its IPC channel instead (takePaths, receivePaths), and the planner's thread returns its own with its detection; a job
-// without a channel writes them once as it ends, through the connection it already has. The same minute timer records the
+// without a channel writes them itself, through the connection it already has. The same minute timer records the
 // process's event-loop use and one idle round trip (`process:<role>`). The health checks (src/health-checks.ts) and the monitor
 // (src/dash/api/v2/monitor.ts) read the rows.
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -128,10 +128,10 @@ export function noteCount(scope: string, n: number, nowMs: number = Date.now()):
   if (n > 0) entry(scope, minuteOf(nowMs)).units += n;
 }
 
-type Round = { units: number; ages: number[]; oldest: number | null };
+type Round = { units: number; ages: number[]; seen: number; oldest: number | null };
 const rounds = new AsyncLocalStorage<Round>();
 
-/** Most ages one round keeps; past it the sample per minute is drawn from these. */
+/** Most ages one round keeps (a uniform sample of all it was given); the sample per minute is drawn from these. */
 const ROUND_AGES = 1000;
 
 /**
@@ -142,7 +142,14 @@ export function noteUnits(n: number, o: { ages?: readonly number[]; oldest?: num
   const r = rounds.getStore();
   if (!r) return;
   r.units += n;
-  for (const a of o.ages ?? []) if (r.ages.length < ROUND_AGES) r.ages.push(a);
+  for (const a of o.ages ?? []) {
+    r.seen++;
+    if (r.ages.length < ROUND_AGES) r.ages.push(a);
+    else {
+      const j = Math.floor(Math.random() * r.seen);
+      if (j < ROUND_AGES) r.ages[j] = a;
+    }
+  }
   if (o.oldest !== null && o.oldest !== undefined) r.oldest = Math.max(r.oldest ?? 0, o.oldest);
 }
 
@@ -151,7 +158,7 @@ export function noteUnits(n: number, o: { ages?: readonly number[]; oldest?: num
  * noteUnits, and both go to this process's minute of the path, also when `fn` throws. A round inside another counts in both.
  */
 export async function metered<T>(db: Db, path: string, fn: () => Promise<T>): Promise<T> {
-  const round: Round = { units: 0, ages: [], oldest: null };
+  const round: Round = { units: 0, ages: [], seen: 0, oldest: null };
   const { value, stats } = await db.meter(() => rounds.run(round, async (): Promise<{ ok: true; v: T } | { ok: false; e: unknown }> => {
     try {
       return { ok: true, v: await fn() };
@@ -240,7 +247,8 @@ export function receivePaths(child: ChildProcess): void {
     if (isPathsMessage(m)) mergePaths(m.rows);
   };
   child.on("message", on);
-  child.once("exit", () => child.off("message", on));
+  // 'close', not 'exit': a message can still arrive after the process exited, until its channel is closed.
+  child.once("close", () => child.off("message", on));
 }
 
 /** Whether this process has an IPC channel to the process that started it. */
@@ -272,7 +280,7 @@ export async function handOffPaths(db: Db | null): Promise<void> {
 
 /** How often a process writes its finished minutes and takes its process reading. */
 export const FLUSH_EVERY_MS = 60_000;
-/** How long the minute timer waits at most for a moment with no statement in flight before it skips the idle round trip. */
+/** How long the minute timer waits at most for a moment with no meter, transaction or wave open before it skips the idle round trip. */
 const IDLE_WAIT_MS = 10_000;
 const IDLE_POLL_MS = 250;
 
@@ -290,12 +298,14 @@ export function startPathFlush(db: Db, role: string, o: { toParent?: boolean; ev
     const now = performance.eventLoopUtilization();
     const use = performance.eventLoopUtilization(now, last).utilization;
     last = now;
-    const e = entry(`${PROCESS_PREFIX}${role}`, minuteOf(Date.now()));
+    const scope = `${PROCESS_PREFIX}${role}`, minute = minuteOf(Date.now());
+    const e = entry(scope, minute);
     e.rounds++;
     e.loopUse = Math.max(e.loopUse, Math.round(use * 1000));
     const rtt = await idleRoundTrip(db, () => stopped);
     // Whole ms, at least 1: 0 means no reading was taken.
-    if (rtt !== null) e.idleRttMs = Math.max(e.idleRttMs, Math.max(1, Math.round(rtt)));
+    // The entry is taken again: a hand-off during the wait took the first out of the accumulator.
+    if (rtt !== null) { const x = entry(scope, minute); x.idleRttMs = Math.max(x.idleRttMs, Math.max(1, Math.round(rtt))); }
     if (o.toParent) await handOffPaths(db);
     else await flushPaths(db);
   };

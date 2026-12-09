@@ -48,7 +48,7 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
     r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
     r.staff ? commandLatency(db, sinceMs ?? nowMs - COMMANDS_SPAN_MS) : Promise.resolve(null),
     yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, nowMs }),
-    r.staff ? pathLines(db, sinceMs ?? nowMs - PATHS_SPAN_MS, nowMs) : Promise.resolve(null),
+    r.staff ? pathLines(db, pathsSince(sinceMs, nowMs), nowMs, req.user.role === "operator" ? null : new Set(readable)) : Promise.resolve(null),
   ]);
   const { unread, ...you } = work;
   // A staff reader's failed latency or path read is named, so it does not look like a quiet period.
@@ -135,16 +135,28 @@ async function commandLatency(db: Db, sinceMs: number): Promise<MonitorCommands 
   }
 }
 
+/** The scope of a repo's merge pass: `merge:<repo>`. */
+const MERGE_PREFIX = "merge:";
+
 /** The span the path and process lines cover without a `since`. */
 const PATHS_SPAN_MS = 15 * 60_000;
+/** The longest span the path and process lines cover: a longer `since` is cut to it, so one read stays a day of minute rows at most. */
+const PATHS_MAX_SPAN_MS = 24 * 3_600_000;
+
+/** The time the path and process lines start at for `sinceMs` (null: absent): the default span, and at most PATHS_MAX_SPAN_MS back. */
+export function pathsSince(sinceMs: number | null, nowMs: number): number {
+  return Math.max(sinceMs ?? nowMs - PATHS_SPAN_MS, nowMs - PATHS_MAX_SPAN_MS);
+}
+
 /** A path's or process's latest minute counts as now while it is at most this old (the minute flush runs once a minute). */
 const LATEST_MS = 3 * 60_000;
 
 /**
  * Each path's cost and queue age, and each process role's latest reading, from the minutes since `sinceMs` (MonitorPath,
  * MonitorProcess; src/db/path-meter.ts); null, logged, when the read failed. Failure counts by status are the health check's.
+ * `readable`: the repos the reader may read, whose merge passes are listed (null: an operator, who reads all).
  */
-async function pathLines(db: Db, sinceMs: number, nowMs: number): Promise<{ paths: MonitorPath[]; processes: MonitorProcess[] } | null> {
+async function pathLines(db: Db, sinceMs: number, nowMs: number, readable: ReadonlySet<string> | null): Promise<{ paths: MonitorPath[]; processes: MonitorProcess[] } | null> {
   let rows;
   try {
     rows = await loadPathStats(db, minuteOf(sinceMs), { notPrefix: WEBHOOK_FAILED_PREFIX });
@@ -161,6 +173,7 @@ async function pathLines(db: Db, sinceMs: number, nowMs: number): Promise<{ path
       processes.set(r.scope, { role: r.scope.slice(PROCESS_PREFIX.length), minute: r.minute, loopUse: r.loop_use / 1000, idleRttMs: r.idle_rtt_ms > 0 ? r.idle_rtt_ms : null });
       continue;
     }
+    if (readable !== null && r.scope.startsWith(MERGE_PREFIX) && !readable.has(r.scope.slice(MERGE_PREFIX.length))) continue;
     const d = pathDef(r.scope);
     const p = paths.get(r.scope) ?? paths.set(r.scope, {
       path: r.scope, rounds: 0, units: 0, statements: 0, roundTrips: 0, dbMs: 0, perUnit: { statements: null, roundTrips: null, dbMs: null },

@@ -722,7 +722,8 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
     woken.add(row.effect.item.repo);
     return { ok: true, result: null };
   };
-  const wakes = await runOutbox(db, now, { send: wake, kinds: { only: MERGE_WAKE_KINDS } });
+  // Counted as `effects` rounds (src/db/path-meter.ts), like the other effects' (effectsStep).
+  const wakes = await metered(db, "effects", () => runOutbox(db, now, { send: wake, kinds: { only: MERGE_WAKE_KINDS } }));
   let did = wakes.sent + wakes.failed + wakes.retried;
   const marks = await loadLaneState(db, ["mark"]);
   const faults = await loadPassFaults(db, marks);
@@ -891,7 +892,7 @@ export async function effectsStep(db: Db, now: string, deps?: Partial<CoreDeps>,
   const send = deps?.send ?? sendEffect;
   const log = o.log ?? (() => {});
   const timeUp = o.timeUp;
-  // One `effects` round (src/db/path-meter.ts): the outbox reports the rows it takes, aged from when each came due.
+  // One `effects` round (src/db/path-meter.ts): the outbox reports the effects it sends, aged from when each came due.
   const sent = await metered(db, "effects", () => runOutbox(db, now, { send, kinds: { not: MERGE_WAKE_KINDS }, ...(timeUp && { timeUp }) }));
   if (sent.left) log(`effects: ${sent.left} due writes left for the next job (time is up)`);
   return { did: sent.sent + sent.failed + sent.retried };

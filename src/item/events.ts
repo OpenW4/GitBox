@@ -47,10 +47,12 @@ export async function drainInbox(db: Db, now: string, limit = 200): Promise<numb
   if (!(await coreOn(db))) return 0;
   const rows = await claimDueInbox(db, now, new Date(Date.parse(now) + INBOX_LEASE_MS).toISOString(), limit);
   let applied = 0;
-  for (const r of rows) if (await applyOne(db, r.event, { id: r.id, tries: r.tries })) applied++;
-  // For the `core-inbox` round (src/runner/core-steps.ts itemStep): the rows taken, aged from when each was stored.
+  const done: typeof rows = [];
+  for (const r of rows) if (await applyOne(db, r.event, { id: r.id, tries: r.tries })) { applied++; done.push(r); }
+  // For the `core-inbox` round (src/runner/core-steps.ts itemStep): the rows applied, aged from when each was stored. A row kept
+  // for a retry counts when it is applied.
   const t = Date.now();
-  noteUnits(rows.length, { ages: rows.flatMap((r) => (r.createdAt ? [t - Date.parse(r.createdAt)] : [])) });
+  noteUnits(applied, { ages: done.flatMap((r) => (r.createdAt ? [t - Date.parse(r.createdAt)] : [])) });
   return applied;
 }
 

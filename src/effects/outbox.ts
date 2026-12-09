@@ -116,7 +116,7 @@ export const OUTBOX_BUDGET_MS = 6 * 60_000;
 /** Kinds that no longer make sense once the item is waiting on a person or parked. */
 const RUN_KINDS: readonly EffectKind[] = ["approve-runs", "rerun-failed", "restart-ci", "build-check"];
 
-type Tally = { sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
+type Tally = { /** The ids of the rows sent, kept while a run goes on for the `effects` round (src/db/path-meter.ts); not in the result. */ ids?: number[]; sent: number; failed: number; retried: number; paced: number; left: number; /** Follow-ups the daily cap held for the next day. */ capped?: number };
 
 /**
  * Sends the due effects, each claimed first (a lease on next_at) so overlapping runs send a row once. Up to `atOnce` items'
@@ -152,46 +152,54 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
   const had = new Set<number>();
   // The core switch the run read just now holds for its first round; each later round reads it once.
   let core: boolean | undefined = true;
-  while (!over()) {
-    // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
-    const waiting = new Set<string>();
-    const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
-      if (had.has(r.id)) waiting.add(itemId(r.effect.item));
-      return !waiting.has(itemId(r.effect.item));
-    });
-    if (!due.length) break;
-    // For the round this run is part of (the `effects` path, src/db/path-meter.ts): the rows taken, aged from when each came due.
-    const t = Date.parse(clock());
-    noteUnits(due.length, { ages: due.map((r) => t - Date.parse(r.nextAt)) });
-    const batch = outboxBatch(due, db, { core });
-    core = undefined;
-    const items = new Map<string, EffectRow[]>();
-    for (const r of due) {
-      had.add(r.id);
-      const k = itemId(r.effect.item);
-      (items.get(k) ?? items.set(k, []).get(k)!).push(r);
-    }
-    const queue = [...items.values()];
-    let next = 0;
-    // A failure stops the other workers taking new items; the run ends once those they have are done, with the first failure.
-    let failure: { e: unknown } | undefined;
-    try {
-      await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
-        while (!failure && next < queue.length && !over()) {
-          try {
-            await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch.budget);
-          } catch (e) {
-            failure ??= { e };
+  // How long each row taken had waited since it came due, by id.
+  const waited = new Map<number, number>();
+  try {
+    while (!over()) {
+      // A row this run had waits for the next run, and so do its item's newer rows: they must not go out before it.
+      const waiting = new Set<string>();
+      const due = (await dueEffects(db, clock(), o?.limit ?? 50, o?.kinds)).filter((r) => {
+        if (had.has(r.id)) waiting.add(itemId(r.effect.item));
+        return !waiting.has(itemId(r.effect.item));
+      });
+      if (!due.length) break;
+      const t = Date.parse(clock());
+      for (const r of due) waited.set(r.id, t - Date.parse(r.nextAt));
+      const batch = outboxBatch(due, db, { core });
+      core = undefined;
+      const items = new Map<string, EffectRow[]>();
+      for (const r of due) {
+        had.add(r.id);
+        const k = itemId(r.effect.item);
+        (items.get(k) ?? items.set(k, []).get(k)!).push(r);
+      }
+      const queue = [...items.values()];
+      let next = 0;
+      // A failure stops the other workers taking new items; the run ends once those they have are done, with the first failure.
+      let failure: { e: unknown } | undefined;
+      try {
+        await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
+          while (!failure && next < queue.length && !over()) {
+            try {
+              await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch.budget);
+            } catch (e) {
+              failure ??= { e };
+            }
           }
-        }
-      }));
-    } finally {
-      // The round's writes count through their own audit rows now.
-      await batch.budget?.release().catch((e) => console.error(`core: the outbox round's write budget was not released: ${e instanceof Error ? e.message : String(e)}`));
+        }));
+      } finally {
+        // The round's writes count through their own audit rows now.
+        await batch.budget?.release().catch((e) => console.error(`core: the outbox round's write budget was not released: ${e instanceof Error ? e.message : String(e)}`));
+      }
+      if (failure) throw failure.e;
+      // Items no worker took before the time was over: never claimed.
+      out.left += queue.slice(next).reduce((n, rows) => n + rows.length, 0);
     }
-    if (failure) throw failure.e;
-    // Items no worker took before the time was over: never claimed.
-    out.left += queue.slice(next).reduce((n, rows) => n + rows.length, 0);
+  } finally {
+    // For the round this run is part of (the `effects` path, src/db/path-meter.ts): the effects sent, aged from when each came due.
+    const ids = out.ids ?? [];
+    delete out.ids;
+    noteUnits(ids.length, { ages: ids.flatMap((id) => (waited.has(id) ? [waited.get(id)!] : [])) });
   }
   return out;
 }
@@ -217,7 +225,7 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
       if (RUN_KINDS.includes(row.effect.kind)) {
         const it = await loadItemRow(db, row.effect.item);
         if (it && (it.state === "parked" || it.state === "asking")) {
-          if (await settleDone(db, row, now, { skipped: `item is ${it.state}` })) out.sent++;
+          if (await settleDone(db, row, now, { skipped: `item is ${it.state}` })) { out.sent++; (out.ids ??= []).push(row.id); }
           continue;
         }
       }
@@ -295,6 +303,7 @@ async function sendHeld(db: Db, row: EffectRow, now: string, send: EffectSender,
   if (outcome.ok) {
     if (await settleDone(db, row, now, outcome.result ?? null, writes)) {
       out.sent++;
+      (out.ids ??= []).push(row.id);
       // A write the limit held went through: the limit freed, so every item waiting on it is re-checked.
       const held = pacedResultOf(row.result);
       if (held) await emit(db, { kind: "github-budget", ref: held.ref, at: now, keys: [{ kind: "github", ref: held.ref }] });

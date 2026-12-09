@@ -16,7 +16,7 @@ import { hasSyncRequests, loadItemReads, loadItems, loadOpenPrLinks, requestRead
 import { loadQuiet } from "../data/security/index.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
 import { sendRequest } from "./commands-request.ts";
-import { loadCommandWork, loadNudges, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
+import { loadCommandWork, loadNudges, oldestQueuedCommandAt, pruneCommands as pruneCommandRows, queueCommands, recordNudges, saveCommandProgress, settleCommands, type CommandRow, type CommandState } from "../data/github/index.ts";
 import { guardRepo } from "./guard.ts";
 import { WRITE_PERMISSIONS } from "../dash/server/provider.ts";
 import { exec as defaultExec, type Exec } from "./git.ts";
@@ -449,73 +449,88 @@ export async function drainCommands(db: Db, deps: CommandDeps): Promise<number> 
   // bounds the rows that call GitHub in one drain. Rows never tried come first, oldest first, then retries by their last try, so due
   // retries cannot fill the limit drain after drain either.
   const rows = await loadCommandWork(db, { limit: DRAIN_ROWS, retryBefore: new Date(t0.getTime() - RETRY_MS).toISOString() });
-  if (!rows.length) return 0;
+  // Until core_v2 is on, queued commands are neither carried out, expired nor answered: no GitHub call or comment comes from the new code.
+  const coreOn = SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
+  // For the `commands` round (src/db/path-meter.ts): the oldest command still queued, from its comment, read from the table so that
+  // one left out of this drain (waiting out its retry delay, or past the row limit) counts too. None while the core is off, when no
+  // command is carried out at all.
+  const oldestLeft = async (): Promise<number | null> => {
+    if (!coreOn) return null;
+    try {
+      const at = await oldestQueuedCommandAt(db);
+      const age = at === null ? NaN : clock().getTime() - Date.parse(at);
+      return Number.isFinite(age) ? age : null;
+    } catch {
+      return null;
+    }
+  };
+  if (!rows.length) {
+    noteUnits(0, { oldest: await oldestLeft() });
+    return 0;
+  }
   const readNow = deps.readNow ?? ((ref: { repo: string; number: number }) => readItemNow(db, deps.querier, ref, { reserve: SYNC_RESERVE, log: deps.log }));
   const d: Drain = { settled: new Map(), closing: openPrsClosing };
   let settled = 0, calls = 0;
   // For the `commands` round (src/db/path-meter.ts): how long each command carried out waited since its comment, and those settled.
   const ages: number[] = [];
-  const done = new Set<string>();
-  // Until core_v2 is on, queued commands are neither carried out, expired nor answered: no GitHub call or comment comes from the new code.
-  const coreOn = SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
-  for (const r0 of rows) {
-    if (calls >= (deps.limit ?? 10)) break;
-    const now = clock();
-    let r = r0;
-    if (r.state === "queued") {
-      if (!coreOn) continue;
-      const expired = now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS;
-      if (expired) await expire(db, d, r, now);
-      else {
-        if (pinned(r)) {
-          // A command pinned to its PR's head needs a read of the PR since the comment. Its item is read now, once the second of
-          // its arrival has passed (a read inside it would not count, see readsAfterFrom); until then the next drain, a moment
-          // later, takes it. With the rate below the reserve the read is queued for the webhook drain instead (waitsForRead), and
-          // a read that failed is tried again only after RETRY_MS, so a broken read is not repeated on every drain.
-          if (await readBefore(db, r)) {
-            if (now.getTime() < readsAfterFrom(r)) continue;
-            const read = await readNow({ repo: r.repo, number: r.number });
-            if (read === "failed") await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString() }]);
-            // The read and the command's own reads count as one call slot when the command goes on; a read that leaves it waiting counts alone.
-            if (read !== "read" && await waitsForRead(db, r, now)) {
-              if (read !== "low") calls++;
-              continue;
+  // Recorded also when a step throws: the commands settled before it count.
+  try {
+    for (const r0 of rows) {
+      if (calls >= (deps.limit ?? 10)) break;
+      const now = clock();
+      let r = r0;
+      if (r.state === "queued") {
+        if (!coreOn) continue;
+        const expired = now.getTime() - Date.parse(r.requested_at) >= EXPIRE_MS;
+        if (expired) await expire(db, d, r, now);
+        else {
+          if (pinned(r)) {
+            // A command pinned to its PR's head needs a read of the PR since the comment. Its item is read now, once the second of
+            // its arrival has passed (a read inside it would not count, see readsAfterFrom); until then the next drain, a moment
+            // later, takes it. With the rate below the reserve the read is queued for the webhook drain instead (waitsForRead), and
+            // a read that failed is tried again only after RETRY_MS, so a broken read is not repeated on every drain.
+            if (await readBefore(db, r)) {
+              if (now.getTime() < readsAfterFrom(r)) continue;
+              const read = await readNow({ repo: r.repo, number: r.number });
+              if (read === "failed") await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString() }]);
+              // The read and the command's own reads count as one call slot when the command goes on; a read that leaves it waiting counts alone.
+              if (read !== "read" && await waitsForRead(db, r, now)) {
+                if (read !== "low") calls++;
+                continue;
+              }
             }
+          } else if (!await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) {
+            // A command that pins no head does not wait for a read, unless its item is not in the mirror yet (an issue opened a
+            // moment ago): then it waits only while a read of the item is still queued, which the webhook drain makes, rather than
+            // reach request() before the item is known. Once that read is done or dropped and the item is still missing (moved,
+            // other owner), the command runs and request() refuses it.
+            continue;
           }
-        } else if (!await inMirror(db, r) && await hasSyncRequests(db, { repo: r.repo, number: r.number })) {
-          // A command that pins no head does not wait for a read, unless its item is not in the mirror yet (an issue opened a
-          // moment ago): then it waits only while a read of the item is still queued, which the webhook drain makes, rather than
-          // reach request() before the item is known. Once that read is done or dropped and the item is still missing (moved,
-          // other owner), the command runs and request() refuses it.
-          continue;
+          calls++;
+          // The webhook drain runs beside this one on the same handle and writes items in the background: its `items` row is stored
+          // before the item core applies the events (an `opened` creates the core row). It may have written this command's item
+          // while the rows before it were carried out, so each command waits here, after its checks above: it then finds the core
+          // row of an item just read instead of being refused as unknown.
+          await backgroundWritesApplied(db);
+          const out = await carryOutAnswer(db, d, r, deps, now);
+          if (out === "wait") continue;
+          if (out === "retry") {
+            // GitHub could not be read: retried after RETRY_MS; the expiry still counts from requested_at.
+            await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString(), retryInc: true }]);
+            continue;
+          }
         }
-        calls++;
-        // The webhook drain runs beside this one on the same handle and writes items in the background: its `items` row is stored
-        // before the item core applies the events (an `opened` creates the core row). It may have written this command's item
-        // while the rows before it were carried out, so each command waits here, after its checks above: it then finds the core
-        // row of an item just read instead of being refused as unknown.
-        await backgroundWritesApplied(db);
-        const out = await carryOutAnswer(db, d, r, deps, now);
-        if (out === "wait") continue;
-        if (out === "retry") {
-          // GitHub could not be read: retried after RETRY_MS; the expiry still counts from requested_at.
-          await saveCommandProgress(db, [{ commentId: Number(r.comment_id), triedAt: clock().toISOString(), retryInc: true }]);
-          continue;
-        }
-      }
-      settled++;
-      done.add(String(r0.comment_id));
-      // An expired command waited out its hour: it is counted, not aged, as the comment-to-command latency leaves it out too.
-      if (!expired) ages.push(clock().getTime() - Date.parse(r0.created_at));
-      r = d.settled.get(Number(r.comment_id)) ?? r;
-      if (r.state === "queued" || r.reply !== null) continue;
-    } else calls++;
-    if ((await answer(db, d, r, deps)) === "paced") break;
+        settled++;
+        // An expired command waited out its hour: it is counted, not aged, as the comment-to-command latency leaves it out too.
+        if (!expired) ages.push(clock().getTime() - Date.parse(r0.created_at));
+        r = d.settled.get(Number(r.comment_id)) ?? r;
+        if (r.state === "queued" || r.reply !== null) continue;
+      } else calls++;
+      if ((await answer(db, d, r, deps)) === "paced") break;
+    }
+  } finally {
+    noteUnits(settled, { ages, oldest: await oldestLeft() });
   }
-  // The oldest command left queued, from its comment: none while the core is off, when no command is carried out at all.
-  const t = clock().getTime();
-  const left = coreOn ? rows.filter((r) => r.state === "queued" && !done.has(String(r.comment_id))).map((r) => t - Date.parse(r.created_at)).filter(Number.isFinite) : [];
-  noteUnits(settled, { ages, oldest: left.length ? Math.max(...left) : null });
   return settled;
 }
 

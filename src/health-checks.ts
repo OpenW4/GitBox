@@ -23,7 +23,7 @@ import { connectionsText, scaleOf, scaleText, SCALE_CONNECTIONS_SHARE, SCALE_WAI
 import { entryText, idleText, idleWarnings } from "./sched/idle.ts";
 import { STATUS_FRESH_MS } from "./data/runners/index.ts";
 import { freshWorker, JOB_WORKER_FRESH_MS, RUNNER_CRASH_LIMIT } from "./data/jobs/index.ts";
-import { loadHealthFacts, loadTakerRows, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
+import { loadHealthFacts, loadTakerRows, PATHS_WINDOW_MS, START_DEADLINE_WINDOW_MS, SYNC_RUN_WINDOW, type CoreWait, type HealthEnv, type HealthFacts, type TakerRow } from "./data/views/health.ts";
 import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
@@ -914,6 +914,15 @@ export function overSince(rows: readonly PathStatRow[], over: (r: PathStatRow) =
   return start;
 }
 
+/**
+ * How long a run that started at `since` (a minute from overSince) has lasted, as text. The minutes read reach back only
+ * PATHS_WINDOW_MS, so a run that starts at their start is longer than it shows: "at least".
+ */
+function runFor(since: string, nowMs: number): string {
+  const start = Date.parse(`${since}:00Z`);
+  return `${start - (nowMs - PATHS_WINDOW_MS) <= 60_000 ? "at least " : ""}${minutes(nowMs - start)}`;
+}
+
 /** A path minute's queue age: the larger of its p95 and the oldest unit it left waiting. */
 const queueAge = (r: PathStatRow): number => Math.max(r.queue_p95_ms, r.queue_oldest_ms);
 const seconds = (ms: number): string => (ms < 10_000 ? `${(ms / 1000).toFixed(1)} s` : ms < 120_000 ? `${Math.round(ms / 1000)} s` : minutes(ms));
@@ -943,7 +952,7 @@ async function pathQueueChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const worst = Math.max(...mine.filter((r) => r.minute >= since).map(queueAge));
     return {
       id, group: "paths", state: forMs >= THRESHOLDS.pathQueueFailMs ? "fail" : "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
-      text: `${path}: the queue age has been over its target of ${seconds(target)} for ${minutes(forMs)}, up to ${seconds(worst)} (units: ${d.units})`,
+      text: `${path}: the queue age has been over its target of ${seconds(target)} for ${runFor(since, nowMs)}, up to ${seconds(worst)} (units: ${d.units})`,
       brief: "Work waits longer than its target",
     } satisfies Check;
   });
@@ -962,7 +971,7 @@ async function pathTripsChecks({ nowMs, f }: CheckCtx): Promise<Check[]> {
     const trips = run.reduce((n, r) => n + r.round_trips, 0), units = run.reduce((n, r) => n + r.units, 0);
     out.push({
       id: `path-trips:${path}`, group: "paths", state: "warn", since: new Date(Date.parse(`${since}:00Z`)).toISOString(), to: "/pipeline",
-      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit (units: ${d.units}) for ${minutes(nowMs - Date.parse(`${since}:00Z`))}, over twice its budget of ${d.budget}`,
+      text: `${path}: ${(trips / units).toFixed(1)} database round trips per unit (units: ${d.units}) for ${runFor(since, nowMs)}, over twice its budget of ${d.budget}`,
       brief: "A path costs more database round trips than it should",
     });
   }
