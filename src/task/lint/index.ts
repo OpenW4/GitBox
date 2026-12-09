@@ -56,8 +56,8 @@ export type LintTimeout = { step: string; timeoutSec: number };
  * `source`: no step ran because the build layer refused the task's source commit for good (sourceRefusalOf). `timedOut`: a step
  * ran to its time cap and was stopped (lintTimeoutOf), apart from a memory kill, a lost pod and the dependency fetch (a
  * network failure): another try on the same tree may stop the same way. `staleLock`: cargo refused the dependency fetch under
- * `--locked` because the lock file does not match its manifests, and the change touches neither, so the lock is stale at the
- * pod's base: another try on the same base is refused the same way, and no session can fix it.
+ * `--locked` because the lock file is missing or does not match its manifests, and the change touches neither, so the lock is
+ * stale at the pod's base: another try on the same base is refused the same way, so the gate asks a person instead of retrying.
  */
 export type LintRead = { kind: "pending" } | { kind: "infra-failed"; reason: string; infra?: "workspace" | "network"; source?: SourceRefusal; timedOut?: LintTimeout; staleLock?: true } | { kind: "result"; formatDiff: string | null; findings: Finding[] };
 
@@ -211,7 +211,7 @@ export async function readLint(db: Db, taskId: number, o: { /** A diff whose add
       if (!(locked && touchesCargoFiles(patch))) {
         const last = tail.split("\n").filter((l) => l.trim()).slice(-3).join(" / ").slice(0, 300);
         const exit = failedStep.exitCode ?? "unknown";
-        if (locked) return { kind: "infra-failed", reason: `the dependency fetch refused a lock file that does not match its manifests (exit ${exit})${last ? `: ${last}` : ""}`, staleLock: true };
+        if (locked) return { kind: "infra-failed", reason: `the dependency fetch refused a lock file that is missing or does not match its manifests (exit ${exit})${last ? `: ${last}` : ""}`, staleLock: true };
         return { kind: "infra-failed", reason: `the dependency fetch failed (exit ${exit})${last ? `: ${last}` : ""}`, infra: "network" };
       }
     }

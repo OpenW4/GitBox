@@ -293,6 +293,18 @@ describe("next() on a pull request", () => {
     assert.equal(causeHolds(q, at("m1", "f".repeat(40))), false, "a new head ends it");
   });
 
+  test("a stale-lock question records the default head its lint ran on, not the one at the run's end", () => {
+    const ended = { item: { repo: REPO, number: 7 }, at: NOW, kind: "run-ended" as const, taskId: 41, runId: 1 };
+    const cannot = { rule: "stale-lock" as const, detail: "Cargo.lock at aaaaaaaa is missing or does not match its manifests under --locked", defaultHead: "m0" };
+    const end = { end: "outcome" as const, outcome: "failed" as const, why: cannot.detail, cannot };
+    const facts = pr({ row: approved(), github: { ...pr().github, defaultHead: "m1" } });
+    const it = applyIntent(approved(), ended, { facts, task: task("update", { state: "running", headAtStart: pr().github.head }), end, startAccepted: true });
+    const ask = it.asks[0];
+    assert.ok(ask?.cause.kind === "cannot" && ask.cause.defaultHead === "m0", JSON.stringify(it.asks));
+    const q = { id: 1, item: { repo: REPO, number: 7 }, state: "open", askedAt: NOW, ...ask } as unknown as Question;
+    assert.equal(causeHolds(q, facts), false, "the default branch already moved past the base the lint ran on");
+  });
+
   test("a fork's branch that cannot take the default branch leaves its own red CI to a car, whose failure gets the CI fix", () => {
     const covered = { ...pr().review, finalCovered: true };
     const fork = { ...pr().github, fork: true };

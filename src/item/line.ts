@@ -522,7 +522,7 @@ function cannotWhy(rule: string | null): string {
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
     case "lint-timeout": return t("Its lint keeps hitting its time limit");
-    case "stale-lock": return t("Its Cargo.lock does not match its manifests");
+    case "stale-lock": return t("Its Cargo.lock is missing or does not match its manifests");
     default: return t("Only a person can do the next step");
   }
 }

@@ -887,10 +887,11 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
 
 /**
  * The cause of a `cannot` a task's end found. A PR's `package-sources` and `stale-lock` also record the default branch's head
- * (`defaultHead`): the sources or the stale Cargo.lock may be the default branch's, so its next head ends the question too.
+ * (`defaultHead`): the sources or the stale Cargo.lock may be the default branch's, so its next head ends the question too. A
+ * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...((block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "stale-lock" && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
@@ -1127,7 +1128,7 @@ function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
   if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released${c.retried ? "" : " or once the failing layer recovers"}, and goes on at a new head.`;
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
-  if (c.rule === "stale-lock") return `AutoCraft cannot fetch this repository's crates: ${c.detail}. A person updates Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
+  if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
   // A rule with no template asks its detail as the whole question.
   if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
