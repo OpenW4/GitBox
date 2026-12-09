@@ -19,6 +19,7 @@ import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, 
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
+import { commentPieces } from "../github/note.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
 import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
@@ -1314,10 +1315,16 @@ function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; w
   return out;
 }
 
-/** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
+/**
+ * A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that
+ * asked. A body over GitHub's comment limit is posted whole in several comments (commentPieces), keyed `…:2`, `…:3` after the first.
+ */
 function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null }, body: string): void {
   const item = it.row.item;
-  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null } });
+  const key = `task-reply:${itemId(item)}:${task.id}`;
+  for (const [i, piece] of commentPieces(body).entries()) {
+    it.effects.push({ item, as: null, key: i ? `${key}:${i + 1}` : key, kind: "comment", body: piece, note: { kind: task.kind, model: result.model ?? null } });
+  }
   const to = task.trigger.replyTo;
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
     it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body });

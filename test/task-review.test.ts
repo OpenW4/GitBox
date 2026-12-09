@@ -7,6 +7,7 @@ import { test } from "node:test";
 import type { ItemEvent, ItemKey, ItemRow } from "../src/item/contract.ts";
 import type { RunEnd, SessionInput, SessionReport, Task } from "../src/task/contract.ts";
 import { applyIntent } from "../src/item/reduce.ts";
+import { commentPieces, GITHUB_COMMENT_MAX, noteLine } from "../src/github/note.ts";
 import { reviewKind } from "../src/task/kinds/review.ts";
 import { planPrompt } from "../src/task/kinds/plan.ts";
 import { implementPrompt } from "../src/task/kinds/implement.ts";
@@ -179,8 +180,7 @@ test("an issue review's implement instructions longer than the display limits re
   }
 
   const line = (end.result.reply ?? "").split("\n").find((l) => l.startsWith("Recommendation:")) ?? "";
-  assert.ok(line.endsWith("…"), "the posted review still shortens its recommendation");
-  assert.ok(!(end.result.reply ?? "").includes(words.trim()));
+  assert.equal(line, `Recommendation: ${words.trim()}`, "the posted review gives the whole recommendation");
 });
 
 test("an issue review whose recommended commands are over the limit a command takes fails the try instead of passing on cut instructions", () => {
@@ -212,4 +212,50 @@ test("a full review's breaks keep the listed consumers with a positive whole num
   }
   const unlisted = reviewKind.end(fullTask, report([{ consumer: "photocraft", uses: 12 }]), { ...input, consumers: undefined });
   assert.ok(unlisted.end === "outcome" && unlisted.outcome === "replied" && !("breaks" in unlisted.result), "a task that listed no consumers keeps no breaks");
+});
+
+/** Model prose of about `n` characters, with no "…" and single spaces, as a report's text is kept. */
+const prose = (tag: string, n: number): string => Array.from({ length: Math.ceil(n / 12) }, (_, i) => `${tag}w${i}`).join(" ");
+
+test("a full review posts its summary and every finding in full, and keeps the details the model wrote", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const summary = prose("sum", 3000), details = [prose("one", 2600), prose("two", 2600)];
+  const report = JSON.parse(JSON.stringify({
+    outcome: "replied", summary, recommendation: { text: prose("rec", 1200), commands: "fix 1, then merge" },
+    findings: details.map((detail, i) => ({ title: `Finding ${i + 1}`, detail, file: "src/lib.rs", line: i + 1, class: i ? null : "regression" })),
+  })) as SessionReport;
+  const end = reviewKind.end(fullTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const reply = end.result.reply ?? "";
+  for (const whole of [summary, ...details]) assert.ok(reply.includes(whole), "the posted review holds the text whole");
+  assert.ok(!reply.includes("…"), "nothing is cut");
+  assert.deepEqual(end.result.findings?.map((f) => f.detail), details, "the stored findings keep the reported details");
+  assert.equal(end.result.summary, summary);
+});
+
+test("a review over GitHub's comment limit is posted in several comments that together hold every line", () => {
+  const fullTask: Task = { ...task, scope: "full", trigger: {} };
+  const findings = Array.from({ length: 30 }, (_, i) => ({ title: `Finding ${i + 1}`, detail: prose(`f${i}`, 5000), file: "src/lib.rs", line: i + 1, class: null }));
+  const report = JSON.parse(JSON.stringify({ outcome: "replied", summary: "Many findings.", recommendation: { text: "Fix them all.", commands: "fix 1, then merge" }, findings })) as SessionReport;
+  const end = reviewKind.end(fullTask, report);
+  assert.ok(end.end === "outcome" && end.outcome === "replied");
+  const reply = end.result.reply ?? "";
+  assert.ok(reply.length > GITHUB_COMMENT_MAX);
+  const out = applyIntent(row, { item, at: T0, kind: "run-ended", taskId: 1, runId: 9 } as ItemEvent, { facts: null, task: fullTask, end });
+  const comments = out.effects.filter((e) => e.kind === "comment" && e.key?.startsWith("task-reply:"));
+  assert.ok(comments.length > 1, "the reply is split");
+  assert.equal(new Set(comments.map((e) => e.key)).size, comments.length, "each piece has its own key");
+  const note = noteLine({ by: "model", kind: "review", model: null });
+  const bodies = comments.map((e) => (e.kind === "comment" ? e.body : ""));
+  for (const b of bodies) assert.ok(`${note}\n\n${b}`.length <= GITHUB_COMMENT_MAX, "each comment fits with its note line");
+  assert.equal(bodies.join("\n"), reply, "the pieces hold every line, in order");
+
+  const line = prose("long", GITHUB_COMMENT_MAX * 2);
+  const pieces = commentPieces(line);
+  assert.ok(pieces.length > 1 && pieces.every((p) => p.length < GITHUB_COMMENT_MAX), "a line over the limit is split");
+  assert.equal(pieces.join(" "), line, "no word of it is lost");
+  const unbroken = `a${"😀".repeat(GITHUB_COMMENT_MAX)}`;
+  const split = commentPieces(unbroken);
+  assert.equal(split.join(""), unbroken, "a line without spaces is split at the limit");
+  assert.ok(split.every((p) => !/[\uD800-\uDBFF]$/.test(p)), "never inside a character");
 });
