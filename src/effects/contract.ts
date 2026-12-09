@@ -19,7 +19,7 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
  */
 export type Effect = { item: ItemKey; as: string | null; key: string | null } & (
   /** `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. */
-  | { kind: "comment"; body: string; note?: { kind: string; model: string | null } }
+  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; more?: string[] }
   | { kind: "comment-edit"; commentId: string; body: string }
   /**
    * The one status comment per started item, edited when the state line changes. Set by the queue pass (absent on rows queued
@@ -71,7 +71,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * start (Carry.at), which tells one carry of the head from a later one.
    */
   | { kind: "carry-pr"; head: string; at: string; branch: string }
-  | { kind: "ask-author"; author: string; body: string }
+  | { kind: "ask-author"; author: string; body: string; more?: string[] }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }
   /**

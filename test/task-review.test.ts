@@ -243,10 +243,11 @@ test("a review over GitHub's comment limit is posted in several comments that to
   assert.ok(reply.length > GITHUB_COMMENT_MAX);
   const out = applyIntent(row, { item, at: T0, kind: "run-ended", taskId: 1, runId: 9 } as ItemEvent, { facts: null, task: fullTask, end });
   const comments = out.effects.filter((e) => e.kind === "comment" && e.key?.startsWith("task-reply:"));
-  assert.ok(comments.length > 1, "the reply is split");
-  assert.equal(new Set(comments.map((e) => e.key)).size, comments.length, "each piece has its own key");
+  assert.equal(comments.length, 1, "one effect posts the pieces one after the other, so they come out in order");
+  const effect = comments[0]!;
+  assert.ok(effect.kind === "comment" && effect.more?.length, "the reply is split");
   const note = noteLine({ by: "model", kind: "review", model: null });
-  const bodies = comments.map((e) => (e.kind === "comment" ? e.body : ""));
+  const bodies = effect.kind === "comment" ? [effect.body, ...(effect.more ?? [])] : [];
   for (const b of bodies) assert.ok(`${note}\n\n${b}`.length <= GITHUB_COMMENT_MAX, "each comment fits with its note line");
   assert.equal(bodies.join("\n"), reply, "the pieces hold every line, in order");
 
@@ -258,4 +259,9 @@ test("a review over GitHub's comment limit is posted in several comments that to
   const split = commentPieces(unbroken);
   assert.equal(split.join(""), unbroken, "a line without spaces is split at the limit");
   assert.ok(split.every((p) => !/[\uD800-\uDBFF]$/.test(p)), "never inside a character");
+
+  const code = ["```ts", ...Array.from({ length: 40 }, (_, i) => `const v${i} = ${i};`), "```"].join("\n");
+  const fenced = commentPieces(`intro\n${code}\noutro`, 200);
+  assert.ok(fenced.length > 1);
+  for (const p of fenced) assert.ok(p.length <= 200 && (p.match(/^```/gm) ?? []).length % 2 === 0, "each piece opens and closes its code block");
 });

@@ -109,16 +109,27 @@ async function postedComment(d: WriterDeps, item: ItemKey, row: EffectRow): Prom
   return line === undefined ? null : { url: line.split(" ").pop() ?? null };
 }
 
-/** Posts `body` on the item; `body` carries the row's marker (effectMarker), by which a resend finds the comment instead. */
-async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow, reads: GuardReads): Promise<{ url: string | null }> {
+/** The row as the one that sent piece `n` (2 or more) of a split comment: its marker names the piece. */
+const pieceRow = (row: EffectRow, n: number): EffectRow => ({ ...row, effect: { ...row.effect, key: `${row.effect.key ?? `id-${row.id}`}:${n}` } });
+
+/**
+ * Posts `body` on the item, then each of `more` (a text too long for one comment, split by commentPieces) as a comment of its own,
+ * in that order, so the pieces never come out of order and a failed one stops the rest. `body` carries the row's marker
+ * (effectMarker); each later piece carries the marker of its own number. A resend finds the pieces it posted by their markers
+ * and posts only the others. Returns the first comment's URL.
+ */
+async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Note, action: string, row: EffectRow, reads: GuardReads, more: readonly string[] = []): Promise<{ url: string | null }> {
   const g = await grants(db, e, reads);
-  if (mayHaveSent(row)) {
-    const found = await postedComment(d, e.item, row);
-    if (found) return found;
+  let first: { url: string | null } | null = null;
+  for (const [i, text] of [body, ...more.map((m, j) => `${m}\n\n${effectMarker(pieceRow(row, j + 2))}`)].entries()) {
+    const sent = i ? pieceRow(row, i + 1) : row;
+    const found = mayHaveSent(row) ? await postedComment(d, e.item, sent) : null;
+    if (found) { first ??= found; continue; }
+    const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, note, text, { effect: row.id });
+    if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
+    first ??= { url: r.stdout.trim().split("\n").pop() ?? null };
   }
-  const r = await ghComment({ db, login: ACTOR }, g.item, d.exec, action, { repo: e.item.repo, number: e.item.number, pr: await isPr(db, e.item, reads) }, note, body, { effect: row.id });
-  if (r.code !== 0) throw failed(`${itemId(e.item)}: the comment was not posted`, r);
-  return { url: r.stdout.trim().split("\n").pop() ?? null };
+  return first ?? { url: null };
 }
 
 const noteOf = (e: Of<"comment">): Note => (e.note ? { by: "model", kind: e.note.kind, model: e.note.model } : { by: "fixed" });
@@ -299,7 +310,7 @@ async function reply(db: Db, d: WriterDeps, e: Of<"reply">, row: EffectRow, batc
 }
 
 async function askAuthor(db: Db, d: WriterDeps, e: Of<"ask-author">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
-  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row, readsOf(db, batch));
+  return await comment(db, d, e, `@${e.author} ${e.body}`, { by: "fixed" }, "core-ask-author", row, readsOf(db, batch), e.more);
 }
 
 async function editComment(db: Db, d: WriterDeps, e: Of<"comment-edit">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
@@ -419,7 +430,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
   };
   return {
-    comment: (db, e, row, batch) => comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch)),
+    comment: (db, e, row, batch) => comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more),
     "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
     "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),

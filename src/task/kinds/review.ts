@@ -168,7 +168,7 @@ function commandsText(v: unknown): string | null {
  * The commands a report names, written as a maintainer would write them ("fix 3, then merge"); a list of such texts is read as
  * one. Null when the text is not plain commands, is only a yes, or is longer than the parser's own limit (COMMAND_TEXT_MAX, the
  * one a maintainer's commands have): the text is never cut, so an `implement:` or `plan:` reaches the next task whole or not at
- * all. Shortening is only for where the recommendation is shown (closingLine).
+ * all. The recommendation's text is shown whole (closingLine).
  */
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   const s = commandsText(v);
