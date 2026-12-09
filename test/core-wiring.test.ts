@@ -23,17 +23,24 @@ import { replyRef } from "../src/discord/request-v2.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { TEST_OWNER } from "./helpers/repos.ts";
 import { effectsStep, itemStep, taskStep } from "../src/runner/core-steps.ts";
-import { emit } from "../src/item/events.ts";
-import { loadItemRow } from "../src/data/item/index.ts";
+import { drainInbox, emit } from "../src/item/events.ts";
+import { loadItemRow, questionsOf } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
-import type { KindModule, RunEnd } from "../src/task/contract.ts";
-import { sessionDeps, TaskStoppedError } from "../src/task/session.ts";
+import type { CannotBlock, KindModule, RunEnd } from "../src/task/contract.ts";
+import { parseReport, sessionDeps, TaskStoppedError } from "../src/task/session.ts";
 import { StoppedError } from "../src/agents/call.ts";
 import { loadEvalFacts } from "../src/data/eval/index.ts";
 import { detect } from "../src/eval/detect.ts";
 import { queryDb } from "../src/db/query-db.ts";
+import { computeChecks } from "../src/health-checks.ts";
+
+/** The event inbox's rows, oldest first. */
+async function inboxRows(db: Db): Promise<{ id: number; tries: number; error: string | null }[]> {
+  const q = queryDb(db);
+  return (await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "tries", "error"]).orderBy("id"))).map((r) => ({ id: Number(r.id), tries: Number(r.tries), error: r.error }));
+}
 
 const START = "2026-12-01T08:00:00.000Z";
 const HEAD = "a".repeat(40);
@@ -116,6 +123,80 @@ test("a run whose end was written but whose event was lost still ends its task",
     assert.equal((await loadTask(db, task.id))?.state, "running");
     await taskStep(db, START, {}, { taskId: task.id });
     assert.notEqual((await loadTask(db, task.id))?.state, "running");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a do run that ends failed with a cannot of no detail asks a question with text, not a null one", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "do", scope: "push", pushes: true, instruction: "Fix the export", trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    // A run end written before do kept only a protected file's cannot: a rule whose text is its detail, and no detail.
+    const cannot = { rule: "human-review" } as CannotBlock;
+    assert.ok(await endRun(db, run.id, { end: "outcome", outcome: "failed", why: "the session stopped", result: { summary: "the session stopped" }, cannot }, { at: START }));
+    await taskStep(db, START, {}, { taskId: task.id });
+    assert.notEqual((await loadTask(db, task.id))?.state, "running");
+    // The question is asked with the run's why (the test PR has no accepted head, so its cause ends it again at once).
+    const question = (await questionsOf(db, item)).find((x) => x.kind === "cannot" && x.taskId === task.id);
+    assert.ok(question?.text, `no question with text: ${JSON.stringify(question)}`);
+    assert.match(question.text, /the session stopped/);
+    assert.deepEqual(await inboxRows(db), []);
+
+    // A do report's cannot other than a protected file with its detail ends as a plain failed try.
+    for (const text of ['{"outcome":"failed","summary":"x","cannot":{"rule":"lint-timeout"}}', '{"outcome":"failed","summary":"x","cannot":{"rule":"protected-file","detail":" "}}']) {
+      const parsed = parseReport(text);
+      assert.ok("report" in parsed, text);
+      const end = KINDS.do.end(task, parsed.report);
+      assert.ok(end.end === "outcome" && end.outcome === "failed" && !end.cannot, `${text}: ${JSON.stringify(end)}`);
+    }
+    const kept = parseReport('{"outcome":"failed","summary":"x","cannot":{"rule":"protected-file","detail":".github/workflows/ci.yml"}}');
+    assert.ok("report" in kept);
+    const end = KINDS.do.end(task, kept.report);
+    assert.ok(end.end === "outcome" && end.outcome === "failed" && end.cannot?.detail === ".github/workflows/ci.yml");
+  } finally {
+    await t.close();
+  }
+});
+
+test("an event the reducer keeps failing on stays one inbox row and shows in health", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: START }));
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: START });
+    assert.ok(await endRun(db, run.id, { end: "outcome", outcome: "nothing-to-do", result: { summary: "nothing to change" } }, { at: START }));
+    // Every application of the run's end fails: its history line is refused.
+    const raw = await t.open();
+    await raw.script("CREATE TRIGGER refuse_end BEFORE INSERT ON item_events WHEN NEW.kind = 'run-ended' BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    const coreInbox = async (nowMs: number) => (await computeChecks(db, nowMs)).find((c) => c.id === "core-inbox");
+    let tries = 0;
+    for (let i = 0; i < 3; i++) {
+      // The task step sends the lost end again, and the drain retries the row past its backoff.
+      await taskStep(db, START, {}, { taskId: task.id });
+      await drainInbox(db, "2999-01-01T00:00:00.000Z");
+      const rows = await inboxRows(db);
+      assert.equal(rows.length, 1, JSON.stringify(rows));
+      assert.ok(rows[0]!.tries > tries, `tries did not grow: ${JSON.stringify(rows)}`);
+      tries = rows[0]!.tries;
+    }
+    assert.equal((await loadTask(db, task.id))?.state, "running");
+    const now = Date.now();
+    assert.equal((await coreInbox(now))?.state, "warn");
+    const late = await coreInbox(now + 31 * 60_000);
+    assert.equal(late?.state, "fail");
+    assert.match(late?.text ?? "", /app#1/);
+    assert.match(late?.text ?? "", /refused/);
+
+    await raw.script("DROP TRIGGER refuse_end");
+    await taskStep(db, START, {}, { taskId: task.id });
+    assert.notEqual((await loadTask(db, task.id))?.state, "running");
+    assert.deepEqual(await inboxRows(db), []);
+    assert.equal((await coreInbox(Date.now()))?.state, "ok");
   } finally {
     await t.close();
   }

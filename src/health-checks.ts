@@ -68,6 +68,8 @@ export const THRESHOLDS = {
   /** A repo's reference shingle rebuild that has kept failing this long, or this many times in a row, turns its quote check off for real. */
   referenceRebuildFailingMs: 30 * 60_000,
   referenceRebuildFailures: 3,
+  /** An inbox event that has failed to apply since this long ago, still retrying or failed for good, fails health. */
+  inboxStuckFailMs: 30 * 60_000,
 } as const;
 
 export type CheckState = "ok" | "warn" | "fail";
@@ -744,6 +746,28 @@ async function corePassChecks({ db, f }: CheckCtx): Promise<Check[]> {
 }
 
 /**
+ * Events the reducer failed to apply (src/item/events.ts), waiting for their retry or failed for good, while the core is on: their
+ * item does not move until one applies or the sweep finds it. Warns while any is stored; fails once the oldest was stored over
+ * THRESHOLDS.inboxStuckFailMs ago. The text names its event, its item and its error.
+ */
+async function coreInboxCheck({ db, nowMs, f }: CheckCtx): Promise<Check[]> {
+  if (!f.core.on) return [];
+  const { count, oldest } = await (await import("./data/item/index.ts")).stuckInbox(db);
+  if (!count || !oldest) return [ok("core-inbox", "/pipeline", { group: "steps" })];
+  const e = oldest.event;
+  const item = e && "item" in e ? e.item : null;
+  const what = e ? `The ${e.kind} event${item ? ` on ${itemId(item)}` : " (a re-check)"}` : "An unreadable event";
+  const state = oldest.failedAt ? `failed for good after ${oldest.tries} tries, kept until new code` : `still retrying after ${oldest.tries} tr${oldest.tries === 1 ? "y" : "ies"}`;
+  const others = count > 1 ? `; ${count - 1} other event${count === 2 ? " is" : "s are"} not applied either` : "";
+  return [{
+    id: "core-inbox", state: nowMs - Date.parse(oldest.createdAt) > THRESHOLDS.inboxStuckFailMs ? "fail" : "warn", group: "steps", count, since: oldest.createdAt,
+    ...(item && { repo: item.repo }), to: item ? itemPath(item.repo, item.number) : "/pipeline",
+    text: `${what} has not been applied since ${oldest.createdAt.slice(11, 16)} UTC (${state}): ${clip(oldest.error ?? "no error recorded", 200)}${others}`,
+    brief: "An event was not applied to an item",
+  }];
+}
+
+/**
  * GitHub refuses the app's writes of the "AutoCraft merge" check (no Checks: write permission, or no installation on a repo): merges
  * in repos whose merge check is on wait for it (src/merge/check.ts). Ok again once a write of the check goes through.
  */
@@ -861,7 +885,7 @@ async function referenceHashesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

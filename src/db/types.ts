@@ -1365,6 +1365,7 @@ export interface ItemEventInbox {
   created_at: string;
   failed_at: string | null;
   error: string | null;
+  event_key: string | null;
 }
 
 export interface ItemEvents {
@@ -4173,7 +4174,7 @@ export const COLUMNS = {
   item_areas: ["repo", "number", "area", "source", "confidence", "list_version", "at"],
   item_changes: ["seq", "repo", "number"],
   item_embeddings: ["repo", "number", "model", "hash", "vec", "at"],
-  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error"],
+  item_event_inbox: ["id", "event", "tries", "next_at", "created_at", "failed_at", "error", "event_key"],
   item_events: ["id", "repo", "number", "at", "kind", "event_key", "actor", "via", "data", "state_before", "state_after", "line"],
   item_links: ["repo", "number", "on_repo", "on_number", "source", "head", "pin", "at", "hold"],
   item_notes: ["id", "repo", "number", "from_login", "to_login", "text", "at", "read_at"],
