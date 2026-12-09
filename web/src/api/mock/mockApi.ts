@@ -99,6 +99,7 @@ export function createMockApi(): Api {
         guildName: first ? "Glasswing Community" : "Open Tools Collective",
         name: `channel-${i + 1}`,
         watched: new URLSearchParams(location.search).get("inuse") === "1" && i === 3,
+        review: false,
         defaultRepo: null,
         category: i % 10 < 5 ? "Community" : "Development",
       };
@@ -120,6 +121,12 @@ export function createMockApi(): Api {
       setChannel(channelId, watched) {
         if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
         discord.channels.find((c) => c.channelId === channelId)!.watched = watched;
+        changed();
+        return wait(structuredClone(discord));
+      },
+      setChannelReview(channelId, review) {
+        if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
+        discord.channels.find((c) => c.channelId === channelId)!.review = review;
         changed();
         return wait(structuredClone(discord));
       },

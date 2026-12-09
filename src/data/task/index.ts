@@ -209,6 +209,25 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
 }
 
 /**
+ * The item's newest review (kind `review`, no post-merge or fix-check scope) that is queued or running, or that is done and did not
+ * fail at `head` (a pull request's head at the review's start; for an issue, whose `head` is null, any such done review); null with
+ * none. A cancelled review does not count. 1 statement.
+ */
+export async function reviewAtHead(db: Db, item: ItemKey, head: string | null): Promise<Task | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", item.repo).where("number", "=", item.number).where("kind", "=", "review")
+    .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check"])]))
+    .where((eb) => eb.or([
+      eb("state", "in", ["queued", "running"]),
+      eb.and([
+        eb("state", "=", "done"), eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]),
+        ...(head === null ? [] : [eb("head_at_start", "=", head)]),
+      ]),
+    ])).orderBy("id", "desc").limit(1), { label: "task.reviewAtHead" });
+  return r ? taskOf(r as TaskDbRow) : null;
+}
+
+/**
  * The consumers each pull request's newest full review that replied or asked a decision at the pull request's current head (the
  * mirror's) found the change breaks, by `repo#number`; a PR with no such review, or whose newest lists none, is absent, so a push
  * leaves no stale line. Only the newest review's result is read, and parsed only when it mentions `breaks`. 1 statement per chunk.

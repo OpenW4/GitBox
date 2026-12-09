@@ -104,22 +104,24 @@ export const threadName = (command: string, items: readonly ItemRef[]): string =
  * thread (one the bot follows, or any thread of a watched channel) is answered there, and the thread follows. Otherwise, when
  * anything ran and `threads` allows it (the bot's permissions in the channel, where known), a public thread is started on the
  * message and the answer posted in it; when that fails (`threadFailed` hears why) or is not tried, the answer is a plain reply,
- * which follows what ran. Never mentions anyone. `author`: the sender's keyed hash.
+ * which follows what ran. Never mentions anyone. `author`: the sender's keyed hash. `parentId`: the parent of a thread the message was
+ sent in, where the caller knows it and the channel is not watched (a thread of a review channel).
  */
 export async function answerAndFollow(db: Db, keys: DiscordKeys, rest: ThreadRest, o: {
   guildId: string; channelId: string; messageId: string; content: string; ran: readonly ItemRef[]; command: string; login: string; author: string; at: string;
-  threads: boolean; threadFailed?: (e: unknown) => void;
+  threads: boolean; threadFailed?: (e: unknown) => void; parentId?: string | null;
 }): Promise<{ id: string }> {
   const here = await followOf(db, keys, threadTarget(keys, o.channelId));
   const where = (await dc.loadWatchedChannels(db, [o.channelId])).get(o.channelId);
   const guildId = o.guildId || where?.guildId || "";
+  const parentId = where?.parentId ?? o.parentId ?? null;
   const keep = async (targetHash: string, channelHash: string, target: FollowTarget): Promise<void> =>
     await follow(db, keys, { targetHash, channelHash, target, author: o.author, items: o.ran, command: o.command, login: o.login, at: o.at });
   const reply = { content: o.content, allowed_mentions: { parse: [] }, message_reference: { message_id: o.messageId, fail_if_not_exists: false } };
-  if (here || where?.parentId) {
+  if (here || parentId) {
     const sent = await rest.createMessage(o.channelId, reply);
     const target: FollowTarget = here?.target ?? { kind: "thread", guildId, channelId: o.channelId, messageId: o.channelId };
-    await keep(threadTarget(keys, o.channelId), here?.channelHash ?? keys.hash("channel", where!.parentId!), target);
+    await keep(threadTarget(keys, o.channelId), here?.channelHash ?? keys.hash("channel", parentId!), target);
     return sent;
   }
   if (o.ran.length && o.threads) {
