@@ -227,7 +227,8 @@ function args(raw: unknown, spec: Record<string, Kind>, required: string[] = [])
     if (t === "head" && !HEAD.test(s)) throw new BadArgs(`"${k}" must be the full commit id get_item gave as head`);
     if ((t === "id" || t === "cursor" || t === "item") && (s.length > 300 || /[\0-\x1f]/.test(s))) throw new BadArgs(`"${k}" is not valid`);
     if (t === "text" && s.length > COMMAND_TEXT_MAX) throw new BadArgs(`"${k}" is ${s.length} characters, over the ${COMMAND_TEXT_MAX} characters a command takes`);
-    if (t === "intent" && (!s.trim() || s.length > SEMANTIC_QUERY_MAX)) throw new BadArgs(`"${k}" must be a text of 1 to ${SEMANTIC_QUERY_MAX} characters`);
+    // Counted in characters (code points), as the schema's maxLength counts them; a character is at most two UTF-16 units.
+    if (t === "intent" && (!s.trim() || s.length > 2 * SEMANTIC_QUERY_MAX || [...s].length > SEMANTIC_QUERY_MAX)) throw new BadArgs(`"${k}" must be a text of 1 to ${SEMANTIC_QUERY_MAX} characters`);
     if (t === "steer" && (!s.trim() || s.length > STEER_TEXT_MAX)) throw new BadArgs(`"${k}" must be a message of 1 to ${STEER_TEXT_MAX} characters`);
     if (t === "body" && Buffer.byteLength(s) > BODY_MAX_BYTES) throw new BadArgs(`"${k}" is larger than ${BODY_MAX_BYTES / 1000} KB`);
     out[k] = s;
@@ -1782,6 +1783,8 @@ async function findRelatedItems(env: McpEnv, raw: unknown): Promise<ToolResult> 
   if (repo !== undefined) await needVisible(env.db, req, repo);
   if (!env.vectors) throw new HttpError(503, NO_VECTORS);
   const hits = await semanticSearch(env.db, req, env.vectors, undefined, { hideQuietEverywhere: true });
+  // The search has no score threshold, so an empty answer for a repo none of whose items is embedded yet is no judgement on the intent.
+  if (!hits.length && repo !== undefined && !env.vectors.hasRepo(repo)) throw new HttpError(503, `No item of ${repo} is embedded yet, so it cannot be searched by meaning; try again once the embed step has run.`);
   const items = hits.map((h) => ({ item: refText(h), kind: h.kind, title: h.title, state: h.state, stateReason: h.stateReason, score: h.score }));
   const where = repo === undefined ? "the repositories you can see" : repo;
   const header = items.length

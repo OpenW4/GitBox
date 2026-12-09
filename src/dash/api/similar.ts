@@ -102,7 +102,7 @@ export type SemanticOptions = {
 export async function semanticSearch(db: Db, req: Req, index: VectorIndex, gate?: Semaphore, opts: SemanticOptions = {}): Promise<SimilarHit[]> {
   const repo = req.query.get("repo")?.trim();
   if (repo !== undefined) await needVisible(db, req, repo);
-  const q = (req.query.get("q") ?? "").trim().slice(0, SEMANTIC_QUERY_MAX);
+  const q = [...(req.query.get("q") ?? "").trim()].slice(0, SEMANTIC_QUERY_MAX).join("");
   if (!q) return [];
   await needVectors(db, index);
   const vector = await embedOne(index, q, "query", gate);
@@ -114,7 +114,7 @@ export async function semanticSearch(db: Db, req: Req, index: VectorIndex, gate?
   let hits: Hit[];
   if (repo === undefined) {
     const visible = new Set(await visibleRepos(db, req));
-    hits = (await index.nearest(db, vector, fetch)).filter((h) => visible.has(h.repo));
+    hits = await index.nearest(db, vector, fetch, undefined, visible);
   } else hits = await index.nearest(db, vector, fetch, undefined, repo);
   if (staff) return await describe(db, hits);
   const quiet = await loadQuiet(db, hits.map((h) => `${h.repo}#${h.number}`));
