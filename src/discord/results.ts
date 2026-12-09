@@ -7,13 +7,13 @@
 // later passes edit it in place, and post it anew only when Discord no longer has it (10008). A status change posts nothing.
 //
 // New posts only where a person must act or an item finished:
-//   - a question: the status line, the recommendation in one line, the blocking parts, the follow-ups (listed parts that do not
-//     block) as a count ("+8 follow-ups"), and a link button to the status comment on GitHub (to the item where none is known),
+//   - a question: the status line, the recommendation in one line, the blocking parts, the other planned parts, the follow-ups
+//     (listed parts that do not block) as a count ("+8 follow-ups"), and a link button to the status comment on GitHub (to the item where none is known),
 //     where the full parts list stays. It is keyed by a hash of the text it shows, not by the question: the same question asked
 //     again posts nothing, a changed one posts anew. A new link edits only the button.
 //   - a finish: the item's status line and link once it is merged or closed (not for an item that was finished when it was followed).
 //
-// Long questions: one whose short text (status line, recommendation, blocking parts and follow-up count) does not fit one message
+// Long questions: one whose short text (status line, recommendation, blocking and other planned parts and follow-up count) does not fit one message
 // gets a Haiku summary of its blocking parts (discord.result.haiku, on an Interactive slot); without a summary they are cut to
 // fit, with how many more are on GitHub. The text is kept in memory by its hash,
 // so a send that is tried again makes no new call.
@@ -177,11 +177,17 @@ function followUps(v: ItemView): string | null {
   const n = v.result!.parts.filter((p) => !p.major && p.state === "listed").length;
   return n ? (n === 1 ? t("+1 follow-up") : t("+{n} follow-ups", { n })) : null;
 }
-/** The question's text around its blocking parts: the status line and recommendation before, the count of the rest after. */
+/** The planned parts that do not block: made before the item goes on, so a recommendation that fixes them names them. */
+const plannedParts = (v: ItemView): ResultPart[] => v.result!.parts.filter((p) => !p.major && p.state === "planned");
+const plannedLines = (v: ItemView): string | null => {
+  const planned = plannedParts(v);
+  return planned.length ? [t("Also planned:"), ...planned.map(partLine)].join("\n") : null;
+};
+/** The question's text around its blocking parts: the status line and recommendation before, the planned parts and the count of the follow-ups after. */
 const questionText = (v: ItemView, blocking: string | null): string =>
-  [`**${v.key}** ${v.status}`, recLine(v.result!.rec), blocking, followUps(v)].filter((s): s is string => !!s).join("\n\n");
+  [`**${v.key}** ${v.status}`, recLine(v.result!.rec), blocking, plannedLines(v), followUps(v)].filter((s): s is string => !!s).join("\n\n");
 
-/** A question in Discord: the status line, the recommendation in one line, the blocking parts, and the follow-ups as a count; the full list is on GitHub. */
+/** A question in Discord: the status line, the recommendation in one line, the blocking parts, the other planned parts, and the follow-ups as a count; the full list is on GitHub. */
 export function shortResult(v: ItemView): string {
   const blocking = blockingParts(v);
   return questionText(v, blocking.length ? [t("Blocking:"), ...blocking.map(partLine)].join("\n") : null);

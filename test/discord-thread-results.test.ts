@@ -49,12 +49,12 @@ const at = (): string => new Date().toISOString();
  * Puts the item in `state` toward `goal`; with `q`, asks it a question recommending to fix `fix` and with those blocking parts. The
  * other parts are follow-ups (listed), `dropped` ones excepted; `retitle` changes their titles.
  */
-const put = async (number: number, state: State, o: { goal?: Goal; q?: { fix: number[]; blocking: number[]; dropped?: number[]; retitle?: string } } = {}): Promise<void> => {
+const put = async (number: number, state: State, o: { goal?: Goal; q?: { fix: number[]; blocking: number[]; planned?: number[]; dropped?: number[]; retitle?: string } } = {}): Promise<void> => {
   const item = { repo: REPO, number }, q = o.q;
   const row = (await loadItemRow(db, item))!;
   const parts = [1, 2, 3].map((n) => {
     const blocking = q?.blocking.includes(n) ?? false;
-    const state = q?.dropped?.includes(n) ? "dropped" as const : blocking || !q ? "planned" as const : "listed" as const;
+    const state = q?.dropped?.includes(n) ? "dropped" as const : blocking || !q || q.planned?.includes(n) ? "planned" as const : "listed" as const;
     return { n, title: blocking ? `Part ${n}` : `Part ${n}${q?.retitle ?? ""}`, source: "review" as const, blocking, state };
   });
   const goal = ["merged", "closed"].includes(state) ? null : o.goal ?? "review";
@@ -84,7 +84,7 @@ before(async () => {
   await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: REPO }]).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: REPO, owner: "storytold", visibility: "public" }]);
-  for (const n of [1, 2, 3, 4, 5, 6, 7]) {
+  for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
     await db.run(db.k.insertInto("items").values({ repo: REPO, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/${REPO}/pull/${n}` }));
   }
   await coreRows(db);
@@ -162,6 +162,16 @@ test("a question is posted once; asked again unchanged it posts nothing, changed
   assert.equal(questions().length, 4);
   await results.sync();
   assert.equal(questions().length, 4);
+});
+
+test("a planned part that does not block is shown in the question, a follow-up only counted", async () => {
+  await put(8, "working");
+  const { rest, results } = await followed([8]);
+  await results.sync();
+  await put(8, "asking", { q: { fix: [1, 2], blocking: [1], planned: [2] } });
+  await results.sync();
+  const post = rest.created.map((c) => text(c.body)).find((s) => s.includes(`${REPO}#8`) && s.includes("Part 1")) ?? "";
+  assert.ok(post.includes("Part 1") && post.includes("Part 2") && !post.includes("Part 3"), post);
 });
 
 test("a refused edit of the status message does not hold back a question, and is tried again", async () => {
