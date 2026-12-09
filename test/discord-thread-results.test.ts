@@ -8,7 +8,7 @@ import { insertQuestion, loadItemRow, openQuestion, withdrawQuestion, writeItemR
 import type { Goal, State } from "../src/item/contract.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { ThreadResults } from "../src/discord/results.ts";
-import { RestError, UNKNOWN_MESSAGE, type EditBody, type MessageBody } from "../src/discord/rest.ts";
+import { RestError, THREAD_ARCHIVED, UNKNOWN_MESSAGE, type EditBody, type MessageBody } from "../src/discord/rest.ts";
 import { follow, threadTarget } from "../src/discord/threads.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -29,8 +29,8 @@ class FakeRest {
   edits: { channelId: string; messageId: string; body: EditBody }[] = [];
   /** Message ids Discord no longer has. */
   gone = new Set<string>();
-  /** Message ids whose edit Discord refuses with another error (an archived thread). */
-  refuse = new Set<string>();
+  /** Message ids whose edit Discord refuses, with the error code. */
+  refuse = new Map<string, number>();
   async createMessage(channelId: string, body: MessageBody) {
     const id = `m${this.created.length + 1}`;
     this.created.push({ id, channelId, body });
@@ -38,7 +38,8 @@ class FakeRest {
   }
   async editMessage(channelId: string, messageId: string, body: EditBody) {
     if (this.gone.has(messageId)) throw new RestError(404, "Unknown Message", UNKNOWN_MESSAGE);
-    if (this.refuse.has(messageId)) throw new RestError(400, "Thread is archived", 50083);
+    const code = this.refuse.get(messageId);
+    if (code !== undefined) throw new RestError(403, "Refused", code);
     this.edits.push({ channelId, messageId, body });
   }
 }
@@ -187,8 +188,8 @@ test("a refused edit of the status message does not hold back a question, and is
   const results = new ThreadResults({ db, keys, rest, log: (l) => lines.push(l), summarize: async () => null, now: () => now });
   await results.sync();
   const status = rest.created[0]!;
-  // Discord refuses edits (an archived thread, say); a post still goes through.
-  rest.refuse.add(status.id);
+  // Discord refuses edits (missing permissions, say); a post still goes through.
+  rest.refuse.set(status.id, 50013);
   await put(7, "asking", { q: { fix: [1], blocking: [1] } });
   await results.sync();
   assert.equal(rest.created.length, 2, rest.created.map((c) => text(c.body)).join(" | "));
@@ -200,6 +201,30 @@ test("a refused edit of the status message does not hold back a question, and is
   await results.sync();
   assert.ok(rest.edits.some((e) => e.messageId === status.id));
   assert.equal(rest.created.length, 2);
+});
+
+test("a status change in an archived thread posts the status message anew, and later changes edit that one", async () => {
+  await put(8, "working");
+  const lines: string[] = [];
+  const channelId = `th${++thread}`;
+  await follow(db, keys, {
+    targetHash: threadTarget(keys, channelId), channelHash: keys.hash("channel", "c1"), target: { kind: "thread", guildId: "g1", channelId, messageId: `cmd${thread}` },
+    author: keys.hash("author", "u1"), items: [{ repo: REPO, number: 8 }], command: "review", login: "nora", at: at(),
+  });
+  const rest = new FakeRest();
+  const results = new ThreadResults({ db, keys, rest, log: (l) => lines.push(l), summarize: async () => null });
+  await results.sync();
+  const mine = () => rest.created.filter((c) => c.channelId === channelId);
+  const status = mine()[0]!;
+  rest.refuse.set(status.id, THREAD_ARCHIVED);
+  await put(8, "asking");
+  await results.sync();
+  assert.equal(mine().length, 2, "the status message is posted anew, which reopens the thread");
+  assert.deepEqual(lines, [], "an archived thread is no failure");
+  await put(8, "working");
+  await results.sync();
+  assert.equal(mine().length, 2);
+  assert.equal(rest.edits.filter((e) => e.channelId === channelId).at(-1)!.messageId, mine()[1]!.id);
 });
 
 test("a merge posts once, however the merged item's status changes after", async () => {

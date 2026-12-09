@@ -4,7 +4,7 @@
 // view(), never a runner, Task Runner owner or infrastructure detail ("Working: Reviewing the PR.", "Working: Queued to start." (a
 // task other than an update that no Task Runner has claimed, or whose call is held), "Waiting to start." (the label is not
 // repeated where the public form starts with it), "Merged."), with a link button per item. The first pass after a follow posts it;
-// later passes edit it in place, and post it anew only when Discord no longer has it (10008). A status change posts nothing.
+// later passes edit it in place, and post it anew only when Discord no longer has it (10008) or its thread is archived (50083; the new post reopens it). A status change posts nothing.
 //
 // New posts only where a person must act or an item finished:
 //   - a question: the status line, the recommendation in one line, the blocking parts, the other planned parts, the follow-ups
@@ -45,7 +45,7 @@ import { partLine, partsShown, type PartsShown } from "../prstatus/status.ts";
 import { commentStatuses } from "../public/status.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
-import { MISSING_ACCESS, RestError, UNKNOWN_CHANNEL, UNKNOWN_MESSAGE, type DiscordRest, type EditBody } from "./rest.ts";
+import { MISSING_ACCESS, RestError, THREAD_ARCHIVED, UNKNOWN_CHANNEL, UNKNOWN_MESSAGE, type DiscordRest, type EditBody } from "./rest.ts";
 import { parseResult, type ResultAsk, type ResultLine, type ResultPart } from "./result-ask.ts";
 import { followsOf, resultAad as sealAad, sendToFollow, statusAad, type Follow } from "./threads.ts";
 import { discordDetail, type DiscordDetail } from "./visibility.ts";
@@ -345,13 +345,14 @@ export class ThreadResults {
     this.#pending = pending;
   }
 
-  /** Edits a message of the target; false when Discord no longer has it (10008). */
+  /** Edits a message of the target; false when Discord no longer has it (10008) or its thread is archived (50083). */
   async #edit(f: Follow, messageId: string, body: EditBody): Promise<boolean> {
     try {
       await this.#d.rest.editMessage(f.target.channelId, messageId, body);
       return true;
     } catch (e) {
-      if (e instanceof RestError && e.code === UNKNOWN_MESSAGE) return false;
+      // Gone, or in an archived thread: the caller posts anew, which also reopens the thread.
+      if (e instanceof RestError && (e.code === UNKNOWN_MESSAGE || e.code === THREAD_ARCHIVED)) return false;
       throw e;
     }
   }
