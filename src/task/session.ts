@@ -698,8 +698,10 @@ async function seedOf(db: Db, task: Task, kind: KindModule, d: InputDeps): Promi
 /**
  * The seed of a try a restart cut off: the tree its workspace holds. A merge seed is a commit only AutoCraft's clone holds,
  * which the kind makes again at every try from fetchable parents: the try goes on only when the kind made that same commit
- * again (with its parents for the gate). Null when it made another (the default branch moved, CI tested another base): the
- * tree's commit can be neither fetched nor trusted, so the try starts again at the new seed.
+ * again (with its parents for the gate). The merge kinds keep the default head the run first merged (TaskRun.mergedDefault), so
+ * the same PR head makes the same commit again whatever the default branch did since. Null when the kind made another (the PR
+ * head in it moved, the pinned default head left the branch, CI tested another base): the tree's commit can be neither fetched
+ * nor trusted, so the try starts again at the new seed.
  */
 function resumedSeed(task: Task, kind: KindModule, head: string): (Seed & { ref: string }) | null {
   const s = kind.seed(task);
@@ -922,7 +924,8 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     // One statement reads what the run goes on with from where its job left it, and the item's and repo's rows its inputs read.
     await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId });
     const cut = await cutOff(db, task, run, deps, w, rows);
-    // The tree is the one the workspace was seeded at for this try, whatever the default branch did since.
+    // The tree is the one the workspace was seeded at for this try, whatever the default branch did since: a merge seed keeps
+    // the default head the run first merged, so only a moved PR head (or a pin gone from the branch) makes another one.
     const resumed = cut?.go ? resumedSeed(task, kind, cut.go.ws.head) : null;
     if (cut?.go && !resumed) {
       await withdrawRunCalls(db, cut.go.first && "adopt" in cut.go.first ? cut.go.first.adopt : null, cut.record, "the merge its workspace was seeded at could not be made again after the job restarted, so the try starts again");

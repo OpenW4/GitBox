@@ -1022,7 +1022,7 @@ export async function loadRun(db: Db, id: number): Promise<TaskRun | null> {
   return r ? runOf(r as RunDbRow) : null;
 }
 
-/** Records the default-branch head an open update run merged (TaskRun.mergedDefault). 1 statement. */
+/** Records the default-branch head an open merge run (update, conflict or ci-fix) merged (TaskRun.mergedDefault). 1 statement. */
 export async function pinMergedDefault(db: Db, runId: number, sha: string): Promise<void> {
   const q = queryDb(db);
   await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.task_runs").set({ merged_default: sha }).where("id", "=", runId).where("ended_at", "is", null))));

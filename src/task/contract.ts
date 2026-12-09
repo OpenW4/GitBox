@@ -667,7 +667,7 @@ export type TaskRun = {
   /** Turns that reported no cost (a turn its helper stopped); absent when every turn reported one. */
   costUnreported?: number;
   transcript: string | null;
-  /** The default-branch head an update run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
+  /** The default-branch head an update, conflict or ci-fix run pinned for its executions, which they merge again: set before the merge, replaced by the branch's tip when the branch no longer holds it; absent until the run's first execution. */
   mergedDefault?: string;
   /**
    * What the failing checks' logs a ci-fix run's session was given showed: the checks with no readable log, or null when a log
