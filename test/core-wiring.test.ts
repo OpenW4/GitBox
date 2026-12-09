@@ -112,6 +112,39 @@ test("an effect the reducer queued reaches GitHub through the core's writers", a
   }
 });
 
+test("a reply in several pieces is posted piece by piece in order; a resend after a failed piece posts only the pieces not yet posted", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const posted: string[] = [];
+    let failOn: string | null = "second piece";
+    const exec: Exec = async (_cmd, args, opts) => {
+      if (args.includes("--paginate")) {
+        // A resend's look for the earlier pieces by their markers.
+        const marker = /autocraft-effect:[^"]*?-->/.exec(args.join(" "))?.[0] ?? "";
+        const hit = posted.findIndex((b) => marker !== "" && b.includes(marker.replace(/\\"?$/, "")));
+        return { code: 0, stdout: hit >= 0 ? `${hit + 1} https://github.com/${TEST_OWNER}/app/pull/1#issuecomment-${hit + 1}\n` : "", stderr: "" };
+      }
+      if (!args.includes("comment")) return { code: 0, stdout: "[]", stderr: "" };
+      const input = opts?.input ?? "";
+      if (failOn && input.includes(failOn)) return { code: 1, stdout: "", stderr: "rate limited" };
+      posted.push(input);
+      return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/pull/1#issuecomment-${posted.length}\n`, stderr: "" };
+    };
+    installEffectWriters(coreWriters({ exec }));
+    await enqueue(db, [{ item, as: null, key: "reply:2", kind: "comment", body: "first piece", more: ["second piece", "third piece"], note: { kind: "reply", model: null } }], START);
+    await effectsStep(db, START);
+    assert.equal(posted.length, 1, "the pieces after a failed one are not posted");
+    assert.ok(posted[0]!.includes("first piece"));
+    failOn = null;
+    await effectsStep(db, new Date(Date.parse(START) + 24 * 3_600_000).toISOString());
+    assert.deepEqual(posted.map((b) => /first|second|third/.exec(b)?.[0]), ["first", "second", "third"], "each piece once, in order");
+  } finally {
+    installEffectWriters({});
+    await t.close();
+  }
+});
+
 test("a run whose end was written but whose event was lost still ends its task", async () => {
   const t = await testDatabase("", "sqlite");
   try {

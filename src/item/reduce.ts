@@ -19,6 +19,8 @@ import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, 
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
+import { commentPieces } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
 import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
@@ -1327,10 +1329,16 @@ function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; w
   return out;
 }
 
-/** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
+/**
+ * A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that
+ * asked. A body over GitHub's comment limit is one effect that posts it whole in several comments, one after the other
+ * (`more`: the pieces after the first; commentPieces). The body is scrubbed (src/runner/scrub.ts) before it is split, so a credential
+ * is hidden as a whole and no piece grows past its limit when it is posted.
+ */
 function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null }, body: string): void {
   const item = it.row.item;
-  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null } });
+  const [first, ...more] = commentPieces(scrub(body));
+  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null } });
   const to = task.trigger.replyTo;
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
     it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
@@ -1394,8 +1402,10 @@ function endsOwnReview(row: ItemRow): void {
 function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string, author: string): void {
   const item = it.row.item;
   const to = task.trigger.replyTo;
+  // A review over GitHub's comment limit is posted whole in several comments, one after the other (postReply).
+  const [first, ...more] = commentPieces(scrub(body));
   it.effects.push({
-    item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null },
+    item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null },
     own: { replyRef: to?.via === "discord" ? to.ref ?? null : null },
   });
 }

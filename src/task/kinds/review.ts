@@ -13,7 +13,7 @@ import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
 import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
-import { cleanLine, REVIEW_BODY_MAX, stripLinks } from "../review/post-format.ts";
+import { cleanLine, stripLinks } from "../review/post-format.ts";
 import { splitDiff } from "../review/diff.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
@@ -29,8 +29,10 @@ import { investigationOf, investigationRecommendation } from "../investigate.ts"
 export const FINDINGS_MAX = 30;
 export const OPTIONS_MAX = 4;
 const TITLE_CHARS = 200;
-const DETAIL_CHARS = 2000;
-const TEXT_CHARS = 1500;
+/** Model prose a result keeps (a finding's detail, the summary, recommendation and question text): well above what a model writes, so the post shows it whole. */
+export const PROSE_CHARS = 20_000;
+const DETAIL_CHARS = PROSE_CHARS;
+const TEXT_CHARS = PROSE_CHARS;
 const WHY_CHARS = 300;
 
 const scopeOf = (task: Task): ReviewScope => ((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
@@ -166,7 +168,7 @@ function commandsText(v: unknown): string | null {
  * The commands a report names, written as a maintainer would write them ("fix 3, then merge"); a list of such texts is read as
  * one. Null when the text is not plain commands, is only a yes, or is longer than the parser's own limit (COMMAND_TEXT_MAX, the
  * one a maintainer's commands have): the text is never cut, so an `implement:` or `plan:` reaches the next task whole or not at
- * all. Shortening is only for where the recommendation is shown (closingLine).
+ * all. The recommendation's text is shown whole (closingLine).
  */
 export function commandsFrom(v: unknown, repo: string): Command[] | null {
   const s = commandsText(v);
@@ -308,8 +310,8 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
 }
 
 function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?: number) => string): string {
-  if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text, 600) });
-  if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread, 600) });
+  if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text) });
+  if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
   if ((r.findings ?? []).some((f) => f.blocking)) return t("Recommendation: fix the blocking problems above before the merge.");
   // A pre-merge review's non-blocking findings in the PR's files are fixed in one fix-up before the merge (reduce.ts addFindings).
@@ -340,26 +342,20 @@ export function reviewPost(task: Task, r: TaskResult): string {
     : r.steeredTo ? t("Reviewed at {head}, with the commits pushed up to {to}.", { head: short(task.headAtStart), to: short(r.steeredTo) })
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
   const rec = closingLine(scope, r, clean);
-  const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`, 500)}`;
+  const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`)}`;
   const findings = r.findings ?? [];
   const blocking = findings.filter((f) => f.blocking), later = findings.filter((f) => !f.blocking);
   const both = blocking.length > 0 && later.length > 0;
   // An investigation names where the bug goes wrong, and the test that shows it.
   const inv = r.investigation;
   const cause = inv?.rootCause ? [
-    clean(t("Root cause: {text}", { text: inv.rootCause.text }), 600),
-    ...inv.rootCause.locations.map((l) => `- ${clean(`${l.file}:${l.line}${l.evidence ? `: ${l.evidence}` : ""}`, 500)}`),
-    ...(inv.test ? ["", clean(t("Failing test: {path}", { path: inv.test.path }), 300)] : []),
+    clean(t("Root cause: {text}", { text: inv.rootCause.text })),
+    ...inv.rootCause.locations.map((l) => `- ${clean(`${l.file}:${l.line}${l.evidence ? `: ${l.evidence}` : ""}`)}`),
+    ...(inv.test ? ["", clean(t("Failing test: {path}", { path: inv.test.path }))] : []),
   ] : [];
   const lists = [...cause, ...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Not blocking:")] : []), ...later.map(line)];
-  const kept: string[] = [];
-  let used = head.length + summary.length + foot.length + rec.length + 120;
-  for (const l of lists) {
-    if (used + l.length + 1 > REVIEW_BODY_MAX) { kept.push("- …"); break; }
-    kept.push(l);
-    used += l.length + 1;
-  }
-  return [restrictedLabel(task), head, summary, kept.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+  // Every line is posted whole; a body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply).
+  return [restrictedLabel(task), head, summary, lists.join("\n"), foot, rec].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -384,7 +380,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const scope = scopeOf(task);
   const repo = task.item.repo;
   const raw = report as SessionReport & Record<string, unknown>;
-  const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, 4000) : "";
+  const summary = typeof report.summary === "string" ? report.summary.trim().slice(0, PROSE_CHARS) : "";
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";

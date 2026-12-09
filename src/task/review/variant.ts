@@ -269,7 +269,7 @@ export function candidatesOf(v: unknown): Candidate[] {
     const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
     const cls = o.class === null ? null : text(o.class, 40) || undefined;
     out.push({
-      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 2000) : "", ...(file && { file }), ...(file && line && { line }),
+      title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, 20_000) : "", ...(file && { file }), ...(file && line && { line }),
       ...(evidence && { evidence }), ...(trigger && { trigger }), ...(lens && { lens }), ...(typeof o.introduced === "boolean" && { introduced: o.introduced }), ...(cls !== undefined && { class: cls }),
       ...(o.minor === true && { minor: true as const }),
     });

@@ -73,6 +73,14 @@ function verdictText(v: ViewInvestigation["investigation"]["verdict"]): string {
   }
 }
 
+/**
+ * The most characters of one model prose text of an investigation the status comment shows, and of all of an investigation's prose
+ * together: its fields keep up to 20,000 characters each (src/task/investigate.ts), and the comment has a size limit. The item page
+ * shows them whole.
+ */
+export const INVESTIGATION_PROSE_MAX = 1500;
+export const INVESTIGATION_PROSE_TOTAL = 10_000;
+
 /** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
 const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
 /** Model text as inline code: one line, with no backtick to end the span. */
@@ -85,14 +93,24 @@ const inline = (s: string): string => `\`${s.replace(/\s+/g, " ").trim().replace
  */
 export function investigationSection(v: ViewInvestigation): string {
   const inv = v.investigation;
+  // The prose is cut at INVESTIGATION_PROSE_MAX a text and INVESTIGATION_PROSE_TOTAL in all, in the order the blocks are built; a text
+  // with no room left shows as "…".
+  let left = INVESTIGATION_PROSE_TOTAL;
+  const fit = (s: string): string => {
+    const whole = prose(s), room = Math.min(INVESTIGATION_PROSE_MAX, left);
+    if (whole.length <= room) { left -= whole.length; return whole; }
+    left -= room;
+    const cut = whole.slice(0, room);
+    return `${/[\ud800-\udbff]$/.test(cut) ? cut.slice(0, -1) : cut}…`;
+  };
   const head = t("Bug investigation: {verdict}", { verdict: verdictText(inv.verdict) });
   const blocks = [
-    ...(inv.rootCause ? [[`**${t("Root cause:")}** ${prose(inv.rootCause.text)}`, ...inv.rootCause.locations.map((l) => `- ${inline(`${l.file}:${l.line}`)}${l.evidence ? ` ${prose(l.evidence)}` : ""}`)].join("\n")] : []),
-    ...(inv.fix ? [`**${t("Fix direction:")}** ${prose(inv.fix)}`] : []),
-    ...(inv.fixedBy ? [`**${t("Fixed by:")}** ${prose(inv.fixedBy)}`] : []),
-    ...(inv.reason ? [`**${t("Reason:")}** ${prose(inv.reason)}`] : []),
-    ...(inv.tried?.length ? [[`**${t("Tried:")}**`, ...inv.tried.map((s, i) => `${i + 1}. ${prose(s)}`)].join("\n")] : []),
-    ...(inv.question ? [`**${t("Question for the reporter:")}** ${prose(inv.question)}`] : []),
+    ...(inv.rootCause ? [[`**${t("Root cause:")}** ${fit(inv.rootCause.text)}`, ...inv.rootCause.locations.map((l) => `- ${inline(`${l.file}:${l.line}`)}${l.evidence ? ` ${fit(l.evidence)}` : ""}`)].join("\n")] : []),
+    ...(inv.fix ? [`**${t("Fix direction:")}** ${fit(inv.fix)}`] : []),
+    ...(inv.fixedBy ? [`**${t("Fixed by:")}** ${fit(inv.fixedBy)}`] : []),
+    ...(inv.reason ? [`**${t("Reason:")}** ${fit(inv.reason)}`] : []),
+    ...(inv.tried?.length ? [[`**${t("Tried:")}**`, ...inv.tried.map((s, i) => `${i + 1}. ${fit(s)}`)].join("\n")] : []),
+    ...(inv.question ? [`**${t("Question for the reporter:")}** ${fit(inv.question)}`] : []),
     ...inv.reproduction.flatMap((r) => [`**${t("Reproduction:")}** ${inline(r.command)}`, ...(r.output ? [codeBlock(r.output)] : [])]),
     ...(inv.test ? [`**${t("Failing test:")}** ${inline(inv.test.path)}, ${t("run with")} ${inline(inv.test.command)}`, codeBlock(inv.test.content), ...(inv.test.output ? [codeBlock(inv.test.output)] : [])] : []),
   ];

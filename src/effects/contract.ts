@@ -24,7 +24,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * authorization and never as AutoCraft; without one nothing is posted and the poster is told how to authorize where they asked
    * (`replyRef`, a Discord reply; null: nowhere).
    */
-  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; own?: { replyRef: string | null } }
+  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; own?: { replyRef: string | null }; more?: string[] }
   | { kind: "comment-edit"; commentId: string; body: string }
   /**
    * The one status comment per started item, edited when the state line changes. Set by the queue pass (absent on rows queued
@@ -76,7 +76,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * start (Carry.at), which tells one carry of the head from a later one.
    */
   | { kind: "carry-pr"; head: string; at: string; branch: string }
-  | { kind: "ask-author"; author: string; body: string }
+  | { kind: "ask-author"; author: string; body: string; more?: string[] }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }
   /**
