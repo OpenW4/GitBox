@@ -15,8 +15,9 @@ export const QUEUE_EXACT = 10;
 export type StatusText = { line: string; body: string };
 
 /**
- * What the item does with its parts, for their labels: `fix`, the parts the open question's fix commands name (every listed or
- * planned part for a fix-up); `merges`, a yes to it merges; `approved`, the item is approved for merge (mergeApproved). Plain data,
+ * What the item does with its parts, for their labels: `fix`, the parts the open question's fix commands name (for a fix-up, every
+ * planned part and every listed one without a placement: it leaves a part that belongs upstream to its follow-up); `merges`, a yes
+ * to it merges; `approved`, the item is approved for merge (mergeApproved). Plain data,
  * so a Discord result carries it.
  */
 export type PartsShown = { fix: number[]; approved: boolean; merges: boolean };
@@ -25,7 +26,7 @@ export function partsShown(v: Pick<View, "kind" | "goal" | "people" | "question"
   const runs = v.question?.yesRuns ?? [];
   const fixes = runs.filter((c) => c.word === "fix");
   const all = fixes.some((c) => c.parts === null);
-  const fix = all ? v.parts.filter((p) => p.state === "listed" || p.state === "planned").map((p) => p.n) : [...new Set(fixes.flatMap((c) => c.parts ?? []))];
+  const fix = all ? v.parts.filter((p) => (p.state === "listed" && !p.placement) || p.state === "planned").map((p) => p.n) : [...new Set(fixes.flatMap((c) => c.parts ?? []))];
   return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge") };
 }
 

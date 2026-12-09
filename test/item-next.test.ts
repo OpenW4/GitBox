@@ -404,6 +404,24 @@ describe("next() on a pull request", () => {
     assert.deepEqual(kept.recommendation, whole);
     assert.equal(kept.text, "Fix part 1 and 2, then merge.");
     assert.deepEqual(ask(whole, [...parts, part(6, true, { taskId: 30 })]).recommendation, whole);
+    // A drop beside the merge, by number or by title words, and a written-out fix: the blocking findings are fixed before the merge.
+    const only = [part(2, false), part(3, true), part(4, true)];
+    const mergeLast = (a: ReturnType<typeof ask>) => a.recommendation.at(-1)?.word === "merge";
+    const dropNumber = ask([{ word: "drop", part: 3 }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(dropNumber), [4]);
+    assert.ok(mergeLast(dropNumber));
+    const dropWords = ask([{ word: "drop", part: "Finding 3" }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(dropWords), [4], "a part dropped by its title words is not added to the fix");
+    const written = ask([{ word: "do", instructions: "fix the nil check", form: "push" }, { word: "merge", fullReview: false }], only);
+    assert.deepEqual(fixed(written), [3, 4]);
+    assert.ok(written.recommendation.findIndex((c) => c.word === "fix") < written.recommendation.findIndex((c) => c.word === "merge"));
+    // A merge that asks for a full review keeps it; a fix-up beside a numbered fix covers the parts already.
+    const reviewed = ask([{ word: "merge", fullReview: true }], only);
+    assert.deepEqual(reviewed.recommendation, [{ word: "fix", parts: [3, 4] }, { word: "merge", fullReview: true }]);
+    const fixUp: Command[] = [{ word: "fix", parts: null }, { word: "fix", parts: [3] }, { word: "merge", fullReview: false }];
+    const fixUpAsk = ask(fixUp, only);
+    assert.deepEqual(fixUpAsk.recommendation, fixUp);
+    assert.equal(fixUpAsk.text, "Fix part 1 and 2, then merge.");
   });
 
   test("a red-main PR's target failures count as red until fixed", () => {

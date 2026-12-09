@@ -128,6 +128,11 @@ test("a part the open question fixes carries no follow-up tag, in the comment an
   // A fix-up of an item nobody approved for merge leaves no part for later.
   const fixUp = statusText({ ...v, question: question([{ word: "fix", parts: null }]) }, o).line;
   assert.ok([1, 2, 3].every((n) => !tagged(fixUp, n)), fixUp);
+  // A fix-up never fixes a part that belongs upstream: on a merging question it keeps its follow-up tag.
+  const placed = [...parts, { ...parts[2]!, n: 4, title: "Finding 4", placement: { upstream: "craft-libs", issueIn: "upstream" as const } }];
+  const merging = { ...v, parts: placed, question: question([{ word: "fix", parts: null }, { word: "merge", fullReview: false }]) };
+  const withPlacement = statusText(merging, o).line;
+  assert.ok(tagged(withPlacement, 4) && !tagged(withPlacement, 3), withPlacement);
 });
 
 test("a question whose yes carries the pull request says so in the comment, not that the reader must say what to do", () => {
