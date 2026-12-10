@@ -9,6 +9,7 @@
 // github.com (the only host the mirror fetches from), belong to the owner of a tracked repo or of a hand-listed one, and be
 // public (the mirror fetches without credentials): a source's visibility is checked when a Cargo.lock first names it, and a
 // tracked repo whose `repos` row is private or internal is left out.
+import { saveHalving } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { normalizeRepo } from "../cratemirror/git.ts";
 import { loadMirrorSources, loadRepoToolchains, saveMirrorSources, saveRepoToolchains, type MirrorSources } from "../data/build/index.ts";
@@ -139,9 +140,15 @@ export async function refreshMirrorSources(db: Db, client: Querier, heads: Head[
   try {
     await readSources();
   } finally {
-    await saveMirrorSources(db, saves);
-    await saveRepoDeps(db, depRows, at);
-    await saveRepoToolchains(db, toolchainRows);
+    // A row the database rejects is logged and skipped, read again on the next poll; a failed save never hides a failed read.
+    const skipped = (what: string) => (r: { repo: string }, e: unknown) => log(`crate mirror: ${r.repo}: ${what} not stored: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    try {
+      await saveHalving(saves, (part) => saveMirrorSources(db, [...part]), skipped("git sources"));
+      await saveHalving(depRows, (part) => saveRepoDeps(db, [...part], at), skipped("dependencies"));
+      await saveHalving(toolchainRows, (part) => saveRepoToolchains(db, [...part]), skipped("toolchain"));
+    } catch (e) {
+      log(`crate mirror: saving the reads: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+    }
   }
   return due.length;
 

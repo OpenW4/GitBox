@@ -3,6 +3,7 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
+import { saveHalving } from "../async-seq.ts";
 import { readEnv } from "../github/read.ts";
 import { trackedNames } from "../repos.ts";
 import { ownerOf } from "../owners.ts";
@@ -187,7 +188,10 @@ export async function pollReleases(db: Db, fetcher: Fetcher = ghFetcher(db), now
     }
   };
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, order.length) }, worker));
-  await mirror.saveReleaseReadings(db, readings, new Date(now).toISOString());
+  // A reading the database rejects is logged and skipped; the other repos' readings are stored.
+  await saveHalving(readings, (part) => mirror.saveReleaseReadings(db, [...part], new Date(now).toISOString()), (r, e) => {
+    log(`releases: ${r.repo}: not stored: ${String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 200)}`);
+  });
   const read = readings.length;
   await mirror.saveSyncState(db, { releases_offset: repos.length ? (offset + next) % repos.length : 0, releases_polled_at: new Date(now).toISOString() });
   try {

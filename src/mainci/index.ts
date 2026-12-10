@@ -185,12 +185,23 @@ const rowOf = (h: Head, state: MainCiState): MainHead => ({
   checks: JSON.stringify(h.checks), committed_at: h.committedAt, headline: h.headline,
 });
 
-/** Reads `heads` (stored heads no longer the tip) again from GitHub, REPOS_PER_QUERY to a query; a head that cannot be read is left out and logged. */
-async function readAgain(client: Querier, heads: readonly { repo: string; head_sha: string; branch: string }[], log: (line: string) => void): Promise<Head[]> {
+/**
+ * Reads `heads` (stored heads no longer the tip) again from GitHub, REPOS_PER_QUERY to a query; a head that cannot be read is left
+ * out and logged. `unasked`: the heads of a query that failed as a whole (`repo@sha`), which GitHub said nothing about.
+ */
+async function readAgain(client: Querier, heads: readonly { repo: string; head_sha: string; branch: string }[], log: (line: string) => void): Promise<{ read: Head[]; unasked: Set<string> }> {
   const read: Head[] = [];
+  const unasked = new Set<string>();
   for (let i = 0; i < heads.length; i += REPOS_PER_QUERY) {
     const part = heads.slice(i, i + REPOS_PER_QUERY);
-    const answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), h.repo, h.head_sha)));
+    let answers: Awaited<ReturnType<typeof perAlias>>;
+    try {
+      answers = await perAlias(client, part.map((h) => headField(ownerOf(h.repo), h.repo, h.head_sha)));
+    } catch (e) {
+      log(`main-ci: re-read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
+      for (const h of part) unasked.add(`${h.repo}@${h.head_sha}`);
+      continue;
+    }
     part.forEach((h, j) => {
       const a = answers[j]!;
       if (!("node" in a)) {
@@ -202,8 +213,14 @@ async function readAgain(client: Querier, heads: readonly { repo: string; head_s
       read.push({ repo: h.repo, branch: h.branch, sha: h.head_sha, committedAt: t.committedDate ?? null, headline: t.messageHeadline ?? null, checks: checksOf(t), cancelled: cancelledOf(t) });
     });
   }
-  return read;
+  return { read, unasked };
 }
+
+/**
+ * Heads read again that were stored red and whose failing tests could not be read yet (recordMainFailures), by `repo@sha`, with
+ * when that was first tried: each poll tries again, until the read ends or UNREAD_BOUND_MS passes. A restart forgets them.
+ */
+const unreadRed = new Map<string, { repo: string; sha: string; since: number }>();
 
 /**
  * Reads the default-branch heads of the synced repos (or of `only`) and stores them. Stored heads of those repos that are not the
@@ -225,7 +242,8 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
   // The time the read started: a head counts as newer than what was read from GitHub before that.
   const tipsAt = new Date().toISOString();
   const tips: Head[] = [];
-  // A failed read keeps the tips read before it, which are stored, and fails the poll after that: it is not counted as done.
+  // A failed read keeps the tips read before it, which are stored and sent on like any others, and fails the poll at its end:
+  // it is not counted as done.
   let failed: { e: unknown } | null = null;
   for (let i = 0; i < repos.length; i += REPOS_PER_QUERY) {
     const chunk = repos.slice(i, i + REPOS_PER_QUERY);
@@ -239,12 +257,7 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
   // Older heads whose checks still ran: read again on their own, never as the tip (no mirror sources, no warm build).
   const due = recheckFrom(inputs.running, tips.map((h) => ({ repo: h.repo, sha: h.sha })), RECHECK_PER_REPO, skip);
   const rereadAt = new Date().toISOString();
-  let reread: Head[] = [];
-  try {
-    reread = await readAgain(client, due, log);
-  } catch (e) {
-    log(`main-ci: re-read: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
-  }
+  const { read: reread, unasked } = await readAgain(client, due, log);
   const states = await saveMainCiPoll(db, {
     tips: tips.map((h) => rowOf(h, stateOf(h, inputs.optional, inputs.ours, false))), tipsAt,
     rereads: reread.map((h) => rowOf(h, stateOf(h, inputs.optional, inputs.ours, true))), rereadAt,
@@ -253,6 +266,8 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
   const red: { repo: string; sha: string }[] = [];
   for (const h of due) {
     const key = `${h.repo}@${h.head_sha}`;
+    // A head of a query that failed as a whole was not asked: no backoff, the next poll asks again.
+    if (unasked.has(key)) continue;
     const state = states.get(key);
     if (state === undefined || state === "running") {
       const reads = (fruitless.get(key)?.reads ?? 0) + 1;
@@ -269,17 +284,22 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
     log(`crate mirror: git sources: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
   }
   // A head that turned red is never the settled tip, so the event emitter never reads its failures: without them a comparison against it stays unknown.
-  if (red.length && inputs.coreV2) {
-    const { recordMainFailures } = await import("./no-new.ts");
-    for (const h of red) {
+  // One whose logs cannot be read yet is tried again on each poll, as the emitter does for a settled red tip, up to UNREAD_BOUND_MS.
+  if (inputs.coreV2) for (const h of red) if (!unreadRed.has(`${h.repo}@${h.sha}`)) unreadRed.set(`${h.repo}@${h.sha}`, { ...h, since: nowMs });
+  if (unreadRed.size && inputs.coreV2) {
+    const { recordMainFailures, UNREAD_BOUND_MS } = await import("./no-new.ts");
+    for (const [key, h] of unreadRed) {
+      if (nowMs - h.since > UNREAD_BOUND_MS) {
+        unreadRed.delete(key);
+        continue;
+      }
       try {
-        await recordMainFailures(db, gh, h.repo, h.sha, new Date(nowMs));
+        if ((await recordMainFailures(db, gh, h.repo, h.sha, new Date(nowMs))) !== "unread") unreadRed.delete(key);
       } catch (e) {
         log(`main-ci: re-read: failures of ${h.repo}@${h.sha.slice(0, 8)}: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
       }
     }
   }
-  if (failed) throw failed.e;
   // The item core's re-check of each default branch that settled (opens or closes its red-main PR); nothing while it is off.
   if (inputs.coreV2) {
     try {
@@ -291,6 +311,8 @@ export async function pollMainCi(db: Db, client: Querier, only?: string, log: (l
   // A new head, or a new toolchain image of the warm producer, queues the repo's warm build.
   const warm = await warmPass(db, { log });
   log(`main-ci: ${tips.length} heads of ${repos.length} repos${warm ? `; ${warm} warm build${warm === 1 ? "" : "s"} queued` : ""}`);
+  // A failed tips read fails the poll only after the repos read before it had their events and warm builds.
+  if (failed) throw failed.e;
   return { repos: repos.length, heads: tips.length };
 }
 
