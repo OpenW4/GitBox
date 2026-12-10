@@ -48,9 +48,6 @@ type Chunk = { job_id: number; seq: number; start: number; next_start: number; c
 /** The longest a copy reads and scrubs logs before it lets the event loop turn. */
 const TURN_MS = 20;
 
-/** Log writes of this process, one after another: a copy never reads a file while an earlier copy of it is being written. */
-let queue: Promise<void> = Promise.resolve();
-
 /**
  * Chunk numbers each run of a job has: claim N numbers its chunks from N * RUN_SEQS + 1. A run that gave the job up (parked,
  * or lost its lease) still writes its last chunk while the next run, in another process, writes its first, and neither
@@ -64,29 +61,26 @@ const RUN_SEQS = 2 ** 32;
 const SKIP_AFTER_FAILURES = 3;
 
 /**
- * Copies one run's log file into job_log_chunks. One per running job, in the process that claimed it; written by `copyLogs`.
+ * Copies one run's log file into job_log_chunks. One per running job, in the host that claimed it; written by `JobLogs.copy`.
  * `epoch` is the run's claim number (claimJob; 0 for a run without a lease, which never resumes).
  */
 export class JobLogCopy {
   readonly job: number;
-  #path: string;
-  #epoch: number;
+  readonly path: string;
+  readonly epoch: number;
   #offset = 0;
   #seq: number;
   #kept: { seq: number; bytes: number }[] = [];
   #resuming: boolean;
-  /** The file's size when the run started: a stored log that ends past it was copied from another file. */
-  #sizeAtOpen: number;
   #lastAt = 0;
   #failures = 0;
 
   private constructor(job: number, path: string, epoch: number, resuming: boolean) {
     this.job = job;
-    this.#path = path;
-    this.#epoch = epoch;
+    this.path = path;
+    this.epoch = epoch;
     this.#seq = epoch * RUN_SEQS;
     this.#resuming = resuming;
-    this.#sizeAtOpen = resuming ? readRange(path, (s) => s)?.size ?? 0 : 0;
   }
 
   /** A resumed run goes on after what the table holds of the job, read at its first copy (`resume`). */
@@ -99,16 +93,22 @@ export class JobLogCopy {
     return new JobLogCopy(job, path, epoch, resumed);
   }
 
+  /** Where the next chunk starts in the file. */
+  get offset(): number {
+    return this.#offset;
+  }
+
   /**
-   * Starts after what earlier runs of the job stored, when the file held it as the run started; a file that was shorter is
-   * another file (a new disk), copied from its start. Read at the first copy, so it follows an earlier run's last copy in this process.
+   * Goes on after what earlier runs of the job stored (`cursor`), copying the file from `start`: where an earlier run of the
+   * job copied it to (JobLogs), or its start. A file shorter than `start` is another file, copied from its start.
    */
-  resume(cursor: LogCursor | undefined): void {
+  resume(cursor: LogCursor | undefined, start: number): void {
     this.#resuming = false;
+    const size = readRange(this.path, (s) => s)?.size ?? 0;
+    this.#offset = start <= size ? start : 0;
     if (!cursor) return;
-    this.#offset = cursor.lastNextStart <= this.#sizeAtOpen ? cursor.lastNextStart : 0;
     this.#kept = [...cursor.kept];
-    this.#seq = Math.max(this.#epoch * RUN_SEQS, this.#kept.at(-1)?.seq ?? 0);
+    this.#seq = Math.max(this.epoch * RUN_SEQS, this.#kept.at(-1)?.seq ?? 0);
   }
 
   /** The next chunk: the new whole lines (with `final`, a last partial line too), scrubbed; null when nothing is new or it is not yet time. */
@@ -117,7 +117,7 @@ export class JobLogCopy {
     if (!final && nowMs - this.#lastAt < JOB_LOG_FLUSH_MS) return null;
     this.#lastAt = nowMs;
     // More new text than the cap keeps: only its end is read.
-    const r = readRange(this.#path, (size) => Math.max(this.#offset, size - JOB_LOG_KEEP_BYTES));
+    const r = readRange(this.path, (size) => Math.max(this.#offset, size - JOB_LOG_KEEP_BYTES));
     if (!r || !r.buf.length) return null;
     let buf = r.buf;
     if (r.start > this.#offset) buf = buf.subarray(buf.indexOf(10) + 1);
@@ -162,18 +162,52 @@ export class JobLogCopy {
   }
 }
 
+/** Jobs a host remembers the log file and offset of, oldest dropped first. */
+const COPIED_KEPT = 10_000;
+
 /**
- * Copies the new lines of `copies` in one INSERT (and, for the jobs past the cap, one DELETE), after the copies queued
- * before it. `final` copies everything now, partial last lines too, whatever the time since the last copy.
+ * The log copies of one job host: they run one after another, so a copy never reads a file while an earlier copy of it is
+ * being written. It remembers per job the file its last copy read and how far, so a resumed run on that file goes on after
+ * what this host copied of it, and a run on any other file (another host's run before, or a new disk) copies its file from
+ * the start; no text of either is lost or stored twice.
  */
-export function copyLogs(db: Db, copies: JobLogCopy[], final = false): Promise<void> {
-  const run = queue.then(async () => {
-    const nowMs = Date.now();
+export class JobLogs {
+  #queue: Promise<void> = Promise.resolve();
+  #copied = new Map<number, { path: string; offset: number }>();
+
+  /**
+   * Copies the new lines of `copies` in one INSERT (and, for the jobs past the cap, one DELETE), after the copies queued
+   * before it. `final` copies everything now, partial last lines too, whatever the time since the last copy.
+   */
+  copy(db: Db, copies: JobLogCopy[], final = false): Promise<void> {
+    const run = this.#queue.then(() => this.#copy(db, copies, final));
+    this.#queue = run.catch(() => { /* the caller sees the failure; the next copy reads the lines again */ });
+    return run;
+  }
+
+  async #copy(db: Db, copies: JobLogCopy[], final: boolean): Promise<void> {
     const resuming = copies.filter((c) => c.resuming);
     if (resuming.length) {
       const cursors = await loadLogCursors(db, resuming.map((c) => c.job));
-      for (const c of resuming) c.resume(cursors.get(c.job));
+      for (const c of resuming) {
+        const copied = this.#copied.get(c.job);
+        c.resume(cursors.get(c.job), copied?.path === c.path ? copied.offset : 0);
+      }
     }
+    try {
+      await this.#store(db, copies, final);
+    } finally {
+      for (const c of copies) {
+        if (c.resuming) continue;
+        this.#copied.delete(c.job);
+        this.#copied.set(c.job, { path: c.path, offset: c.offset });
+        if (this.#copied.size > COPIED_KEPT) this.#copied.delete(this.#copied.keys().next().value!);
+      }
+    }
+  }
+
+  async #store(db: Db, copies: JobLogCopy[], final: boolean): Promise<void> {
+    const nowMs = Date.now();
     // Reading and scrubbing the new text of every running job can take long: the event loop turns between jobs every TURN_MS.
     const chunks: { copy: JobLogCopy; n: Chunk }[] = [];
     let since = performance.now();
@@ -226,9 +260,7 @@ export function copyLogs(db: Db, copies: JobLogCopy[], final = false): Promise<v
     const drops = [...stored, ...notes].flatMap(({ copy, n }) => { const upTo = copy.wrote(n); return upTo ? [{ job: copy.job, upTo }] : []; });
     if (drops.length) await dropLogChunks(db, drops);
     if (!stored.length) throw error;
-  });
-  queue = run.catch(() => { /* the caller sees the failure; the next copy reads the lines again */ });
-  return run;
+  }
 }
 
 /** Stored log text is kept this long, apart from the job rows (pruneJobs keeps those 10 years). */

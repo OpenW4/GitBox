@@ -134,11 +134,10 @@ const runningStateOf = (r: { id: number; cancel_requested_at: string | null; err
   ({ id: r.id, cancel_requested_at: r.cancel_requested_at, error: r.error, started_at: r.started_at, queued: Number(r.remote_queued) === 1, lastLeaseAt: r.last_lease === null ? null : Number(r.last_lease) });
 
 /** The log chunks stored so far, per job, as a resumed job's log copy goes on from them. */
-function logCursorsOf(chunks: readonly { job_id: number; seq: number | bigint; next_start: number | bigint; bytes: unknown }[]): Map<number, LogCursor> {
+function logCursorsOf(chunks: readonly { job_id: number; seq: number | bigint; bytes: unknown }[]): Map<number, LogCursor> {
   const logCursors = new Map<number, LogCursor>();
   for (const c of chunks) {
-    const cur = logCursors.get(c.job_id) ?? { lastNextStart: 0, kept: [] };
-    cur.lastNextStart = Number(c.next_start);
+    const cur = logCursors.get(c.job_id) ?? { kept: [] };
     cur.kept.push({ seq: Number(c.seq), bytes: Number(c.bytes) });
     logCursors.set(c.job_id, cur);
   }
@@ -174,7 +173,7 @@ export async function loadRunningStates(db: Db, ids: readonly number[], nowMs: n
 export async function loadLogCursors(db: Db, ids: readonly number[]): Promise<Map<number, LogCursor>> {
   if (!ids.length) return new Map();
   const q = queryDb(db);
-  return logCursorsOf(await q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
+  return logCursorsOf(await q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", octets(db, "chunk").as("bytes")])
     .where(kx.inList(db, "job_id", [...ids], "bigint")).orderBy("job_id").orderBy("seq")));
 }
 
