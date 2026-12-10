@@ -16,7 +16,7 @@ import { repoDocsFor } from "../sandbox/repo-docs.ts";
 import { DISCUSSION_QUERY, fitDiscussion, liveEntries, mirrorEntries, type LivePr, type Writers } from "./review/discussion.ts";
 import {
   addGateRecord, bindTaskSession, recordTurn, earlierTasks, earlierTries, endSessionRow, insertSession, liveSession, liveSessions, liveTasksMany, loadPassRecord, loadSteerRecord, loadTask, loginCutsOf, markStop, noteRun,
-  runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
+  noteRunIfRunning, runsOf, savePassRecord, sessionsOf, stopsOfRuns, taskStops, beginStage, endStage, loadStage, loadStagesOf, restartStage,
 } from "../data/task/index.ts";
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
@@ -98,6 +98,11 @@ export type TurnRequest = {
   prompt: string; resume: string | null; readOnly: boolean; adopt?: string;
   /** The prompt of the fresh call a resumed turn falls back to when its session's runner never takes the resume (`prompt` continues a session; this one starts it). */
   fresh?: string; queued?: (callId: string) => Promise<void>;
+  /**
+   * Notes the call on the run as `queued` does, in the statement that checks that the task still runs, so the turn reads the task
+   * after queueing only when it returns false (the task stopped, or the run ended). A turn that takes it calls it in place of `queued`.
+   */
+  noted?: (callId: string) => Promise<boolean>;
   /** Added to the prompt of the fresh call a turn taken back (`adopt`) falls back to, when that prompt does not hold it already. */
   freshNote?: string;
   /**
@@ -1421,6 +1426,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     again.push(freshText);
   };
   const queued = async (callId: string): Promise<void> => await noteRun(db, run.id, { callId });
+  const noted = async (callId: string): Promise<boolean> => await noteRunIfRunning(db, run.id, { callId });
   // The task's runs as the run keeps them, or read when it keeps none.
   const taskRuns = async (): Promise<readonly TaskRun[]> => c.deps.rows?.runs() ?? await runsOf(db, task.id);
   // The stage's result, first in the journal, then in the run's gate records (addGateRecord keeps one record per turn and commit,
@@ -1519,7 +1525,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     // The item's code runs in the pod between turns and could rewrite the maintainers' documents, so they are written again.
     if (n > 0 && c.docs.length) await c.w.placeInputs(db, ws, c.input, c.docs);
     const r = await c.deps.turn({
-      db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
+      db, session, task, run, workspace: ws, prompt, resume, readOnly, queued, noted, ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
       ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
       ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again.join("\n\n")}` }),
@@ -1734,16 +1740,21 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       if (e instanceof BuildError && e.status === 409) throw new InfraError("workspace", e.message, { cause: e });
       throw e;
     }
-    return await checked(id);
-  };
-  // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops.
-  const checked = async (id: number): Promise<number> => {
-    if (await withdrawIfStopped(db, o.task.id, id)) throw new TaskStoppedError(o.task.id, (await loadTask(db, o.task.id))?.state ?? null);
     return id;
+  };
+  // A cancel between the try's last check and this queue did not see the call: it is withdrawn here, and the try stops. A turn
+  // that notes its call with `noted` checks the task in that statement, and reads it only when the note was refused.
+  const checked = async (id: number): Promise<void> => {
+    if (await withdrawIfStopped(db, o.task.id, id)) throw new TaskStoppedError(o.task.id, (await loadTask(db, o.task.id))?.state ?? null);
   };
   const queued = async (parent: string | null, prompt?: string): Promise<number> => {
     const n = await queue(parent, prompt);
-    await o.queued?.(String(n));
+    if (o.noted) {
+      if (!(await o.noted(String(n)))) await checked(n);
+    } else {
+      await checked(n);
+      await o.queued?.(String(n));
+    }
     return n;
   };
   let id: number, out: CallOutcome;

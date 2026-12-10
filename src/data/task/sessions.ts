@@ -108,6 +108,18 @@ export async function noteRun(db: Db, runId: number, p: RunNote): Promise<void> 
   await retryRows(db, () => atomically(db, 1, async () => await q.run(stmt)));
 }
 
+/**
+ * noteRun while the run's task still runs: false, noting nothing, when the task no longer runs or the run has ended. The check
+ * and the note are one statement.
+ */
+export async function noteRunIfRunning(db: Db, runId: number, p: RunNote): Promise<boolean> {
+  const stmt = runNote(db, runId, p);
+  if (!stmt) return false;
+  const q = queryDb(db);
+  const guarded = stmt.where((eb) => eb(eb.selectFrom("main.tasks").select("state").whereRef("main.tasks.id", "=", "main.task_runs.task_id"), "=", "running")).returning("id");
+  return !!(await retryRows(db, () => atomically(db, 1, async () => await q.get(guarded))));
+}
+
 type RunNote = { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
 
 /** The statement of noteRun; null when `p` notes nothing. */
