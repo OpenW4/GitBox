@@ -735,7 +735,9 @@ export async function runJev(db: Db, runId: string, items: Item[], width?: numbe
       if (limited) { out.limited.push(item); return; }
       const ref = refOf(item), extra = extras?.get(ref) ?? {};
       const mine: UsageRow[] = [];
-      const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc, available: async () => up && !limited, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && (limited || !(up = await jevAvailable(db))) } });
+      // Only this item's own 429 drops its usage row: a call of the chunk that was billed but gave no valid verdict keeps its row.
+      let rateLimited = false;
+      const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc: (p) => { onJevProc(p); if (jevStatus(p.stderr) === "429") rateLimited = true; }, available: async () => up && !limited, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && (rateLimited || !(up = await jevAvailable(db))) } });
       for (const row of mine) sinkUsage.push(...splitUsage(row, item, extra, r.ok ? r.value : null));
       if (r.ok) {
         verdicts.push({ v: r.value.verdict, ...(hashes?.has(ref) && { hash: hashes.get(ref)! }) });

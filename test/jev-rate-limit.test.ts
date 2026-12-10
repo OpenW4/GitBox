@@ -10,7 +10,7 @@ import { jevPass } from "../src/runner/classify.ts";
 import type { StepContext } from "../src/runner/steps.ts";
 import { runTiered } from "../src/agents/step.ts";
 import { PRIORITY } from "../src/agents/steps.ts";
-import { JEV_RATE_LIMIT_KEY, jevAvailable, jevRateLimit, jevRateLimitedUntil, markJevRateLimited } from "../src/agents/jev.ts";
+import { JEV_RATE_LIMIT_KEY, jevAvailable, jevRateLimit, jevRateLimitedUntil, jevRetryAfterMs, jevRetryAt, markJevRateLimited } from "../src/agents/jev.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
@@ -93,6 +93,7 @@ test("priority leaves items Jev rate-limited for a later pass instead of asking 
     const t = await runTiered(db, PRIORITY, todo, { jevWidth: 1 });
     assert.equal(calls, 1, "no retry and no further item after the 429");
     assert.equal(t.asked.size + t.skipped.size + t.alone.size + t.haiku.size, 0, "no item went to Haiku");
+    assert.deepEqual([...t.held].sort(), ["a#1", "a#2"], "both items are recorded as held by the wait");
     assert.ok(await jevRateLimitedUntil(db) !== null, "without Retry-After the backoff wait runs");
   } finally { restore(); }
   // The wait is over.
@@ -104,6 +105,23 @@ test("priority leaves items Jev rate-limited for a later pass instead of asking 
     assert.deepEqual([...t.jev.keys()].sort(), ["a#1", "a#2"]);
     assert.ok([...t.jev.values()].every((v) => v !== null));
   } finally { restore(); }
+});
+
+test("a Retry-After beyond any date is capped, and parallel 429s keep the longest wait", async () => {
+  const db = await fresh();
+  const t0 = Date.parse("2026-12-10T01:40:00Z");
+  const huge = await markJevRateLimited(db, 8.7e15, t0);
+  assert.ok(Date.parse(huge.until) > t0 && Date.parse(huge.until) - t0 <= 24 * 3_600_000, "the wait is capped, not a RangeError");
+  assert.equal(jevRetryAfterMs("jev: API error status=429 (retry-after: 99999999999999999999)", t0) !== null, true);
+  const other = await fresh();
+  await Promise.all([markJevRateLimited(other, 600_000, t0), markJevRateLimited(other, 5_000, t0), markJevRateLimited(other, 60_000, t0)]);
+  assert.equal(Date.parse((await jevRateLimit(other))!.until), t0 + 600_000, "a shorter wait written later does not replace the longer one");
+});
+
+test("the retry time names its date when it is not today", () => {
+  const t0 = Date.parse("2026-12-10T23:00:00Z");
+  assert.ok(!/\d{4}-\d\d-\d\d/.test(jevRetryAt(t0 + 1000, t0)));
+  assert.ok(/2026-12-11/.test(jevRetryAt(t0 + 2 * 3_600_000, t0)));
 });
 
 test("the backoff grows with each rate-limited period in a row, and parallel 429s within one wait do not grow it", async () => {

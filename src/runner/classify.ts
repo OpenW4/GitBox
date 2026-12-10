@@ -53,7 +53,7 @@ const tally = (ctx: StepContext): Tally => {
   return { sent: (n) => void (asked += n), answered: (pass, n) => { byPass.set(pass, n); ctx.handled(total()); }, asked: () => asked };
 };
 
-/** True while the job may start another chunk: the first chunk of the job always runs, so every job moves the backlog; after it, until the time slice is used. */
+/** True while the job may start another chunk: the first chunk of the job runs (so a job moves the backlog, unless Jev's rate-limit wait ends the pass before it, see jevPass); after it, until the time slice is used. */
 const sliceGuard = (ctx: StepContext): (() => Promise<boolean>) => {
   let first = true;
   return async () => {
@@ -72,10 +72,18 @@ export type JevPassResult = { done: Set<string>; limitedUntil?: number } & JevEx
 /** Longest single sleep of a rate-limit wait, so a cancel is seen within it. */
 const WAIT_STEP_MS = 5_000;
 
-/** Sleeps until `untilMs`, calling `show` at each step (progress lines are throttled); false when the job was cancelled meanwhile. */
-async function sleepUntil(untilMs: number, cancelled: () => Promise<boolean>, show: () => Promise<void>): Promise<boolean> {
+/**
+ * Sleeps until `untilMs`, calling `show` at each step (progress lines are throttled); false when the job was cancelled meanwhile.
+ * `current` reads the wait again at each step: the sleep ends when it is over (another call cleared it) and follows a change of its end.
+ */
+async function sleepUntil(untilMs: number, cancelled: () => Promise<boolean>, show: () => Promise<void>, current: () => Promise<number | null>): Promise<boolean> {
   for (let left = untilMs - Date.now(); left > 0; left = untilMs - Date.now()) {
     if (await cancelled()) return false;
+    const now = await current();
+    if (now === null) break;
+    untilMs = now;
+    left = untilMs - Date.now();
+    if (left <= 0) break;
     await show();
     await new Promise((r) => setTimeout(r, Math.min(left, WAIT_STEP_MS)));
   }
@@ -102,7 +110,7 @@ export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashe
         break;
       }
       ctx.log(`${line}; waiting before the next chunk`);
-      if (!await sleepUntil(until, ctx.cancelled, () => ctx.progress(line))) break;
+      if (!await sleepUntil(until, ctx.cancelled, () => ctx.progress(line), () => jevRateLimitedUntil(db))) break;
       // Read again: a parallel call may have lengthened the wait.
       continue;
     }

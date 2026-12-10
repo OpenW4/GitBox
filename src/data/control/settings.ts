@@ -486,6 +486,15 @@ export async function setting(db: Db, key: string): Promise<string | undefined> 
   return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
 }
 
+/**
+ * The stored value read from the table itself, never from a snapshot: for a read-modify-write inside a write transaction, which a
+ * snapshot taken earlier (or by another connection's write) would make stale.
+ */
+export async function settingFresh(db: Db, key: string): Promise<string | undefined> {
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
+}
+
 /** The stored values of `keys` in one read; keys without a row are left out. */
 export async function settings(db: Db, keys: string[]): Promise<Map<string, string>> {
   const snap = await snapshotOf(db, ...keys);

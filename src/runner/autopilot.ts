@@ -21,6 +21,7 @@ import { loadGroomMarks, loadReposWithDueRefs, loadReposWithNewMerges } from "..
 import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
+import { jevRateLimit, jevRateLimitedUntil, jevRateLimitLine, jevUsable } from "../agents/jev.ts";
 import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
@@ -148,10 +149,26 @@ async function withWriteRoom(db: Db, ctx: PlanCtx, step: string, action: string,
 /** One job of `step` while some repo is in the lane's scope: the step itself finds the items it is due for. */
 const oneJob = (step: string) => async (_db: Db, ctx: PlanCtx): Promise<Candidate[]> => (ctx.tracked.length ? [{ step, params: {} }] : []);
 
+/**
+ * The lane's Jev rate-limit wait (src/agents/jev.ts), for the lanes whose jobs hold their Jev calls while it runs. The recorded wait
+ * is part of the lane's input (`jevWaitExtra`), so a job that ended idle for the wait is queued again once it is over, and no job
+ * is queued while it runs: the planner wakes when it ends.
+ */
+const jevWaitExtra = async (db: Db): Promise<string> => (await jevRateLimit(db))?.until ?? "";
+const oneJobAfterJevWait = (step: string) => async (db: Db, ctx: PlanCtx): Promise<Candidate[]> => {
+  const until = await jevRateLimitedUntil(db);
+  if (until !== null && await jevUsable(db)) {
+    ctx.wake.push(until);
+    ctx.notes[step] ??= jevRateLimitLine(until);
+    return [];
+  }
+  return await oneJob(step)(db, ctx);
+};
+
 /** The code of each lane, keyed by name. Names, steps and order come from the stage registry. */
 const LANE_CODE: Omit<Lane, "steps">[] = [
-  { name: "classify", detect: oneJob("classify-new") },
-  { name: "priority", detect: oneJob("prioritize") },
+  { name: "classify", extra: jevWaitExtra, detect: oneJobAfterJevWait("classify-new") },
+  { name: "priority", extra: jevWaitExtra, detect: oneJobAfterJevWait("prioritize") },
   {
     // Work score from the stored priority, size, type and security flag; no model. The rank-inputs topic is its work test:
     // it moves only when something runRank reads changed (the lane's own output is not in it).
