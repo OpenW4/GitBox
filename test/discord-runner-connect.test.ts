@@ -163,9 +163,10 @@ test("a qualifying member gets the steps, sees the waiting computer and approves
   // One per verified login.
   const second = await waiting();
   await runner("connect", "u1", { roles: [SENIOR], code: showCode(second.code) });
-  assert.match(await press(buttonOf("Approve"), "u1"), /already have a Task Runner/);
+  const [again, deny] = [buttonOf("Approve"), buttonOf("Deny")];
+  assert.match(await press(again, "u1"), /already have a Task Runner/);
   assert.equal(await stateOf(second.credential), "pending");
-  assert.match(await press(buttonOf("Deny"), "u1"), /^Denied/);
+  assert.match(await press(deny, "u1"), /^Denied/);
   assert.equal(await stateOf(second.credential), "denied");
 
   assert.match(await runner("remove", "u1"), /^Removed/);
