@@ -37,7 +37,7 @@ const at = (min: number): string => new Date(Date.parse(T0) + min * 60_000).toIS
  */
 const BUDGET = {
   loaders: { cold: { 1: 36, 16: 42, 100: 76 }, warm: { 1: 36, 16: 42, 100: 76 }, step: 87, job: { first: 134, unbound: 136, resumed: 58, wake: 42 } },
-  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 26, unbound: 33, resumed: 20, wake: 42 } },
+  one: { cold: { 1: 2, 16: 3, 100: 3 }, warm: { 1: 2, 16: 3, 100: 3 }, step: 18, job: { first: 23, unbound: 31, resumed: 20, wake: 42 } },
 } as const;
 /** The reads a facts load keeps (src/item/facts-context.ts KEPT_TOPICS) and the pool's race guard: one statement each. */
 const KEPT_READ = 1;
@@ -47,7 +47,7 @@ const warmTrips = 3;
  * and the end's writes are pipelined (WriteOptions.pipeline). A progress write of a run (noteRun) is one. A wake's: its run's rows
  * in one statement, the item's inputs and prompt reads, the adoption (pipelined), the call's first poll and the park (one statement).
  */
-const JOB_TRIPS = { first: 15, unbound: 21, resumed: 10, progress: 1, wake: 36 } as const;
+const JOB_TRIPS = { first: 12, unbound: 19, resumed: 10, progress: 1, wake: 36 } as const;
 
 // The budgets count one way's statements: the shadow check (AUTOCRAFT_FACTS_SHADOW) loads the facts both ways and is left off
 // here; test/facts-single-query.test.ts compares the two ways.
@@ -138,7 +138,7 @@ for (const way of ["loaders", "one"] as const) test(`a task job's first, unbound
   const review: KindModule = { ...KINDS.review, run: async () => ({ end: "outcome", outcome: "replied", result: { summary: "Nothing blocks." } }) };
   const first = await insertTask(w.db, { item: { repo: "app", number: 1 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "1".padEnd(40, "a") }, T1);
   await loadFactsMany(w.db, keys(3), T1);
-  const ran = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: first.id, login: "op", job: { id: 1, resumes: 0 } }));
+  const ran = await w.db.meter(() => taskStep(w.db, new Date().toISOString(), { kinds: { review } }, { taskId: first.id, login: "op", item: { repo: "app", number: 1 }, job: { id: 1, resumes: 0 } }));
   assert.equal((await loadTask(w.db, first.id))?.state, "done", "the job ran the review to its end");
   // PR 3's review, in a job queued with no login: it routes the queue before it claims.
   const routed = await insertTask(w.db, { item: { repo: "app", number: 3 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "3".padEnd(40, "a") }, T1);

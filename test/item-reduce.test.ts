@@ -191,7 +191,7 @@ test("an event applied twice changes nothing", async () => {
     const lines = s.lines.length;
     let locks = 0;
     const stop = db.observe((e) => { if (e.kind === "write-lock") locks++; });
-    await reduce(db, { kind: "runner-changed", login: "mira", at: at(6), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
+    await reduce(db, { kind: "opt-in-changed", repo: REPO, at: at(6), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
     stop();
     assert.equal(locks, 0, "a re-check that changes nothing holds no write lock");
     assert.equal(s.lines.length, lines);
@@ -208,7 +208,7 @@ test("a re-check key re-runs exactly the items waiting on it", async () => {
     const podWait: Wait = { kind: "pod", ref: `workspace:${REPO}`, since: at(5), detail: { pool: "workspace" } };
     const { s, deps } = world([waiting(1, "mira"), waiting(2, "mira"), waiting(3, "zoe"), rowOf(4)], (f) => ({ type: "wait", wait: podWait, effects: [], why: "a workspace pod" }));
 
-    const out = await reduce(db, { kind: "runner-changed", login: "mira", at: at(5), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
+    const out = await reduce(db, { kind: "opt-in-changed", repo: REPO, at: at(5), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
 
     assert.deepEqual([...new Set(s.nextCalls)].sort(), [itemId(key(1)), itemId(key(2))]);
     assert.deepEqual(out.map((r) => itemId(r.item)).sort(), [itemId(key(1)), itemId(key(2))]);

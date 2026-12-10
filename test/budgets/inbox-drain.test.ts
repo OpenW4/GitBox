@@ -1,7 +1,7 @@
 // The round-trip budget of the item job's inbox drain (src/item/events.ts drainInbox): the events a commit stored and never
-// applied, claimed once their lease ran out and applied. On main the drain claims each row with an update of its own and
-// applies each event with a reducer step of its own, so its cost grows by a fixed amount per event: the budget holds that
-// amount, and a change that batches the drain lowers it.
+// applied, claimed once their lease ran out and applied. The drain claims its rows in one statement and applies each event with a
+// reducer step of its own, so its cost grows by a fixed amount per event: the budget holds that amount, and a change that batches
+// the drain lowers it.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import type { ItemEvent } from "../../src/item/contract.ts";
@@ -13,13 +13,13 @@ import { asJob, expectBudget } from "./budget.ts";
 
 afterEach(() => installFactsDeps({}));
 
-/** Statements each further event adds on main today: the claim of its row, and its reducer step (its facts load, its applied events, the row's delete). */
-const PER_EVENT = 44;
+/** Statements each further event adds on main today: its reducer step (its facts load, its applied events, the row's delete). */
+const PER_EVENT = 43;
 /**
  * Round trips each further event may add on Postgres: what it sends on SQLite, BEGIN and COMMIT of its read snapshots included.
  * Postgres fuses a wave's reads into one round trip, so it stays below; a Postgres run that measures it lowers this to its count.
  */
-const TRIPS_PER_EVENT = 50;
+const TRIPS_PER_EVENT = 49;
 
 test("the inbox drain costs a fixed amount per event it applies", async () => {
   await expectBudget("inbox drain", async (k) => {

@@ -30,6 +30,8 @@ import { endItemSessions, stopTasks } from "../task/stop.ts";
 import { steerKeptReviews } from "../task/review/steer.ts";
 import { noteStep, underEmitter } from "./step-stats.ts";
 import { actorOf, emit, eventKeyOf, eventLine, isItemEvent, LINE_KINDS, recheckLine } from "./events.ts";
+import { JobEndedError } from "../runner/job-scope.ts";
+import { hasConnectionLost, isConflict, isConnectionLost, neverSent } from "../db/errors.ts";
 import { itemDomain } from "../db/domains.ts";
 import { section } from "../loop-sections.ts";
 
@@ -159,19 +161,47 @@ const depsOf = (d?: Partial<ReduceDeps>): ReduceDeps => (d ? { ...REDUCE_DEPS, .
 // ---- entry points ---------------------------------------------------------------------------------------------------------
 
 /**
- * Applies one event: an item event to its item, a re-check event to every item waiting on one of its keys. `after` is the
- * previous time-due call's time, so infra waits come due at each hourly mark (`waitsDue`).
+ * Applies one event: an item event to its item, a re-check event to every item waiting on one of its keys, and a runner change to
+ * the items that runner takes now (src/item/runner-wake.ts). `after` is the previous time-due call's time, so infra waits come
+ * due at each hourly mark (`waitsDue`); `dueBy` the end of the time-due window when it is not the event's time (a part of an
+ * earlier window that goes on), while the steps still read the event's time as now.
  */
-export async function reduce(db: Db, event: Event, o?: { after?: string; deps?: Partial<ReduceDeps> }): Promise<Reduced[]> {
+export async function reduce(db: Db, event: Event, o?: { after?: string; dueBy?: string; deps?: Partial<ReduceDeps>; rounds?: RecheckRounds }): Promise<Reduced[]> {
   const d = depsOf(o?.deps);
   if (isItemEvent(event)) return [await reduceItem(db, event, d)];
-  return await recheck(db, event, d, o?.after);
+  if (event.kind === "runner-changed") {
+    // Loaded here: the runner change's module steps items through this one.
+    const { applyRunnerChange } = await import("./runner-wake.ts");
+    return await applyRunnerChange(db, event);
+  }
+  return await recheck(db, event, d, o?.after, o?.rounds, o?.dueBy);
 }
 
-async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string): Promise<Reduced[]> {
+/**
+ * A re-check applied in parts (the inbox drain, src/item/events.ts; the time-due re-check): its items go in the order of their ids,
+ * those up to `after` are skipped (an earlier part did them), and before each the part ends when `stop` says so. `after` moves past
+ * each item tried; an item whose step fails on its own is logged and left to the sweep, so one item never holds the rest, while a
+ * failure that is not the item's (stepFailureIsOwn) ends the part with `after` on the last item tried. `done` once every item was tried.
+ */
+export type RecheckRounds = { after: string | null; stop?: () => Promise<boolean>; done?: boolean };
+
+/** Failures in a row after which a part stops trying items: something other than the items fails. */
+export const PART_FAILURES_MAX = 3;
+
+/**
+ * Whether a failed item step failed on its own (a lock wait on its row, its facts), so the part goes on without it; false for a
+ * job that ended, a lost or never-sent connection and a serialization conflict, and for the PART_FAILURES_MAX-th failure in a row
+ * (`inRow`): those stop the part, whose row keeps its place and is tried again.
+ */
+export function stepFailureIsOwn(e: unknown, inRow: number): boolean {
+  if (inRow >= PART_FAILURES_MAX || e instanceof JobEndedError) return false;
+  return !(isConnectionLost(e) || hasConnectionLost(e) || neverSent(e) || isConflict(e));
+}
+
+async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: string, rounds?: RecheckRounds, dueBy?: string): Promise<Reduced[]> {
   const redMainPr = event.kind === "main-ci" ? await db.write(() => d.onMainCi(db, event.repo, event.head, event.red, event.failing, event.at)) : null;
   const keyed = event.kind !== "time-due" && event.keys.length ? await d.itemsWaitingOn(db, event.keys) : [];
-  const items: ItemKey[] = event.kind === "time-due" ? await d.waitsDue(db, event.at, { after }) : keyed.map((x) => x.item);
+  const items: ItemKey[] = event.kind === "time-due" ? await d.waitsDue(db, dueBy ?? event.at, { after }) : keyed.map((x) => x.item);
   // The key that woke each item found through the event's keys: its step may end on what that key names alone (stepNow).
   const woken = new Map(keyed.map((x) => [itemId(x.item), x.on]));
   // A question's cause can read the default branch: the failed-twice question of an ejection's CI fix on the car's base gives way
@@ -194,15 +224,31 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   for (const other of items.slice(keyed.length)) woken.delete(itemId(other));
   const seen = new Set<string>();
   const out: Reduced[] = [];
-  for (const item of items) {
+  let failures = 0;
+  const order = rounds ? [...items].sort((a, b) => (itemId(a) < itemId(b) ? -1 : itemId(a) > itemId(b) ? 1 : 0)) : items;
+  for (const item of order) {
     const id = itemId(item);
     if (seen.has(id)) continue;
     seen.add(id);
-    // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
-    const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
-    const key = woken.get(id);
-    out.push(await step(db, item, event.at, [], event.kind, d, { ...(pins ? { pins } : {}), ...(key ? { woken: key } : {}) }));
+    if (rounds && rounds.after !== null && id <= rounds.after) continue;
+    if (rounds?.stop && (await rounds.stop())) return out;
+    const one = async (): Promise<Reduced> => {
+      // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction.
+      const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
+      const key = woken.get(id);
+      return await step(db, item, event.at, [], event.kind, d, { ...(pins ? { pins } : {}), ...(key ? { woken: key } : {}) });
+    };
+    if (!rounds) { out.push(await one()); continue; }
+    try {
+      out.push(await one());
+      failures = 0;
+    } catch (e) {
+      if (!stepFailureIsOwn(e, ++failures)) throw e;
+      console.error(`core: ${event.kind} re-check of ${id} not applied; the sweep re-runs it: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    rounds.after = id;
   }
+  if (rounds) rounds.done = true;
   return out;
 }
 
