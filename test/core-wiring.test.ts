@@ -7,7 +7,10 @@ import { testDatabase } from "./test-db.ts";
 import { runScenario } from "./sim/run.ts";
 import { SMOKE_EXPECT, smokeScenario } from "./sim/smoke.ts";
 import { SIM_MENTION, simWorld } from "./sim/world.ts";
-import { itemId } from "../src/item/contract.ts";
+import { forkApprovalKey, itemId, type PrFacts } from "../src/item/contract.ts";
+import { loadFacts } from "../src/item/facts.ts";
+import { next } from "../src/item/next.ts";
+import { recordRuns } from "../src/merge/ci-approval.ts";
 import { coreSimDeps } from "./core-sim.ts";
 import type { Db } from "../src/db/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
@@ -106,6 +109,46 @@ test("an effect the reducer queued reaches GitHub through the core's writers", a
     assert.match(post.input ?? "", /The fix is in\./);
     assert.match(post.input ?? "", /autocraft-effect:reply:1/);
     assert.deepEqual((await effectsOf(db, item)).filter((e) => e.effect.key === "reply:1").map((e) => e.state), ["done"]);
+  } finally {
+    installEffectWriters({});
+    await t.close();
+  }
+});
+
+test("a fork run GitHub answered 'not waiting' for is not approved again at its head once the approval expires and a sync lists it again", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const q = queryDb(db);
+    const suite = { id: 41, name: "CI", event: "pull_request", status: "COMPLETED", conclusion: "ACTION_REQUIRED" };
+    const sync = () => recordRuns(db, [{ repo: "app", number: 1, head_oid: HEAD, state: "OPEN", cross_repo: true, suites: [suite] }]);
+    let approvals = 0;
+    const exec: Exec = async (_cmd, args) => {
+      if (args.some((a) => /actions\/runs\/41\/approve$/.test(a))) { approvals++; return { code: 1, stdout: "", stderr: "gh: This workflow run is not waiting for approval (HTTP 403)" }; }
+      return { code: 0, stdout: "[]", stderr: "" };
+    };
+    installEffectWriters(coreWriters({ exec }));
+    await sync();
+    const before = (await loadFacts(db, item, START)) as PrFacts;
+    assert.equal(before.ci.forkRunsAwaiting, true);
+    await enqueue(db, [{ item, as: null, key: forkApprovalKey(item, HEAD, before.ci.forkRunsSig), kind: "approve-runs", head: HEAD }], START);
+    await effectsStep(db, START);
+    assert.equal(approvals, 1);
+    const audit = await q.all(q.k.selectFrom("main.audit").select(["details"]).where("action", "=", "ci-run-approve"));
+    assert.deepEqual(audit.map((a) => JSON.parse(String(a.details)).state), ["done"], "GitHub's answer is no failed write");
+
+    // The approved list's TTL passes and the check suite still reads action_required at the same head: the first sync after it empties
+    // the list, the next one lists the run as waiting again.
+    await q.run(q.k.updateTable("main.ci_run_approvals").set({ approved_at: "2000-01-01T00:00:00.000Z" }).where("repo", "=", "app").where("number", "=", 1));
+    await sync();
+    await sync();
+    const after = (await loadFacts(db, item, START)) as PrFacts;
+    assert.equal(after.ci.forkRunsAwaiting, false, "the run waits for nothing at this head");
+    const n = next(after);
+    assert.ok(n.type !== "wait" || !n.effects.some((e) => e.kind === "approve-runs"), JSON.stringify(n));
+    await enqueue(db, [{ item, as: null, key: `${forkApprovalKey(item, HEAD)}:again`, kind: "approve-runs", head: HEAD }], START);
+    await effectsStep(db, START);
+    assert.equal(approvals, 1, "an approve-runs effect at this head does not ask GitHub again");
   } finally {
     installEffectWriters({});
     await t.close();

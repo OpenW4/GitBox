@@ -269,10 +269,9 @@ async function afterSeed(e: WorkspaceEnv, w: WorkspaceRow, at: string, upstreams
  */
 export async function workspaceAsIs(db: Db, session: ItemSession, id: string, env?: WorkspaceEnv, row?: WorkspaceRow): Promise<WorkspaceRef | null> {
   if (session.workspaceId !== id || !session.head || !SHA.test(session.head)) return null;
-  const e = env ?? { db, api: clusterApi(db), log: () => {} };
-  // A row read a moment ago (the run's wake, src/task/run-rows.ts) that is ready needs no second read.
+  // A row read a moment ago (the run's wake, src/task/run-rows.ts) that is ready needs no second read, and no cluster API.
   if (row?.state === "ready" && Number(row.id) === Number(id)) return { id, repo: session.item.repo, head: session.head };
-  const ready = await readyRow(e, Number(id));
+  const ready = await readyRow(env ?? { db, api: clusterApi(db), log: () => {} }, Number(id));
   return "lost" in ready ? null : { id, repo: session.item.repo, head: session.head };
 }
 
