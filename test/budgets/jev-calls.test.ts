@@ -17,10 +17,23 @@ import { ROUND_FLUSH_AT } from "../../src/agents/runs.ts";
 import { fillEmbedHashes } from "../../src/itemhash.ts";
 import { connectDb } from "../helpers/raw-db.ts";
 import { tmpdir, world } from "../world-db.ts";
+import { ensurePrompts } from "../../src/data/prompts/index.ts";
+import type { Db } from "../../src/db/index.ts";
 import { asJob, expectBudget } from "./budget.ts";
 
 /** Statements a call may add: its share of a read of the prompts' counter on SQLite (see above), one per few calls running side by side. */
 const PER_CALL = 0.5;
+
+/**
+ * Warms a measured handle as a running service has it: its listening connection hears the prompts' notifications, so the prompt
+ * cache needs no read between them (Postgres; SQLite has none).
+ */
+async function warm(db: Db): Promise<void> {
+  const sub = db.listen("prompts", () => {}, { background: true });
+  for (let i = 0; sub && !sub.listening() && i < 250; i++) await new Promise((r) => setTimeout(r, 20));
+  sub?.off();
+  await ensurePrompts(db);
+}
 
 let restore: (() => void) | null = null;
 afterEach(() => { restore?.(); restore = null; });
@@ -43,7 +56,7 @@ test("a classify chunk records its Jev calls once per chunk", async () => {
     const { db, file } = await fresh("budget-jev-classify");
     const items = Array.from({ length: k }, (_, i) => item(i + 1));
     return {
-      db, file, close: () => db.close(),
+      db, file, close: () => db.close(), warm,
       run: async (on) => {
         const r = await asJob(on, () => runJev(on, "run1", items, 8));
         assert.equal(r.saved.size, k, "every verdict is saved");
@@ -58,7 +71,7 @@ test("a tiered step's Jev pass records its calls and kept answers once per pass"
     const { db, file } = await fresh("budget-jev-tiered");
     const items = Array.from({ length: k }, (_, i) => ({ ...item(i + 1), hash: `h${i + 1}` }));
     return {
-      db, file, close: () => db.close(),
+      db, file, close: () => db.close(), warm,
       run: async (on) => {
         const r = await asJob(on, () => runTiered(on, PRIORITY, items, { jevWidth: 8 }));
         assert.equal([...r.jev.values()].filter((v) => v !== null).length, k, "Jev answers every item");
@@ -82,7 +95,7 @@ test("the duplicate check records its Jev requests and stores their verdicts a b
     const hashes = new Map((await w.db.all(w.db.k.selectFrom("items").select(["number", "embed_hash"]).where("repo", "=", "app"))).map((r) => [Number(r.number), r.embed_hash!]));
     const keys: PairKey[] = Array.from({ length: k }, (_, i) => ({ repo: "app", a: 2 * i + 1, b: 2 * i + 2, a_hash: hashes.get(2 * i + 1)!, b_hash: hashes.get(2 * i + 2)!, similarity: 0.9 }));
     return {
-      db: w.db, file: w.file,
+      db: w.db, file: w.file, warm,
       run: async (on) => {
         const c = await asJob(on, () => checkPairs(on, keys, defaultCheckDeps(on)));
         assert.equal(c.checked, k, "every pair gets a verdict");
