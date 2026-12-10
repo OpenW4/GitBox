@@ -346,7 +346,15 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
     }
   }
   if (taken.length) {
-    const ok = await patchAll(taken.map(({ r, id }) => ({ r, p: { taskId: id, attempts: r.attempts + 1 } })));
+    let ok: Set<number>;
+    try {
+      ok = await patchAll(taken.map(({ r, id }) => ({ r, p: { taskId: id, attempts: r.attempts + 1 } })));
+    } catch (e) {
+      // The tasks were queued but no run took them: they are cancelled, and the runs get new ones on the next pass.
+      await cancelTasks(db, { ids: taken.map((x) => x.id) }, ACTOR, () => "The AutoCraft CI run was not updated with its build.")
+        .catch((c: unknown) => log(`autocraft ci: tasks ${taken.map((x) => x.id).join(", ")} not cancelled: ${c instanceof Error ? c.message : String(c)}`));
+      throw e;
+    }
     const lost = taken.filter(({ r }) => !ok.has(r.id)).map(({ id }) => id);
     if (lost.length) await cancelTasks(db, { ids: lost }, ACTOR, () => "The AutoCraft CI run changed while its build was queued.");
     report.queued += ok.size;

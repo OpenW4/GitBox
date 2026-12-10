@@ -194,7 +194,7 @@ const STORE: RequestStore = {
   // await db.settled() first: the read job's own process (execJob), or a pool worker at its stop (src/runner/worker-main.ts).
   reduce: (db, event) => reduceItem(db, event, undefined, { afterCommit: "background" }),
   reduceEach: async (db, events) => {
-    if (events.length === 1) { await reduceItem(db, events[0]!); return; }
+    if (events.length === 1) { await reduceItem(db, events[0]!, undefined, { afterCommit: "background" }); return; }
     const done = await reduceRound(db, events.map((e) => ({ item: e.item, events: [e], at: e.at, kind: e.kind })));
     for (const e of events) { const r = done.get(itemId(e.item)); if (r && !r.ok) throw r.error; }
   },

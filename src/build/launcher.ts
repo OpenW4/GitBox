@@ -67,7 +67,7 @@ import { byClaimOrder, chooseTasks, claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, type FitTask, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
+import { TaskAccessError, WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
@@ -456,7 +456,17 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   notePendingPods(env.id, started, ctx.pods, now());
   const moving = await runs();
   ctx.tasks = await tasksOf(db, moving.map((r) => r.task_id));
-  for (const run of moving) await advance(ctx, run);
+  for (const run of moving) {
+    try {
+      await advance(ctx, run);
+    } catch (e) {
+      // The task stopped being this environment's while the pass moved it on (cancelled, or gone): its run goes, as advance
+      // removes one it reads so; the pass goes on with the other runs.
+      if (!(e instanceof TaskAccessError)) throw e;
+      d.log(`pod launcher: task ${run.task_id}: ${e.message}`);
+      await removeRun(ctx, run);
+    }
+  }
 
   const back = state.backoff.get(env.id);
   const open = !!image && !access.missing.length && !(back && back.until > now());
@@ -1774,8 +1784,12 @@ async function next(c: EnvCtx, run: Run, t: TaskRow, stage: number): Promise<voi
  * an API error) leaves the run at the stage without a pod and is retried with backoff; after CREATE_TRIES or
  * CREATE_GIVE_UP_MS the task is lost.
  */
-async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Promise<void> {
+async function createStage(c: EnvCtx, run: Run, given: TaskRow, stage: number): Promise<void> {
   const { db } = c.d;
+  // Read again before a pod starts: the pass read its runs' tasks once, and one may have been cancelled since.
+  const t = await taskOf(db, given.id);
+  if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
+  c.tasks.set(t.id, t);
   const plan = json<TaskStep[]>(t.plan, []);
   const groups = groupsOf(plan);
   const left = leftSec(c, run);
