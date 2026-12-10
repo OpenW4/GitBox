@@ -78,6 +78,14 @@ test("a restricted review ends the poster's goal, posts as its author, and keeps
   assert.ok(trustedResult?.recommendation, "a trusted review keeps its recommendation");
 });
 
+test("with no facts of the item's author, a restricted review still ends the poster's goal and posts nothing", () => {
+  const r = row();
+  const ended = applyIntent(r, { item, at: NOW, kind: "run-ended", taskId: 41, runId: 9 } as ItemEvent, { facts: null, task: task({ restricted: true }), end: replied });
+  assert.equal(ended.row.goal, null, "the poster's review goal ends");
+  assert.equal(ended.row.started, null);
+  assert.ok(!ended.effects.some((e) => e.kind === "comment"), "nothing is posted without an author to post as");
+});
+
 test("after a maintainer approves the item for merge, the restricted review does not count and a new review goes to a trusted runner", () => {
   const done = task({ restricted: true, state: "done", outcome: "replied", result: { summary: "Looks good.", reply: "The change is sound." }, endedAt: NOW });
   const approved = row({ goal: "merge", started: MIRA, approved: MIRA, state: "idle" });

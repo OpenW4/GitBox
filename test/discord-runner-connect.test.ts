@@ -8,6 +8,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import { installRunnerCommands, sweepRunnerMembers } from "../src/discord/runner-connect.ts";
+import { unlinkLogin } from "../src/discord/links.ts";
 import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
 import { linkProven } from "../src/data/access/index.ts";
 import { changeRunnerRole, markRunner } from "../src/data/discord/index.ts";
@@ -205,5 +206,25 @@ test("the member check ends a runner whose member lost every allowed role, and k
 
   const lost = { memberRoles: async () => [OTHER] };
   assert.deepEqual(await sweepRunnerMembers(db, keys, lost, () => {}), ["olli"]);
+  assert.deepEqual(await restricted(), []);
+});
+
+test("the member check ends a runner whose sealed Discord id does not open, without asking Discord", async () => {
+  const { code } = await waiting();
+  await runner("connect", "u1", { roles: [SENIOR], code: showCode(code) });
+  assert.match(await press(buttonOf("Approve"), "u1"), /^Connected/);
+  await db.run(db.k.updateTable("mcp_tokens").set({ discord_user_sealed: "not-sealed" }).where("restricted", "=", 1));
+  const asked: string[] = [];
+  const member = { memberRoles: async (_g: string, user: string) => { asked.push(user); return [SENIOR]; } };
+  assert.deepEqual(await sweepRunnerMembers(db, keys, member, () => {}), ["olli"]);
+  assert.deepEqual(asked, []);
+  assert.deepEqual(await restricted(), []);
+});
+
+test("removing the login's Discord link ends its restricted runner", async () => {
+  const { code } = await waiting();
+  await runner("connect", "u1", { roles: [SENIOR], code: showCode(code) });
+  assert.match(await press(buttonOf("Approve"), "u1"), /^Connected/);
+  assert.deepEqual((await unlinkLogin(db, "olli")).runners, ["olli"]);
   assert.deepEqual(await restricted(), []);
 });

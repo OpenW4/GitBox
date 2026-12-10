@@ -242,6 +242,7 @@ before(async () => {
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number, kind: "pr", state: "OPEN", title: `Fix ${number}`, body: "", author, head_oid: `sha${number}`, url: `https://github.com/storytold/photocraft/pull/${number}` }));
     await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number, kind: "pr", state: "working", goal: "review", started_by: author, started_at: startedAt, started_via: "discord", updated_at: startedAt }));
     await addReviewStart(db, { author: keys.hash("author", author === "olli" ? OLLI : "pia"), repo: "photocraft", number, head: `sha${number}`, at: startedAt, shared: false, login: author });
+    await db.run(db.k.insertInto("tasks").values({ repo: "photocraft", number, kind: "review", pushes: 0, state: "running", created_at: startedAt }));
   }
   // Olli, verified through /verify with no dashboard access, holds the runner role in the runner channel.
   await linkProven(db, keys.hash("author", OLLI), "olli", startedAt);
