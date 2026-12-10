@@ -1,6 +1,6 @@
 // The round-trip budget of the webhook re-reads (src/github/webhooks.ts drainSyncRequests): the items GitHub's deliveries
-// queued, taken a batch (DRAIN_BATCH) at a time, read from GitHub together and written in one transaction per batch. So the
-// drain costs a fixed amount per batch, however many requests a batch holds.
+// queued, taken a batch (DRAIN_BATCH) at a time, read from GitHub together and written in one transaction per batch; a batch's
+// requests are removed with the claim of the next one. So the drain costs a fixed amount per batch, however many requests it holds.
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,13 +12,13 @@ import { putRepos } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
 
-/** Statements of one batch on main today: its requests, the write of its items, and the removal of its requests. */
+/** Statements of one batch on main today: the claim that removes the last batch's requests, and the write of its items. */
 const PER_BATCH = 12;
 /**
- * Round trips of one batch on Postgres at most: what it sends on SQLite, BEGIN and COMMIT included, and the writer lock of each of
- * its two write transactions. A Postgres run that measures it lowers this to its count.
+ * Round trips of one batch on Postgres: its claim, which removes the previous batch's requests in the same message, the read
+ * before its items' write, and that write's pipelined transaction.
  */
-const TRIPS_PER_BATCH = 20;
+const TRIPS_PER_BATCH = 6;
 
 /** An open issue as GitHub's item query returns it. */
 const issue = (number: number) => ({

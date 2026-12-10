@@ -27,7 +27,7 @@ import type { Db } from "./db/index.ts";
 import { closeDb, dbLockName, openDb, setDbRole } from "./db/open.ts";
 import { loadTrackedRepos, readSettingsSnapshot, withSettingsSnapshot } from "./data/control/index.ts";
 import { effect } from "./db/effects.ts";
-import { metered, noteUnits, startPathFlush } from "./db/path-meter.ts";
+import { CHORE_PREFIX, metered, noteUnits, startPathFlush } from "./db/path-meter.ts";
 import { section } from "./loop-sections.ts";
 import {
   advanceOrgHighWater, advanceRepoHighWater, applyLocal, clearRepoFailures, closeGoneItems, countItemsByRepo, dropSyncRequestsReadBy, finishSyncRun, listItems, loadRepos, loadStoredUpdates, loadSyncPlan, noteItemsRead, queueUnmirrored,
@@ -1760,38 +1760,45 @@ export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Pr
  * is due, and `mainCi.idle()` waits for one its timer started.
  */
 export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: { run(): Promise<void>; idle(): Promise<void> }): Chore[] {
-  // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads (readsHeads).
+  // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads.
   let activityRead = 0;
+  // Each chore's rounds are a path of their own (`chore:<name>`, src/db/path-meter.ts), its units what it handled. The
+  // default-branch poll meters itself (src/mainci/index.ts pollMainCiIfDue): its timer runs it outside these rounds too.
+  const chore = (name: string, work: () => Promise<number>): Chore => ({ name, run: () => metered(db, `${CHORE_PREFIX}${name}`, async () => void noteUnits(await work())) });
   return [
     // The dependency links of mirror writes whose process stopped before it found them (src/deps/links.ts drainRelinkRequests).
-    { name: "relinks", run: async () => {
+    chore("relinks", async () => {
       const n = await (await import("./deps/links.ts")).drainRelinkRequests(db);
       if (n) console.log(`relinks: the links of ${n} items left by a stopped write found again`);
-    } },
+      return n;
+    }),
     // The dependency manifests of open PR heads with a goal; each read finds the PR's links again (src/deps/links.ts). First,
     // because these reads hold up merges, while the activity reads only fill in history.
-    { name: "deps", run: async () => {
+    chore("deps", async () => {
       const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
       if (n) console.log(`deps: ${n} PR heads read, ${client.remaining} points left`);
-    } },
+      return n;
+    }),
     // Files, commits and label events of the items that changed; a failed read leaves them for the next run.
-    { name: "activity", run: async () => {
+    chore("activity", async () => {
       const n = await syncActivity(db, querier);
       activityRead = n;
       if (n) console.log(`activity: ${n} items read, ${client.remaining} points left`);
-    } },
+      return n;
+    }),
     // The heads the deps chore could not pick before the activity read stored their file lists (a goal-merge PR that changes a
     // manifest in a repo whose default branch depends on no tracked repo), read in the same run rather than the next.
-    { name: "deps: new heads", run: async () => {
-      if (!activityRead) return;
+    chore("deps: new heads", async () => {
+      if (!activityRead) return 0;
       const n = await (await import("./deps/links.ts")).syncPrDeps(db, querier);
       if (n) console.log(`deps: ${n} PR heads read after activity, ${client.remaining} points left`);
-    } },
+      return n;
+    }),
     { name: "main-ci", run: () => mainCi.run(), skipped: () => mainCi.idle() },
     // Release download and star counts for the Downloads report; one failing repo is logged and skipped.
-    { name: "releases", run: async () => void await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)) },
+    chore("releases", async () => Number(await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)))),
     // GitHub App installations on accounts that are not allowed owners.
-    { name: "github app: sweep", run: async () => void await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db) },
+    chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
   ];
 }
 

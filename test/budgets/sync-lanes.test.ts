@@ -15,16 +15,16 @@ import { putRepos } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
 
-/** Statements of one drain batch on main today (as test/budgets/webhook-reread.test.ts): its requests, its items' write, the removal. */
+/** Statements of one drain batch on main today (as test/budgets/webhook-reread.test.ts): its claim, which removes the last batch's requests, and its items' write. */
 const PER_BATCH = 12;
-/** Round trips of one batch on Postgres at most: what it sends on SQLite, BEGIN and COMMIT included, and two writer locks. */
-const TRIPS_PER_BATCH = 20;
+/** Round trips of one batch on Postgres (as test/budgets/webhook-reread.test.ts). */
+const TRIPS_PER_BATCH = 6;
 /** The items of one reconcile page (src/mirror.ts FULL_PAGE). */
 const PAGE = 30;
 /** Statements of one reconcile page on main today: the yield check before its request (one), and the page's write (nine). */
 const PER_PAGE = 10;
-/** Round trips of one reconcile page on Postgres at most: what it sends on SQLite, BEGIN and COMMIT included, and the writer lock. */
-const TRIPS_PER_PAGE = 15;
+/** Round trips of one reconcile page on Postgres: its write, and the yield check while queued requests are not announced yet. */
+const TRIPS_PER_PAGE = 5;
 
 /** An open issue of `a` as GitHub's item queries return it. */
 const issue = (number: number) => ({

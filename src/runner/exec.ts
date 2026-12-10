@@ -5,7 +5,7 @@ import type { JobUsage } from "../../web/src/api/types.ts";
 import { NoTakerError, setCallContext, StoppedError } from "../agents/call.ts";
 import { trackedNames } from "../repos.ts";
 import { AUTOPILOT_USER, KEY_ENABLED } from "./autopilot.ts";
-import { loadLiveConfig, readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
+import { loadLiveConfig, settingsReading, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
 import { loadJobUsage } from "../data/inference/index.ts";
 import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.ts";
 import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
@@ -76,7 +76,7 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
   const body = scope.run(async (): Promise<number> => {
     try {
       // The job's row and what its step starts with, in one wave.
-      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), readSettingsSnapshot(db)])));
+      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), settingsReading(db)])));
       if (!row || row.state !== "running" || !row.started_at) {
         console.error(`job ${id} is not running`);
         return 2;

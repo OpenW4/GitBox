@@ -6,14 +6,14 @@
 // insert queues a deferred constraint trigger, which runs at commit: it locks the touched change_seq rows in sorted order, then
 // plan_full, then the plan_full_causes rows in sorted order, and bumps each once. Every transaction locks counters in that one
 // order, so two cannot deadlock on them, and the bump commits with the data (a sequence would show before the commit).
-// A topic in NOTIFY_TOPICS also sends a notification on its channel at that flush, for `Db.listen`.
+// A topic of a NOTIFY_CHANNELS channel also sends a notification on that channel at that flush, for `Db.listen`.
 // A rolled-back savepoint undoes its settings, its live_flush row and the queued trigger together.
 //
 // item_changes rows are inserted by the row triggers themselves; the old core's planner consumes them by key (src/db/plan-triggers.ts).
 // The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
 import { widenTaskKindsPg } from "./task-kinds.ts";
 import { createHash } from "node:crypto";
-import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_TOPICS, TOPICS } from "./live.ts";
+import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_CHANNELS, TOPICS } from "./live.ts";
 import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
 import { pgExpr } from "../core/pg-expr.ts";
 import { PIN_SEARCH_PATH, pgSchemaSql, pgSchemaStamp, withMigrationLock, type MigrationOpts, type PgClient } from "./pg-migrate.ts";
@@ -83,7 +83,7 @@ BEGIN
   IF cardinality(topics) > 0 THEN
     PERFORM 1 FROM change_seq WHERE topic = ANY (topics) ORDER BY topic FOR UPDATE;
     UPDATE change_seq SET seq = seq + 1 WHERE topic = ANY (topics);
-${NOTIFY_TOPICS.map((t) => `    IF '${t}' = ANY (topics) THEN PERFORM pg_notify('${t}', ''); END IF;`).join("\n")}
+${Object.entries(NOTIFY_CHANNELS).map(([c, ts]) => `    IF topics && ARRAY[${ts.map((t) => `'${t}'`).join(", ")}]::text[] THEN PERFORM pg_notify('${c}', ''); END IF;`).join("\n")}
   END IF;
   IF cardinality(causes) > 0 THEN
     INSERT INTO plan_full (id, seq) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
