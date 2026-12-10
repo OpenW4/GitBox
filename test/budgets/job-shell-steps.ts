@@ -13,7 +13,7 @@ export const steps: StepDef[] = [{
   requires: "operator",
   params: [{ name: "n", label: "Items", kind: "int", min: 1, max: 10_000, default: 1 }],
   run: async (ctx) => {
-    await Promise.all([setting(ctx.db, "pipeline_enabled"), loadTrackedRepos(ctx.db), loadLiveConfig(ctx.db), freshConfig(ctx.db, ["pipeline_enabled"])]);
+    await Promise.all([setting(ctx.db, "jev_parallel"), loadTrackedRepos(ctx.db), loadLiveConfig(ctx.db), freshConfig(ctx.db, ["jev_parallel"])]);
     const n = Number(ctx.params.n);
     for (let i = 1; i <= n; i++) {
       if (await ctx.stopping()) return "stopped";

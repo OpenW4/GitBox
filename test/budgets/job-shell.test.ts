@@ -1,7 +1,8 @@
 // The round-trip budget of the job shell (src/runner/exec.ts runJobScoped): a job's start, its reads of the settings and the
 // tracked repos, and the items, counts, progress and cancel looks of its step, then its end. The items, counts and progress go
 // with the pulse's writes and the job's last write, so a job that handles a hundred items costs what a job that handles one
-// costs; on Postgres that is the start read and the end write.
+// costs; on Postgres that is the start read, one read of the kill switches (src/data/control/held.ts keeps them out of the held
+// reading; loadLiveConfig shares that read for 2 s across the process's jobs) and the end write.
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -19,7 +20,7 @@ const { loadJobItems, loadJobs } = await import("../../src/data/jobs/index.ts");
 
 after(() => setCallContext(null));
 
-test("a job that handles a hundred items costs what a job that handles one costs: on Postgres its start read and its end write", async () => {
+test("a job that handles a hundred items costs what a job that handles one costs: on Postgres its start read, a kill-switch read and its end write", async () => {
   const { one } = await expectBudget("job shell", async (k) => {
     const file = join(tmpdir("budget-job-shell"), "t.db");
     const db = await connectDb(file);
@@ -43,7 +44,7 @@ test("a job that handles a hundred items costs what a job that handles one costs
       },
     };
   }, { perUnit: 0 });
-  // The settings, the tracked repos and the cancel flag come from the process's readings and the claimed row; the items, counts
-  // and progress go with the end. SQLite holds no reading, and its statements cost no round trip.
-  if (one.roundTrips > 0) assert.ok(one.roundTrips <= 2, `a job costs ${one.roundTrips} round trips, more than its start read and its end write`);
+  // The other settings, the tracked repos and the cancel flag come from the process's readings and the claimed row; the items,
+  // counts and progress go with the end. SQLite holds no reading, and its statements cost no round trip.
+  if (one.roundTrips > 0) assert.ok(one.roundTrips <= 3, `a job costs ${one.roundTrips} round trips, more than its start read, a kill-switch read and its end write`);
 });

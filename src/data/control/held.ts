@@ -71,11 +71,18 @@ const current = <T>(w: Watch, h: (Held<T> & { gen: number }) | null, maxMs: numb
   h && h.gen === w.gen && w.sub?.listening() && Date.now() - h.at < maxMs ? h : undefined;
 
 /**
+ * The switches that stop work (the pipeline, the item core): a read that names one always goes to the table, so an Off is seen at once
+ * even when the listening connection died without a word, and the safety re-read has not come yet.
+ */
+const KILL_SWITCHES = ["pipeline_enabled", "core_v2"];
+
+/**
  * The held settings reading when it is current for `keys` (any non-bookkeeping key when none are named; `"all"`: every key, the
- * bookkeeping ones included); undefined inside a transaction, which reads the table. Callers must not change the map.
+ * bookkeeping ones included); undefined inside a transaction, which reads the table, and for a kill switch. Callers must not change
+ * the map.
  */
 export function processSettings(db: Db, keys: readonly string[] | "all" = []): Held<ReadonlyMap<string, string | null>> | undefined {
-  if (db.transaction()) return undefined;
+  if (db.transaction() || (keys !== "all" && keys.some((k) => KILL_SWITCHES.includes(k)))) return undefined;
   const w = watches.get(db);
   if (!w) { watchOf(db); return undefined; }
   return current(w, w.settings, keys === "all" || keys.some(isBookkeepingSetting) ? BOOKKEEPING_MS : SAFETY_MS);

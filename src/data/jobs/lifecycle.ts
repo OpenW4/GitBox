@@ -200,8 +200,12 @@ export async function loadRunning(db: Db): Promise<HeldRow[]> {
 
 /**
  * Inserts `rows` (at most one batch, kx.batches) beside the statement `then` builds: on Postgres in the same statement, as a
- * data-modifying WITH; on SQLite, whose statements cost no round trip, as a statement of its own before it.
+ * data-modifying WITH; on SQLite, whose statements cost no round trip, as a statement of its own before it, in one transaction with
+ * it, so a failed write inserts no row its retry inserts again.
  */
+const writeWithItems = <T>(db: Db, rows: readonly NewJobItem[], then: (q: ReturnType<typeof queryDb>["k"]) => Promise<T>): Promise<T> =>
+  atomically(db, rows.length && db.dialect !== "postgres" ? 2 : 1, () => withItems(db, rows, then));
+
 async function withItems<T>(db: Db, rows: readonly NewJobItem[], then: (q: ReturnType<typeof queryDb>["k"]) => Promise<T>): Promise<T> {
   const q = queryDb(db);
   if (!rows.length) return await then(q.k);
@@ -226,9 +230,9 @@ export async function pulseJob(db: Db, id: number, patch: JobPatch): Promise<Job
   const rows = patch.jobItems ?? [];
   const cols = ["cancel_requested_at", "error", "started_at"] as const;
   const row = Object.keys(set).length
-    ? await atomically(db, 1, () => withItems(db, rows, (k) => q.get(k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols]))))
+    ? await writeWithItems(db, rows, (k) => q.get(k.updateTable("jobs").set(set).where("id", "=", id).returning([...cols])))
     : rows.length
-      ? await atomically(db, 1, () => withItems(db, rows, (k) => q.get(k.selectFrom("jobs").select([...cols]).where("id", "=", id))))
+      ? await writeWithItems(db, rows, (k) => q.get(k.selectFrom("jobs").select([...cols]).where("id", "=", id)))
       : await q.get(q.k.selectFrom("jobs").select([...cols]).where("id", "=", id));
   return row ?? { cancel_requested_at: null, error: null, started_at: null };
 }
@@ -272,7 +276,7 @@ export async function recordResult(db: Db, id: number, r: JobResult): Promise<vo
     if (last.length) await addJobItems(db, last);
     return;
   }
-  await atomically(db, 1, () => withItems(db, last, (k) => q.run(k.updateTable("jobs").set(set as never).where("id", "=", id))));
+  await writeWithItems(db, last, (k) => q.run(k.updateTable("jobs").set(set as never).where("id", "=", id)));
 }
 
 /**

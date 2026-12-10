@@ -38,7 +38,7 @@ export const BOOKKEEPING_SETTINGS = [
   "flow_summary_marks", "warm_gc_at", "warm_report", "liveness_at", "liveness_open", "classify_run", "discord_role_panel", "worker_update_pending", "worker_update_failures",
 ];
 // Each family is anchored at the start of the key: a per-repo key is `<key>:<repo>`, so a suffix would match repo names.
-const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
+const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%"];
 
 /** BOOKKEEPING_SETTING_LIKE as regular expressions: `%` matches anything, a backslash escapes the next character. */
 const BOOKKEEPING_SETTING_RE = BOOKKEEPING_SETTING_LIKE.map((l) => new RegExp(`^${l.split("%").map((p) => p.replace(/\\(.)/g, "$1").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "s"));
@@ -131,8 +131,9 @@ export function liveTriggers(columns?: Map<string, string[]>): LiveTrigger[] {
   for (const [topic, sources] of Object.entries(topicTables())) {
     for (const { table, ops = ALL_OPS, when, pg } of sources) {
       for (const op of ops) {
-        // A settings source outside the `settings` topic reads that topic's table.
-        const own = OWN_NAMES.has(topic) || (table === "settings" && topic !== "settings");
+        // A settings source outside the `settings` topic reads that topic's table; the `settings` topic's tracked_repos source reads
+        // the `repos` topic's.
+        const own = OWN_NAMES.has(topic) || (table === "settings" && topic !== "settings") || (topic === "settings" && table === "tracked_repos");
         const name = `live_${own ? `${topic.replace(/\W/g, "_")}_` : ""}${table}_${op[0]!.toLowerCase()}`;
         const key = op === "DELETE" ? "old.key" : "new.key";
         let cond = when ? when.replaceAll("new_key", key) : "";

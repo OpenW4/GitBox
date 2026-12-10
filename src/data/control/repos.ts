@@ -16,7 +16,7 @@ const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
 /**
  * All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). Served
- * from the process's held reading while it is current (held.ts): every writer below notifies the `settings` channel.
+ * from the process's held reading while it is current (held.ts): every write of the table notifies the `settings` topic.
  */
 export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<string, TrackedRepo>> {
   const held = processTracked(db);
@@ -32,14 +32,10 @@ export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<st
   return trackedReposOf(want ? rows.filter((r) => want.has(r.name)) : rows);
 }
 
-/**
- * Inside a write of tracked_repos: drops the process's held reading now and when the write ends, and notifies every process at its
- * commit (held.ts).
- */
-async function trackedChanged(db: Db): Promise<void> {
+/** Inside a write of tracked_repos: drops the process's held reading now and when the write ends; other processes hear the notification. */
+function trackedChanged(db: Db): void {
   dropHeld(db);
   db.afterCommit(() => dropHeld(db));
-  await db.notify("settings", "tracked_repos");
 }
 
 /** The tracked repos' rows, by name: loadTrackedRepos's statement, for a reader that runs it inside a larger one. */
@@ -64,7 +60,7 @@ export async function addTrackedRepo(db: Db, o: { name: string; by: string; at?:
     const at = o.at ?? new Date().toISOString();
     const r = await q.run(q.k.insertInto("main.tracked_repos").values({ name: o.name, added_by: o.by, added_at: at, workflow: "new" }).onConflict((oc) => oc.doNothing()));
     if (r.changes > 0) await addAudit(db, [{ login: o.by, action: "repo-track", target: o.name, at }]);
-    if (r.changes > 0) await trackedChanged(db);
+    if (r.changes > 0) trackedChanged(db);
     return r.changes > 0;
   });
 }
@@ -75,7 +71,7 @@ export async function removeTrackedRepo(db: Db, name: string, by: string): Promi
   return await db.write(async () => {
     const r = await q.run(q.k.deleteFrom("main.tracked_repos").where("name", "=", name));
     if (r.changes > 0) await addAudit(db, [{ login: by, action: "repo-untrack", target: name }]);
-    if (r.changes > 0) await trackedChanged(db);
+    if (r.changes > 0) trackedChanged(db);
     return r.changes > 0;
   });
 }
@@ -102,7 +98,7 @@ export async function setRepoSwitches(db: Db, rows: { repo: string; on: boolean 
     }
     const out = names.filter((n) => changed.has(n));
     if (out.length) await addAudit(db, out.map((n) => ({ login: by, action: "repo-pipeline", target: n, at, details: { on: want.get(n) } })));
-    if (out.length) await trackedChanged(db);
+    if (out.length) trackedChanged(db);
     return { changed: out };
   });
   await switchesChanged(db, r.changed);
