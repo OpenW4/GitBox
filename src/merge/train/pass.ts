@@ -54,7 +54,7 @@ export type PassOptions = {
    * True once the job's time is up (StepContext.timeUp). Asked in step 6 before each new place after the first: once true, the
    * places not told wait for the next pass, which starts telling at the first of them (placeFrom), and the pass has `left`.
    * Steps 1–5 always finish once started: they write car rows together with their events, and every pass that starts builds
-   * the queue's next car, however late in the job.
+   * the queue's next car, however late in the job. The stale CI read before them stops reading once it is true (risk.ts staleRisk).
    */
   timeUp?: () => Promise<boolean>;
 };
@@ -110,8 +110,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const marks: TrainMarks = stored.version === codeVersion() ? stored : { version: codeVersion(), unreadable: {}, single: {} };
   const early = openChecks && ended ? { early: { openChecks, ended, cars: new Set(before.cars.map((c) => c.id)) } } : {};
   const mainHead = await d.mainHead(repo, branch);
-  // The stale-CI risk (risk.ts) reads git once the default branch head is known: the close and every repack see the same reasons.
-  const queue = mainHead ? await staleRisk(git, repo, branch, mainHead, queued, log) : queued;
+  // The stale-CI risk (risk.ts) reads git once the default branch head is known: the close and every repack see the same reasons. Its
+  // read is bounded by its share of the pass and by the job's time.
+  const queue = mainHead ? await staleRisk(git, repo, branch, mainHead, queued, log, o.timeUp ? { timeUp: o.timeUp } : {}) : queued;
   const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, ...(o.paused?.size ? { paused: o.paused } : {}), ...(o.lane !== undefined ? { lane: o.lane } : {}), ...early, marks };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.

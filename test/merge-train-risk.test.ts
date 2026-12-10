@@ -11,7 +11,7 @@ import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { exec } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
-import { failedInCar, queueRisk, staleRisk } from "../src/merge/train/risk.ts";
+import { failedInCar, forgetStale, queueRisk, staleRisk } from "../src/merge/train/risk.ts";
 import type { Waiting } from "../src/merge/train/types.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import { both } from "./data/app-db.ts";
@@ -137,7 +137,8 @@ both("with the default branch red, a PR failing only the branch's tests rides wi
   assert.deepEqual((await kinds([branchOnly])).get(21), ["ci-red"], "a default-branch set unread past its bound fails nothing");
 });
 
-test("the stale CI check flags a PR whose file the default branch changed after its base, and leaves alone one whose files it did not touch", async () => {
+/** A git cache with no remote, and a way to commit `files` on `parent` in it. */
+async function staleRepo(): Promise<{ git: BatchGit; commit: (parent: string | null, files: Record<string, string>) => Promise<string> }> {
   const git = new BatchGit(exec, mkdtempSync(join(SCRATCH, "train-risk-")), "app");
   await git.init();
   const ENV = { GIT_AUTHOR_NAME: "dev", GIT_AUTHOR_EMAIL: "dev@invalid", GIT_COMMITTER_NAME: "dev", GIT_COMMITTER_EMAIL: "dev@invalid" };
@@ -148,6 +149,12 @@ test("the stale CI check flags a PR whose file the default branch changed after 
     const date = `${1_700_000_000 + n} +0000`;
     return (await git.must(["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", `c${n}`], { env: { ...ENV, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } })).trim();
   };
+  return { git, commit };
+}
+
+test("the stale CI check flags a PR whose file the default branch changed after its base, and leaves alone one whose files it did not touch", async () => {
+  forgetStale();
+  const { git, commit } = await staleRepo();
   const base = await commit(null, { "a.txt": "a\n", "b.txt": "b\n" });
   const touchesA = await commit(base, { "a.txt": "a2\n" });
   const touchesB = await commit(base, { "b.txt": "b2\n" });
@@ -158,4 +165,26 @@ test("the stale CI check flags a PR whose file the default branch changed after 
   assert.deepEqual(out.map((w) => (w.alone ?? []).map((a): string => a.kind)), [["ci-stale"], [], []], "a red-main PR is not checked");
   const fresh = await staleRisk(git, "app", "main", main, [waiting(4, await commit(main, { "a.txt": "a3\n" }))], (l) => lines.push(l));
   assert.deepEqual((fresh[0]!.alone ?? []).map((a): string => a.kind), [], "a PR branched from the current default branch is not stale");
+});
+
+test("the stale CI read stops at its share of the pass or at the job's time, reads unread PRs first, and keeps earlier answers until it reads them again", async () => {
+  forgetStale();
+  const { git, commit } = await staleRepo();
+  const base = await commit(null, { "a.txt": "a\n", "b.txt": "b\n" });
+  const first = waiting(11, await commit(base, { "a.txt": "a2\n" }));
+  const second = waiting(12, await commit(base, { "a.txt": "a3\n" }));
+  const main = await commit(base, { "a.txt": "a-main\n" });
+  const stale = (out: Waiting[]) => out.map((w) => (w.alone ?? []).some((a) => a.kind === "ci-stale"));
+  const lines: string[] = [];
+  const log = (l: string) => lines.push(l);
+
+  // A share used up after one read: one PR per pass, the next pass reads the next.
+  assert.deepEqual(stale(await staleRisk(git, "app", "main", main, [first, second], log, { budgetMs: 0 })), [true, false], "the second PR is not read in the first pass");
+  assert.match(lines.join("\n"), /read 1 of 2 PRs/, "the pass says what it left");
+  assert.deepEqual(stale(await staleRisk(git, "app", "main", main, [first, second], log, { budgetMs: 0 })), [true, true], "the next pass reads the PR left unread");
+
+  // The default branch moved: the first PR is read again first, and the second keeps its answer from the earlier head meanwhile.
+  const moved = await commit(main, { "c.txt": "c\n" });
+  assert.deepEqual(stale(await staleRisk(git, "app", "main", moved, [first, second], log, { timeUp: async () => true })), [true, true], "the job's time stops the read after one PR; the other keeps its earlier answer");
+  assert.match(lines.at(-1) ?? "", /read 1 of 2 PRs/);
 });

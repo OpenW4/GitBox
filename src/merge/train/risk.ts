@@ -113,29 +113,46 @@ async function newRedFailures(db: Db, repo: string, reds: readonly { head: strin
   };
 }
 
-/** Stale-CI answers by `<repo>#<n>@<head>@<main head>` in this process: the same pair asks git once. */
-const staleMemo = new Map<string, string | null>();
+/**
+ * Stale-CI answers by `<repo>#<n>@<head>` in this process, with the default-branch head each was read at: the same pair asks git once,
+ * and an answer read at an earlier default-branch head stands in until a pass reads the PR again (staleRisk).
+ */
+const staleMemo = new Map<string, { main: string; text: string | null }>();
 const STALE_MEMO_MAX = 5000;
+/**
+ * How long one pass reads the stale CI check before it goes on: each PR costs a few git commands on the shared clone, and a pass must
+ * not wait on a read of every queued PR. The PRs left are read by the next passes.
+ */
+export const STALE_READ_MS = 60_000;
 
 /** Forgets the stale-CI answers (tests and the simulator run several worlds in one process). */
 export function forgetStale(): void {
   staleMemo.clear();
 }
 
+/** Bounds of a stale CI read: `timeUp`, true once the job's time is up; `budgetMs` (STALE_READ_MS) its share of the pass; `clock` in ms. */
+export type StaleReadOptions = { timeUp?: () => Promise<boolean>; budgetMs?: number; clock?: () => number };
+
 /**
  * The queue with `ci-stale` added to each PR whose files the default branch (at `mainHead`) changed after the PR's merge-base with it:
  * its CI ran without those changes. Reads the git cache, fetching the default branch and the PR heads it lacks; a PR whose read fails
  * is left as it is (logged, and not read again for the same head and default-branch head), and the pass goes on. When the git setup
  * fails, no new read is made, and the answers already held still apply. A red-main PR is skipped.
+ * The PRs never read come first, then those read at an earlier default-branch head, each in queue order; reading stops once the job's
+ * time is up or the pass has read for `budgetMs` (at least one PR is read). A PR left unread keeps the answer of its earlier read, or
+ * none: the check only chooses which PRs ride alone, and a car still lands only on green CI at its own commit.
  */
-export async function staleRisk(git: BatchGit, repo: string, branch: string, mainHead: string, queue: readonly Waiting[], log: (line: string) => void): Promise<Waiting[]> {
+export async function staleRisk(git: BatchGit, repo: string, branch: string, mainHead: string, queue: readonly Waiting[], log: (line: string) => void, o: StaleReadOptions = {}): Promise<Waiting[]> {
   const open = queue.filter((w) => w.redMain === null);
   if (!open.length) return [...queue];
-  const keyOf = (w: Waiting): string => `${repo}#${w.item.number}@${w.head}@${mainHead}`;
+  const keyOf = (w: Waiting): string => `${repo}#${w.item.number}@${w.head}`;
   // This pass's answers: the memo's for the queue, and the ones read now (a memo that fills up is cleared without losing them).
-  const known = new Map<string, string | null>();
-  for (const w of open) if (staleMemo.has(keyOf(w))) known.set(keyOf(w), staleMemo.get(keyOf(w))!);
-  const todo = open.filter((w) => !known.has(keyOf(w)));
+  const known = new Map<string, { main: string; text: string | null }>();
+  for (const w of open) {
+    const m = staleMemo.get(keyOf(w));
+    if (m) known.set(keyOf(w), m);
+  }
+  const todo = [...open.filter((w) => !known.has(keyOf(w))), ...open.filter((w) => known.has(keyOf(w)) && known.get(keyOf(w))!.main !== mainHead)];
   if (todo.length) {
     let ready = true;
     try {
@@ -148,7 +165,13 @@ export async function staleRisk(git: BatchGit, repo: string, branch: string, mai
     }
     if (ready) {
       if (staleMemo.size + todo.length > STALE_MEMO_MAX) staleMemo.clear();
+      const clock = o.clock ?? Date.now;
+      const budget = o.budgetMs ?? STALE_READ_MS;
+      const start = clock();
+      let read = 0;
       for (const w of todo) {
+        if (read > 0 && (clock() - start >= budget || (o.timeUp && await o.timeUp()))) break;
+        read++;
         let text: string | null = null;
         try {
           text = await staleOf(git, repo, w.head, mainHead);
@@ -156,14 +179,18 @@ export async function staleRisk(git: BatchGit, repo: string, branch: string, mai
           // Remembered as no answer for this head and default-branch head: a read that cannot work is not retried (and logged) every pass.
           log(`  ${repo}#${w.item.number}: its stale CI check failed: ${String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 160)}`);
         }
-        known.set(keyOf(w), text);
-        staleMemo.set(keyOf(w), text);
+        const answer = { main: mainHead, text };
+        known.set(keyOf(w), answer);
+        staleMemo.set(keyOf(w), answer);
+      }
+      if (read < todo.length) {
+        log(`merge ${repo}: the stale CI check read ${read} of ${todo.length} PRs in ${Math.round((clock() - start) / 1000)} s; the others keep their earlier answer until a later pass reads them`);
       }
     }
   }
   return queue.map((w) => {
     if (w.redMain !== null) return w;
-    const text = known.get(keyOf(w));
+    const text = known.get(keyOf(w))?.text;
     if (!text) return w;
     return { ...w, alone: [...(w.alone ?? []).filter((x) => x.kind !== "ci-stale"), { kind: "ci-stale", text }] };
   });
