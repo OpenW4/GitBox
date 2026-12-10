@@ -175,7 +175,7 @@ async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
 
 /** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, a health check or a stored event due. */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
-  if (!(await released(db, codeVersion()))) return true;
+  if (!(await released(db, codeVersion(), now))) return true;
   if ((await layersToProbe(db, Date.parse(now))).length) return true;
   if (await inboxDue(db, now)) return true;
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;

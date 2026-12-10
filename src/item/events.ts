@@ -281,6 +281,7 @@ function what(event: ItemEvent): string {
         case "needs-car-fix": return `Its merge car failed with no pull request named in the log: a model triages the failure on the car and fixes it where the fix is clear, kept with this pull request`;
         case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue`
           : m.place.wait.kind === "unreadable" ? `In the landing queue: cars are built without it because ${m.place.wait.why}`
+          : m.place.wait.kind === "resolution" ? `In the landing queue: its conflict resolution waits for #${m.place.wait.behind}'s, whose changes conflict with its own`
           : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }

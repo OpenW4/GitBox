@@ -250,9 +250,11 @@ export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "rep
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 /**
  * What a PR in the queue waits for: the close rule's wait, or (`unreadable`) its own head, which AutoCraft's clone could not read
- * even after a repair; the cars are built without it until `until` (registry "Unreadable PR head"), and a new head ends it.
+ * even after a repair; the cars are built without it until `until` (registry "Unreadable PR head"), and a new head ends it; or
+ * (`resolution`) the conflict resolution of PR `behind`, whose own changes conflict with its own (src/merge/train/resolve.ts): its
+ * own resolution is asked once that one is in a car or its task ended.
  */
-export type QueueWait = CloseWait | { kind: "unreadable"; until: string; why: string };
+export type QueueWait = CloseWait | { kind: "unreadable"; until: string; why: string } | { kind: "resolution"; behind: number };
 
 /** A car in flight as the close rule sees it. */
 export type InFlight = { car: number; startedAt: string; /** Expected CI time left (C minus time run, at least 0). */ leftMs: number };

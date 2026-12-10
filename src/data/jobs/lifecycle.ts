@@ -130,7 +130,7 @@ export async function markResumed(db: Db, rows: { id: number; kind: ResumeKind; 
   // A job the runner dispatched to the job workers stays dispatched, claimable again from now (as a woken one, src/data/jobs/park.ts).
   const batch = async (part: typeof rows, crash: boolean) => await q.all(q.k.updateTable("jobs")
     .set((eb) => ({
-      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
+      state: "queued", resumes: eb("resumes", "+", 1), crash_resumes: crash ? eb("crash_resumes", "+", 1) : eb.ref("crash_resumes"), items_before: eb.ref("items"), acted_before: eb.ref("acted"), started_at: null, ended_at: null, pid: null, progress: null, error: null, held_by: null, held_until: null,
       dispatched_at: eb.case().when("dispatched_at", "is", null).then(eb.lit(null)).else(eb.val(at)).end(),
     }))
     .where(kx.inList(db, "id", part.map((r) => r.id), "bigint")).where("state", "=", "running").where("cancel_requested_at", "is", null)
