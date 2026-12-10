@@ -921,11 +921,10 @@ export class Runner {
     if (pool && pool.room() <= 0) return null;
     const deadlineMin = this.host.deadline(stepName, q.limit ?? undefined, limits);
     const logPath = this.host.logPath(id);
-    const logCopy = JobLogCopy.open(id, logPath, cursor);
     // One guarded statement: a command-line run cannot take the step in between.
     const epoch = await claimJob(this.db, { ...claimRulesOf(q, step, steps, cap, logPath), id, holder: this.holder });
     if (epoch === null) return null;
-    return await this.host.start(q, stepName, epoch, logPath, logCopy, deadlineMin, limits, pooled ? "pool" : "spawn");
+    return await this.host.start(q, stepName, epoch, logPath, JobLogCopy.open(id, logPath, cursor, epoch), deadlineMin, limits, pooled ? "pool" : "spawn");
   }
 
   /**

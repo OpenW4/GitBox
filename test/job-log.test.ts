@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { copyLogs, JOB_LOG_KEEP_BYTES, JOB_LOG_KEEP_MS, JobLogCopy, pruneJobLogs } from "../src/runner/job-log.ts";
+import { copyLogs, JOB_LOG_KEEP_BYTES, JOB_LOG_KEEP_MS, JobLogCopy, pruneJobLogs, storedLogTail } from "../src/runner/job-log.ts";
+import { loadLogCursors } from "../src/data/jobs/index.ts";
 import { jobDetail } from "../src/runner/jobs.ts";
 
 test("a long job log keeps its end within the cap, and the job page reads it without the file", async () => {
@@ -64,6 +65,33 @@ test("a log chunk with a NUL byte is copied without it, and the next chunk still
     assert.equal(rows[0]!.chunk, "abc\td\n");
     assert.equal(Number(rows[1]!.start), Number(rows[0]!.next_start));
     assert.equal(rows[1]!.chunk, "second\n");
+  } finally {
+    await db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a run that gave its job up stores its last lines while the next run, in another process, copies its own", async () => {
+  const dir = mkdtempSync(join(SCRATCH, "job-log-"));
+  const db = await connectDb(join(dir, "jobs.db"));
+  try {
+    const t = new Date().toISOString();
+    const id = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "boss", requested_at: t, state: "running", started_at: t, log_path: null })
+      .returning("id")))!.id);
+    const first = join(dir, "first.log"), second = join(dir, "second.log");
+    const old = JobLogCopy.open(id, first, undefined, 1);
+    appendFileSync(first, "first run\n");
+    await copyLogs(db, [old], true);
+    // The job is parked and claimed again elsewhere before the first run's last copy is written.
+    const next = JobLogCopy.open(id, second, (await loadLogCursors(db, [id])).get(id), 2);
+    appendFileSync(first, "first run, last line\n");
+    await copyLogs(db, [old], true);
+    appendFileSync(second, "second run\n");
+    await copyLogs(db, [next], true);
+    appendFileSync(second, "second run, later\n");
+    await copyLogs(db, [next], true);
+    const tail = await storedLogTail(db, id, 4096);
+    assert.equal(tail?.log, "first run\nfirst run, last line\nsecond run\nsecond run, later\n");
   } finally {
     await db.close();
     rmSync(dir, { recursive: true, force: true });

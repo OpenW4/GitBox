@@ -50,7 +50,20 @@ const TURN_MS = 20;
 /** Log writes of this process, one after another: a copy never reads a file while an earlier copy of it is being written. */
 let queue: Promise<void> = Promise.resolve();
 
-/** Copies one job's log file into job_log_chunks. One per running job, in the process that started it; written by `copyLogs`. `cursor` is what the table already holds of the job (loadRunnerTick). */
+/**
+ * Chunk numbers each run of a job has: claim N numbers its chunks from N * RUN_SEQS + 1. A run that gave the job up (parked,
+ * or lost its lease) still writes its last chunk while the next run, in another process, writes its first, and neither
+ * can take the other's number; the later run's chunks sort after the earlier run's.
+ */
+const RUN_SEQS = 2 ** 32;
+/** A chunk that failed this many copies in a row is skipped: the file keeps its text, the next copy goes on after it. */
+const SKIP_AFTER_FAILURES = 3;
+
+/**
+ * Copies one run's log file into job_log_chunks. One per running job, in the process that claimed it; written by `copyLogs`.
+ * `cursor` is what the table already holds of the job (loadRunnerTick), `epoch` the run's claim number (claimJob; 0 for a
+ * run without a lease, which never resumes).
+ */
 export class JobLogCopy {
   readonly job: number;
   #path: string;
@@ -58,24 +71,24 @@ export class JobLogCopy {
   #seq: number;
   #kept: { seq: number; bytes: number }[];
   #lastAt = 0;
+  #failures = 0;
 
-  private constructor(job: number, path: string, offset: number, kept: { seq: number; bytes: number }[]) {
+  private constructor(job: number, path: string, offset: number, kept: { seq: number; bytes: number }[], epoch: number) {
     this.job = job;
     this.#path = path;
     this.#offset = offset;
     this.#kept = kept;
-    this.#seq = kept.at(-1)?.seq ?? 0;
+    this.#seq = Math.max(epoch * RUN_SEQS, kept.at(-1)?.seq ?? 0);
   }
 
   /**
    * Starts after what an earlier run of the job (a resumed job) already copied, when the file still holds it; a file shorter
    * than that is another file (a new disk), copied from its start.
    */
-  static open(job: number, path: string, cursor?: LogCursor): JobLogCopy {
-    const kept = (cursor?.bytes ?? []).map((bytes, i, all) => ({ seq: cursor!.lastSeq - (all.length - 1 - i), bytes }));
+  static open(job: number, path: string, cursor?: LogCursor, epoch = 0): JobLogCopy {
     const end = cursor?.lastNextStart ?? 0;
     const size = readRange(path, (s) => s)?.size ?? 0;
-    return new JobLogCopy(job, path, end <= size ? end : 0, kept);
+    return new JobLogCopy(job, path, end <= size ? end : 0, [...(cursor?.kept ?? [])], epoch);
   }
 
   /** The next chunk: the new whole lines (with `final`, a last partial line too), scrubbed; null when nothing is new or it is not yet time. */
@@ -99,6 +112,7 @@ export class JobLogCopy {
 
   /** Records a written chunk; the highest seq to drop once the kept text passes the cap, else 0. */
   wrote(c: Chunk): number {
+    this.#failures = 0;
     this.#seq = c.seq;
     this.#offset = c.next_start;
     this.#kept.push({ seq: c.seq, bytes: Buffer.byteLength(c.chunk) });
@@ -111,6 +125,15 @@ export class JobLogCopy {
       upTo = k.seq;
     }
     return upTo;
+  }
+
+  /** Records a failed write of `c`; true when it is skipped: the next chunk starts after it, under the next number. */
+  failed(c: Chunk): boolean {
+    if (++this.#failures < SKIP_AFTER_FAILURES) return false;
+    this.#failures = 0;
+    this.#seq = c.seq;
+    this.#offset = c.next_start;
+    return true;
   }
 }
 
@@ -134,24 +157,32 @@ export function copyLogs(db: Db, copies: JobLogCopy[], final = false): Promise<v
     }
     if (!chunks.length) return;
     let stored = chunks;
+    let error: unknown = null;
+    const failed = (c: (typeof chunks)[number], err: unknown): void => {
+      if (c.copy.failed(c.n)) console.error(`job log copy skipped bytes ${c.n.start}-${c.n.next_start} of job ${c.copy.job} after ${SKIP_AFTER_FAILURES} failures: ${(err as Error)?.message ?? String(err)}`);
+    };
     try {
       await addLogChunks(db, chunks.map(({ n }) => n));
     } catch (e) {
+      error = e;
       // One bad row must not block the others: write each job's chunk on its own.
-      if (chunks.length < 2) throw e;
       stored = [];
-      for (const c of chunks) {
-        try {
-          await addLogChunks(db, [c.n]);
-          stored.push(c);
-        } catch (err) {
-          console.error(`job log copy failed for job ${c.copy.job}: ${(err as Error).message}`);
+      if (chunks.length < 2) failed(chunks[0]!, e);
+      else {
+        for (const c of chunks) {
+          try {
+            await addLogChunks(db, [c.n]);
+            stored.push(c);
+          } catch (err) {
+            console.error(`job log copy failed for job ${c.copy.job}: ${(err as Error).message}`);
+            failed(c, err);
+          }
         }
       }
-      if (!stored.length) throw e;
     }
     const drops = stored.flatMap(({ copy, n }) => { const upTo = copy.wrote(n); return upTo ? [{ job: copy.job, upTo }] : []; });
     if (drops.length) await dropLogChunks(db, drops);
+    if (!stored.length) throw error;
   });
   queue = run.catch(() => { /* the caller sees the failure; the next copy reads the lines again */ });
   return run;

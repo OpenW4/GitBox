@@ -222,7 +222,7 @@ export class JobWorker {
         const c = claimed[next]!;
         const step = steps.get(c.step)!;
         const logPath = host.logPath(c.id);
-        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, cursors.get(c.id)), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
+        const started = await host.start(c, step.name, c.epoch, logPath, JobLogCopy.open(c.id, logPath, cursors.get(c.id), c.epoch), host.deadline(step.name, c.limit ?? undefined, limits), limits, step.isolate ? "spawn" : "inproc");
         // A process of its own: one that takes over on this machine stops what it left by its pid.
         if (started?.pid) await setPids(db, [{ id: c.id, pid: started.pid }]).catch((e: unknown) => this.log(`job ${c.id}: pid not stored: ${(e as Error).message}`));
       }

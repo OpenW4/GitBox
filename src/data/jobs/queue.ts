@@ -137,10 +137,9 @@ const runningStateOf = (r: { id: number; cancel_requested_at: string | null; err
 function logCursorsOf(chunks: readonly { job_id: number; seq: number | bigint; next_start: number | bigint; bytes: unknown }[]): Map<number, LogCursor> {
   const logCursors = new Map<number, LogCursor>();
   for (const c of chunks) {
-    const cur = logCursors.get(c.job_id) ?? { lastSeq: 0, lastNextStart: 0, bytes: [] };
-    cur.lastSeq = Number(c.seq);
+    const cur = logCursors.get(c.job_id) ?? { lastNextStart: 0, kept: [] };
     cur.lastNextStart = Number(c.next_start);
-    cur.bytes.push(Number(c.bytes));
+    cur.kept.push({ seq: Number(c.seq), bytes: Number(c.bytes) });
     logCursors.set(c.job_id, cur);
   }
   return logCursors;

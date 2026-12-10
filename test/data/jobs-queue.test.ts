@@ -86,7 +86,7 @@ test("the runner tick reads the same number of statements for 1 and 6 running jo
       assert.equal(t.running.length, size);
       assert.equal(t.queued.length, size * 2);
       assert.equal(t.logCursors.size, size);
-      assert.deepEqual([...t.logCursors.values()][0], { lastSeq: 1, lastNextStart: 4, bytes: [6] });
+      assert.deepEqual([...t.logCursors.values()][0], { lastNextStart: 4, kept: [{ seq: 1, bytes: 6 }] });
     };
   }), 1, 6);
 });
