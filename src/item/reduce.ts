@@ -12,7 +12,8 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { loadCars, releaseEjection } from "../data/merge/index.ts";
 import { carFixesByIds, pruneCarFixes, resolutionBranches } from "../data/landing/index.ts";
-import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, refreshFacts, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
+import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany, prefetchReads, prefetchSensitive, readPins, reviewStartsUnder, sensitiveDue, type PrefetchShare, type Preload } from "./facts.ts";
+import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
 import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
@@ -73,12 +74,6 @@ export type ReduceDeps = {
   /** The mirror's kind of an item the core has no row for yet; null when the mirror does not have it. */
   itemKindOf: (db: Db, item: ItemKey) => Promise<ItemKind | null>;
   loadFacts: typeof loadFacts;
-  /**
-   * The facts of a single-item load after the step's own writes: the item's live tasks, open question, task window, effects and
-   * tries are read again, and assembled over the shared reads of the earlier load (the routing view, the pool, the quiet set,
-   * the mirror rows); null: load them in full.
-   */
-  refreshFacts: typeof refreshFacts;
   /** For a re-check woken by its wait's own key: the state of what the key names (src/item/wait-check.ts); runs before the prefetches. */
   readWaitState: typeof readWaitState;
   /** Whether a head is the row's accepted head or reached from it by AutoCraft's own pushes (I8). */
@@ -143,7 +138,7 @@ export const REDUCE_DEPS: ReduceDeps = {
   insertEventLine: itemData.insertEventLine, insertEventLines: itemData.insertEventLines, eventsApplied: itemData.eventsApplied, createItemRows: itemData.createItemRows, removeItemRows: itemData.removeItemRows, insertTask: taskData.insertTask,
   loadTask: taskData.loadTask, loadTaskRuns: taskData.loadTaskRuns, moveTask: taskData.moveTask, insertRun: taskData.insertRun,
   itemKindOf: mirrorKind,
-  loadFacts, refreshFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
+  loadFacts, readWaitState, headAccepted, droppedPushes, reviewStartsUnder, resolutionBranches, carFixesEnded, next, applyCommands, answer, ask, withdraw, retryRule, enqueue, onMainCi, followUpEffects, postMergeReviewDue,
   // Through a wrapper: events.ts imports this module, so its binding is read at call time.
   emit: (db, ...events) => emit(db, ...events),
   releaseEjection, readPins, prefetchSensitive, prefetchReads, preloadFacts, preloadFactsMany,
@@ -1827,6 +1822,15 @@ function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): R
   return { ...refused, lockItemRowApplied: async () => ({ row: loaded.row, applied: new Set<string>() }), loadFacts: async () => loaded.facts };
 }
 
+/**
+ * Tests only: called for each step that wrote before next() with the facts its plan gave (applyPlan; null: they load in full)
+ * and, when it gave some, those a full load reads after its writes, which must be the same; `shadowPlan(null)` removes it.
+ */
+let planShadow: ((item: ItemKey, planned: Facts | null, loaded: Facts | null) => void) | null = null;
+export function shadowPlan(check: typeof planShadow): void {
+  planShadow = check;
+}
+
 /** How a step runs beside its event (stepNow). */
 type StepOptions = {
   /** The autorepin readings the registered poll gave (time-due). */
@@ -2044,9 +2048,13 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       it = i === 0 ? one : foldIntents(it, one);
     }
     let wrote = false;
+    // The writes before next(), which its facts follow in memory (applyPlan). `planLost`: a write whose result the plan cannot
+    // tell (a withdrawal that matched no open question): the facts load in full.
+    const plan: FactsPlan = { ...planOn(original), known: [task] };
+    let planLost = false;
     if (event?.kind === "answer" && !it.refused) {
       const answered = await d.answer(db, event.questionId, event.by, event.text, event.commands ?? []);
-      if (answered) wrote = true;
+      if (answered) { wrote = true; plan.questions.push(answered); }
       else it = { ...blank(original), refused: `${event.by.login} answered a question that was answered already: ${event.text}` };
     }
     const notes: string[] = [];
@@ -2067,8 +2075,16 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     const cancelled: number[] = [];
     // Tasks this step ended done: their gate build tasks are cancelled with the cancelled tasks' work (stopTasks).
     const endedDone: number[] = [];
-    for (const id of cancelIds) if (await d.moveTask(db, id, LIVE, { state: "cancelled", at })) { wrote = true; cancelled.push(id); }
-    for (const m of it.moves) if (await d.moveTask(db, m.id, m.from, m.patch)) { wrote = true; if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id); }
+    for (const id of cancelIds) {
+      const patch = { state: "cancelled" as const, at };
+      if (await d.moveTask(db, id, LIVE, patch)) { wrote = true; cancelled.push(id); plan.moved.push({ id, patch }); }
+    }
+    for (const m of it.moves) {
+      if (!(await d.moveTask(db, m.id, m.from, m.patch))) continue;
+      wrote = true;
+      plan.moved.push({ id: m.id, patch: m.patch });
+      if (m.patch.state === "cancelled") cancelled.push(m.id); else if (m.patch.state === "done") endedDone.push(m.id);
+    }
     // Of a fold, work is dropped for the last event that ends or moves the item's work (a push, a merge, a close, a reopening).
     const dropCause = [...evs].reverse().find((e) => e.kind === "head-moved" || e.kind === "merged" || e.kind === "closed" || e.kind === "reopened") ?? event;
     row1 = withDropped(row1, intentDrops(original, row1, it, dropCause, liveList(facts0), task, cancelled, at));
@@ -2087,7 +2103,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         it = { ...it, line: null, refused: `${event.by.login} could not withdraw the message: task ${claimed.join(", ")} already runs on a Task Runner` };
       } else if (claimed.length) notes.push(`task ${claimed.join(", ")} was taken by a Task Runner first and runs on`);
     }
-    for (const spec of it.tasks) { await d.insertTask(db, spec, at); wrote = true; }
+    for (const spec of it.tasks) { plan.inserted.push(await d.insertTask(db, spec, at)); wrote = true; }
     if (it.release) {
       const r = it.release, key = { ...item, head: r.head };
       await d.releaseEjection(db, r.by, key, r.batch, r.why, at);
@@ -2096,14 +2112,19 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
     }
     let asked: Question | null = null;
     let withdrawn = false;
+    const withdrawn0 = async (q: Question, why: string): Promise<void> => {
+      if (await d.withdraw(db, q, why, at)) plan.questions.push({ ...q, state: "withdrawn", withdrawn: { at, why } });
+      else planLost = true;
+    };
     if (it.withdraws && facts0.question && facts0.question.state === "open") {
-      await d.withdraw(db, facts0.question, it.withdraws, at);
+      await withdrawn0(facts0.question, it.withdraws);
       notes.push(`question withdrawn: ${it.withdraws}`);
       withdrawn = wrote = true;
     }
     if (it.asks.length) {
-      if (facts0.question && facts0.question.state === "open" && !withdrawn) await d.withdraw(db, facts0.question, "a newer question replaces it", at);
+      if (facts0.question && facts0.question.state === "open" && !withdrawn) await withdrawn0(facts0.question, "a newer question replaces it");
       asked = await d.ask(db, item, it.asks[0]!, at);
+      plan.questions.push(asked);
       wrote = true;
     }
     let version = original.version;
@@ -2114,10 +2135,12 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
       version++;
       wrote = true;
     }
-    // The writes are read back once: the item's own rows only (refreshFacts), unless they changed what the shared reads depend
-    // on; a set-aside ejection changes the merge reads, so then the facts load in full.
-    const refreshed = wrote && !it.release ? await d.refreshFacts(db, facts0, { ...stored, version }, factsDeps.readLater) : null;
-    const facts1 = !wrote ? facts0 : refreshed ?? (await d.loadFacts(db, item, at, factsDeps));
+    // The writes apply to the facts in memory (applyPlan), unless they changed what the shared reads depend on; a set-aside
+    // ejection changes the merge reads, so then the facts load in full.
+    plan.row = { ...stored, version };
+    const planned = wrote && !it.release && !planLost ? await applyPlan(db, facts0, plan, factsDeps.readLater) : null;
+    if (wrote && planShadow) planShadow(item, planned, planned ? await d.loadFacts(db, item, at, { ...factsDeps, readLater: () => undefined }) : null);
+    const facts1 = !wrote ? facts0 : planned ?? (await d.loadFacts(db, item, at, factsDeps));
     // next() reads the event's row: the stored row's state and wait may be provisional.
     let facts: Facts = withMergeEvent(facts1 ? ({ ...facts1, row: { ...facts1.row, state: row1.state, wait: row1.wait } } as Facts) : { ...facts0, row: row1 }, event);
     // Work asked for after an update whose merge the head will not hold: next() leaves it out, and the step drops it below. On an

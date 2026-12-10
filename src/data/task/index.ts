@@ -272,6 +272,22 @@ export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<
   return out;
 }
 
+/** What moveTask sets on a task. */
+export type TaskPatch = { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null };
+
+/** Task `t` as the table holds it after a moveTask with `patch` matched it. Pure. */
+export function movedTask(t: Task, patch: TaskPatch): Task {
+  const out: Task = { ...t, state: patch.state, endedAt: patch.state === "done" || patch.state === "cancelled" ? patch.at : null };
+  if (patch.outcome !== undefined) out.outcome = patch.outcome;
+  if (patch.result !== undefined) out.result = patch.result === null ? null : parse<TaskResult | null>(json(patch.result), null);
+  if (patch.pushedHead !== undefined) out.pushedHead = patch.pushedHead;
+  if (patch.tries !== undefined) out.tries = patch.tries;
+  if (patch.infraFailures !== undefined) out.infraFailures = patch.infraFailures;
+  if (patch.notBefore !== undefined) out.notBefore = patch.notBefore;
+  if (patch.sessionId !== undefined) out.sessionId = patch.sessionId;
+  return out;
+}
+
 /**
  * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
  * the patch is not changed. A move to done or cancelled also drops the passes record (pass_record) of the task's ended runs, which
@@ -279,7 +295,7 @@ export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<
  * record (scripts/review-cost.mjs reads it when the result has none). A run not yet ended keeps its record, from which its end
  * (src/runner/core-steps.ts lose) withdraws its calls.
  */
-export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null }): Promise<boolean> {
+export async function moveTask(db: Db, id: number, from: TaskState[], patch: TaskPatch): Promise<boolean> {
   if (!from.length) return false;
   const q = queryDb(db);
   const set: Record<string, unknown> = { state: patch.state, ended_at: patch.state === "done" || patch.state === "cancelled" ? patch.at : null };
@@ -441,7 +457,16 @@ const pushRow = <T>(m: Map<string, T[]>, key: string, row: T): void => { const l
  * item, so up to 9 statements for 10,000 items with full chains).
  */
 export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedAt: string | null = null): Promise<Map<string, Partial<Record<TriesKey, Tries>>>> {
-  if (!specs.length) return new Map();
+  return triesOfMany(await triesRowsMany(db, specs), specs, releasedAt);
+}
+
+/**
+ * The rows triesAtMany counts from (triesOfMany): the tasks and runs in each spec's scope; with a spec that has a head, AutoCraft's
+ * own updates and the done CI fixes and updates at the heads of each such spec's own chain. 2 statements per chunk of 10,000
+ * items, and with a head up to 2 more per chunk (carryOwnChain's reads).
+ */
+export async function triesRowsMany(db: Db, specs: readonly TriesSpec[]): Promise<TriesRows> {
+  if (!specs.length) return { tasks: [], runs: [] };
   const q = queryDb(db);
   const tasks: unknown[] = [], runs: unknown[] = [];
   for (const part of kx.chunks(specs)) {
@@ -452,9 +477,38 @@ export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedA
     for (const r of taskRows) tasks.push(r);
     for (const r of runRows) runs.push(r);
   }
-  const out = triesOfMany({ tasks, runs }, specs, releasedAt);
-  await carryOwnChains(db, specs.flatMap((s) => (s.head === null ? [] : [{ item: s.item, head: s.head, since: s.since, out: out.get(keyOf(s.item))! }])));
-  return out;
+  const headed = specs.filter((s): s is TriesSpec & { head: string } => s.head !== null);
+  if (!headed.length) return { tasks, runs };
+  return { tasks, runs, ...(await carryRows(db, headed)) };
+}
+
+/**
+ * What triesAt carries to `head` from the heads AutoCraft's own updates came from (an update or conflict task nobody requested
+ * that pushed the head, followed back up to OWN_CHAIN_MAX times): their CI fixes' not-the-PR's ends (tagged with their head)
+ * and the default-branch heads of their not-ours updates, in the window of `since` as the head's own are, so a further CI fix
+ * that finds the same is asked about instead of run again. `update.ownFrom` names those heads. `ci-fix.undiagnosed` is the
+ * newest CI fix end at the head or those heads when it is undiagnosedEnd, `answered` when it is outside the window (an answer or
+ * command reset the tries after it). These are its rows: an item's own updates, and its done CI fixes and updates at its own
+ * chain's heads, oldest first.
+ */
+async function carryRows(db: Db, items: readonly { item: ItemKey; head: string }[]): Promise<{ own: unknown[]; carry: unknown[] }> {
+  const q = queryDb(db);
+  const own: unknown[] = [], carry: unknown[] = [];
+  const ownBy = new Map<string, OwnRow[]>();
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.item.repo, i.item.number]))) {
+    for (const r of await q.all(ownChainQuery(db, part), { label: "task.carryOwnChains.own" })) { own.push(r); pushRow(ownBy, `${r.repo}#${Number(r.number)}`, r as OwnRow); }
+  }
+  const heads = items.flatMap((i) => [i.head, ...ownChainOf(ownBy.get(keyOf(i.item)) ?? [], i.head)].map((h): [string, number, string] => [i.item.repo, i.item.number, h]));
+  for (const part of kx.chunks(heads)) {
+    const rows = await q.all(q.k.selectFrom("tasks as t")
+      .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
+      .where((eb) => kx.tupleIn(db, [eb.ref("t.repo"), eb.ref("t.number"), eb.ref("t.head_at_start")], part, ["text", "bigint", "text"]))
+      .where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"]).orderBy("t.id"), { label: "task.carryOwnChains.tasks" });
+    for (const r of rows) carry.push(r);
+  }
+  // One item's tuples may fall into two chunks, whose rows then arrive in two runs: carryOwnChain wants them oldest first.
+  carry.sort((a, b) => Number((a as CarryRow).id) - Number((b as CarryRow).id));
+  return { own, carry };
 }
 
 /** The rows of triesQueries and the carry queries, as triesFromRows reads them. */
@@ -528,6 +582,46 @@ export function triesOfMany(rows: TriesRows, specs: readonly TriesSpec[], releas
     }
   }
   return out;
+}
+
+/**
+ * triesRowsMany's rows of `item` after a step moved tasks (`moved`, each as the table holds it now) and inserted others
+ * (`inserted`), read again at the same `head` with a tries window `since` no wider than the one they were read with: the rows of
+ * `rows` of the item, changed in memory. Null when they cannot follow in memory: a window that widened, a task that came into
+ * scope with runs not read, or a move that changed AutoCraft's own chain from the head (whose tasks were not read). Pure.
+ */
+export function triesRowsAfter(rows: TriesRows, item: ItemKey, o: { head: string | null; since: string | null; readSince: string | null; moved: readonly Task[]; inserted: readonly Task[] }): TriesRows | null {
+  const { head, since } = o;
+  if (o.readSince !== null && (since === null || since < o.readSince)) return null;
+  const mine = (r: unknown): boolean => { const x = r as { repo: string; number: number | string }; return x.repo === item.repo && Number(x.number) === item.number; };
+  const taskRow = (t: Task) => ({
+    repo: t.item.repo, number: t.item.number, id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes ? 1 : 0, state: t.state, outcome: t.outcome,
+    result: t.result === null ? null : json(t.result), trigger: json(t.trigger), tries: t.tries, head_at_start: t.headAtStart, created_at: t.createdAt, ended_at: t.endedAt,
+  });
+  const live = (state: string): boolean => state === "queued" || state === "running";
+  const byId = new Map<number, unknown>(rows.tasks.filter(mine).map((r) => [Number((r as TriesTaskRow).id), r]));
+  for (const t of o.moved) {
+    if (byId.has(t.id)) byId.set(t.id, taskRow(t));
+    else if (live(t.state)) return null;
+  }
+  for (const t of o.inserted) byId.set(t.id, taskRow(t));
+  const runs = rows.runs.filter(mine) as TriesRunRow[];
+  const endedSince = new Set(runs.filter((r) => since !== null && r.ended_at !== null && r.ended_at >= since).map((r) => Number(r.task_id)));
+  const inScope = (t: TriesTaskRow): boolean => live(t.state)
+    || ((head === null || t.head_at_start === head) && (since === null || t.created_at >= since || endedSince.has(Number(t.id))));
+  const tasks = [...byId.values()].filter((r) => inScope(r as TriesTaskRow)).sort((a, b) => Number((a as TriesTaskRow).id) - Number((b as TriesTaskRow).id));
+  const kept = new Set(tasks.map((r) => Number((r as TriesTaskRow).id)));
+  const out: TriesRows = { tasks, runs: runs.filter((r) => kept.has(Number(r.task_id))) };
+  if (!rows.own || !rows.carry) return out;
+  const own = (rows.own.filter(mine) as OwnRow[]).slice();
+  const carry = new Map<number, unknown>((rows.carry.filter(mine) as CarryRow[]).map((r) => [Number(r.id), r]));
+  for (const t of o.moved) {
+    if (t.state === "done" && (t.kind === "update" || t.kind === "conflict") && t.requestedBy === null && t.pushedHead !== null) own.push({ repo: item.repo, number: item.number, head_at_start: t.headAtStart, pushed_head: t.pushedHead } as OwnRow);
+    if (t.state === "done" && (t.kind === "ci-fix" || t.kind === "update")) { const { state: _s, tries: _t, ...r } = taskRow(t); carry.set(t.id, r); }
+    else carry.delete(t.id);
+  }
+  if (head !== null && JSON.stringify(ownChainOf(own, head)) !== JSON.stringify(ownChainOf(rows.own.filter(mine) as OwnRow[], head))) return null;
+  return { ...out, own, carry: [...carry.values()].sort((a, b) => Number((a as CarryRow).id) - Number((b as CarryRow).id)) };
 }
 
 /** triesAt's counts of one item from its tasks and runs in scope (oldest first), before carryOwnChain. */
@@ -715,35 +809,6 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   for (const taskId of proofFrom.keys()) seedProofRetry(taskId);
   for (const [key, n] of releasable) if (lastTry.get(key)?.own) out[key]!.work -= n;
   return out;
-}
-
-/**
- * What triesAt carries to `head` from the heads AutoCraft's own updates came from (an update or conflict task nobody requested
- * that pushed the head, followed back up to OWN_CHAIN_MAX times): their CI fixes' not-the-PR's ends (tagged with their head)
- * and the default-branch heads of their not-ours updates, in the window of `since` as the head's own are, so a further CI fix
- * that finds the same is asked about instead of run again. `update.ownFrom` names those heads. `ci-fix.undiagnosed` is the
- * newest CI fix end at the head or those heads when it is undiagnosedEnd, `answered` when it is outside the window (an answer or
- * command reset the tries after it).
- */
-async function carryOwnChains(db: Db, items: readonly { item: ItemKey; head: string; since: string | null; out: Partial<Record<TriesKey, Tries>> }[]): Promise<void> {
-  if (!items.length) return;
-  const q = queryDb(db);
-  const ownBy = new Map<string, OwnRow[]>(), rowsBy = new Map<string, CarryRow[]>();
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.item.repo, i.item.number]))) {
-    const own = await q.all(ownChainQuery(db, part), { label: "task.carryOwnChains.own" });
-    for (const r of own) pushRow(ownBy, `${r.repo}#${Number(r.number)}`, r as OwnRow);
-  }
-  const chains = items.map((i) => ownChainOf(ownBy.get(keyOf(i.item)) ?? [], i.head));
-  const heads = items.flatMap((i, n) => [i.head, ...chains[n]].map((h): [string, number, string] => [i.item.repo, i.item.number, h]));
-  for (const part of kx.chunks(heads)) {
-    const rows = await q.all(q.k.selectFrom("tasks as t")
-      .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
-      .where((eb) => kx.tupleIn(db, [eb.ref("t.repo"), eb.ref("t.number"), eb.ref("t.head_at_start")], part, ["text", "bigint", "text"]))
-      .where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"]).orderBy("t.id"), { label: "task.carryOwnChains.tasks" });
-    for (const r of rows) pushRow(rowsBy, `${r.repo}#${Number(r.number)}`, r as unknown as CarryRow);
-  }
-  // One item's tuples may fall into two chunks, whose rows then arrive in two runs: carryOwnChain wants them oldest first.
-  items.forEach((i, n) => carryOwnChain((rowsBy.get(keyOf(i.item)) ?? []).sort((a, b) => Number(a.id) - Number(b.id)), i.head, i.since, chains[n], i.out));
 }
 
 /** The heads AutoCraft's own updates of an item (`own`: its done update and conflict tasks nobody requested that pushed) came from, back from `head`, newest first. */

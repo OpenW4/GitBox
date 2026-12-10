@@ -735,7 +735,9 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
       repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
       cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
     }).returning("id"));
-    return { ...q0, id: Number(r?.id), state: "open" } satisfies Question;
+    // As the table gives it back (questionOf): its JSON columns read back as JSON reads them.
+    const back = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), id: Number(r?.id), state: "open" } satisfies Question;
   });
 }
 
