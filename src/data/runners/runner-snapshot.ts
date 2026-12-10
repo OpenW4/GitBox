@@ -6,7 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { loadPermissionDenials } from "../access/index.ts";
 import { loadTrackedRepos } from "../control/index.ts";
-import { REVIEW_WINDOW_MS } from "../discord/reviews.ts";
+import { REVIEW_WINDOW_MS, unfinishedReview } from "../discord/reviews.ts";
 import { loadStartedWork } from "../control/started.ts";
 import { loadQueue } from "./calls-read.ts";
 import { ASK_PROMPT, FIX_RED_MAIN_KEY, FIX_RED_MAIN_REPOS_KEY, TASK_PROMPT_LIKE, onInteractiveSlots } from "./calls-shared.ts";
@@ -62,20 +62,15 @@ export function snapshotColumns(db: Db, now: number) {
     userSettings: k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso)),
     cooled: k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now),
-    // The review-channel marks (src/remote/restricted.ts) of the logins with a live restricted Task Runner, and of every start in the
-    // daily limit's window that does not count toward it yet (whatever became of its runner), each with whether its start counts and
-    // how many of its poster's starts in the window count (ReviewChannelMark).
+    // The review-channel marks (src/remote/restricted.ts) of the items whose review is queued or running, the only ones the routing
+    // and the restricted claim read, each with whether its start counts toward the daily limit and how many of its poster's starts in
+    // the window count (ReviewChannelMark). Marks of finished reviews older than the window are pruned (pruneReviewStarts).
     marks: k.selectFrom("main.review_channel_items as m").select((eb) => {
       const start = () => eb.selectFrom("main.discord_review_starts as s").where("s.repo", "=", eb.ref("m.repo")).where("s.number", "=", eb.ref("m.number")).where("s.at", "=", eb.ref("m.at"));
       return ["m.repo", "m.number", "m.login", "m.at", start().select((e) => e.fn.min<number>("s.shared").as("x")).as("counted"),
         eb.selectFrom("main.discord_review_starts as u").select((e) => e.fn.countAll<number>().as("n")).where("u.shared", "=", 1).where("u.at", ">", windowStart)
           .where("u.author", "in", start().select("s.author")).as("used")];
-    })
-      .where((eb) => eb.or([
-        eb("m.login", "in", eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("restricted", "=", 1).where("expires_at", ">", iso)),
-        eb.exists(eb.selectFrom("main.discord_review_starts as s").select(eb.lit(1).as("one")).where("s.at", "=", eb.ref("m.at")).where("s.at", ">", windowStart)
-          .where("s.repo", "=", eb.ref("m.repo")).where("s.number", "=", eb.ref("m.number")).where("s.shared", "=", 0)),
-      ])),
+    }).where((eb) => unfinishedReview(eb, "m")),
     leases: k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),

@@ -34,19 +34,32 @@ export async function reviewChannelMarks(db: Db, items: readonly { repo: string;
   return out;
 }
 
-/**
- * The times of the reviews on shared Task Runners `author` started within the day before `now`, oldest first. Rows of every poster older than the day are
- * removed first; one write.
- */
+/** The times of the reviews on shared Task Runners `author` started within the day before `now`, oldest first. */
 export async function reviewStartsSince(db: Db, author: string, now: string): Promise<string[]> {
   const q = queryDb(db);
   const since = new Date(Date.parse(now) - REVIEW_WINDOW_MS).toISOString();
-  return await db.write(async () => {
-    await q.run(q.k.deleteFrom("main.discord_review_starts").where("at", "<=", since));
-    const rows = await q.all(q.k.selectFrom("main.discord_review_starts").select("at").where("author", "=", author).where("at", ">", since).where("shared", "=", 1).orderBy("at"), { label: "discord.reviewStartsSince" });
-    return rows.map((r) => r.at);
+  const rows = await q.all(q.k.selectFrom("main.discord_review_starts").select("at").where("author", "=", author).where("at", ">", since).where("shared", "=", 1).orderBy("at"), { label: "discord.reviewStartsSince" });
+  return rows.map((r) => r.at);
+}
+
+/**
+ * Removes the starts and review-channel marks older than the day before `nowMs`, except those of an item whose review is still queued or
+ * running: its mark still routes it, and an uncounted start of it still counts when a shared Task Runner claims it (countReviewStart).
+ * One transaction.
+ */
+export async function pruneReviewStarts(db: Db, nowMs: number): Promise<void> {
+  const q = queryDb(db);
+  const since = new Date(nowMs - REVIEW_WINDOW_MS).toISOString();
+  await db.write(async () => {
+    await q.run(q.k.deleteFrom("main.discord_review_starts as d").where("d.at", "<=", since).where((eb) => eb.or([eb("d.shared", "=", 1), eb.not(unfinishedReview(eb, "d"))])));
+    await q.run(q.k.deleteFrom("main.review_channel_items as m").where("m.at", "<=", since).where((eb) => eb.not(unfinishedReview(eb, "m"))));
   });
 }
+
+/** Whether the item of row `t` (`repo`, `number`) has a review queued or running. */
+export const unfinishedReview = (eb: kx.Eb, t: string) =>
+  eb.exists(eb.selectFrom("main.tasks as rt").select(eb.lit(1).as("one")).where("rt.repo", "=", eb.ref(`${t}.repo`)).where("rt.number", "=", eb.ref(`${t}.number`))
+    .where("rt.kind", "=", "review").where("rt.state", "in", ["queued", "running"]));
 
 /**
  * How many items `author` (keyed hash) started a review of in the last day that went uncounted (`shared` false, for the restricted

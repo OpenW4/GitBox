@@ -1422,10 +1422,12 @@ function ownReviewHolds(row: ItemRow, author: string | null, at?: string): boole
 /**
  * Ends the poster's review goal after their own Task Runner's review (restrictedEnds): the goal review its author started before the
  * task, with no approval, comes to rest with nothing started, so next() starts no other review and asks nobody. A goal a maintainer
- * started or approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing.
+ * started or approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing. With
+ * no author in the mirror, the start before the task is the poster's: only their own start routes a review to their restricted Task
+ * Runner, and a maintainer's start or approval since is later than the task or sets `approved`.
  */
 function endsOwnReview(row: ItemRow, task: Task, author: string | null): void {
-  if (!ownReviewHolds(row, author, task.createdAt)) return;
+  if (!ownReviewHolds(row, author ?? row.started?.login ?? null, task.createdAt)) return;
   row.goal = null;
   row.started = null;
   row.afterReview = null;

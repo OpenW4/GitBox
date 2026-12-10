@@ -30,14 +30,15 @@ import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
-import { countReviewStart } from "../data/discord/index.ts";
+import { countReviewStart, reviewChannelMarks } from "../data/discord/index.ts";
+import { restrictedStarter } from "../remote/restricted.ts";
 import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
-import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, waitsDue } from "../data/item/index.ts";
+import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRow, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOfCarried, type CarriedColumns, type TaskJobRows } from "../data/task/index.ts";
@@ -598,7 +599,9 @@ async function openCallLeft(db: Db, run: TaskRun, deps: Partial<CoreDeps> | unde
  * wait only for each other's slot check and take. The environments are read before it, as no claim changes them (`read`: as the
  * claim's check read them just before, claimRead), and so is what the claim's reduce reads outside the item's rows (prepareStep).
  * `kind`: the route's restriction, and the review-channel start a claim on a shared runner counts toward its poster's daily limit;
- * at the limit nothing is claimed and the task stays queued, and the routing leaves it until the limit's window frees a review.
+ * at the limit nothing is claimed and the task stays queued, and the routing leaves it until the limit's window frees a review. A
+ * restricted route is checked again against the item's row and mark under its lock: when its start is no longer the poster's own
+ * (a maintainer started or approved it since the routing read), nothing is claimed and the next routing pass routes it normally.
  */
 export async function claim(db: Db, task: Task, login: string, at: string, given?: Preload | null, read?: EnvRecord[], kind: RouteKind = {}): Promise<{ task: Task; run: TaskRun } | null> {
   const restricted = kind.restricted === true;
@@ -613,18 +616,32 @@ export async function claim(db: Db, task: Task, login: string, at: string, given
       full = true;
       return null;
     }
-    if (kind.counts && !restricted && !(await countReviewStart(db, task.item, kind.counts.at, kind.counts.limit, at))) return null;
-    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at }, { id });
+    if (restricted && !(await stillRestricted(db, task))) return null;
+    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at }, { id, restricted });
     if (!r) return null;
+    // Counted only with a claim that took: at the limit the claim is rolled back.
+    if (kind.counts && !restricted && !(await countReviewStart(db, task.item, kind.counts.at, kind.counts.limit, at))) throw new AtReviewLimit();
     // The route decides whether this try runs on the starter's restricted Task Runner (src/remote/restricted.ts).
     if (restricted || task.restricted) await setTaskRestricted(db, task.id, restricted);
     await reduceItem(db, { item: task.item, at, kind: "run-claimed", taskId: task.id, runId: r.id, runner: login }, undefined, { pre });
     return r;
-  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS], pipeline: true });
+  }, { locks: [itemDomain(task.item), WORKSPACE_SLOTS], pipeline: true }).catch((e: unknown) => {
+    if (e instanceof AtReviewLimit) return null;
+    throw e;
+  });
   if (full) await recheckItem(db, task.item, at, "recheck");
   if (!run) return null;
   const { restricted: _was, ...rest } = task;
   return { task: { ...rest, state: "running", ...(restricted && { restricted: true as const }) }, run };
+}
+
+/** A claim's review-channel start found its poster at the daily limit: the claim's write rolls back. */
+class AtReviewLimit extends Error {}
+
+/** Whether the task's item still routes its review to the starter's restricted Task Runner (restrictedStarter), read in the caller's write. */
+async function stillRestricted(db: Db, task: Task): Promise<boolean> {
+  const [row, marks] = await Promise.all([loadItemRow(db, task.item), reviewChannelMarks(db, [task.item])]);
+  return restrictedStarter(task, row, marks.get(itemId(task.item))) !== null;
 }
 
 /**

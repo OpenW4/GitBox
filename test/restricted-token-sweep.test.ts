@@ -177,13 +177,15 @@ const isLeasePath = (p: string): boolean => LEASE_PATHS.has(p) || p.startsWith(`
 
 /**
  * Sweeps every route with `bearer`. A finding is a route that neither refuses it (401, 403) nor answers it exactly as it answers no
- * credential (status, and the body when it is JSON); the dashboard API's routes and MCP must refuse it outright. `skip` leaves out the routes the
- * credential is for, which are checked on their own.
+ * credential (status, type and body, but for a page's script nonce); the dashboard API's routes and MCP must refuse it outright.
+ * `skip` leaves out the routes the credential is for, which are checked on their own.
  */
 async function sweep(bearer: string, skip: (method: string, path: string) => boolean): Promise<{ findings: string[]; count: number }> {
   const findings: string[] = [];
   let count = 0;
   const note = (method: string, path: string, r: Reply, why: string) => findings.push(`${method} ${path}: ${r.status} ${why}: ${r.text.slice(0, 160)}`);
+  // A page's script nonce is new for every request.
+  const same = (text: string): string => text.replace(/nonce="[A-Za-z0-9_-]+"/g, 'nonce=""');
   const check = (method: string, path: string, r: Reply) => { if (r.status === 429) note(method, path, r, "rate limited, so not checked"); };
   for (const { method, path } of tableRoutes()) {
     if (skip(method, path)) continue;
@@ -201,7 +203,7 @@ async function sweep(bearer: string, skip: (method: string, path: string) => boo
       // A route that took the credential and then turned down the body (400) counts too: only a refusal or no change passes.
       if (refused(mine)) continue;
       if (mine.status !== anon.status) note(method, path, mine, `answered, while no credential gets ${anon.status}`);
-      else if (mine.type.includes("json") && mine.text !== anon.text) note(method, path, mine, "answered other JSON than no credential gets");
+      else if (mine.type !== anon.type || same(mine.text) !== same(anon.text)) note(method, path, mine, "answered another body than no credential gets");
     }
   }
   const rpc = async (method: string, params?: unknown): Promise<void> => {

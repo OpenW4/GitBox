@@ -799,6 +799,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
   ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // A try that ran on its starter's restricted Task Runner: its error is that runner's own text, which the self-eval does not read.
+  ["task_runs", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // A call of a restricted review's run: only then may a restricted Task Runner lease it.
   ["remote_calls", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // 0 for a review-channel review that went to the poster's own restricted Task Runner: not counted against the daily limit.

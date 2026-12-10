@@ -217,11 +217,12 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     await call.edit({ content: `Linked to ${plain(login)}` });
   });
   ix.command("autocraft account unlink", null, async (call) => {
-    const n = call.userId ? await forgetLink(db, keys, call.userId) : 0;
+    const forgot = call.userId ? await forgetLink(db, keys, call.userId) : { links: 0, runners: [] };
+    const n = forgot.links;
     const signedIn = call.userId ? await forgetReporter(db, keys.hash("author", call.userId)) : false;
     const verify = call.userId ? await forgetVerifyRows(db, keys.hash("author", call.userId)) : 0;
     // A restricted Task Runner holds only while its Discord account stays linked: it goes, with its posting authorization.
-    const runners = call.userId ? (await removeRestricted(db, keys.hash("author", call.userId))).length : 0;
+    const runners = forgot.runners.length + (call.userId ? (await removeRestricted(db, keys.hash("author", call.userId))).length : 0);
     if (n || signedIn || verify || runners) await audit(db, "discord", "discord-unlink", null, { by: "discord", link: n > 0, signedIn, verify, runners });
     await call.edit({ content: n || signedIn || verify || runners ? "Unlinked." : "This Discord account is not linked." });
   });

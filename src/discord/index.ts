@@ -233,11 +233,11 @@ async function discord(args: string[]): Promise<void> {
     } else {
       const n = await forgetAuthor(db, keys, id);
       const follows = await forgetFollowsOf(db, keys, id);
-      const links = await forgetLink(db, keys, id);
+      const { links, runners: unlinked } = await forgetLink(db, keys, id);
       const signedIn = await forgetReporter(db, keys.hash("author", id));
       const verify = await forgetVerifyRows(db, keys.hash("author", id));
       const reviews = await forgetReviewStarts(db, keys.hash("author", id));
-      const runners = await removeRestricted(db, keys.hash("author", id));
+      const runners = [...unlinked, ...await removeRestricted(db, keys.hash("author", id))];
       await audit(db, "cli", "discord-forget", "user", { rows: n, follows, links, signedIn, verify, reviews, runners: runners.length });
       console.log(`deleted ${n} mention ${n === 1 ? "row" : "rows"}, ${follows} thread ${follows === 1 ? "row" : "rows"} and ${links} ${links === 1 ? "link" : "links"}${signedIn ? " and the GitHub sign-in" : ""}`);
     }

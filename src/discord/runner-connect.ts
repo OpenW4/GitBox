@@ -191,15 +191,20 @@ export type MemberRest = { memberRoles(guildId: string, userId: string): Promise
  * The member check of the restricted Task Runners: reads each runner's member from Discord (one member at a time, which needs no
  * privileged intent), stores the roles they hold now (none when they left the server), and ends every runner that no longer qualifies
  * (src/remote/restricted.ts removeUnqualified: credential, helper row, posting authorization). A member Discord could not be asked
- * about (an error, a rate limit, no answer) keeps their runner and stored roles until the next check. One read and one write.
+ * about (an error, a rate limit, no answer) keeps their runner and stored roles until the next check. A runner whose sealed Discord id
+ * does not open with the Discord key (the key changed, or the row was altered) cannot be checked, and ends. One read and one write.
  */
 export async function sweepRunnerMembers(db: Db, keys: DiscordKeys, rest: MemberRest, log: (l: string) => void): Promise<string[]> {
   const members = await listRestrictedMembers(db);
   if (!members.length) return [];
   const now: { id: number; roles: string[] }[] = [];
+  const unreadable: string[] = [];
   for (const m of members) {
     const userId = keys.openText(m.userSealed, restrictedAad(m.discordUser));
-    if (!userId) continue;
+    if (!userId) {
+      unreadable.push(m.discordUser);
+      continue;
+    }
     try {
       const roles = await rest.memberRoles(m.guild, userId);
       const next = [...new Set(roles ?? [])].sort();
@@ -208,12 +213,24 @@ export async function sweepRunnerMembers(db: Db, keys: DiscordKeys, rest: Member
       log(`discord: the member check of a restricted Task Runner could not ask Discord: ${(e as Error).message}`);
     }
   }
-  if (!now.length) return [];
+  if (!now.length && !unreadable.length) return [];
+  if (unreadable.length) log(`discord: ${unreadable.length} restricted Task Runner${unreadable.length === 1 ? "'s" : "s'"} Discord id could not be opened; ending ${unreadable.length === 1 ? "it" : "them"}`);
   return await db.write(async () => {
-    await setRestrictedRoles(db, now);
-    const gone = await removeUnqualified(db);
-    for (const login of gone) await audit(db, login, "discord-runner-remove", login, { by: "member-check" });
-    return gone;
+    const out: string[] = [];
+    for (const user of unreadable) {
+      for (const login of await removeRestricted(db, user)) {
+        await audit(db, login, "discord-runner-remove", login, { by: "member-check", reason: "sealed-id-unreadable" });
+        out.push(login);
+      }
+    }
+    if (now.length) {
+      await setRestrictedRoles(db, now);
+      for (const login of await removeUnqualified(db)) {
+        await audit(db, login, "discord-runner-remove", login, { by: "member-check" });
+        out.push(login);
+      }
+    }
+    return out;
   });
 }
 

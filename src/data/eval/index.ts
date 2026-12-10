@@ -44,8 +44,8 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     q.all(q.k.selectFrom("build_tasks as b").crossJoin(planName.from).select(["b.id", planName.value.as("name")]).where(buildsWhere)),
     q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
       .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id", "t.state"])
-      // A run on its starter's restricted Task Runner is left out: its error is that runner's own text (src/remote/restricted.ts).
-      .where("r.claimed_at", ">=", since).where("t.restricted", "=", 0)),
+      // A try on its starter's restricted Task Runner is left out: its error is that runner's own text (src/remote/restricted.ts).
+      .where("r.claimed_at", ">=", since).where("r.restricted", "=", 0)),
   ]));
   const num = (v: string | number | null): number | null => (v === null || !/^\d+$/.test(String(v)) ? null : Number(v));
   const recent = builds.filter((b) => (b.claimed_at ?? "") >= since || (b.ended_at ?? "") >= since).map((b) => Number(b.id));

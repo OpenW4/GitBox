@@ -974,12 +974,12 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.no_log_checks !== null && { noLogChecks: parse<string[] | null>(r.no_log_checks, null) }),
 });
 
-export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
+export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, restricted: 0 | 1 = 0): Promise<TaskRun> {
   const q = queryDb(db);
   return db.write(async () => {
     const r = await q.get(q.k.insertInto("task_runs").values({
       task_id: run.taskId, try: run.try, runner_login: run.runner?.login ?? null, runner_helper: run.runner?.helper ?? null, call_id: run.callId,
-      workspace_id: run.workspaceId, claimed_at: run.claimedAt,
+      workspace_id: run.workspaceId, claimed_at: run.claimedAt, restricted,
     }).returning(RUN_COLS));
     return runOf(r as RunDbRow);
   });
@@ -989,18 +989,20 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
  * Moves a queued task to running and inserts its run: null when the task was not queued (moveTask's guard), else the run. On
  * Postgres one statement (the update as a CTE the insert reads), on SQLite the two statements in turn.
  */
-export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, o: { id?: number | null } = {}): Promise<TaskRun | null> {
-  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run) : null;
+export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, o: { id?: number | null; restricted?: boolean } = {}): Promise<TaskRun | null> {
+  const restricted = o.restricted === true ? 1 : 0;
+  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run, restricted) : null;
   const q = queryDb(db);
   return db.write(async () => {
     const k = q.k as any;
     const id = o.id ?? null;
     const moved = k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"));
-    const insert = (b: any) => b.insertInto("main.task_runs").columns([...(id === null ? [] : ["id"]), "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
+    const insert = (b: any) => b.insertInto("main.task_runs").columns([...(id === null ? [] : ["id"]), "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "restricted"])
       .expression((eb: any) => eb.selectFrom("m").select([
         ...(id === null ? [] : [eb.cast(eb.val(id), "bigint").as("id")]),
         "m.id", eb.cast(eb.val(run.try), "bigint").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
         eb.cast(eb.val(run.callId), "text").as("call_id"), eb.cast(eb.val(run.workspaceId), "text").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
+        eb.cast(eb.val(restricted), "bigint").as("restricted"),
       ]));
     // With its id taken beforehand (nextRunId), deferred in a pipelined write (predicted: the task was still queued), so the
     // statements the claim issues next go in the same message. Data-modifying CTEs must be at the top level.

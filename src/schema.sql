@@ -3110,7 +3110,8 @@ CREATE TABLE IF NOT EXISTS discord_follow_status (
 
 -- The reviews a review channel started (src/discord/review-channel.ts), counted against `discord_reviews_per_day` per poster. `author` is
 -- the keyed hash of the poster's Discord user id; `head` the pull request head the review started at (NULL for an issue). Rows older
--- than a day are removed as new ones are counted, and a deletion request by user id removes the poster's rows.
+-- than a day are pruned unless the item's review is unfinished and the start not counted yet (pruneReviewStarts), and a deletion
+-- request by user id removes the poster's rows.
 CREATE TABLE IF NOT EXISTS discord_review_starts (
   author TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -3123,7 +3124,8 @@ CREATE INDEX IF NOT EXISTS discord_review_starts_author ON discord_review_starts
 CREATE INDEX IF NOT EXISTS discord_review_starts_at ON discord_review_starts (at);
 
 -- The items whose review a review channel started (src/discord/review-channel.ts), by whom (the linked GitHub login) and when: a review of
--- the item runs on that login's restricted Task Runner (src/remote/restricted.ts) only while the item's start is this one.
+-- the item runs on that login's restricted Task Runner (src/remote/restricted.ts) only while the item's start is this one. Rows older than
+-- a day are pruned once the item's review is finished (pruneReviewStarts).
 CREATE TABLE IF NOT EXISTS review_channel_items (
   repo TEXT NOT NULL,
   number INTEGER NOT NULL,
@@ -3877,6 +3879,7 @@ CREATE TABLE IF NOT EXISTS task_runs (
   turns INTEGER NOT NULL DEFAULT 0,
   cost REAL NOT NULL DEFAULT 0,
   transcript TEXT,                    -- reference into the transcript store
+  restricted INTEGER NOT NULL DEFAULT 0, -- 1: the try ran on its starter's restricted Task Runner (src/remote/restricted.ts); its error is that runner's text
   CHECK ((ended_at IS NULL) = (end_kind IS NULL)),
   CHECK ((end_kind = 'outcome') = (outcome IS NOT NULL))
 );
