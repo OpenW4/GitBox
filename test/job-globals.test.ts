@@ -37,6 +37,7 @@ const SCRIPT = "text of a script run elsewhere, not module state";
 
 const ALLOWED: Record<string, string> = {
   "agents/runs.ts:endWakers": KEYED,
+  "agents/runs.ts:rounds": ALS,
   "autoci/index.ts:failures": KEYED,
   "build/clone-repair.ts:running": PROCESS,
   "build/launcher.ts:pendingPods": KEYED,
@@ -71,6 +72,9 @@ const ALLOWED: Record<string, string> = {
   "data/access/identity.ts:inflight": CACHE,
   "data/access/identity.ts:invalidations": CACHE,
   "data/build/ended.ts:waiters": KEYED,
+  "data/control/held.ts:watches": CACHE,
+  "data/control/settings.ts:copies": KEYED,
+  "data/jobs/items.ts:sinks": KEYED,
   "data/jobs/wake-listen.ts:hubs": KEYED,
   "data/build/sizes.ts:historyCache": CACHE,
   "data/control/hidden.ts:namePatterns": CACHE,
