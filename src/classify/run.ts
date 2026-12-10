@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
-import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
+import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRateLimitLine, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
 import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, startJevRun, isHalt } from "../agents/call.ts";
 import { finishRun } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
@@ -613,6 +613,10 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
  */
 export async function askJev(id: JevPromptId, item: Item | DupePair | DupeAsk | { ref: string }, db: Db, given?: { body: string; version: string }, perCallUsage = true): Promise<Proc> {
   effect("model-call", id);
+  // While Jev's rate-limit wait runs no request goes out, whichever step asks: the call ends as a 429 would, and the caller holds
+  // or fails it as it does a 429, without spending the limit again or recording a run.
+  const limited = await jevRateLimitedUntil(db);
+  if (limited !== null) return { code: 1, stdout: "", stderr: `API error status=429: not sent, ${jevRateLimitLine(limited)}` };
   if (!given) await ensurePrompts(db);
   const body = given?.body ?? renderJev(id, item as Item | DupeAsk), version = given?.version ?? promptVersion(id);
   const runId = await startJevRun(db, { promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body });

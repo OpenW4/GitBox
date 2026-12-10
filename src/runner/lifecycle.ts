@@ -143,7 +143,8 @@ export async function resumeJob(db: Db, id: number, why: string, kind: ResumeKin
 }
 
 /**
- * Records the end of a job whose process closed: done on exit 0, cancelled when a cancel was asked, else failed with the
+ * Records the end of a job whose process closed: done on exit 0 (after a deadline stop, only when it handled items or made other
+ * progress), cancelled when a cancel was asked, else failed with the
  * reason; either way its lease ends. A job its process parked (src/runner/park.ts) is `waiting`, or `queued` when its wait ended as it parked: nothing to record. With `stopping` (the runner stops) a job that the stop ended resumes (resumeJob): state `queued`;
  * one the queue refuses fails with RUNNER_STOPPED, or keeps its own error when it was told to stop at its deadline (DEADLINE_ERROR). A job
  * whose database connection broke (DB_LOST_EXIT) resumes too, counted as a crash resume (MAX_RESUMES), so a database that stays away
@@ -162,7 +163,9 @@ export async function endJob(db: Db, id: number, code: number | null, signal: No
   if (code === PARKED_EXIT) return row && (row.state === "waiting" || row.state === "queued") ? { state: row.state, error: null } : null;
   if (!row || row.state !== "running") return null;
   if (hold && row.held_by !== null && (row.held_by !== hold.holder || Number(row.hold_epoch) !== hold.epoch)) return null;
-  const finished = code === 0 && !DEADLINE_ERROR.test(row.error ?? "");
+  // A job told to stop at its deadline that exited by itself after handling items stopped at an item boundary with that work
+  // saved: it ends done, and the next job goes on from there. One that handled nothing ends failed and backs off (src/runner/retry-on.ts).
+  const finished = code === 0 && (!DEADLINE_ERROR.test(row.error ?? "") || !!Number(row.items ?? 0) || !!Number(row.acted ?? 0));
   // Stopped by the stop: the process exited on the stop signal (exec.ts exits 143) or was killed. Another exit is the job's own result.
   const stopped = stopping && (code === 143 || signal !== null);
   if (stopped && !finished && !row.cancel_requested_at && await resumeJob(db, id, "the runner stopped", "graceful")) return { state: "queued", error: null };
