@@ -1,6 +1,6 @@
 // The context of the model calls a job makes (its job, step and queue class), the claim order of queued calls, and the room
 // and taker questions a step asks before it queues Task Runner calls.
-import { remoteRoom, roomOf, roomRisesAt, roomState, SEEN_EVERY_MS, type RoomState } from "../remote/room.ts";
+import { remoteRoom, roomOf, roomRisesAt, roomState, roomStateOf, SEEN_EVERY_MS, type RoomState } from "../remote/room.ts";
 import { batchKey, roomKey, takerTestIn, type TakerCall } from "../remote/takers.ts";
 import { loadRunningCounts } from "../data/inference/index.ts";
 import { cachedSnapshot, dropSnapshotCache } from "../data/runners/index.ts";
@@ -274,8 +274,12 @@ export function poolRoom(db: Db, reposOf: (i: number) => readonly string[] | und
   const stampOf = async (): Promise<string> => { const s = await db.seqs(ROOM_TOPICS); return ROOM_TOPICS.map((t) => s[t] ?? 0).join(","); };
   const passOf = async (): Promise<RoomPass> => {
     if (pass) return pass;
-    // While no counter moved and the room does not rise with time, the room is the one read last: a round reads only the counters.
-    if (state && Date.now() < wakeAt && await stampOf() === stamp) return (pass ??= await queueRoomPass(db, opts.promptId, state));
+    // While no counter moved and the room does not rise with time, the room comes from the rows read last, taken at the current
+    // time (runners' statuses and leases age, queued calls' claim classes rise): a round reads only the counters.
+    if (state && Date.now() < wakeAt && await stampOf() === stamp) {
+      state = roomStateOf({ ...state.v, now: Date.now() }, state.queue);
+      return (pass ??= await queueRoomPass(db, opts.promptId, state));
+    }
     // The counters are read before the room, so a write after the reading moves them. The runner snapshot may come from this
     // process's 2 s cache: when the counters moved since the last reading, a cached one may miss the write that moved them.
     const cached = cachedSnapshot(db, Date.now()) !== null;

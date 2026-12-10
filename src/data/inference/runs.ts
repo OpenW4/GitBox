@@ -31,10 +31,10 @@ export async function openRuns(db: Db, starts: readonly RunStart[], scrub?: Scru
 }
 
 /**
- * A call that ended before its run was written (a Jev call): its start, when it started, its end, and the usage row it carries,
- * whose `runId` null stands for the new run's own id.
+ * A call that ended before its run was written (a Jev call): its start, when it started and ended, its end, and the usage row it
+ * carries, whose `runId` null stands for the new run's own id.
  */
-export type RunRecord = { start: RunStart; startedAt: string; end: Omit<RunEnd, "id">; usage?: Omit<UsageRow, "runId"> & { runId: string | null } };
+export type RunRecord = { start: RunStart; startedAt: string; endedAt: string; end: Omit<RunEnd, "id">; usage?: Omit<UsageRow, "runId"> & { runId: string | null } };
 
 /** The first item of a run's items: the lowest repo, then number, compared bytewise as the columns' collation does. */
 function firstItem(items: readonly { repo: string; number: number }[]): { repo: string; number: number } | null {
@@ -45,12 +45,12 @@ function firstItem(items: readonly { repo: string; number: number }[]): { repo: 
 
 /**
  * Inserts ended runs with their item rows, texts and usage rows, and returns their ids in order. Postgres: one statement (a
- * data-modifying WITH), so a round of calls costs one round trip however many it made. SQLite: one transaction of four
- * statements per 500 runs. Inside an open write transaction it joins it.
+ * data-modifying WITH), so a round of calls costs one round trip however many it made. SQLite: one transaction (insertRuns).
+ * Inside an open write transaction it joins it.
  */
 export async function recordRuns(db: Db, recs: readonly RunRecord[], scrub?: Scrub): Promise<number[]> {
   if (!recs.length) return [];
-  const runs = recs.map((rec, i) => runRow(i, rec.start, rec.startedAt, now(), rec.end));
+  const runs = recs.map((rec, i) => runRow(i, rec.start, rec.startedAt, rec.endedAt, rec.end));
   const texts = recs.map((rec, i) => ({ ord: i + 1, prompt: stored(rec.start.prompt, scrub, "the prompt"), output: rec.end.output ? stored(rec.end.output, scrub, "the output") : null }));
   // A usage row of the new run is keyed by its index until the run has an id.
   const own = (i: number): string => `\0${i + 1}`;
@@ -86,7 +86,8 @@ const USAGE_INSERT_COLS = ["run_id", "agent", "stage", "model", "items", "input_
 
 /**
  * Inserts runs with their item rows, texts and usage rows (each joined to its run by `ord`; a usage row with no `run_id` takes its run's id) and
- * returns the runs' ids in order. Postgres: one statement (a data-modifying WITH). SQLite: one transaction of a statement per table per 500 rows.
+ * returns the runs' ids in order. Postgres: one statement (a data-modifying WITH). SQLite: one transaction, with an insert per table
+ * (runs, items, texts, usage) for each 500 rows of that table.
  * Inside an open write transaction it joins it; else it is a write of row locks only (new rows, and an upsert of values computed here).
  */
 async function insertRuns(db: Db, runs: readonly RunDbRow[], items: readonly { ord: number; repo: string; number: number }[], texts: readonly TextRow[], usage: readonly UsageInsert[]): Promise<number[]> {

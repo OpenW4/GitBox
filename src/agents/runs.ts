@@ -66,20 +66,27 @@ export type { RunRecord };
 
 /**
  * A round of model calls (src/classify/run.ts askJev): the runs of the calls that ended in it, kept until they are written together.
- * `writing` is the write under way, `error` the first a write threw.
+ * `writing` is the write under way, `error` the first a write threw, `closed` set once the round's last write went out.
  */
-type Round = { db: Db; recs: RunRecord[]; flushAt: number; writing: Promise<void> | null; error: { e: unknown } | null };
+type Round = { db: Db; recs: RunRecord[]; flushAt: number; writing: Promise<unknown> | null; error: { e: unknown } | null; closed: boolean };
 const rounds = new AsyncLocalStorage<Round>();
 
 /** Runs written together at most: a round that holds this many writes them before it holds another. */
 export const ROUND_FLUSH_AT = 100;
 
-const flushNow = (r: Round): Promise<void> => {
+/** Writes the runs the round holds, after its write under way; resolves to this write's error, also kept as the round's. */
+const flushNow = (r: Round): Promise<{ e: unknown } | null> => {
   const recs = r.recs.splice(0);
   const prev = r.writing ?? Promise.resolve();
-  const p = prev.then(async () => {
-    if (!recs.length) return;
-    try { await inference.recordRuns(r.db, recs, scrub); } catch (e) { r.error ??= { e }; }
+  const p = prev.then(async (): Promise<{ e: unknown } | null> => {
+    if (!recs.length) return null;
+    try {
+      await inference.recordRuns(r.db, recs, scrub);
+      return null;
+    } catch (e) {
+      r.error ??= { e };
+      return { e };
+    }
   });
   r.writing = p;
   void p.then(() => { if (r.writing === p) r.writing = null; });
@@ -89,17 +96,18 @@ const flushNow = (r: Round): Promise<void> => {
 /**
  * Runs `fn` as one round of model calls on `db`: the runs of the calls that end in it (recordRun) are written together, once
  * `flushAt` of them are held and when `fn` ends, so the round costs a write per `flushAt` calls instead of writes per call. A round
- * inside another on the same handle joins it. The first failed write is thrown when `fn` ends, after the round's last write.
+ * inside another on the same handle joins it. When `fn` succeeds, the first failed write of the round is thrown after its last write.
  */
 export async function inRound<T>(db: Db, fn: () => Promise<T>, o: { flushAt?: number } = {}): Promise<T> {
   const open = rounds.getStore();
-  if (open?.db === db) return await fn();
-  const r: Round = { db, recs: [], flushAt: o.flushAt ?? ROUND_FLUSH_AT, writing: null, error: null };
+  if (open?.db === db && !open.closed) return await fn();
+  const r: Round = { db, recs: [], flushAt: o.flushAt ?? ROUND_FLUSH_AT, writing: null, error: null, closed: false };
   let out: T;
   try {
     out = await rounds.run(r, fn);
   } finally {
     await flushNow(r);
+    r.closed = true;
   }
   if (r.error) throw r.error.e;
   return out;
@@ -107,13 +115,13 @@ export async function inRound<T>(db: Db, fn: () => Promise<T>, o: { flushAt?: nu
 
 /**
  * The runs the round on `db` holds, taken out of it once its write under way has ended, for a caller that writes them in a write of
- * its own (writeRuns) with the round's other results. None outside a round.
+ * its own (writeRuns) with the round's other results. None outside a round. A failed earlier write of the round is not thrown here:
+ * inRound throws it when the round ends.
  */
 export async function takeRound(db: Db): Promise<RunRecord[]> {
   const r = rounds.getStore();
-  if (r?.db !== db) return [];
+  if (r?.db !== db || r.closed) return [];
   await r.writing;
-  if (r.error) throw r.error.e;
   return r.recs.splice(0);
 }
 
@@ -122,12 +130,12 @@ export const writeRuns = (db: Db, recs: readonly RunRecord[]): Promise<number[]>
 
 /**
  * Records a call that ended: inside a round (inRound) the run is held for the round's next write, or with `now` the round writes
- * what it holds at once (for a reader of the stored runs that follows); outside one it is written at once, in one statement on
- * Postgres.
+ * what it holds at once (for a reader of the stored runs that follows; only that write's failure is thrown); outside one, or after
+ * its round ended, it is written at once, in one statement on Postgres.
  */
 export async function recordRun(db: Db, rec: RunRecord, o: { now?: boolean } = {}): Promise<void> {
   const r = rounds.getStore();
-  if (r?.db !== db) {
+  if (r?.db !== db || r.closed) {
     await inference.recordRuns(db, [rec], scrub);
     return;
   }
@@ -135,8 +143,8 @@ export async function recordRun(db: Db, rec: RunRecord, o: { now?: boolean } = {
   if (!o.now && r.recs.length >= r.flushAt) void flushNow(r);
   r.recs.push(rec);
   if (o.now) {
-    await flushNow(r);
-    if (r.error) throw r.error.e;
+    const failed = await flushNow(r);
+    if (failed) throw failed.e;
   }
 }
 

@@ -620,19 +620,20 @@ export async function askJev(id: JevPromptId, item: Item | DupePair | DupeAsk | 
   if (!given) await ensurePrompts(db);
   const body = given?.body ?? renderJev(id, item as Item | DupeAsk), version = given?.version ?? promptVersion(id);
   const start = now();
+  let r: Proc, callEnded: string | undefined;
   // The run is recorded once the call ended, with its usage, in the round's write (src/agents/runs.ts inRound) or in one of its own.
   const record = async (end: RunRecord["end"], usage?: Usage, readBack = false): Promise<void> => {
-    const stage = id.split(".")[0]!;
+    const stage = id.split(".")[0]!, ended = callEnded ?? now();
     await recordRun(db, {
-      start: { ...stepOf(id), promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body }, startedAt: start, end,
-      ...(usage && { usage: { runId: null, agent: "jev", stage, model: JEV_PROMPTS[id].models[0]!, items: 1, u: usage, start, end: now() } }),
+      start: { ...stepOf(id), promptId: id, promptVersion: version, provider: "jev", model: "jev", items: refsOf([item]), prompt: body }, startedAt: start, endedAt: ended, end,
+      ...(usage && { usage: { runId: null, agent: "jev", stage, model: JEV_PROMPTS[id].models[0]!, items: 1, u: usage, start, end: ended } }),
     }, { now: readBack });
   };
-  let r: Proc;
   try {
     const cf = jevCloudflareConfig();
     const timeoutMs = JEV_PROMPTS[id].limits.timeoutSeconds * 1000;
     r = cf ? await askJevCloudflare(cf, body, timeoutMs) : await runner("jev", JEV_ARGS, body, undefined, timeoutMs, jevEnv(), undefined, true);
+    callEnded = now();
   } catch (e) {
     await record({ state: "failed", error: scrubError(String((e as Error).message ?? e)), summary: "failed before the call" });
     throw e;
