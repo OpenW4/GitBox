@@ -185,6 +185,11 @@ export const SETTINGS = {
   schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
+  /**
+   * A time-due re-check that stopped at its job's deadline (src/runner/core-steps.ts itemStep): `<now> <item>`, its `now` and the id
+   * of the last item it tried; the next item step goes on from there before it moves core_due_at. Empty or absent: none.
+   */
+  coreDuePart: reg<string | null>("core_due_part", "text", null, { live: true, owner: "core", shown: false }, (r) => r || null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
   coreHealth: reg<string | null>("core_health", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
 

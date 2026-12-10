@@ -19,7 +19,7 @@ import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, typ
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
-import { prepareStep, recheckItem, reduce, reduceItem } from "../item/reduce.ts";
+import { prepareStep, recheckItem, reduce, reduceItem, type RecheckRounds } from "../item/reduce.ts";
 import { applyPlaces, type PlaceEvent } from "../item/place.ts";
 import { loadFacts, loadFactsMany, poolTakes, preloadFactsMany, sessionEnvironments, workspacePool, workspaceSlotFree, type Preload } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
@@ -106,7 +106,9 @@ export const LAYER_PROBE_MS = 5 * 60_000;
 /**
  * The time-due re-check: every item whose wait comes due by time between the previous run's `now` and this one (a backoff,
  * a limit's `until`, an infra wait's hourly mark) goes through the reducer again, after the layers' health (healthFlips).
- * Events themselves are applied where they are emitted (src/item/events.ts); this is the one time-driven re-check.
+ * Events themselves are applied where they are emitted (src/item/events.ts); this is the one time-driven re-check. Both the
+ * inbox drain and the re-check stop at the job's deadline (`timeUp`): a re-check that stopped keeps its `now` and the last item it
+ * tried (core_due_part), and the next item step goes on from there before it re-checks what came due since.
  */
 export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
@@ -115,16 +117,30 @@ export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   const flips = await healthFlips(db, now, deps);
   // Events a commit stored and never applied (a crash, a failed reduce whose retry came due): one `core-inbox` round (src/db/path-meter.ts).
   const drained = await metered(db, "core-inbox", () => drainInbox(db, now, undefined, o.timeUp ? { timeUp: o.timeUp } : {}));
-  const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
-  if (mark !== null && mark >= now) return { did: flips + drained };
+  if (o.timeUp && (await o.timeUp())) return { did: flips + drained, note: "time up before the time-due re-check" };
+  const cfg = await freshConfig(db, [SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name]);
+  const mark = cfg.coreDueAt, part = duePartOf(cfg.coreDuePart);
+  if (!part && mark !== null && mark >= now) return { did: flips + drained };
+  const at = part?.at ?? now;
   // One `core-item` round: the items re-checked; waitsDue ages each timed wait from when it came due.
-  const changed = await metered(db, "core-item", async () => {
-    const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
-    await writeSetting(db, SETTINGS.coreDueAt.name, now);
+  const { changed, done } = await metered(db, "core-item", async () => {
+    const rounds: RecheckRounds = { after: part?.after ?? null, ...(o.timeUp && { stop: o.timeUp }) };
+    const out = await reduce(db, { kind: "time-due", at, keys: [] }, { ...(mark !== null && { after: mark }), rounds });
+    if (rounds.done) {
+      await writeSetting(db, SETTINGS.coreDueAt.name, at);
+      if (part) await writeSetting(db, SETTINGS.coreDuePart.name, "");
+    } else await writeSetting(db, SETTINGS.coreDuePart.name, `${at} ${rounds.after ?? ""}`);
     noteUnits(out.length);
-    return out.filter((r) => r.changed).length;
+    return { changed: out.filter((r) => r.changed).length, done: !!rounds.done };
   });
-  return { did: changed + flips + drained };
+  return { did: changed + flips + drained, ...(!done && { note: "the time-due re-check goes on in the next item step" }) };
+}
+
+/** A stored time-due part (SETTINGS.coreDuePart): its `now` and the last item it tried; null when none. */
+function duePartOf(v: string | null): { at: string; after: string | null } | null {
+  if (!v) return null;
+  const [at, after] = v.split(" ");
+  return at && Number.isFinite(Date.parse(at)) ? { at, after: after || null } : null;
 }
 
 /**
@@ -173,12 +189,17 @@ async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
   });
 }
 
-/** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, a health check or a stored event due. */
+/**
+ * Whether an item step has work: a wait comes due after the last one's mark or a stopped time-due re-check to go on with, new code
+ * to release faults, a health check or a stored event due.
+ */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
   if (!(await released(db, codeVersion()))) return true;
   if ((await layersToProbe(db, Date.parse(now))).length) return true;
   if (await inboxDue(db, now)) return true;
-  const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
+  const cfg = await freshConfig(db, [SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name]);
+  if (duePartOf(cfg.coreDuePart)) return true;
+  const mark = cfg.coreDueAt;
   if (mark !== null && mark >= now) return false;
   return (await waitsDue(db, now, { ...(mark !== null && { after: mark }), limit: 1 })).length > 0;
 }
