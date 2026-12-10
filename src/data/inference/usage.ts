@@ -29,16 +29,21 @@ export function usageDbRows(rows: readonly UsageRow[]): UsageDbRow[] {
 /** The columns an upsert of a usage row replaces. */
 export const USAGE_SET = USAGE_COLS;
 
+/** The upserts of usage rows, expanding subagent rows (`u.extra`): 1 statement per 500 rows, for a write that sends them with its own. */
+export function usageUpserts(db: Db, rows: readonly UsageRow[]) {
+  const q = queryDb(db);
+  return kx.batches(usageDbRows(rows)).map((part) =>
+    q.k.insertInto("main.token_usage").values(part).onConflict((oc) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_COLS))));
+}
+
 /** Upserts usage rows, expanding subagent rows (`u.extra`); 1 statement per 500 rows. The last row of an (run, agent) wins. */
 export async function recordUsage(db: Db, rows: UsageRow[]): Promise<void> {
   if (rows.length === 0) return;
   const q = queryDb(db);
   // An upsert of values computed here: a row write, run again after a deadlock.
-  const parts = kx.batches(usageDbRows(rows));
+  const parts = usageUpserts(db, rows);
   await retryRows(db, () => atomically(db, parts.length, async () => {
-    for (const part of parts) {
-      await q.run(q.k.insertInto("main.token_usage").values(part).onConflict((oc) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_COLS))));
-    }
+    for (const part of parts) await q.run(part);
   }));
 }
 
