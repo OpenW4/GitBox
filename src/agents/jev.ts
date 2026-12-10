@@ -114,6 +114,10 @@ export async function markJevUnavailable(db: Db, kind: "missing" | "account" | "
 export async function markJevWorking(db: Db, startedMs: number): Promise<void> {
   const o = await jevOutage(db);
   if (o && o.kind !== "off" && Date.parse(o.at) < startedMs) await clear(db);
+  // Written only when the state changes: with no wait recorded before the call started (as a pass reads its settings, from its
+  // snapshot) there is nothing to end, and a wait recorded after that reading ends at its own time.
+  const seen = await jevRateLimit(db);
+  if (!seen || Date.parse(seen.at) >= startedMs) return;
   // Read and deleted in one transaction, so a 429 recorded in between is not erased.
   await db.write(async () => {
     const l = parseRateLimit(await settingFresh(db, JEV_RATE_LIMIT_KEY));
