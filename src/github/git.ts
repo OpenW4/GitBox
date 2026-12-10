@@ -87,11 +87,12 @@ export class Git {
 
   /**
    * git in the bare repository; `env` adds to the locked-down environment. With `app` the credentials are
-   * the installation token's (`app.env` is the child's whole environment) instead of the box account's.
+   * the installation token's (`app.env` is the child's whole environment) instead of the box account's. `timeoutMs` replaces the
+   * command's time limit.
    */
-  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> } } = {}): Promise<ExecResult> {
+  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number } = {}): Promise<ExecResult> {
     const app = opts.app;
-    const timeoutMs = NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined;
+    const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
     const go = () => app
       ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
       : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
@@ -201,14 +202,14 @@ export class Git {
    * Whether commit `sha` is in the cache, fetched by its id from `org/repo` when it is not. GitHub serves a commit by id after a force-push
    * took it off every branch, until it is garbage collected; false when it does not have the commit.
    * The commit gets a ref (one of 16, by its first digit): a fetch offers only commits that refs reach as ones it has,
-   * so without it the next fetch would download this commit's history again.
+   * so without it the next fetch would download this commit's history again. `timeoutMs` bounds the fetch.
    */
-  async fetchCommit(org: string, repo: string, sha: string): Promise<boolean> {
+  async fetchCommit(org: string, repo: string, sha: string, o: { timeoutMs?: number } = {}): Promise<boolean> {
     await this.init();
     const have = async () => (await this.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0;
     if (await have()) return true;
     const spec = /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? `+${sha}:refs/fixup/commit/${sha[0]}` : sha;
-    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec]);
+    await this.git(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${org}/${repo}.git`, spec], o.timeoutMs === undefined ? {} : { timeoutMs: o.timeoutMs });
     return have();
   }
 
