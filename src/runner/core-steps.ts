@@ -19,7 +19,7 @@ import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, typ
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
 import { t } from "../i18n/index.ts";
-import { prepareStep, recheckItem, reduce, reduceItem } from "../item/reduce.ts";
+import { prepareStep, recheckItem, reduce, reduceItem, type RecheckRounds } from "../item/reduce.ts";
 import { applyPlaces, type PlaceEvent } from "../item/place.ts";
 import { loadFacts, loadFactsMany, poolTakes, preloadFactsMany, sessionEnvironments, workspacePool, workspaceSlotFree, type Preload } from "../item/facts.ts";
 import { sessionEnvs } from "../build/slot-promises.ts";
@@ -39,7 +39,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { claimRun, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
+import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOfCarried, type CarriedColumns, type TaskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
@@ -79,6 +79,11 @@ export type StepOptions = {
    * there (claimableOn) instead of routing every queued task. Absent: a job queued without it, which routes the queue.
    */
   login?: string;
+  /**
+   * The item of the task job's task (the job's params). With `login`, the job's first statement reads its task, the task's runs,
+   * the core switch and the claim's check with the item's facts (startRead).
+   */
+  item?: ItemKey;
   log?: (line: string) => void;
   /**
    * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
@@ -106,25 +111,72 @@ export const LAYER_PROBE_MS = 5 * 60_000;
 /**
  * The time-due re-check: every item whose wait comes due by time between the previous run's `now` and this one (a backoff,
  * a limit's `until`, an infra wait's hourly mark) goes through the reducer again, after the layers' health (healthFlips).
- * Events themselves are applied where they are emitted (src/item/events.ts); this is the one time-driven re-check.
+ * Events themselves are applied where they are emitted (src/item/events.ts); this is the one time-driven re-check. Both the
+ * inbox drain and the re-check stop at the job's deadline (`timeUp`). A re-check that stopped, or never started because the
+ * drain used the job's time, keeps the end of its window and the last item it tried (core_due_part), and the next item step goes
+ * on from there, stepping its items at that step's own time, before it re-checks what came due since. While such a part is left,
+ * the drain and the re-check take turns going first, so neither keeps the other from running.
  */
-export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
+export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
   await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
   const flips = await healthFlips(db, now, deps);
+  const cfg = await freshConfig(db, [SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name]);
+  const mark = cfg.coreDueAt, part = duePartOf(cfg.coreDuePart);
   // Events a commit stored and never applied (a crash, a failed reduce whose retry came due): one `core-inbox` round (src/db/path-meter.ts).
-  const drained = await metered(db, "core-inbox", () => drainInbox(db, now));
-  const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
-  if (mark !== null && mark >= now) return { did: flips + drained };
-  // One `core-item` round: the items re-checked; waitsDue ages each timed wait from when it came due.
-  const changed = await metered(db, "core-item", async () => {
-    const out = await reduce(db, { kind: "time-due", at: now, keys: [] }, mark !== null ? { after: mark } : {});
-    await writeSetting(db, SETTINGS.coreDueAt.name, now);
+  const drain = () => metered(db, "core-inbox", () => drainInbox(db, now, undefined, o.timeUp ? { timeUp: o.timeUp } : {}));
+  const due = !!part || mark === null || mark < now;
+  if (part?.lead === "drain") {
+    const r = await timeDue(db, now, mark, part, "time", o);
+    const drained = o.timeUp && (await o.timeUp()) ? 0 : await drain();
+    return { did: flips + r.changed + drained, ...(!r.done && { note: "the time-due re-check goes on in the next item step" }) };
+  }
+  const drained = await drain();
+  if (!due) return { did: flips + drained };
+  if (o.timeUp && (await o.timeUp())) {
+    // The window is fixed now, and the re-check goes first in the next item step, so the drain cannot keep it from running.
+    await writeSetting(db, SETTINGS.coreDuePart.name, `${part?.at ?? now} ${part?.after ?? ""} drain`);
+    return { did: flips + drained, note: "the time-due re-check goes on in the next item step" };
+  }
+  const r = await timeDue(db, now, mark, part, "drain", o);
+  return { did: flips + drained + r.changed, ...(!r.done && { note: "the time-due re-check goes on in the next item step" }) };
+}
+
+/**
+ * One time-due re-check over the window (`mark`, the part's end or `now`], as one `core-item` round (waitsDue ages each timed
+ * wait from when it came due), its items stepped at `now`. Done: core_due_at moves to the window's end. Stopped by the deadline or
+ * by a failure that is not an item's own (RecheckRounds): core_due_part keeps where it got to, with `lead`, which went first.
+ */
+async function timeDue(db: Db, now: string, mark: string | null, part: DuePart | null, lead: DuePart["lead"], o: StepOptions): Promise<{ changed: number; done: boolean }> {
+  const end = part?.at ?? now;
+  return await metered(db, "core-item", async () => {
+    const rounds: RecheckRounds = { after: part?.after ?? null, ...(o.timeUp && { stop: o.timeUp }) };
+    const keep = () => writeSetting(db, SETTINGS.coreDuePart.name, `${end} ${rounds.after ?? ""} ${lead}`);
+    let out;
+    try {
+      out = await reduce(db, { kind: "time-due", at: now, keys: [] }, { ...(mark !== null && { after: mark }), dueBy: end, rounds });
+    } catch (e) {
+      await keep().catch(() => {});
+      throw e;
+    }
+    if (rounds.done) {
+      await writeSetting(db, SETTINGS.coreDueAt.name, end);
+      if (part) await writeSetting(db, SETTINGS.coreDuePart.name, "");
+    } else await keep();
     noteUnits(out.length);
-    return out.filter((r) => r.changed).length;
+    return { changed: out.filter((r) => r.changed).length, done: !!rounds.done };
   });
-  return { did: changed + flips + drained };
+}
+
+/** A stored time-due part (SETTINGS.coreDuePart): the end of its window, the last item it tried, and which went first in its job. */
+type DuePart = { at: string; after: string | null; lead: "drain" | "time" };
+
+/** The stored time-due part; null when none. */
+function duePartOf(v: string | null): DuePart | null {
+  if (!v) return null;
+  const [at, after, lead] = v.split(" ");
+  return at && Number.isFinite(Date.parse(at)) ? { at, after: after || null, lead: lead === "time" ? "time" : "drain" } : null;
 }
 
 /**
@@ -173,12 +225,17 @@ async function layersToProbe(db: Db, nowMs: number): Promise<InfraLayer[]> {
   });
 }
 
-/** Whether an item step has work: a wait comes due after the last one's mark, new code to release faults, a health check or a stored event due. */
+/**
+ * Whether an item step has work: a wait comes due after the last one's mark or a stopped time-due re-check to go on with, new code
+ * to release faults, a health check or a stored event due.
+ */
 export async function itemWork(db: Db, now: string): Promise<boolean> {
   if (!(await released(db, codeVersion(), now))) return true;
   if ((await layersToProbe(db, Date.parse(now))).length) return true;
   if (await inboxDue(db, now)) return true;
-  const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
+  const cfg = await freshConfig(db, [SETTINGS.coreDueAt.name, SETTINGS.coreDuePart.name]);
+  if (duePartOf(cfg.coreDuePart)) return true;
+  const mark = cfg.coreDueAt;
   if (mark !== null && mark >= now) return false;
   return (await waitsDue(db, now, { ...(mark !== null && { after: mark }), limit: 1 })).length > 0;
 }
@@ -328,10 +385,11 @@ async function claimable(db: Db, now: string, only?: number): Promise<Claimable[
  * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass. `known`: the
  * task as the job read it; while it is queued, its item lets the whole check be read with the item's facts (claimRead).
  */
-async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null): Promise<Claimable[]> {
-  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead).
+async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null, started?: ClaimLoaded | null): Promise<Claimable[]> {
+  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead), or with the job's
+  // first statement, which read the task with them (startRead).
   if (known?.state === "queued") {
-    const read = await claimRead(db, now, known, login);
+    const read = started ? claimOf(started, now, known, login) : await claimRead(db, now, known, login);
     if (read) return read;
   }
   const [cand] = await queuedCands(db, now, { taskId });
@@ -359,12 +417,38 @@ type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRec
  * facts statement or when the read fails: the caller reads as claimableOn does.
  */
 async function claimRead(db: Db, now: string, task: Task, login: string): Promise<Claimable[] | null> {
-  const loaded = await preloadFactsMany(db, [task.item], now, { deps: { with: { carry: { cand: queuedRouteCandsQuery(db, { taskId: task.id }) }, fresh: ["route", "envs"] } } })
+  const loaded = await claimLoad(db, now, task.id, task.item);
+  return loaded ? claimOf(loaded, now, task, login) : null;
+}
+
+type ClaimLoaded = NonNullable<Awaited<ReturnType<typeof preloadFactsMany>>>;
+
+/**
+ * The facts load of task `taskId`'s item whose statement also reads the task's candidate row, the routing view and the environments
+ * afresh, and the columns in `carry`. Null when it fails: the caller reads as without it.
+ */
+async function claimLoad(db: Db, now: string, taskId: number, item: ItemKey, carry: CarriedColumns = {}): Promise<ClaimLoaded | null> {
+  return await preloadFactsMany(db, [item], now, { deps: { with: { carry: { ...carry, cand: queuedRouteCandsQuery(db, { taskId }) }, fresh: ["route", "envs"] } } })
     .catch((e: unknown) => {
-      console.error(`core: claim read of task ${task.id} failed: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(`core: claim read of task ${taskId} failed: ${e instanceof Error ? e.message : String(e)}`);
       return null;
     });
-  if (!loaded) return null;
+}
+
+/**
+ * A bound task job's first statement (StepOptions.item): its task with the task's runs and the core switch (taskJobRows), with
+ * its item's facts load for the claim's check (claimLoad), so a job that claims reads once before its claim's write. Null when the
+ * load fails or does not carry the rows (no facts statement): the job reads its task alone.
+ */
+async function startRead(db: Db, now: string, taskId: number, item: ItemKey): Promise<{ rows: TaskJobRows; loaded: ClaimLoaded } | null> {
+  const loaded = await claimLoad(db, now, taskId, item, taskJobColumns(db, taskId, [SETTINGS.coreV2.name]));
+  const rows = loaded ? taskJobRowsOfCarried(loaded.pre.g?.withRead?.rows) : null;
+  if (!loaded || !rows) return null;
+  return rows.task && itemId(rows.task.item) === itemId(item) ? { rows, loaded } : null;
+}
+
+/** claimableOn over `loaded` (claimLoad); null when it read no routing view: the caller reads as claimableOn does. */
+function claimOf(loaded: ClaimLoaded, now: string, task: Task, login: string): Claimable[] | null {
   const g = loaded.pre.g;
   if (!g?.withRead?.route) return [];
   const [cand] = queuedCandsOf(queuedRouteCandsOfColumn(g.withRead.rows.cand), now, g.tracked, g.cfg.pipelineEnabled, g.quiet);
@@ -397,8 +481,11 @@ async function claimRead(db: Db, now: string, task: Task, login: string): Promis
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   // A task job reads its task, the task's runs and the core switch in one statement. What it reads after a write of its own (a
-  // lost end sent again, a run lost) it reads again.
-  const first = o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null;
+  // lost end sent again, a run lost) it reads again. A bound job's first start, which claims its task, reads them with the
+  // claim's facts load (startRead); a resumed one goes on from its open run and claims nothing.
+  const bound = o.taskId !== undefined && o.login !== undefined && o.item !== undefined && (o.job?.resumes ?? 0) === 0;
+  const started = bound ? await startRead(db, now, o.taskId!, o.item!) : null;
+  const first = started?.rows ?? (o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null);
   if (!(first ? configOf(first.settings).coreV2 : await coreOn(db))) return OFF;
   if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
@@ -438,7 +525,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   const own = o.taskId;
   const claims = own === undefined ? await claimable(db, now)
     : work.some(({ task }) => task.id === own) ? []
-    : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own))
+    : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own), wrote ? null : started?.loaded)
     : (await taskOf(own))?.state === "queued" ? await claimable(db, now, own) : [];
   for (const { task: routed, login, pre, envs, restricted } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
@@ -509,11 +596,13 @@ export async function claim(db: Db, task: Task, login: string, at: string, given
   const pre = await prepared(db, task.item, at, given);
   const run = await db.write(async () => {
     full = false;
-    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs))) {
+    // The run's id is taken in the slot check's message, so the claim's insert can go with the reduce's reads.
+    const [free, id] = await Promise.all([workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs), nextRunId(db)]);
+    if (!free) {
       full = true;
       return null;
     }
-    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at }, { id });
     if (!r) return null;
     // The route decides whether this try runs on the starter's restricted Task Runner (src/remote/restricted.ts).
     if (restricted || task.restricted) await setTaskRestricted(db, task.id, restricted);

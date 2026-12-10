@@ -233,7 +233,7 @@ function nothingEarlierHolds(row: ItemRow, task: Task, h: Holds, now: string): b
 }
 
 /** Two waits alike but for their start: kind, ref, time and detail, with absent and undefined fields the same. */
-function sameWaitBody(a: Wait, b: Wait): boolean {
+export function sameWaitBody(a: Wait, b: Wait): boolean {
   const body = (w: Wait) => canonical({ kind: w.kind, ref: w.ref, until: "until" in w ? w.until : undefined, detail: w.detail });
   return body(a) === body(b);
 }
