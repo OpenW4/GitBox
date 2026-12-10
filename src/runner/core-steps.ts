@@ -36,12 +36,13 @@ import { NewerStateError } from "./saved-state.ts";
 import { codeVersion, loadCoreHealth, released, releaseFaults, storeLayerHealth } from "./core-health.ts";
 import { emitAutoEligible } from "../item/auto-rule.ts";
 import { probedLayers, probeLayers } from "../effects/infra.ts";
-import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
+import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { claimRun, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
-import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
-import { activeBatchRepos } from "../data/merge/index.ts";
+import { configOf, freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
+import { claimMergeLanes, finishMergeLane, mergeLanesDue, wakeMergeLanes, type ClaimedLane } from "../data/merge/index.ts";
+import { release, take } from "./leases.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
 import { keepAhead, loadRouteView, primeAhead, queuedCands, queuedCandsOf, routeOn, routeRunnable, slotBudgetOf, type RouteView, type SlotBudget } from "./core-route.ts";
@@ -708,52 +709,58 @@ export async function taskWork(db: Db, now: string): Promise<{ task: Task; login
 export const MERGE_WAKE_KINDS: readonly EffectKind[] = ["request-merge", "leave-merge"];
 
 /**
- * Claims the due `request-merge` and `leave-merge` effects (MERGE_WAKE_KINDS), reads the CI of PRs with a goal that is due
- * (src/item/ci-poll.ts) through `querier`, and runs a merge pass for each repo such an effect woke, or that has a queue or an
- * active batch (whose CI may have moved), through `merge`. What the merge mechanics did comes back as item events and batch
- * re-checks; the status step brings their status comments and merge checks up to date. A repo whose CI read or merge pass fails
- * is logged and listed on health until that pass succeeds there (src/runner/core-pass-faults.ts); the other repos go on. Once
- * `o.timeUp` is true each merge-pass worker starts no repo after its first (so up to MERGE_PASSES_AT_ONCE passes may still
- * start), a pass already running starts no further round and, once it has built its car, tells no further place after its first
- * (src/merge/train/pass.ts), and the CI read sends no further query batch: the repos left keep the next job due (mergeWork). A
- * pass or read cut short so keeps its repo's stored fault until one reaches the end.
+ * Works the merge lanes (src/data/merge/lanes.ts): wakes the lanes of repos with a due `request-merge` or `leave-merge` effect
+ * (MERGE_WAKE_KINDS), reads the CI of PRs with a goal that is due (src/item/ci-poll.ts) through `querier`, and runs, through `merge`,
+ * a merge pass for each due lane it claims, up to MERGE_PASSES_AT_ONCE at a time, claiming the next as each ends. Other merge jobs
+ * claim other lanes beside it, so no repo waits for another's pass. What the merge mechanics did comes back as item events and
+ * batch re-checks; the status step brings their status comments and merge checks up to date. A repo whose CI read or merge pass
+ * fails is logged and listed on health until that pass succeeds there (src/runner/core-pass-faults.ts); the other repos go on.
+ * Once `o.timeUp` is true no further lane is claimed, a pass already running starts no further round and, once it has built its
+ * car, tells no further place after its first (src/merge/train/pass.ts), and the CI read sends no further query batch: a pass cut
+ * short leaves its lane due at once, and keeps its repo's stored fault until one reaches the end.
  */
 export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   const clock = deps?.now ?? wall;
   const log = o.log ?? (() => {});
   const timeUp = o.timeUp;
-  const woken = new Set<string>();
-  const wake: EffectSender = async (_d, row) => {
-    woken.add(row.effect.item.repo);
-    return { ok: true, result: null };
-  };
+  const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
+  const holder = `job:${job.id}`;
+  // The lanes' clock: the step's time, advanced by how long the step has run (the wall clock, or the simulator's).
+  const t0 = Date.parse(clock());
+  const laneMs = (): number => Date.parse(now) + Date.parse(clock()) - t0;
   // Counted as `effects` rounds (src/db/path-meter.ts), like the other effects' (effectsStep).
-  const wakes = await metered(db, "effects", () => runOutbox(db, now, { send: wake, kinds: { only: MERGE_WAKE_KINDS } }));
-  let did = wakes.sent + wakes.failed + wakes.retried;
+  let did = await metered(db, "effects", () => wakeMergeLanes(db, MERGE_WAKE_KINDS, now, now));
   const marks = await loadLaneState(db, ["mark"]);
   const faults = await loadPassFaults(db, marks);
   const passes: { pass: PassKind; repo: string; error: string }[] = [];
   // Repos whose CI read or merge pass stopped at the time limit before all of it: their stored faults stay until one reaches them.
   const unread: { pass: PassKind; repo: string }[] = [];
-  const ran = new Set<PassKind>(["merge"]);
+  // Repos whose merge pass ran in this job: a stored merge fault of another repo is that repo's next pass's to clear.
+  const passed = new Set<string>();
+  const ran = new Set<PassKind>();
   // A caller that brings its own sender (the simulator, tests) reads no real GitHub.
   const querier = deps?.querier !== undefined ? deps.querier : deps?.send ? null : undefined;
   // Below its reserve the read fails as each repo's `ci` fault rather than sleep. GitHub's REST endpoint is asked for an unknown
   // mergeable state only where the reads go to GitHub itself. The merge passes do not wait for it: they read next()'s queue, which
-  // a reading reaches only through the reducer's next item job.
+  // a reading reaches only through the reducer's next item job. One merge job reads at a time (the `ci-read` lease): merge jobs
+  // run side by side, and two reads of the same due PRs would ask GitHub twice.
   const ciRead = async (): Promise<void> => {
     if (querier === null) return;
-    ran.add("ci");
-    const read = await readCi(db, () => querier ?? new Client(1000, undefined, { waits: false }), now, log, querier ? null : undefined, timeUp ? { timeUp } : {});
-    for (const r of read) {
-      if (r.error !== undefined) passes.push({ pass: "ci", repo: r.repo, error: r.error });
-      else if (r.left) unread.push({ pass: "ci", repo: r.repo });
+    if (!(await take(db, CI_READ_LEASE, job.id, "merge"))) return;
+    try {
+      ran.add("ci");
+      const read = await readCi(db, () => querier ?? new Client(1000, undefined, { waits: false }), now, log, querier ? null : undefined, timeUp ? { timeUp } : {});
+      for (const r of read) {
+        if (r.error !== undefined) passes.push({ pass: "ci", repo: r.repo, error: r.error });
+        else if (r.left) unread.push({ pass: "ci", repo: r.repo });
+      }
+      did += read.reduce((n, r) => n + r.read, 0);
+    } finally {
+      await release(db, CI_READ_LEASE, job.id);
     }
-    did += read.reduce((n, r) => n + r.read, 0);
   };
   const merge = deps?.merge ?? mergeAdapter;
-  const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
   let applied = 0;
   // A repo's `car-place` events wait here and are applied together (applyPlaces), before the repo's next other event and before
   // its pass releases the repo's lease, so each item still sees its events in order. Those that move more than the place go through
@@ -785,46 +792,60 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
     await flushPlaces(e.item.repo);
     await emit(db, { item: e.item, at: clock(), kind: "merge-event", event: e });
   };
-  // The repos' passes run side by side (owner, 11-26: no per-repo serialisation), MERGE_PASSES_AT_ONCE at a time, so a slow batch
-  // publish or git fetch in one repo does not hold the others; each repo's own lease keeps one pass per repo (src/merge/adapter.ts).
   // The events of one pass share the facts' repo-wide reads (src/item/pass-reads.ts), and a pass whose time is up stops at its
-  // next clean point (between rounds, between places told), leaving the rest of its queue due.
+  // next clean point (between rounds, between places told), leaving its lane due at once.
   let stopped: StoppedError | null = null;
-  const passOf = async (repo: string): Promise<void> => {
+  const passOf = async (lane: ClaimedLane): Promise<void> => {
+    const repo = lane.repo;
+    const start = laneMs();
+    let left = false;
+    let failed = false;
+    passed.add(repo);
+    ran.add("merge");
     try {
-      // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass, its events and batch moves as units.
+      // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass as one unit, aged from when its lane came due.
       await metered(db, `merge:${repo}`, () => withSharedReads(db, async () => {
+        noteUnits(1, lane.dueAt ? { ages: [Math.max(0, start - Date.parse(lane.dueAt))] } : {});
         // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
         // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
         const flush = () => flushPlaces(repo);
         let pass: Awaited<ReturnType<typeof merge.run>>;
         try { pass = await merge.run(db, repo, job, apply, { flush, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
         did += pass.events.length + pass.batches.length;
-        noteUnits(pass.events.length + pass.batches.length);
-        if (pass.left) unread.push({ pass: "merge", repo });
+        if (pass.left) { left = true; unread.push({ pass: "merge", repo }); }
         await emitPass(db, pass, clock());
       }));
     } catch (e) {
       // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
-      if (e instanceof StoppedError) { stopped ??= e; return; }
-      const error = e instanceof Error ? e.message : String(e);
-      log(`merge pass: ${repo}: ${error}`);
-      passes.push({ pass: "merge", repo, error });
+      if (e instanceof StoppedError) { stopped ??= e; left = true; } else {
+        const error = e instanceof Error ? e.message : String(e);
+        log(`merge pass: ${repo}: ${error}`);
+        passes.push({ pass: "merge", repo, error });
+        failed = true;
+      }
+    } finally {
+      const end = laneMs();
+      await finishMergeLane(db, { repo, holder, at: new Date(end).toISOString(), passMs: end - start, again: left ? now : null, failed, pollAt: new Date(end + QUEUE_POLL_MS).toISOString() })
+        .catch((e) => log(`merge lane: ${repo}: not released (${e instanceof Error ? e.message : String(e)}); free again at ${new Date(start + MERGE_LANE_LEASE_MS).toISOString().slice(11, 16)} UTC`));
     }
   };
-  // Once time is up a worker starts no repo past its first; the repos left keep the next job due (mergeWork).
+  // Claims as many due lanes as passes may start, and one more claim each time a pass ends; none once time is up or the job stops.
   const mergePasses = async (): Promise<void> => {
-    const repos = await queueRepos(db, woken);
-    let nextRepo = 0;
+    const running = new Set<Promise<void>>();
     let late = false;
-    await Promise.all(Array.from({ length: Math.min(MERGE_PASSES_AT_ONCE, repos.length) }, async () => {
-      for (let first = true; ; first = false) {
-        if (!first && !late && timeUp && (await timeUp())) late = true;
-        if (stopped || late || nextRepo >= repos.length) break;
-        await passOf(repos[nextRepo++]!);
+    for (let first = true; ; first = false) {
+      if (!first && !late && timeUp && (await timeUp())) late = true;
+      const room = stopped || late ? 0 : MERGE_PASSES_AT_ONCE - running.size;
+      const t = laneMs();
+      const lanes = room > 0 ? await claimMergeLanes(db, { holder, at: new Date(t).toISOString(), leaseUntil: new Date(t + MERGE_LANE_LEASE_MS).toISOString(), limit: room }) : [];
+      for (const lane of lanes) {
+        const p: Promise<void> = passOf(lane).finally(() => running.delete(p));
+        running.add(p);
       }
-    }));
-    if (late && nextRepo < repos.length) log(`merge passes: ${repos.length - nextRepo} repos left for the next job (time is up)`);
+      if (!running.size) break;
+      await Promise.race(running);
+    }
+    if (late) log("merge passes: time is up; the lanes still due wait for the next merge job");
   };
   // Both end before the job goes on, also when one fails: a merge pass never outlives its job.
   const [ci, merged] = await Promise.allSettled([ciRead(), mergePasses()]);
@@ -832,7 +853,7 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   for (const repo of [...places.keys()]) await flushPlaces(repo);
   if (stopped) throw stopped;
   for (const r of [ci, merged]) if (r.status === "rejected") throw r.reason;
-  await notePasses(db, faults, passes, ran, clock(), unread).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
+  await notePasses(db, faults.filter((f) => f.pass !== "merge" || passed.has(f.repo)), passes, ran, clock(), unread).catch((e) => log(`pass faults: ${e instanceof Error ? e.message : String(e)}`));
   return { did: did + applied };
 }
 
@@ -847,18 +868,16 @@ async function notePasses(db: Db, known: Awaited<ReturnType<typeof loadPassFault
   await clearPassFaults(db, known.filter((f) => ran.has(f.pass) && !kept(f)));
 }
 
-/** Repos whose merge passes the merge job runs at the same time. */
+/** How soon a lane whose repo still has a merge queue or a car in flight is due again: CI and the default branch move outside AutoCraft. */
+export const QUEUE_POLL_MS = 60_000;
+/** Merge passes one merge job runs at the same time. */
 export const MERGE_PASSES_AT_ONCE = 8;
-
-/**
- * The tracked repos a merge pass is due for: those `woken`, and those with a queue or an active batch. Three reads in one wave,
- * whatever the number of repos; each pass reads its repo's queue itself, under the repo's lease.
- */
-async function queueRepos(db: Db, woken: ReadonlySet<string>): Promise<string[]> {
-  const [tracked, queued, batched] = await db.together(() => Promise.all([loadTrackedRepos(db), mergeQueueRepos(db), activeBatchRepos(db)]));
-  const due = new Set([...woken, ...queued, ...batched]);
-  return [...tracked.keys()].filter((r) => due.has(r)).sort();
-}
+/** Merge jobs the schedule keeps live at most: a further one starts on due lanes while the others' passes run. */
+export const MERGE_JOBS_AT_ONCE = 3;
+/** How long a claimed lane stays its holder's: past the merge step's deadline, so only a holder that died loses it. */
+export const MERGE_LANE_LEASE_MS = 20 * 60_000;
+/** The work lease of the CI read: one merge job reads at a time. */
+const CI_READ_LEASE = "merge-ci-read";
 
 /**
  * A merge pass as events: each item's merge event, then each batch's move as a re-check of its members and the cars behind. A car
@@ -875,12 +894,13 @@ export async function emitPass(db: Db, pass: MergePass, at: string): Promise<voi
 }
 
 /**
- * Whether a merge job is due: a `request-merge` or `leave-merge` due now, or, where the schedule asks (`check`), a repo with a
- * merge queue or an active batch, or a PR whose CI read is due. The reads stop at the first that answers.
+ * Whether a merge job is due: a `request-merge` or `leave-merge` due now, or, where the schedule asks (`check`), a merge lane due
+ * and free (or a repo with a merge queue or a car in flight whose lane is asleep), or a PR whose CI read is due. One wave for the
+ * lanes; the CI read is asked only when they answer no.
  */
 export async function mergeWork(db: Db, now: string, check: { queues: boolean; ci: boolean }): Promise<boolean> {
-  if ((await dueEffects(db, now, 1, { only: MERGE_WAKE_KINDS })).length > 0) return true;
-  if (check.queues && (await queueRepos(db, new Set())).length > 0) return true;
+  const d = await mergeLanesDue(db, MERGE_WAKE_KINDS, now, now);
+  if (d.wake || (check.queues && (d.lanes > 0 || d.asleep))) return true;
   return check.ci && await ciReadWork(db, now);
 }
 

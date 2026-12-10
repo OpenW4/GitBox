@@ -3563,6 +3563,19 @@ CREATE TABLE IF NOT EXISTS merge_repo_state (
   main_by TEXT,                       -- train (its own fast-forward) | outside (a push it did not make)
   main_at TEXT                        -- when main_sha was set
 ) WITHOUT ROWID;
+-- Each repo's merge lane (src/data/merge/lanes.ts): when its next merge pass is due and who holds it. A merge job's workers claim
+-- due lanes (FOR UPDATE SKIP LOCKED on Postgres), so repos pass side by side and none waits for another's pass.
+CREATE TABLE IF NOT EXISTS merge_lanes (
+  repo TEXT PRIMARY KEY,
+  due_at TEXT,                        -- when the next pass is due; null: asleep until a wake
+  waited_from TEXT,                   -- the due_at the current or last claim took (its queue age runs from it)
+  lease_until TEXT,                   -- the holder's pass ends by then, or the lane is free to claim again; null: free
+  holder TEXT,                        -- job:<id> of the merge job that holds it
+  claimed_at TEXT,
+  passed_at TEXT,                     -- when the last pass ended
+  pass_ms INTEGER                     -- how long the last pass took
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS merge_lanes_due ON merge_lanes(due_at);
 -- The "AutoCraft merge" check run as last posted on a PR (an item, or a batch PR at its tip), src/merge/check.ts.
 CREATE TABLE IF NOT EXISTS merge_checks (
   repo TEXT NOT NULL,
