@@ -104,7 +104,10 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
     q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "created_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", week)),
     q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "batch_id", "at", "reason"]).where("at", ">=", day)),
     q.all(q.k.selectFrom("questions as qu").leftJoin("tasks as t", "t.id", "qu.task_id").select(["qu.id", "qu.repo", "qu.number", "qu.kind", "qu.task_id", "t.kind as task_kind", "qu.text", "qu.asked_at", "qu.state", "qu.withdrawn_at"]).where("qu.asked_at", ">=", day)),
-    q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))),
+    q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))
+      // A run of a restricted review's call is left out: its error is that restricted Task Runner's own text (src/remote/restricted.ts). The call
+      // row is still there: calls are kept a day past their end (calls-expiry.ts), and every run read here is running or started within the day.
+      .where((eb) => eb.or([eb("call_id", "is", null), eb.not(eb.exists(eb.selectFrom("remote_calls as c").select(eb.lit(1).as("one")).whereRef("c.id", "=", "agent_runs.call_id").where("c.restricted", "=", 1)))]))),
     q.all(q.k.selectFrom("remote_calls").select(["id", "step", "prompt_id", "repo", "leased_at", "started_at", "timeout_ms", "lease_timeout_ms", "items"]).where("state", "=", "leased")),
     q.all(q.k.selectFrom("tasks as t").leftJoin("task_runs as r", (j) => j.onRef("r.task_id", "=", "t.id").on("r.ended_at", "is", null))
       .select(["t.id", "t.repo", "t.number", "t.kind", "t.state", "t.created_at", "t.infra_failures", "t.head_at_start", "r.id as run_id", "r.claimed_at"]).where(kx.inList(db, "t.state", ["queued", "running"]))),
