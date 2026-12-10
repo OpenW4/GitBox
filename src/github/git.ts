@@ -13,6 +13,16 @@ import { clearLeftoverLock, FETCH_LOCK, fetchedSince, noteFetched, sweepInterrup
 export { exec, failReason, type Exec, type ExecOpts, type ExecResult } from "./exec.ts";
 import { failReason, type Exec, type ExecResult } from "./exec.ts";
 
+/**
+ * Whether a git command failed on a pack that was removed while it ran: the clones' compaction (compact.ts) rolls packs up and
+ * deletes them, and on a network volume another client may then see them vanish (a pack that cannot be accessed, a stale file
+ * handle, or SIGBUS on a mapped pack).
+ */
+export function packVanished(r: ExecResult): boolean {
+  if (r.code === 0) return false;
+  return r.signal === "SIGBUS" || /packfile \S+ cannot be accessed|stale file handle|(?:unable|could not) (?:to )?open \S+\.(?:pack|idx)\b/i.test(r.stderr);
+}
+
 /** Whether the clone at `dir` holds at least one pack, so a fetch into it brings only what it lacks. */
 async function warmClone(dir: string): Promise<boolean> {
   try {
@@ -99,7 +109,11 @@ export class Git {
     const go = () => app
       ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
       : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
-    const run = () => this.lockRetried(go);
+    // A command that met a pack the clone's compaction just rolled up and removed is run once more: git looks for packs afresh.
+    const run = async () => {
+      const r = await this.lockRetried(go);
+      return args[0] !== "push" && packVanished(r) ? this.lockRetried(go) : r;
+    };
     return args[0] === "fetch" ? this.fetchOnce(args, run) : run();
   }
 
@@ -128,9 +142,10 @@ export class Git {
     const asked = Date.now(), key = args.join(" "), record = join(this.dir, "autocraft-fetches.json");
     if (await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
     if (await warmClone(this.dir)) return await go();
-    return withFileLock(join(this.dir, FETCH_LOCK), async () => {
+    return withFileLock(join(this.dir, FETCH_LOCK), async (held) => {
       if (await fetchedSince(record, key, asked) || await this.haveWanted(args.at(-1) ?? "")) return { code: 0, stdout: "", stderr: "" };
-      await sweepInterruptedFetch(this.dir);
+      // Unlocked, another fetch may be writing the temporary files the sweep would take for leftovers.
+      if (held) await sweepInterruptedFetch(this.dir);
       const started = Date.now();
       const r = await go();
       if (r.code === 0) await noteFetched(record, key, started);
