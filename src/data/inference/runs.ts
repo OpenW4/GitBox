@@ -1,5 +1,6 @@
 // Run records: write and lifecycle (`agent_runs`, `agent_run_items`, `agent_run_texts`, `agent_run_tools`). No writer takes a named lock.
 // reads: runners.remote_calls
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -9,7 +10,7 @@ import { USAGE_SET, usageDbRows, type UsageDbRow } from "./usage.ts";
 import { ERROR_MAX, MAX_ITEM_REFS, RUN_KEEP_MS, TEXT_KEEP_MS, TEXT_MAX, packText, type RunEnd, type RunStart, type ToolRow, type UsageRow } from "./types.ts";
 
 const now = (): string => new Date().toISOString();
-type Scrub = (s: string) => string;
+export type Scrub = (s: string) => string;
 
 /** A text in its stored form: bytes as they are, a string scrubbed, cut and compressed. A string with no `scrub` is refused, so no text is stored unscrubbed. */
 function stored(text: string | Uint8Array, scrub: Scrub | undefined, what: string): Uint8Array {
@@ -49,13 +50,29 @@ function firstItem(items: readonly { repo: string; number: number }[]): { repo: 
  */
 export async function recordRuns(db: Db, recs: readonly RunRecord[], scrub?: Scrub): Promise<number[]> {
   if (!recs.length) return [];
+  const { runs, items, texts, usage } = runRows(recs, scrub);
+  return await insertRuns(db, runs, items, texts, usage);
+}
+
+/**
+ * Postgres: recordRuns' one statement, for a write that sends it with statements of its own (QueryDb.batch); null for no runs.
+ * Its rows are the runs' ids in order.
+ */
+export function recordRunsStatement(db: Db, recs: readonly RunRecord[], scrub?: Scrub): Compilable<unknown> | null {
+  if (!recs.length) return null;
+  const { runs, items, texts, usage } = runRows(recs, scrub);
+  return insertRunsPg(db, runs, items, texts, usage);
+}
+
+/** The stored rows of ended runs, each joined to its run by `ord`. */
+function runRows(recs: readonly RunRecord[], scrub?: Scrub) {
   const runs = recs.map((rec, i) => runRow(i, rec.start, rec.startedAt, rec.endedAt, rec.end));
   const texts = recs.map((rec, i) => ({ ord: i + 1, prompt: stored(rec.start.prompt, scrub, "the prompt"), output: rec.end.output ? stored(rec.end.output, scrub, "the output") : null }));
   // A usage row of the new run is keyed by its index until the run has an id.
   const own = (i: number): string => `\0${i + 1}`;
   const usage = usageDbRows(recs.flatMap((rec, i) => (rec.usage ? [{ ...rec.usage, runId: rec.usage.runId ?? own(i) }] : [])))
     .map((u) => { const m = /^\0(\d+)$/.exec(u.run_id); return { ...u, ord: m ? Number(m[1]) : 0, run_id: m ? null : u.run_id }; });
-  return await insertRuns(db, runs, itemRows(recs.map((r) => r.start)), texts, usage);
+  return { runs, items: itemRows(recs.map((r) => r.start)), texts, usage };
 }
 
 type RunDbRow = ReturnType<typeof runRow>;
@@ -83,6 +100,38 @@ const RUN_COLS = ["job_id", "step", "stage", "prompt_id", "prompt_version", "pro
   "cache_read_tokens", "cache_write_tokens", "cost_usd", "summary", "error", "refusal", "first_repo", "first_number", "user_login", "harness", "reported_model", "call_id", "token_id"] as const;
 const USAGE_INSERT_COLS = ["run_id", "agent", "stage", "model", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"] as const;
 
+/** insertRuns' one Postgres statement (a data-modifying WITH); its rows are the runs' ids in order. */
+function insertRunsPg(db: Db, runs: readonly RunDbRow[], items: readonly { ord: number; repo: string; number: number }[], texts: readonly TextRow[], usage: readonly UsageInsert[]): Compilable<{ id: number }> {
+  const q = queryDb(db);
+  const v = kx.valuesTable(db, runs, {
+    ord: "bigint", job_id: "bigint", step: "text", stage: "bigint", prompt_id: "text", prompt_version: "text", provider: "text", model: "text", items: "text", item_count: "bigint",
+    state: "text", started_at: "text", ended_at: "text", input_tokens: "bigint", output_tokens: "bigint", cache_read_tokens: "bigint", cache_write_tokens: "bigint", cost_usd: "numeric",
+    summary: "text", error: "text", refusal: "text", first_repo: "text", first_number: "bigint", user_login: "text", harness: "text", reported_model: "text", call_id: "bigint", token_id: "bigint",
+  }, "v");
+  const iv = kx.valuesTable(db, items, { ord: "bigint", repo: "text", number: "bigint" }, "x");
+  const uv = kx.valuesTable(db, usage, {
+    ord: "bigint", run_id: "text", agent: "text", stage: "text", model: "text", items: "bigint", input_tokens: "bigint", output_tokens: "bigint", cache_read_tokens: "bigint",
+    cache_write_tokens: "bigint", started_at: "text", ended_at: "text", cost_usd: "numeric",
+  }, "w");
+  // The runs are inserted in `ord` order, and one statement's identity values rise in the order it inserts its rows: numbering
+  // the returned ids in order gives each its `ord`, which the item, text and usage rows join on.
+  const k = q.k as any;
+  let stmt = k
+    .with("r", (k: any) => k.insertInto("main.agent_runs").columns([...RUN_COLS]).expression(k.selectFrom(v).select(RUN_COLS.map((c) => `v.${c}`)).orderBy("v.ord")).returning("id"))
+    .with("ids", (k: any) => k.selectFrom("r").select((eb: kx.Eb) => ["r.id", eb.fn.agg<number>("row_number").over((o) => o.orderBy("r.id")).as("ord")]))
+    .with("i", (k: any) => k.insertInto("main.agent_run_items").columns(["run_id", "repo", "number"])
+      .expression(k.selectFrom(iv).innerJoin("ids", "ids.ord", "x.ord").select(["ids.id", "x.repo", "x.number"])).onConflict((oc: any) => oc.doNothing()));
+  if (texts.length) {
+    stmt = stmt.with("t", (k: any) => k.insertInto("main.agent_run_texts").columns(["run_id", "prompt", "output"])
+      .expression(k.selectFrom(kx.blobTable(db, texts, { ord: "bigint", prompt: "bytea", output: "bytea" }, "b")).innerJoin("ids", "ids.ord", "b.ord").select(["ids.id", "b.prompt", "b.output"])));
+  }
+  stmt = stmt.with("u", (k: any) => k.insertInto("main.token_usage").columns([...USAGE_INSERT_COLS])
+    .expression(k.selectFrom(uv).leftJoin("ids", "ids.ord", "w.ord")
+      .select((eb: kx.Eb) => [eb.fn.coalesce("w.run_id", eb.cast("ids.id", "text")).as("run_id"), ...USAGE_INSERT_COLS.slice(1).map((c) => `w.${c}`)]))
+    .onConflict((oc: any) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_SET))));
+  return stmt.selectFrom("ids").select("id").orderBy("ord");
+}
+
 /**
  * Inserts runs with their item rows, texts and usage rows (each joined to its run by `ord`; a usage row with no `run_id` takes its run's id) and
  * returns the runs' ids in order. Postgres: one statement (a data-modifying WITH). SQLite: one transaction, with an insert per table
@@ -92,33 +141,8 @@ const USAGE_INSERT_COLS = ["run_id", "agent", "stage", "model", "items", "input_
 async function insertRuns(db: Db, runs: readonly RunDbRow[], items: readonly { ord: number; repo: string; number: number }[], texts: readonly TextRow[], usage: readonly UsageInsert[]): Promise<number[]> {
   const q = queryDb(db);
   if (db.dialect === "postgres") {
-    const v = kx.valuesTable(db, runs, {
-      ord: "bigint", job_id: "bigint", step: "text", stage: "bigint", prompt_id: "text", prompt_version: "text", provider: "text", model: "text", items: "text", item_count: "bigint",
-      state: "text", started_at: "text", ended_at: "text", input_tokens: "bigint", output_tokens: "bigint", cache_read_tokens: "bigint", cache_write_tokens: "bigint", cost_usd: "numeric",
-      summary: "text", error: "text", refusal: "text", first_repo: "text", first_number: "bigint", user_login: "text", harness: "text", reported_model: "text", call_id: "bigint", token_id: "bigint",
-    }, "v");
-    const iv = kx.valuesTable(db, items, { ord: "bigint", repo: "text", number: "bigint" }, "x");
-    const uv = kx.valuesTable(db, usage, {
-      ord: "bigint", run_id: "text", agent: "text", stage: "text", model: "text", items: "bigint", input_tokens: "bigint", output_tokens: "bigint", cache_read_tokens: "bigint",
-      cache_write_tokens: "bigint", started_at: "text", ended_at: "text", cost_usd: "numeric",
-    }, "w");
-    // The runs are inserted in `ord` order, and one statement's identity values rise in the order it inserts its rows: numbering
-    // the returned ids in order gives each its `ord`, which the item, text and usage rows join on.
-    const k = q.k as any;
-    let stmt = k
-      .with("r", (k: any) => k.insertInto("main.agent_runs").columns([...RUN_COLS]).expression(k.selectFrom(v).select(RUN_COLS.map((c) => `v.${c}`)).orderBy("v.ord")).returning("id"))
-      .with("ids", (k: any) => k.selectFrom("r").select((eb: kx.Eb) => ["r.id", eb.fn.agg<number>("row_number").over((o) => o.orderBy("r.id")).as("ord")]))
-      .with("i", (k: any) => k.insertInto("main.agent_run_items").columns(["run_id", "repo", "number"])
-        .expression(k.selectFrom(iv).innerJoin("ids", "ids.ord", "x.ord").select(["ids.id", "x.repo", "x.number"])).onConflict((oc: any) => oc.doNothing()));
-    if (texts.length) {
-      stmt = stmt.with("t", (k: any) => k.insertInto("main.agent_run_texts").columns(["run_id", "prompt", "output"])
-        .expression(k.selectFrom(kx.blobTable(db, texts, { ord: "bigint", prompt: "bytea", output: "bytea" }, "b")).innerJoin("ids", "ids.ord", "b.ord").select(["ids.id", "b.prompt", "b.output"])));
-    }
-    stmt = stmt.with("u", (k: any) => k.insertInto("main.token_usage").columns([...USAGE_INSERT_COLS])
-      .expression(k.selectFrom(uv).leftJoin("ids", "ids.ord", "w.ord")
-        .select((eb: kx.Eb) => [eb.fn.coalesce("w.run_id", eb.cast("ids.id", "text")).as("run_id"), ...USAGE_INSERT_COLS.slice(1).map((c) => `w.${c}`)]))
-      .onConflict((oc: any) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_SET))));
-    return (await retryRows(db, () => atomically(db, 1, () => q.all(stmt.selectFrom("ids").select("id").orderBy("ord")) as Promise<{ id: number }[]>))).map((r) => Number(r.id));
+    const stmt = insertRunsPg(db, runs, items, texts, usage);
+    return (await retryRows(db, () => atomically(db, 1, () => q.all(stmt) as Promise<{ id: number }[]>))).map((r) => Number(r.id));
   }
   const write = async (): Promise<number[]> => {
     const ids: number[] = [];

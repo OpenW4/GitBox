@@ -115,7 +115,7 @@ export async function inRound<T>(db: Db, fn: () => Promise<T>, o: { flushAt?: nu
 
 /**
  * The runs the round on `db` holds, taken out of it once its write under way has ended, for a caller that writes them in a write of
- * its own (writeRuns) with the round's other results. None outside a round. A failed earlier write of the round is not thrown here:
+ * its own with the round's other results (triage saveJevChunk). None outside a round. A failed earlier write of the round is not thrown here:
  * inRound throws it when the round ends.
  */
 export async function takeRound(db: Db): Promise<RunRecord[]> {
@@ -124,9 +124,6 @@ export async function takeRound(db: Db): Promise<RunRecord[]> {
   await r.writing;
   return r.recs.splice(0);
 }
-
-/** Writes ended runs (takeRound) in one statement on Postgres; inside an open write transaction it joins it. */
-export const writeRuns = (db: Db, recs: readonly RunRecord[]): Promise<number[]> => inference.recordRuns(db, recs, scrub);
 
 /**
  * Records a call that ended: inside a round (inRound) the run is held for the round's next write, or with `now` the round writes
