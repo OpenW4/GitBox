@@ -14,7 +14,8 @@ const KEEP_HEADS = 50;
 const SUMMARY = ["m.repo", "m.head_sha", "m.branch", "m.state", "m.settled_state", "m.failing", "m.committed_at", "m.headline", "m.first_seen_at", "m.state_changed_at", "m.updated_at"] as const;
 
 /** States in which a head's checks have ended. */
-const SETTLED = ["red", "green", "optional"];
+/** The states of a head whose checks ended with a result. */
+export const SETTLED = ["red", "green", "optional"];
 
 /**
  * Batched upsert keeping the state change time while the state is unchanged, and the last settled state (red, green or
