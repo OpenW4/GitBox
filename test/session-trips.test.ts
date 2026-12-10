@@ -1,12 +1,13 @@
 // What a task run's session costs the database while it waits: a read-only review whose real turns
 // (src/task/session.ts turnCall) run on a stand-in Task Runner that makes M workspace tool calls per call through the relay and then
 // holds its reply. Its first reply is not the report, so the session is asked again (N = 2 replies). While the wakes reach the
-// process (an in-process bus stands in for Postgres NOTIFY on SQLite) the run's statements grow with N + M, not with the hold: a
-// hold many times the poll interval adds no more than a few tool calls do. On a plain SQLite handle, which gets no
+// process (an in-process bus stands in for Postgres NOTIFY on SQLite) the run's statements grow with N + M at most, not with the
+// hold: a hold many times the poll interval adds no more than a few tool calls do (the workspace server takes the tool calls on
+// their own wake, outside the run's reads). On a plain SQLite handle, which gets no
 // wakes, the same hold is polled every poll interval. A wait for a starting workspace ends at its wake, not at its next poll.
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { allocation } from "../src/agents/call.ts";
 import { relayWorkspaceCall } from "../src/build/workspace-relay.ts";
 import { STEER_HELPER } from "../src/remote/calls.ts";
@@ -83,7 +84,16 @@ async function measure(o: { tools: number; holdMs: number; wakes: boolean }): Pr
       const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
       assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
       const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: LOGIN, helper: null }, callId: null, workspaceId: null, claimedAt: now });
-      const { value, stats } = await db.meter(() => runTask(db, { ...task, state: "running" }, run, review, { ...sessionDeps, workspace, inputs }));
+      // The clock stands still for the run, as in the budget tests (test/budgets/budget.ts): the caches that age by wall time would
+      // otherwise read again as often as a loaded machine makes the run slow, and the counts compared would be the machine's.
+      mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      let measured: Awaited<ReturnType<typeof db.meter<Awaited<ReturnType<typeof runTask>>>>>;
+      try {
+        measured = await db.meter(() => runTask(db, { ...task, state: "running" }, run, review, { ...sessionDeps, workspace, inputs }));
+      } finally {
+        mock.timers.reset();
+      }
+      const { value, stats } = measured;
       return { stats, end: value.end === "outcome" ? value.outcome : value.end, calls };
     } finally {
       await runner.stop();

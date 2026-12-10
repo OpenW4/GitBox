@@ -235,11 +235,20 @@ export async function loadFailedRunOf(db: Db, callId: number): Promise<number | 
   return r?.run_id == null || (r as { state?: string }).state !== "failed" ? null : Number(r.run_id);
 }
 
-/** The workspaces of `pairs` with a call claimQueuedCalls would claim. 1 statement. */
-export async function loadQueuedWorkspaces(db: Db, pairs: { workspaceId: number; callId: number }[]): Promise<Set<number>> {
+/**
+ * The workspaces of `pairs` with a call claimQueuedCalls would claim; for a pair with `queuedBefore` (ISO), only a call queued
+ * before then. 1 statement.
+ */
+export async function loadQueuedWorkspaces(db: Db, pairs: { workspaceId: number; callId: number; queuedBefore?: string }[]): Promise<Set<number>> {
   if (!pairs.length) return new Set();
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select("workspace_id").distinct().where(kx.inList(db, "workspace_id", pairs.map((p) => p.workspaceId), "bigint"))
+  const any = pairs.filter((p) => p.queuedBefore === undefined).map((p) => p.workspaceId);
+  const late = pairs.filter((p) => p.queuedBefore !== undefined);
+  const rows = await q.all(q.k.selectFrom("main.workspace_calls").select("workspace_id").distinct()
+    .where((eb) => eb.or([
+      ...(any.length ? [kx.inList(db, "workspace_id", any, "bigint")] : []),
+      ...late.map((p) => eb.and([eb("workspace_id", "=", p.workspaceId), eb("created_at", "<", p.queuedBefore!)])),
+    ]))
     .where("state", "=", "queued").where((eb) => eb("run_id", "in", leasedRunsOf(db, pairs.map((p) => p.callId)))));
   return new Set(rows.map((r) => Number(r.workspace_id)));
 }

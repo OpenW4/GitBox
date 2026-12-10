@@ -1051,7 +1051,13 @@ export type Outcome =
  * the await parks its job at a read of the call while a Task Runner runs it (the pool's host serves its tools), so such a
  * call is read as often as a queued one and parks about PARK_AFTER_MS into its wait (src/runner/park.ts).
  */
-type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean };
+type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean; missed?: boolean };
+
+/**
+ * A tool call queued this long ago that the workspace's listening server has not taken: its wake was lost, so the call's next read
+ * serves it. A call queued since less long is its server's, which takes it on its wake.
+ */
+export const UNTAKEN_TOOL_CALL_MS = scaled(15_000);
 /** A call's poll, with whether a tool call of it waits to be run. */
 type Polled = runners.CallPoll & { tools: boolean };
 
@@ -1119,6 +1125,12 @@ class CallPoller {
     // Subscribed before its first read: a call on its wakes now misses none, and is read at its first wait.
     const on = wakeListening(this.#db) && (o.tools?.() ?? true);
     this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), off, on });
+  }
+  /** A tool call of call `id`'s workspace its server missed (a failed serve): the call's next read, at once, serves it. */
+  missed(id: number): void {
+    const h = this.#held.get(id);
+    if (h) h.missed = true;
+    this.wake(id);
   }
   release(id: number): void {
     const h = this.#held.get(id);
@@ -1243,7 +1255,16 @@ class CallPoller {
       }
       // The tool calls of every call read, also of one whose tool calls send a wake to their server: a missed wake or a failed
       // serve is made good at the call's next read.
-      const workspaces = ids.flatMap((id) => { const w = this.#held.get(id)?.workspaceId; return w != null ? [{ callId: id, workspaceId: w }] : []; });
+      // A server that listens takes its tool calls on their wake, so only those its wake missed are served from here: a failed serve
+      // (onMissed), or a call still queued past UNTAKEN_TOOL_CALL_MS.
+      const untakenBefore = new Date(now - UNTAKEN_TOOL_CALL_MS).toISOString();
+      const workspaces = ids.flatMap((id) => {
+        const h = this.#held.get(id);
+        if (h?.workspaceId == null) return [];
+        const missed = h.missed === true;
+        h.missed = false;
+        return [{ callId: id, workspaceId: h.workspaceId, ...(!missed && listening && h.tools?.() && { queuedBefore: untakenBefore }) }];
+      });
       // The counters are read in the same statement as the polls, so a write after them moves the counters; none for calls read on their wakes.
       const [stamp, polls, tools] = await db.together(() => Promise.all([
         polled.length ? this.#stampOf() : Promise.resolve(""), runners.loadCallPolls(db, ids, now), loadQueuedWorkspaces(db, workspaces),
@@ -1310,7 +1331,7 @@ export async function awaitCall(db: Db, id: number, opts: AwaitOptions = {}): Pr
   const poller = pollerOf(db);
   poller.hold(id, { workspaceId: ws?.workspaceId ?? null, ...(ws && { tools: () => ws.listening() }), ...(!ws && opts.park && { parks: true }) });
   // A tool call whose serve on its wake failed is served at the call's next read, which comes at once.
-  if (ws) ws.onMissed = () => poller.wake(id);
+  if (ws) ws.onMissed = () => poller.missed(id);
   try {
     return await pollCall(db, id, opts, ws, poller);
   } finally {

@@ -516,6 +516,9 @@ export class WorkspaceServer {
   readonly sibling: boolean;
   readonly #rows: WorkspaceRows;
   #sub: Subscription | null = null;
+  /** The serve under way (serve), and whether another was asked for while it ran. */
+  #serving: Promise<void> | null = null;
+  #again = false;
   /** Called when a serve on a tool call's wake failed: the caller's next read of the call serves it (src/remote/calls.ts awaitCall). */
   onMissed: (() => void) | null = null;
 
@@ -538,7 +541,9 @@ export class WorkspaceServer {
     if (!ws) return null;
     const s = new WorkspaceServer(db, callId, ws.id, sessionOf(db, ws.id), ws.sibling);
     await s.#rows.takeOver((await loadRunningCalls(db, ws.id, callId)).filter((r) => mayTakeOver(r.held_by)));
-    s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => s.onMissed?.()); });
+    // Served once its LISTEN is in effect too: a call queued before then sent its wake to nobody.
+    s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => s.onMissed?.()); },
+      { onListening: (on) => { if (on) void s.serve().catch(() => s.onMissed?.()); } });
     return s;
   }
 
@@ -552,7 +557,29 @@ export class WorkspaceServer {
     return this.#sub?.listening() ?? false;
   }
 
+  /**
+   * Claims and starts the queued calls. One serve runs at a time: one asked for meanwhile runs once more after it (a call queued
+   * after its claim), and every caller waits for that.
+   */
   async serve(): Promise<void> {
+    if (this.#serving) {
+      this.#again = true;
+      return await this.#serving;
+    }
+    this.#serving = (async () => {
+      try {
+        do {
+          this.#again = false;
+          await this.#serveOnce();
+        } while (this.#again);
+      } finally {
+        this.#serving = null;
+      }
+    })();
+    return await this.#serving;
+  }
+
+  async #serveOnce(): Promise<void> {
     await this.#rows.serve(async (deadlineAt) => {
       const c = await claimToolCalls(this.db, this.workspaceId, this.callId, holderId(), deadlineAt);
       return c.rows.map((r) => ({ ...r, workspaceState: c.workspaceState }));
