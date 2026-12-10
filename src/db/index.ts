@@ -96,6 +96,12 @@ export interface WriteOptions {
    */
   rows?: boolean;
   /**
+   * With `rows`: a write without options inside it joins it, as a row write, instead of throwing. For a transaction whose every
+   * write is a compare-and-set, a move guarded by its from-state or an append, with the rows it depends on locked first (the
+   * reducer's round, src/item/batch.ts).
+   */
+  joinWrites?: boolean;
+  /**
    * With `rows`: `fn` sends one statement. Where a write statement outside a transaction takes no writer lock anyway
    * (SQLite, and a rowWrites handle without a fence) it runs as that statement alone, with no transaction around it. Elsewhere on
    * Postgres a write statement sent first goes out in one round trip with the transaction's BEGIN and COMMIT, unless its

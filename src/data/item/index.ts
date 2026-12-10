@@ -1,5 +1,6 @@
 // Reads and writes of the core's item tables (design 8.1): item_state, questions, item_events and effects, on SQLite and
 // Postgres. Rows come back as the contract's types; JSON columns are parsed here and nowhere else. T1.2.
+import { sql } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -264,6 +265,76 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
     row: itemRowOf(r), applied,
     ...(o.live ? { live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live ?? null)), question: r.question === null || r.question === undefined ? null : Number(r.question) } : {}),
   };
+}
+
+/**
+ * lockItemRowApplied with `live` for a set of items in one statement (the reducer's round, src/item/batch.ts): each item's row,
+ * locked on Postgres in (repo, number) order inside a write, the keys of its own `keys` applied to it, its live tasks and open
+ * question. Items without a row are absent. Keyed by `<repo>#<number>`.
+ */
+export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKey; keys: readonly string[] }[]): Promise<Map<string, LockedRow>> {
+  const out = new Map<string, LockedRow>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  const keys = [...new Set(items.flatMap((x) => x.keys))];
+  const wanted = new Map(items.map((x) => [`${x.item.repo}#${x.item.number}`, new Set(x.keys)]));
+  for (const part of kx.chunks(items.map((x): [string, number] => [x.item.repo, x.item.number]))) {
+    const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
+        .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+        .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
+      .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
+        .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question"))
+      .where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"])).orderBy("st.repo").orderBy("st.number");
+    // On Postgres the rows are locked by a statement of their own first: a READ COMMITTED statement that waits for a row lock
+    // reads the locked row as it is after the wait, but its subqueries (the tasks, the question, the events) as they were when it
+    // started. The read after the locks starts later and sees what the lock's holder committed.
+    if (db.dialect === "postgres" && db.inTransaction("write")) {
+      await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
+        .orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+    }
+    const rows = (await q.all(sel)) as (StateDbRow & { applied: string | null; live: string | null; question: number | string | null })[];
+    for (const r of rows) {
+      const row = itemRowOf(r);
+      const id = `${row.item.repo}#${row.item.number}`;
+      const own = wanted.get(id) ?? new Set<string>();
+      out.set(id, {
+        row, applied: new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key).filter((k) => own.has(k))),
+        live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live)), question: r.question === null ? null : Number(r.question),
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * The guard of a round's write on Postgres (src/item/batch.ts), deferred in its pipelined transaction (defers() must hold): locks
+ * each item's row, in (repo, number) order, and checks that its version, live tasks (LockedRow.live) and open question are those
+ * the round's load read, and that none of its event keys was applied since. Any item that differs fails the statement, and with
+ * it the transaction, which Db.write then runs again without the pipeline (where the round reads the rows with
+ * lockItemRowsApplied instead).
+ */
+export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; version: number; live: string; question: number | null; keys: readonly string[] }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  if (!q.defers()) throw new Error("guardItemRows outside a pipelined write");
+  const k = q.k as any;
+  const v = kx.valuesTable(db, [...rows].sort((a, b) => a.item.repo.localeCompare(b.item.repo) || a.item.number - b.item.number)
+    .map((r) => ({ r: r.item.repo, n: r.item.number, ver: r.version, live: r.live, qid: r.question, keys: JSON.stringify(r.keys) })),
+    { r: "text", n: "bigint", ver: "bigint", live: "text", qid: "bigint", keys: "text" }, "v");
+  // Two statements, sent in turn in the write's message: the locks, then the check. A READ COMMITTED statement that waits for a
+  // row lock reads the locked row as it is after the wait, but its subqueries as they were when it started; the check starts
+  // after the locks were taken, so it sees the tasks, question and events their holder committed meanwhile.
+  await q.defer(k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
+    .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+  const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
+    .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
+    .where(sql`coalesce((select string_agg(t.id::text || ':' || t.state, ',' order by t.id) from tasks t where t.repo = st.repo and t.number = st.number and t.state in ('queued', 'running')), '')`, "=", sql.ref("v.live"))
+    .where(sql`(select qn.id from questions qn where qn.repo = st.repo and qn.number = st.number and qn.state = 'open' order by qn.id limit 1)`, "is not distinct from", sql.ref("v.qid"))
+    .where(sql<boolean>`not exists (select 1 from item_events e where e.repo = st.repo and e.number = st.number and e.event_key in (select json_array_elements_text(v.keys::json)))`)
+    .orderBy("st.repo").orderBy("st.number");
+  await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
 }
 
 /** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
@@ -783,7 +854,9 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
       repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
       cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
     }).returning("id"));
-    return { ...q0, id: Number(r?.id), state: "open" } satisfies Question;
+    // As the table gives it back (questionOf): its JSON columns read back as JSON reads them.
+    const back = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), id: Number(r?.id), state: "open" } satisfies Question;
   });
 }
 
