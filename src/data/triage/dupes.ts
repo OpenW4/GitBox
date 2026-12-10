@@ -145,21 +145,42 @@ export async function loadDupeState(db: Db, o: { repo?: string } = {}): Promise<
   };
 }
 
-/** The stored row of a comparison: what `saveComparisons` writes and `loadDupeState` reads back. */
-export const comparisonRow = (c: ComparisonPut): Selectable<DB["dupe_comparisons"]> => ({
-  repo: c.repo, key: c.key, kind: c.kind, members: JSON.stringify(c.members), hash: c.hash, kept: c.kept, source: c.source, model: c.model, reason: c.reason,
-  result: c.result ? JSON.stringify(c.result) : null, error: c.error, attempts: c.attempts, at: c.at, summary: c.summary, why: c.why,
+/** Text without NUL characters, which Postgres text refuses: one stray character in a model's answer must not fail the job's write. */
+const noNul = (t: string | null): string | null => (t === null ? null : t.replace(/\u0000/g, ""));
+
+/** The stored row of a comparison. */
+const comparisonRow = (c: ComparisonPut): Selectable<DB["dupe_comparisons"]> => ({
+  repo: c.repo, key: c.key, kind: c.kind, members: JSON.stringify(c.members), hash: c.hash, kept: c.kept, source: c.source, model: noNul(c.model), reason: noNul(c.reason),
+  result: c.result ? JSON.stringify(c.result) : null, error: noNul(c.error), attempts: c.attempts, at: c.at, summary: noNul(c.summary), why: noNul(c.why),
   sizes: c.kind === "pr" ? JSON.stringify(c.sizes ?? {}) : null, heads: c.kind === "pr" ? JSON.stringify(c.heads ?? {}) : null,
 });
 
 const COMPARISON_SET = ["kind", "members", "hash", "kept", "source", "model", "reason", "result", "error", "attempts", "at", "summary", "why", "sizes", "heads"] as const;
 
-/** The upserts of comparisons, 500 rows per statement; of two rows of one set the last wins. */
-function comparisonUpserts(db: Db, rows: readonly ComparisonPut[]) {
+/** `repo\nkey`, the key of a comparison in DupeState.comparisons. */
+const comparisonKey = (c: { repo: string; key: string }): string => `${c.repo}\n${c.key}`;
+
+/**
+ * The upserts of comparisons, 500 rows per statement; of two rows of one set the last wins. With
+ * `read` (the stored hash of each set as the writer read it, absent or null where it read no row) a row is written only while the
+ * stored one is still the one read: a set marked for another comparison since (markComparisonsStale), or stored by another writer,
+ * keeps its row.
+ */
+function comparisonUpserts(db: Db, rows: readonly ComparisonPut[], read?: ReadonlyMap<string, string | null>) {
   const k = queryDb(db).k as any;
-  const last = new Map(rows.map((r) => [`${r.repo}\n${r.key}`, r]));
-  return kx.batches([...last.values()]).map((chunk) => k.insertInto("dupe_comparisons").values(chunk.map(comparisonRow))
-    .onConflict((oc: any) => oc.columns(["repo", "key"]).doUpdateSet(kx.excluded([...COMPARISON_SET]))));
+  const last = [...new Map(rows.map((r) => [comparisonKey(r), r])).values()];
+  return kx.batches(last).map((chunk) => {
+    const seen = read ? chunk.flatMap((r) => { const h = read.get(comparisonKey(r)); return h === undefined || h === null ? [] : [{ repo: r.repo, key: r.key, hash: h }]; }) : [];
+    return k.insertInto("dupe_comparisons").values(chunk.map(comparisonRow))
+      .onConflict((oc: any) => {
+        const set = oc.columns(["repo", "key"]).doUpdateSet(kx.excluded([...COMPARISON_SET]));
+        if (!read) return set;
+        // No row read: a row stored since is another writer's, and stays.
+        if (!seen.length) return set.where((eb: any) => eb.lit(false));
+        return set.where((eb: any) => eb.exists(eb.selectFrom(kx.valuesTable(db, seen, { repo: "text", key: "text", hash: "text" }, "rh")).select(eb.lit(1).as("one"))
+          .whereRef("rh.repo", "=", "dupe_comparisons.repo").whereRef("rh.key", "=", "dupe_comparisons.key").whereRef("rh.hash", "=", "dupe_comparisons.hash")));
+      });
+  });
 }
 
 /** The upserts of drops, 500 rows per statement; of two rows of one set the last wins. */
@@ -189,13 +210,14 @@ export async function saveDrops(db: Db, rows: DropPut[]): Promise<void> {
 /** Prefixes the hash of the repo's stored comparisons that include the item with `again:` and audits, so the next compare step compares those sets again. Returns how many it marked. */
 export async function markComparisonsStale(db: Db, repo: string, number: number, by: string): Promise<number> {
   const q = queryDb(db), k = q.k as any;
-  return await db.write(async () => {
+  // Its rows' locks can meet those of a compare job's row write, which then fails one of the two: run again.
+  return await retryRows(db, () => db.write(async () => {
     const n = (await q.run(k.updateTable("dupe_comparisons").set((eb: any) => ({ hash: eb(eb.val("again:"), "||", eb.ref("hash")) })).where("repo", "=", repo)
       .where((eb: any) => eb.not(kx.like(db, "hash", eb.val("again:%"))))
       .where((eb: any) => eb.exists(eb.selectFrom(kx.jsonEach(db, "dupe_comparisons.members", "m", "bigint")).select(eb.lit(1).as("one")).where("m.value", "=", number))))).changes;
     if (n) await addAudit(db, [{ login: by, action: "compare-again", target: refKey(repo, number), details: { sets: n } }]);
     return n;
-  });
+  }));
 }
 
 // ---- groups -----------------------------------------------------------------------------------------------------------
@@ -203,9 +225,9 @@ export async function markComparisonsStale(db: Db, repo: string, number: number,
 /**
  * What a compare job stores, in one write: its model calls' usage, its comparisons and drops, and, with `groups`, the groups of the
  * repos named there replaced whole by the ones given (the sole writer of `dupe_groups`). On Postgres one round trip. `decision_id` and
- * `base_role`/`base_target` stay filled (the group id and the role) for the readers that still use them.
+ * `base_role`/`base_target` stay filled (the group id and the role) for the readers that still use them. `read`: as comparisonUpserts.
  */
-export async function saveDupeResults(db: Db, o: { usage?: readonly UsageRow[]; comparisons?: readonly ComparisonPut[]; drops?: readonly DropPut[]; groups?: { repos: readonly string[]; groups: readonly DupeGroupPut[] } }): Promise<void> {
+export async function saveDupeResults(db: Db, o: { usage?: readonly UsageRow[]; comparisons?: readonly ComparisonPut[]; read?: ReadonlyMap<string, string | null>; drops?: readonly DropPut[]; groups?: { repos: readonly string[]; groups: readonly DupeGroupPut[] } }): Promise<void> {
   const q = queryDb(db), k = q.k as any;
   const repos = [...new Set(o.groups?.repos ?? [])];
   const uniqueGroups = [...new Map((o.groups?.groups ?? []).filter((g) => repos.includes(g.repo)).map((g) => [g.id, g])).values()];
@@ -223,7 +245,7 @@ export async function saveDupeResults(db: Db, o: { usage?: readonly UsageRow[]; 
       ...retiredColumns({ decision_id: g.id }), group_id: g.id, repo: g.repo, number: i.number, kind: i.kind, role: i.role, target: i.target, detail: i.detail, base_role: i.role, base_target: i.target,
     })))),
   ] : [];
-  const writes = [...usageUpserts(db, o.usage ?? []), ...comparisonUpserts(db, o.comparisons ?? []), ...dropUpserts(db, o.drops ?? []), ...groupWrites];
+  const writes = [...usageUpserts(db, o.usage ?? []), ...comparisonUpserts(db, o.comparisons ?? [], o.read), ...dropUpserts(db, o.drops ?? []), ...groupWrites];
   if (writes.length) await retryRows(db, () => q.batch(writes, { rows: true }));
 }
 

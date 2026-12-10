@@ -29,7 +29,7 @@ import {
 import { changedGroupRepos, dueSets, groupPlans, ruleOutcome, waitingGroups, type KindSet } from "./plan.ts";
 import { loadItems, type ItemOf } from "../data/mirror/index.ts";
 import { loadLatestReviews } from "../data/review/index.ts";
-import { comparisonRow, loadDupeGroups, loadDupeState, markComparisonsStale, saveDupeResults, type ComparisonPut, type DropPut } from "../data/triage/index.ts";
+import { loadDupeGroups, loadDupeState, markComparisonsStale, saveDupeResults, type ComparisonPut, type DropPut } from "../data/triage/index.ts";
 import { filterSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
@@ -256,10 +256,17 @@ async function compareSet(x: Ctx, s: KindSet): Promise<ComparisonPut> {
   }, s);
 }
 
+/** The finished sets whose results a job stores together while it runs, so a job that is stopped loses no more than these. */
+export const FLUSH_SETS = 10;
+/** The longest a finished set's result waits before the job stores it. */
+const FLUSH_MS = 120_000;
+
 /**
  * Compares the due sets and stores the results. Reads the due sets and their members at the start; the model calls run with no
- * statement of their own around them; at the end one read of the edges and stored groups and one write of the comparisons, drops,
- * usage and the groups of the repos whose groups changed. A failed run still stores the comparisons it made.
+ * statement of their own around them. The comparisons, drops and usage are stored in one write per FLUSH_SETS finished sets (or
+ * FLUSH_MS), each comparison only while its set's stored row is still the one read at the start (saveDupeResults `read`). At the end
+ * the rest is stored, the edges and stored groups are read once and the groups of the repos whose groups changed written once. A
+ * failed run still stores the comparisons it made.
  */
 export async function runDupeCompare(db: Db, params: CompareParams = {}, log: (line: string) => void = console.log, deps?: CompareDeps): Promise<CompareSummary> {
   if (params.limit !== undefined && !(Number.isInteger(params.limit) && params.limit >= 0)) throw new Error("limit must be a whole number ≥ 0");
@@ -278,6 +285,14 @@ export async function runDupeCompare(db: Db, params: CompareParams = {}, log: (l
   const x: Ctx = { db, deps: d, log, checkouts: new Map(), runId, items, reviews, canon, usage: [] };
   const made: ComparisonPut[] = [];
   const drops: DropPut[] = [];
+  const read = new Map([...state.comparisons].map(([key, c]) => [key, c.hash] as const));
+  let flushing: Promise<void> = Promise.resolve(), flushedAt = Date.now();
+  // The results finished so far, in one write; flushes run one after the other.
+  const flush = (): Promise<void> => (flushing = flushing.then(async () => {
+    flushedAt = Date.now();
+    const usage = x.usage.splice(0), comparisons = made.splice(0), dropped = drops.splice(0);
+    if (usage.length || comparisons.length || dropped.length) await saveDupeResults(db, { usage, comparisons, read, drops: dropped });
+  }));
   let calls: KindSet[] = [];
   try {
     for (const set of sets) {
@@ -327,19 +342,24 @@ export async function runDupeCompare(db: Db, params: CompareParams = {}, log: (l
       } else s.compared++;
       for (const m of set.members) await jobItem(db, set.repo, m.number, `compared in duplicate set ${set.key}, keep #${r.kept}${r.source === "rule" ? " (by rule)" : ""}`, () => {});
       params.onHandled?.(++handled);
+      if (made.length >= FLUSH_SETS || Date.now() - flushedAt >= FLUSH_MS) await flush();
     }), poolRoom(db, (i) => [calls[i]!.repo], (i) => setRefs(calls[i]!), { promptId: ISSUE_PROMPT.id }));
   } catch (e) {
-    await saveDupeResults(db, { usage: x.usage, comparisons: made, drops });
+    try {
+      await flush();
+    } catch (e2) {
+      log(`dupe-compare: results not stored: ${String((e2 as Error).message ?? e2)}`);
+    }
     throw e;
   }
+  await flush();
   // The groups with all their comparisons current, and the role of each member: the signal the other stages read. The edges are
-  // read again, as pairs may have been added while the calls ran; the comparisons this run made count as stored.
+  // read again, as pairs may have been added while the calls ran, and the comparisons as stored, this run's among them.
   const [after, stored] = await db.together(() => Promise.all([loadDupeState(db, { repo: params.repo }), loadDupeGroups(db, { repo: params.repo })]));
-  for (const c of made) after.comparisons.set(`${c.repo}\n${c.key}`, comparisonRow(c));
   const plans = groupPlans(after);
   const groups = [...plans, ...waitingGroups(after, stored)];
   const repos = changedGroupRepos([...after.edges, ...stored].map((e) => e.repo), stored, groups);
-  await saveDupeResults(db, { usage: x.usage, comparisons: made, drops, groups: { repos, groups } });
+  await saveDupeResults(db, { groups: { repos, groups } });
   log(`dupe-compare: ${s.compared} compared by a model, ${s.byRule} by rule, ${s.closedWins} won by a closed member, ${s.single} single, ${s.dropped} dropped; ${plans.length} groups`);
   return s;
 }

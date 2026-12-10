@@ -1,10 +1,11 @@
 // The round-trip budget of a duplicate compare job (src/dupes/compare.ts runDupeCompare): every due set of duplicate issues is
-// compared by a model call. The job reads the due sets and their members at its start, the edges and stored groups again at its
-// end, each in one wave, and writes the usage, comparisons and drops it made and the groups of the repos whose groups changed in
-// one write at its end. So a job costs a fixed amount, however many sets it compares and however many repos have groups.
+// compared by a model call. The job reads the due sets and their members at its start, in one wave; stores the usage and
+// comparisons of every FLUSH_SETS finished sets in one write; and at its end reads the edges and stored groups in one wave and writes
+// the groups of the repos whose groups changed in one write. So a job costs a fixed amount per FLUSH_SETS sets, however many repos
+// have groups.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runDupeCompare, type CompareDeps } from "../../src/dupes/compare.ts";
+import { FLUSH_SETS, runDupeCompare, type CompareDeps } from "../../src/dupes/compare.ts";
 import type { CompareIssues, ComparePrs } from "../../src/dupes/group.ts";
 import { loadDupeGroups } from "../../src/data/triage/index.ts";
 import { createToken } from "../../src/dash/mcp/tokens.ts";
@@ -22,6 +23,10 @@ import { asJob, expectBudget } from "./budget.ts";
  * calls.
  */
 const PER_SET = 0.05;
+/** Statements each further FLUSH_SETS sets add: the write of their usage and comparisons. */
+const PER_FLUSH = 2;
+/** Round trips each further FLUSH_SETS sets add on Postgres: that write. */
+const TRIPS_PER_FLUSH = 1;
 
 /** A fake model that keeps the lowest member of every set. */
 const deps: CompareDeps = {
@@ -71,5 +76,5 @@ test("a duplicate compare job costs a fixed amount, however many sets and repos 
       run: async (on) => assert.equal((await asJob(on, () => runDupeCompare(on, {}, () => {}, deps))).compared, k, "every set due is compared by the model"),
       close: async () => assert.equal((await loadDupeGroups(db)).length, 2 * k, "every repo's group is stored"),
     };
-  }, { perUnit: PER_SET });
+  }, { perUnit: PER_SET, chunk: FLUSH_SETS, perChunk: PER_FLUSH, tripsPerChunk: TRIPS_PER_FLUSH });
 });
