@@ -26,7 +26,7 @@ import type { Settled } from "../data/triage/types.ts";
 import { isTypeLabel, sameLabel } from "../core/item-rules.ts";
 import { loadMadePushes, OUTSIDE_SURGE_KEY, readConfig, REPO_SETTINGS, settingKey, SETTINGS, type Config, type LimitRow } from "../data/control/index.ts";
 import { mergeBreakerKey } from "./merge-breaker.ts";
-import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
+import { ejectionReleased, loadBatches, loadBatchMembership, loadEjectionsAt, loadMainFailures, loadReleasedHeads, loadRequiredCheckNames, loadRunApprovals, notWaitingKey, RUNS_DENIED, runsSig, type CheckFailures, type MainFailures, type RunApproval } from "../data/merge/index.ts";
 import type { CarPlace } from "../merge/train/events.ts";
 import { loadPermissions, ownLoginsOf, permKey } from "../data/access/index.ts";
 import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow, loadEnvs, loadTasks, loadStepTasks, reviewWorkspaceJob, type EnvRecord, type TaskRecord, type WorkspaceRow } from "../data/build/index.ts";
@@ -1057,7 +1057,6 @@ export function carReading(
   };
 }
 
-/** The fork-run facts at a head from ci_run_approvals: runs waiting, and the identity's approval refused (RUNS_DENIED). */
 /** The batch PR's running and total checks at the batch commit (MergeFacts.batch.ci); none while no checks are stored there. */
 function batchCi(stored: { head_oid: string; overall: string; checks: string | StoredCheck[] | null } | undefined, commit: string | undefined, optional: readonly string[]): { ci?: { running: number; total: number } } {
   if (!stored || !commit) return {};
@@ -1065,9 +1064,15 @@ function batchCi(stored: { head_oid: string; overall: string; checks: string | S
   return sum.total > 0 ? { ci: { running: sum.running, total: sum.total } } : {};
 }
 
-function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean; denied: { at: string; reason: string } | null } {
-  if (!a || a.head !== head) return { awaiting: false, denied: null };
-  return { awaiting: a.runs.length > 0, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
+/**
+ * The fork-run facts at a head from ci_run_approvals: the runs waiting, and the identity's approval refused (RUNS_DENIED). A run GitHub
+ * answered 'not waiting for approval' for at this head (notWaitingKey) waits for nothing, though its check suite may still read
+ * `action_required`.
+ */
+function forkRuns(a: RunApproval | undefined, head: string): { awaiting: boolean; runs: RunApproval["runs"]; denied: { at: string; reason: string } | null } {
+  if (!a || a.head !== head) return { awaiting: false, runs: [], denied: null };
+  const runs = a.runs.filter((r) => !(notWaitingKey(r.id) in a.failed));
+  return { awaiting: runs.length > 0, runs, denied: RUNS_DENIED in a.failed ? { at: a.checkedAt, reason: "GitHub refused the approval of the workflow runs" } : null };
 }
 
 /**
@@ -2459,7 +2464,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     // Runs a person must approve (a refused approval, workflow changes) are a question, never settled by time. A rerun in flight
     // is not held: its effect ends it, and the facts read from a red head (noNewFailures) are read only once it ended.
     const personApproves = !!(refusedRun ?? fork.denied) || (fork.awaiting && touchesWorkflows);
-    const forkRunsSig = fork.awaiting && approval ? runsSig(approval.runs) : undefined;
+    const forkRunsSig = fork.awaiting ? runsSig(fork.runs) : undefined;
     const approvalSent = forkRunsSig !== undefined && effects.some((e) => e.effect.kind === "approve-runs" && e.effect.key === forkApprovalKey(k, head, forkRunsSig));
     const storedAt = atHead ? parseStoredChecks(atHead.checks) : [];
     // A check that started, waits for an environment's approval, or is an app's check run queued with no workflow run behind it

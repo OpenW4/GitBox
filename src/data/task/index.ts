@@ -89,6 +89,17 @@ export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<strin
 export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).where("state", "in", ["queued", "running"]).orderBy("id");
 
+/**
+ * The repo's PRs whose conflict resolution on AutoCraft's side is being made now (a live `conflict` task with `batchResolve`), each at
+ * the head it resolves with the time its task was made, oldest task first.
+ */
+export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string; at: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", repo).where("kind", "=", "conflict")
+    .where("state", "in", ["queued", "running"]).orderBy("id"));
+  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart, at: t.createdAt }] : []));
+}
+
 /** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
 export function tasksFrom(rows: readonly unknown[], out = new Map<string, Task[]>()): Map<string, Task[]> {
   for (const r of rows) {
@@ -978,19 +989,39 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
  * Moves a queued task to running and inserts its run: null when the task was not queued (moveTask's guard), else the run. On
  * Postgres one statement (the update as a CTE the insert reads), on SQLite the two statements in turn.
  */
-export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun | null> {
+export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, o: { id?: number | null } = {}): Promise<TaskRun | null> {
   if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run) : null;
   const q = queryDb(db);
   return db.write(async () => {
     const k = q.k as any;
-    const r = await q.get(k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"))
-      .insertInto("main.task_runs").columns(["task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
+    const id = o.id ?? null;
+    const moved = k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"));
+    const insert = (b: any) => b.insertInto("main.task_runs").columns([...(id === null ? [] : ["id"]), "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
       .expression((eb: any) => eb.selectFrom("m").select([
+        ...(id === null ? [] : [eb.cast(eb.val(id), "bigint").as("id")]),
         "m.id", eb.cast(eb.val(run.try), "bigint").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
         eb.cast(eb.val(run.callId), "text").as("call_id"), eb.cast(eb.val(run.workspaceId), "text").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
-      ])).returning(RUN_COLS));
+      ]));
+    // With its id taken beforehand (nextRunId), deferred in a pipelined write (predicted: the task was still queued), so the
+    // statements the claim issues next go in the same message. Data-modifying CTEs must be at the top level.
+    if (id !== null && q.defers()) {
+      await q.defer(moved.with("w", (b: any) => insert(b).returning("id")).selectNoFrom([kx.deferredCheck("w", 1, `claim of task ${taskId}`)]));
+      return { ...run, id, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null };
+    }
+    const r = await q.get(insert(moved).returning(RUN_COLS));
     return r ? runOf(r as RunDbRow) : null;
   });
+}
+
+/**
+ * Postgres, in a pipelined write (Db.defers): an id for the run a claim inserts (claimRun `id`), taken from the table's identity
+ * sequence. A read that goes in the message of the statements issued beside it. Null elsewhere: the insert takes its own.
+ */
+export async function nextRunId(db: Db): Promise<number | null> {
+  if (db.dialect !== "postgres" || !db.defers()) return null;
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectNoFrom(kx.nextSerial("task_runs", "id").as("id")));
+  return r ? Number(r.id) : null;
 }
 
 /**
@@ -1468,10 +1499,32 @@ export type TaskJobRows = {
 
 /** Task `taskId` with its open and lost-end runs, and the settings under `keys`, in one statement. */
 export async function taskJobRows(db: Db, taskId: number, keys: readonly string[]): Promise<TaskJobRows> {
-  const r = await kx.readColumns(db, {
+  return taskJobRowsOf(await kx.readColumns(db, taskJobColumns(db, taskId, keys), "task.jobRows"));
+}
+
+/** The queries of taskJobRows as columns (`kx.readColumns`), for a statement that reads them beside its own. */
+export function taskJobColumns(db: Db, taskId: number, keys: readonly string[]) {
+  return {
     task: queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where("id", "=", taskId),
     live: liveRunsQuery(db, { taskId }), ended: endedRunsQuery(db, { taskId }), settings: settingsQuery(db, keys),
-  }, "task.jobRows");
+  };
+}
+
+/** Columns a statement reads beside its own (`kx.readColumns`, a facts load's `carry`). */
+export type CarriedColumns = Readonly<Record<string, kx.ColumnRead>>;
+
+/**
+ * TaskJobRows from taskJobColumns read as columns of another statement (`carried`: its rows by column name); null when that
+ * statement did not carry them.
+ */
+export function taskJobRowsOfCarried(carried: Readonly<Record<string, unknown>> | undefined): TaskJobRows | null {
+  if (!carried?.task || !carried.settings) return null;
+  const col = (name: string): Record<string, unknown>[] => [...(kx.columnRows(carried[name]) ?? [])];
+  return taskJobRowsOf({ task: col("task"), live: col("live"), ended: col("ended"), settings: col("settings") });
+}
+
+/** TaskJobRows from taskJobColumns' rows. Pure. */
+export function taskJobRowsOf(r: Readonly<Partial<Record<keyof ReturnType<typeof taskJobColumns>, readonly Record<string, unknown>[] | null>>>): TaskJobRows {
   const task = r.task?.[0];
   return {
     task: task ? taskOf(task as unknown as TaskDbRow) : null,

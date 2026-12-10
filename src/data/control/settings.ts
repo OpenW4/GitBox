@@ -185,6 +185,11 @@ export const SETTINGS = {
   schedStrictPeopleFirst: reg("sched_strict_people_first", "bool", true, { live: true, owner: "core", shown: false }, (r) => r !== "off"),
   /** The `now` of the core's last time-due re-check (src/runner/core-steps.ts itemStep): the next one re-checks the waits due after it. */
   coreDueAt: reg<string | null>("core_due_at", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
+  /**
+   * A time-due re-check that stopped at its job's deadline (src/runner/core-steps.ts itemStep): `<now> <item>`, its `now` and the id
+   * of the last item it tried; the next item step goes on from there before it moves core_due_at. Empty or absent: none.
+   */
+  coreDuePart: reg<string | null>("core_due_part", "text", null, { live: true, owner: "core", shown: false }, (r) => r || null),
   /** AutoCraft's own faults in item core tasks (src/runner/core-health.ts). */
   coreHealth: reg<string | null>("core_health", "text", null, { live: true, owner: "core", shown: false }, (r) => r ?? null),
 
@@ -318,7 +323,7 @@ export const STATE_SETTINGS = [
   "warm_report", "warm_bytes", "warm_gc_at", "warm_trimmed_publish", "warm_rebuild", "worker_update_pending", "worker_update_failures", "worker_update_attempts", "org_high_water", "full_sync_cursor", "classify_run",
   "liveness_at", "liveness_open", "runner_heartbeat", "main_ci_polled_at", "releases_polled_at", "releases_offset", "search_catchup_at", "repos_refreshed_at", "pipeline_planned_at",
   "pipeline_seqs_seen", "pipeline_wake_at", "pipeline_status", "pipeline_review_cursor", "pipeline_verify_cursor", "review_stale", "review_rerun", "review_fail", "mergeable_unknown",
-  "author_ids_error", "author_ids_backfilled", "jev_unavailable", "security_poll_at", "diff_facts_built", "leader:runner:endpoint", "app_install_sweep_at", "tracking_started_at",
+  "author_ids_error", "author_ids_backfilled", "jev_unavailable", "jev_rate_limit", "security_poll_at", "diff_facts_built", "leader:runner:endpoint", "app_install_sweep_at", "tracking_started_at",
   "sync_rate_remaining", "sync_rate_reset_at", "choices_converted", "discord_role_channel", "discord_role_id", "discord_role_panel",
 ] as const;
 
@@ -482,6 +487,15 @@ export async function readSettingsSnapshot(db: Db): Promise<SettingsSnapshot> {
 export async function setting(db: Db, key: string): Promise<string | undefined> {
   const snap = await snapshotOf(db, key);
   if (snap) return snap.get(key) ?? undefined;
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
+}
+
+/**
+ * The stored value read from the table itself, never from a snapshot: for a read-modify-write inside a write transaction, which a
+ * snapshot taken earlier (or by another connection's write) would make stale.
+ */
+export async function settingFresh(db: Db, key: string): Promise<string | undefined> {
   const q = queryDb(db);
   return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
 }

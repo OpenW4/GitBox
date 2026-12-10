@@ -6,6 +6,7 @@
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
 import { loadCarRepin, loadCars, loadOutsideSeen, loadPublishFailures, loadTrain, openBurst, saveOutsideSeen, updateCars } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
+import { liveOwnSideResolutions } from "../../data/task/index.ts";
 import type { Db } from "../../db/index.ts";
 import { exec } from "../../github/exec.ts";
 import { branchOf, mainHeadOf } from "../../github/fork.ts";
@@ -26,7 +27,7 @@ import { isRateLimited } from "../../github/unsent.ts";
 import { land, landedAlready, planLanding, singleLanding, SINGLE_NOTE } from "./land.ts";
 import { handleOutside, isOutsidePush, outsideSettle, pausedMembers, rebuildFrom, rebuildUnder, stackOf, stranded, triageMoved, type RebuildOptions } from "./outside.ts";
 import { loadParams } from "./params.ts";
-import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, resolutionAsks, resolutionLookup, resolutionWaitsOf } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
@@ -207,8 +208,9 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // not told yet wait for the next pass (placeNew marks only those told), which starts at the first of them; every pass tells
   // at least one, so the whole queue is told however late each job's passes run.
   const places = placesOf(train, ctx.queue, wait, params.ciMs, now);
+  const behind = await resolutionWaitsOf(db, repo, ctx.queue, train.cars);
   for (const w of ctx.queue) {
-    const u = unreadableWait(repo, w);
+    const u = unreadableWait(repo, w) ?? behind.get(w.item.number) ?? null;
     if (u && places.get(w.item.number)?.in !== "car") places.set(w.item.number, { in: "queue", wait: u });
   }
   const toTell = queue.flatMap((w, at) => {
@@ -661,12 +663,14 @@ async function buildAndStart(ctx: PassCtx, train: Train, layers: Waiting[][], ma
     const repin = repinHook(await repinEnvFor(ctx, top ? top.root : base, { name: who.name, email: who.email }));
     const fix = carFixLookup(ctx.db, repo, ctx.git);
     const authors = await queueAuthors(ctx.db, ctx.queue);
+    const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo), ctx.queue);
     let cur = base;
     for (const g of groups) {
       if (!g.length) continue;
       const b = await buildBurst(ctx.git, { repo, base: cur, layers: g.map((l) => l.map((w) => ({ number: w.item.number, head: w.head }))), who: { name: who.name, email: who.email }, authors, resolution, fix, repin });
-      for (const e of resolutionEvents(repo, b)) await ctx.emit(e);
-      for (const l of b.later) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);
+      const { asks: ask, waits } = await asks.of({ merged: b.cars.flatMap((c) => c.merged), unresolved: b.unresolved });
+      for (const e of ask) await ctx.emit(e);
+      for (const l of [...b.later, ...waits]) ctx.log(`  ${repo}#${l.number}: waits for the next car: ${l.why}`);
       noteUnreadable(repo, b.later, b.cars.flatMap((c) => c.merged.map((m) => m.number)), ctx.now);
       built.push(...b.cars);
       if (b.cars.length) cur = b.cars[b.cars.length - 1]!.tip;
