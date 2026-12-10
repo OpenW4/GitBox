@@ -36,6 +36,7 @@ import { t } from "../i18n/index.ts";
 import { publicRepoNames } from "../public/status.ts";
 import { REFUSAL_GAP_MS, startsWithCommandWord, statusRest, withoutMentions, type AtMessage } from "./at-commands.ts";
 import { audit } from "./audit.ts";
+import { addAudit } from "../data/control/index.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { MENTION_MAX_ITEMS } from "./limits.ts";
 import { loginOf, mayRunCommands } from "./links.ts";
@@ -264,7 +265,7 @@ export class ReviewChannel {
     }
     // A message that started nothing is answered, and its refusals audited, for a few messages per sender within the gap only.
     if (!ran.length && !this.#refusals.allow(nowMs, [{ key: `items:${author}`, n: ITEM_REFUSAL_MESSAGES, ms: REFUSAL_GAP_MS }])) return;
-    for (const r of refusals) await audit(db, login, "discord-review-refused", r.target, { why: r.why });
+    await addAudit(db, refusals.map((r) => ({ login, action: "discord-review-refused", target: r.target, details: { why: r.why } })));
     // In the order the message named the items.
     const order = new Map(items.map((i, n) => [refOf(i), n]));
     lines.sort((a, b) => (order.get(refOf(a.item)) ?? 0) - (order.get(refOf(b.item)) ?? 0));
