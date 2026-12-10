@@ -48,7 +48,9 @@ async function readSnapshot(db: Db, now: number, deps: SnapshotDeps): Promise<Ru
     deps.started(db, now),
     deps.denials(db, { runners: true }, now),
   ]));
-  return snapshotFrom({ creds, userSettings: settingRows, cooled, leases }, now, startedOf(started), denials);
+  // The review-channel marks matter only to a restricted Task Runner: read only while one is live.
+  const marks = creds.some((c) => Number(c.restricted) === 1) ? await q.all(cols.marks) : [];
+  return snapshotFrom({ creds, userSettings: settingRows, cooled, leases, marks }, now, startedOf(started), denials);
 }
 
 /** The queries of the snapshot's own rows, for a statement that reads them beside its own (`kx.readColumns`); snapshotFrom maps them. */
@@ -60,6 +62,9 @@ export function snapshotColumns(db: Db, now: number) {
     userSettings: k.selectFrom("main.user_settings").select(["login", "key", "value"]).where(kx.inList(db, "key", USER_SETTING_KEYS))
       .where("login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("expires_at", ">", iso)),
     cooled: k.selectFrom("main.remote_runner_cooloffs").select(["token_id", "until", "reason"]).where("until", ">", now),
+    // The review-channel marks of the logins with a live restricted Task Runner (src/remote/restricted.ts).
+    marks: k.selectFrom("main.review_channel_items as m").select(["m.repo", "m.number", "m.login", "m.at"])
+      .where("m.login", "in", (eb) => eb.selectFrom("main.mcp_tokens").select("login").where("kind", "=", "runner").where("restricted", "=", 1).where("expires_at", ">", iso)),
     leases: k.selectFrom(kx.indexedBy(db, "main.remote_calls", "remote_calls_leased", "c"))
       .select((eb) => ["c.token_id", "c.user_login", "c.own_lane", eb.fn.countAll<number>().as("n"), eb.fn.max<number | null>("c.heartbeat_at").as("beat"),
         eb.fn.coalesce(eb.fn.sum<number>(eb.case().when(onInteractiveSlots(db, eb, "c")).then(1).else(0).end()), eb.lit(0)).as("interactive"),
@@ -70,7 +75,7 @@ export function snapshotColumns(db: Db, now: number) {
   };
 }
 
-type SnapshotRows = { [K in keyof ReturnType<typeof snapshotColumns>]: readonly Record<string, unknown>[] };
+type SnapshotRows = { [K in Exclude<keyof ReturnType<typeof snapshotColumns>, "marks">]: readonly Record<string, unknown>[] } & { marks?: readonly Record<string, unknown>[] | null };
 
 /** The snapshot of snapshotColumns' rows, the started work and the denials (`deps.denials`' map) read with them. Pure. */
 export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWork, denials: ReadonlyMap<string, unknown>): RunnerSnapshot {
@@ -103,13 +108,18 @@ export function snapshotFrom(rows: SnapshotRows, now: number, started: StartedWo
       leasedByLogin.set(key, u);
     }
   }
-  const runners = creds.map((c) => {
+  const all = creds.map((c) => {
     const row = runnerRowOf(c);
     const t = perToken.get(row.tokenId);
     return { ...row, leased: t?.leased ?? 0, yielding: t?.yielding ?? 0, ownLaneLeased: t?.own ?? 0, beatAt: t?.beat ?? null };
   });
+  // Restricted Task Runners stay out of `runners`: only their own route (src/runner/core-route.ts restrictedRoute) and claim read them.
+  const runners = all.filter((r) => !r.restricted), restricted = all.filter((r) => r.restricted);
+  const marks = (rows.marks ?? []) as unknown as { repo: string; number: number | string; login: string; at: string }[];
   return {
-    at: now, runners, settings: settingsByLogin(rows.userSettings as never, logins),
+    at: now, runners, ...(restricted.length && { restricted }),
+    ...(marks.length && { reviewMarks: new Map(marks.map((m) => [`${m.repo}#${Number(m.number)}`, { login: m.login, at: m.at }] as const)) }),
+    settings: settingsByLogin(rows.userSettings as never, logins),
     cooled: new Map(cooled.map((c) => [Number(c.token_id), { until: new Date(Number(c.until)).toISOString(), reason: c.reason ?? DROP_REASON }] as const)),
     denied: new Set(denials.keys()), leasedByLogin, started,
   };

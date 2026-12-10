@@ -4,7 +4,7 @@ import type { Db } from "../db/index.ts";
 import { AUTO_RULE, askedByPerson, itemId, proposalOf, startedByPerson, triesKey, WEIGHT_AUTO, WEIGHT_DEFAULT } from "./contract.ts";
 import { t } from "../i18n/index.ts";
 import type { Ask, By, Carry, Cause, DroppedWork, Event, EventKind, EventLine, Facts, ItemEvent, ItemKey, ItemKind, ItemRow, Next, Part, Question, RecheckEvent, RecheckKey, Reduced, State, Tries, UpdateFirst, Via, Wait } from "./contract.ts";
-import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd } from "../task/contract.ts";
+import { askedBy, DIFF_UNREAD_MAX, HARNESS_KINDS, INFRA_LAYERS, isIssueReview, WORK_TRIES_MAX, type CancelledEnd, type CannotBlock, type FailedEnd, type FaultEnd, type InfraEnd, type RetryDecision, type RunEnd, type StoppedEnd, type Task, type TaskResult, type TaskSpec, type TaskState, type TaskTrigger, type UnreadEnd, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd } from "../task/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import * as itemData from "../data/item/index.ts";
 import * as taskData from "../data/task/index.ts";
@@ -19,6 +19,8 @@ import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, 
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
+import { commentPieces } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
 import { assignmentEffect } from "../effects/assignment.ts";
 import { onMainCi } from "./red-main.ts";
 import { dismissMessage, reviewersOf } from "../task/takeover-text.ts";
@@ -679,6 +681,11 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       // it above. A running task with such an end is left to the stranded-task sweep.
       if (end.end === "cancelled") break;
       if (leftHead(it, f, task, end, event.at)) break;
+      // A review that ran on its starter's restricted Task Runner decides nothing (restrictedEnds).
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, end, triesOf(f, task), event.at, fns, ctx.stops ?? NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, ctx.startAccepted ?? (task.headAtStart !== null && task.headAtStart === row0.acceptedHead), ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f), f?.kind === "pr" && f.github.ownPr === true);
       // A review that was kept through someone else's push ends at its start head while the PR is already at a newer one: its
       // question is asked at the head the PR has now, or the same step would withdraw it (causeHolds). The delta review of the
@@ -704,6 +711,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (!task || !endsTry(task, event.runId, ctx.newest)) break;
       const end: InfraEnd = { end: "infra", layer: event.layer, error: event.error, ...(event.movedTo !== undefined && { movedTo: event.movedTo }) };
       if (leftHead(it, f, task, end, event.at)) break;
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, end, triesOf(f, task), event.at, fns, ctx.stops ?? NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
       onRunEnd(it, task, end, triesOf(f, task), event.at, fns, false, ctx.stops ?? NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
@@ -713,6 +724,10 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       const task = ctx.task;
       const newest = ctx.newest ?? null;
       if (!task || task.state !== "running" || newest?.open || (newest?.id ?? null) !== event.runId) break;
+      if (task.restricted && task.kind === "review") {
+        restrictedEnds(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, NO_STOPS, prHead(f), f?.github.author ?? null);
+        break;
+      }
       onRunEnd(it, task, { end: "infra", layer: "runner", error: "the task was running with no run; the sweep ended its try" }, triesOf(f, task), event.at, fns, false, NO_STOPS, prDefaultHead(f), carryCtx(f), prHead(f));
       break;
     }
@@ -886,11 +901,12 @@ const carryCtx = (f: Facts | null): CarryCtx | null =>
     ? { app: f.app === true, editsOff: !f.github.maintainerCanModify, reviewed: f.review.fullHeads ?? [] } : null;
 
 /**
- * The cause of a `cannot` a task's end found. A PR's `package-sources` also records the default branch's head (`defaultHead`): the
- * sources are the default branch's, so its next head ends the question too.
+ * The cause of a `cannot` a task's end found. A PR's `package-sources` and `stale-lock` also record the default branch's head
+ * (`defaultHead`): the sources or the stale Cargo.lock may be the default branch's, so its next head ends the question too. A
+ * `stale-lock` block that names the default head its lint ran on (`defaultHead`) records that one, not the head at the run's end.
  */
 function cannotCause(task: Task, block: CannotBlock, defaultHead: string | null): Extract<Cause, { kind: "cannot" }> {
-  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "package-sources" && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
+  return { kind: "cannot", head: task.headAtStart, rule: block.rule, detail: block.detail, taskId: task.id, ...(block.rule === "stale-lock" && block.defaultHead ? { defaultHead: block.defaultHead } : (block.rule === "package-sources" || block.rule === "stale-lock") && defaultHead ? { defaultHead } : {}), ...(block.layer && { layer: block.layer }), ...(block.onHead && { onHead: true as const }), ...(block.retried && { retried: true as const }) };
 }
 
 /**
@@ -902,7 +918,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
-  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.outcome === "failed") {
+  if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A block with no detail says the run's why or summary instead, else that the task gave no reason: a question always has text.
       // cannotText puts the detail inside its own sentence, so the stand-in ends without a period.
@@ -1127,6 +1143,7 @@ function cannotText(c: CannotBlock, task: Pick<Task, "id" | "kind">): string {
   if (c.rule === "infra-repeats") return `AutoCraft stopped retrying: ${c.detail}. Another retry gives the same end. Answer yes to try again, or with instructions; AutoCraft tries once more after new code is released${c.retried ? "" : " or once the failing layer recovers"}, and goes on at a new head.`;
   if (c.rule === "lint-timeout") return `AutoCraft's lint stopped twice at its time limit: ${c.detail}. Another try at this head stops the same way, and the limit is part of AutoCraft's own code, which a person cannot change from here. Answer with instructions, for example to make the change smaller, or wait: AutoCraft tries once more after new code is released, and goes on at a new head.`;
   if (c.rule === "package-sources") return `AutoCraft cannot install this repository's packages: ${c.detail}. A person changes those sources or settings on the default branch, or answers with instructions; AutoCraft goes on at the new head.`;
+  if (c.rule === "stale-lock") return t("AutoCraft cannot fetch this repository's crates: {detail}. A person updates or adds Cargo.lock at this head or on the default branch, or answers with instructions; AutoCraft goes on at the new head.", { detail: c.detail });
   // A rule with no template asks its detail as the whole question.
   if (c.rule !== "protected-file") return c.detail === noDetail(task) ? noReason(task) : c.detail;
   const what = /\s/.test(c.detail) ? `The change needs a protected file (${c.detail})` : `The change needs ${c.detail}, a protected file`;
@@ -1314,10 +1331,16 @@ function afterUpdateReplies(item: ItemKey, gone: readonly { request: TaskSpec; w
   return out;
 }
 
-/** A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that asked. */
+/**
+ * A task's reply: a comment on the item, with the task's kind and model for the note line, and the same text on the surface that
+ * asked. A body over GitHub's comment limit is one effect that posts it whole in several comments, one after the other
+ * (`more`: the pieces after the first; commentPieces). The body is scrubbed (src/runner/scrub.ts) before it is split, so a credential
+ * is hidden as a whole and no piece grows past its limit when it is posted.
+ */
 function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, result: { model?: string | null }, body: string): void {
   const item = it.row.item;
-  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body, note: { kind: task.kind, model: result.model ?? null } });
+  const [first, ...more] = commentPieces(scrub(body));
+  it.effects.push({ item, as: null, key: `task-reply:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null } });
   const to = task.trigger.replyTo;
   if (to && (to.via === "discord" || to.via === "agent" || to.via === "dashboard")) {
     it.effects.push({ item, as: null, key: `task-reply-to:${itemId(item)}:${task.id}`, kind: "reply", via: to.via, ref: to.ref ?? null, body });
@@ -1325,15 +1348,80 @@ function postReply(it: Intent, task: Pick<Task, "id" | "kind" | "trigger">, resu
 }
 
 /**
+ * The end of a review that ran on its starter's restricted Task Runner (src/remote/restricted.ts): the machine that ran it is its
+ * author's own, so nothing it says is used for a decision. A review that ended with its reply (`reviewEnd` and the review's lint
+ * passed: replied, nothing to do or a decision) is done as `replied` with only its summary and its posted text kept, no finding,
+ * recommendation, question or acceptance; its text is posted on the item as its author (postOwnReview), and the poster's review goal
+ * ends (endsOwnReview) instead of coming back to a maintainer. A failed end posts nothing: the retry rule tries again where it
+ * would, and where it would stop and ask (failed twice, a blocker, repeated infra failures) the task ends with no question, the goal
+ * ends, and the poster gets one line where they asked. Any other end (infra, a stop) goes by the retry rule as for any task.
+ */
+function restrictedEnds(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null, author: string | null): void {
+  if (end.end === "outcome" && (end.outcome === "replied" || end.outcome === "nothing-to-do" || end.outcome === "needs-decision")) {
+    const r = end.result;
+    const result: TaskResult = { summary: r.summary, ...(r.model !== undefined && { model: r.model }), ...(r.steeredTo !== undefined && { steeredTo: r.steeredTo }), ...(r.reply && { reply: r.reply }) };
+    it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "replied", result } });
+    // Its author ran it, and only their own item is reviewed on their restricted Task Runner (src/remote/restricted.ts).
+    if (r.reply && author) postOwnReview(it, task, result, r.reply, author);
+    endsOwnReview(it.row);
+    return;
+  }
+  const stopsHere = (): boolean => {
+    if (end.end === "outcome" && (end.outcome === "pushed" || (end.outcome === "failed" && end.cannot))) return true;
+    if (end.end === "outcome" && end.outcome !== "failed") return false;
+    const d = fns.retryRule(tries, end as Parameters<PureFns["retryRule"]>[1], at, stops.wentOn, task.id);
+    return d.type === "failed-twice" || d.type === "cannot";
+  };
+  if (!stopsHere()) return retry(it, task, end as Parameters<typeof retry>[2], tries, at, fns, stops, liveHead);
+  const why = end.end === "outcome" ? (end.outcome === "failed" ? end.why : t("a review reported a push")) : "error" in end ? end.error : t("the review did not finish");
+  it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome: "failed", result: { summary: why }, tries: task.tries + (end.end === "outcome" ? 1 : 0) } });
+  endsOwnReview(it.row);
+  const to = task.trigger.replyTo;
+  if (to?.via === "discord") {
+    const body = t("The review of {ref} on your own Task Runner did not finish, so nothing was posted. Post the link again to try once more.", { ref: itemId(it.row.item) });
+    it.effects.push({ item: it.row.item, as: null, key: `own-review-failed:${itemId(it.row.item)}:${task.id}`, kind: "reply", via: "discord", ref: to.ref ?? null, body });
+  }
+}
+
+/**
+ * Ends the poster's review goal after their own Task Runner's review (restrictedEnds): a goal review its author started, with no
+ * approval, comes to rest with nothing started, so next() starts no other review and asks nobody. A goal a maintainer started or
+ * approved meanwhile stays, and next() reviews it on a trusted runner, as the restricted review counts for nothing.
+ */
+function endsOwnReview(row: ItemRow): void {
+  if (row.goal !== "review" || row.approved !== null || !row.started || row.started.login === AUTO_RULE) return;
+  row.goal = null;
+  row.started = null;
+  row.afterReview = null;
+  row.fullReview = false;
+}
+
+/**
+ * Posts a restricted review's text on the item as its author (Effect `comment` with `own`, src/effects/writers.ts ownReview), never
+ * as AutoCraft. A Discord request gets the text where it was asked only from the writer, once it was posted as its author: without
+ * the author's posting authorization the writer posts nothing, anywhere, and sends the poster the way to authorize (`own.replyRef`).
+ */
+function postOwnReview(it: Intent, task: Task, result: TaskResult, body: string, author: string): void {
+  const item = it.row.item;
+  const to = task.trigger.replyTo;
+  // A review over GitHub's comment limit is posted whole in several comments, one after the other (postReply).
+  const [first, ...more] = commentPieces(scrub(body));
+  it.effects.push({
+    item, as: author, key: `own-review:${itemId(item)}:${task.id}`, kind: "comment", body: first ?? "", ...(more.length && { more }), note: { kind: task.kind, model: result.model ?? null },
+    own: { replyRef: to?.via === "discord" ? to.ref ?? null : null },
+  });
+}
+
+/**
  * The one retry rule applied to the task: a fresh try, a backoff, a queued task held by an infra wait, or failed-twice. An
  * infra end or an own fault while the task's next run is to go on from a progress stop (`stops.pending`) keeps the task's
  * session, so the run after the wait still goes on from that stop's workspace. `liveHead`: a PR's head now.
  */
-function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null): void {
+function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | FaultEnd | UnreadEnd | SourceSizeEnd | CloneIncompleteEnd | PackagesMissingEnd, tries: Tries, at: string, fns: PureFns, stops: taskData.TaskStops, liveHead: string | null): void {
   const d: RetryDecision = fns.retryRule(tries, end, at, stops.wentOn, task.id);
   // A progress stop that does not go on counts as a failed work try (the retry rule's `why` names it).
   const work = end.end === "outcome" || end.end === "stopped";
-  const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete") && stops.pending !== null;
+  const keepSession = (end.end === "infra" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing") && stops.pending !== null;
   const requeue = (patch: Omit<TaskMove["patch"], "state" | "at">) => it.moves.push({ id: task.id, from: LIVE, patch: { state: "queued", at, ...(!keepSession && { sessionId: null }), ...patch } });
   const failedTry = () => ({ state: "done" as const, at, outcome: "failed" as const, result: end.end === "outcome" ? (end.result ?? { summary: end.why }) : { summary: end.error }, tries: task.tries + (work ? 1 : 0) });
   switch (d.type) {
@@ -1369,8 +1457,8 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
       requeue({ notBefore: null });
       break;
     case "hold":
-      // A source over its size limit, or a commit AutoCraft's clone lacks objects of: queued again with no backoff and no count; the
-      // item's source-size or clone wait holds it (queuedHold).
+      // A source over its size limit, a commit AutoCraft's clone lacks objects of, or a toolchain image that lacks packages the CI
+      // gate installs: queued again with no backoff and no count; the item's source-size, clone or packages wait holds it (queuedHold).
       requeue({ notBefore: null });
       break;
     case "failed-twice":

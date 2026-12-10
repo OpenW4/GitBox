@@ -92,7 +92,7 @@ export async function parkJob(db: Db, id: number, o: {
     const text = wakeKeyText(keys);
     const parked = await q.get(q.k.updateTable("jobs").set((eb) => ({
       ...(ready ? woken(new Date().toISOString())(eb) : { state: "waiting", wake_key: text, wake_at: new Date(o.wakeAt).toISOString() }),
-      waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), pid: null, progress: null, held_by: null, held_until: null, saved_version: SAVED_STATE_VERSION,
+      waits: eb("waits", "+", 1), resumes: eb("resumes", "+", 1), items_before: eb.ref("items"), acted_before: eb.ref("acted"), pid: null, progress: null, held_by: null, held_until: null, saved_version: SAVED_STATE_VERSION,
     })).where("id", "=", id).where("state", "=", "running").where("cancel_requested_at", "is", null).where("error", "is", null)
       .returning(["state", "dispatched_at"]));
     if (!parked) return null;

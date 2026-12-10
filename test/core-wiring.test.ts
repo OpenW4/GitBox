@@ -27,6 +27,7 @@ import { drainInbox, emit } from "../src/item/events.ts";
 import { addInbox, loadItemRow, questionsOf, removeInbox, retryInbox } from "../src/data/item/index.ts";
 import { overdueNotices } from "../src/item/notices.ts";
 import { setSourceMaxMib } from "../src/build/source-limit.ts";
+import { createEnv, updateEnv } from "../src/build/envs.ts";
 import { KINDS } from "../src/task/kinds/index.ts";
 import type { CannotBlock, KindModule, RunEnd } from "../src/task/contract.ts";
 import { parseReport, sessionDeps, TaskStoppedError } from "../src/task/session.ts";
@@ -105,6 +106,39 @@ test("an effect the reducer queued reaches GitHub through the core's writers", a
     assert.match(post.input ?? "", /The fix is in\./);
     assert.match(post.input ?? "", /autocraft-effect:reply:1/);
     assert.deepEqual((await effectsOf(db, item)).filter((e) => e.effect.key === "reply:1").map((e) => e.state), ["done"]);
+  } finally {
+    installEffectWriters({});
+    await t.close();
+  }
+});
+
+test("a reply in several pieces is posted piece by piece in order; a resend after a failed piece posts only the pieces not yet posted", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const posted: string[] = [];
+    let failOn: string | null = "second piece";
+    const exec: Exec = async (_cmd, args, opts) => {
+      if (args.includes("--paginate")) {
+        // A resend's look for the earlier pieces by their markers.
+        const marker = /autocraft-effect:[^"]*?-->/.exec(args.join(" "))?.[0] ?? "";
+        const hit = posted.findIndex((b) => marker !== "" && b.includes(marker.replace(/\\"?$/, "")));
+        return { code: 0, stdout: hit >= 0 ? `${hit + 1} https://github.com/${TEST_OWNER}/app/pull/1#issuecomment-${hit + 1}\n` : "", stderr: "" };
+      }
+      if (!args.includes("comment")) return { code: 0, stdout: "[]", stderr: "" };
+      const input = opts?.input ?? "";
+      if (failOn && input.includes(failOn)) return { code: 1, stdout: "", stderr: "rate limited" };
+      posted.push(input);
+      return { code: 0, stdout: `https://github.com/${TEST_OWNER}/app/pull/1#issuecomment-${posted.length}\n`, stderr: "" };
+    };
+    installEffectWriters(coreWriters({ exec }));
+    await enqueue(db, [{ item, as: null, key: "reply:2", kind: "comment", body: "first piece", more: ["second piece", "third piece"], note: { kind: "reply", model: null } }], START);
+    await effectsStep(db, START);
+    assert.equal(posted.length, 1, "the pieces after a failed one are not posted");
+    assert.ok(posted[0]!.includes("first piece"));
+    failOn = null;
+    await effectsStep(db, new Date(Date.parse(START) + 24 * 3_600_000).toISOString());
+    assert.deepEqual(posted.map((b) => /first|second|third/.exec(b)?.[0]), ["first", "second", "third"], "each piece once, in order");
   } finally {
     installEffectWriters({});
     await t.close();
@@ -397,6 +431,63 @@ test("a task whose seed AutoCraft's clone cannot complete waits on one named wai
     const { queryDb } = await import("../src/db/query-db.ts");
     const q = queryDb(db);
     assert.equal((await q.all(q.k.selectFrom("main.task_runs").select("id").where("task_id", "=", task.id))).length, 1, "no new run");
+  } finally {
+    await t.close();
+  }
+});
+
+test("a task whose toolchain image lacks packages the gate installs waits on one named wait until the image changes, then runs once", async () => {
+  const t = await testDatabase("", "sqlite");
+  try {
+    const { db, item } = await startedPr(t);
+    const OLD = "registry.example/rust-stable@sha256:" + "1".repeat(64), NEW = "registry.example/rust-stable@sha256:" + "2".repeat(64);
+    await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { toolchainImages: { "rust-stable": OLD } } }, "op");
+    await itemStep(db, START, { codeVersion: "v1" });
+    const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, START);
+    const { queryDb } = await import("../src/db/query-db.ts");
+    const q = queryDb(db);
+    const runsOf = async () => (await q.all(q.k.selectFrom("main.task_runs").select("id").where("task_id", "=", task.id))).length;
+    const endOn = async (image: string, at: string) => {
+      assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at }));
+      const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maint", helper: null }, callId: null, workspaceId: null, claimedAt: at });
+      const end = { end: "packages-missing" as const, toolchain: "rust-stable", image, packages: ["ffmpeg"], error: `lint task 7: the lint task failed before any step ran: packages missing: toolchain rust-stable, image ${image}, packages ffmpeg; build pods cannot install packages` };
+      assert.ok(await endRun(db, run.id, end, { at }));
+      assert.deepEqual((await loadRun(db, run.id))?.end, end, "the end reads back as it was written");
+      await emit(db, { item, at, kind: "run-ended", taskId: task.id, runId: run.id });
+    };
+    const at = "2026-12-01T08:05:00.000Z";
+    await endOn(OLD, at);
+
+    const held = await loadItemRow(db, item);
+    assert.equal(held?.wait?.kind, "paused", JSON.stringify(held?.wait));
+    assert.equal(held?.wait?.ref, "packages:app");
+    assert.ok(held?.wait?.kind === "paused" && held.wait.detail.by === "packages" && held.wait.detail.image === OLD && held.wait.detail.packages.includes("ffmpeg"), JSON.stringify(held?.wait));
+    const queued = await loadTask(db, task.id);
+    assert.equal(queued?.state, "queued");
+    assert.equal(queued?.tries, task.tries);
+    assert.equal(queued?.infraFailures, task.infraFailures);
+    assert.equal(queued?.notBefore ?? null, null);
+
+    // Later item steps keep it there and start no run; a write that leaves the image as it is keeps it too.
+    for (const m of [20, 40, 80]) await itemStep(db, new Date(Date.parse(at) + m * 60_000).toISOString(), { codeVersion: "v1" });
+    await updateEnv(db, "pods", { settings: { toolchainImages: { "rust-stable": OLD } } }, "op");
+    assert.equal((await loadItemRow(db, item))?.wait?.ref, "packages:app");
+    assert.equal((await loadTask(db, task.id))?.state, "queued");
+    assert.equal(await runsOf(), 1, "no new run");
+
+    // A new image re-checks the item at once: the task may be claimed again.
+    await updateEnv(db, "pods", { settings: { toolchainImages: { "rust-stable": NEW } } }, "op");
+    assert.notEqual((await loadItemRow(db, item))?.wait?.ref, "packages:app", JSON.stringify((await loadItemRow(db, item))?.wait));
+    assert.equal((await loadTask(db, task.id))?.state, "queued");
+
+    // The new image lacks them too: the run holds again rather than counting as an infra failure.
+    await endOn(NEW, "2026-12-01T10:00:00.000Z");
+    const again = await loadItemRow(db, item);
+    assert.ok(again?.wait?.kind === "paused" && again.wait.ref === "packages:app" && again.wait.detail.by === "packages" && again.wait.detail.image === NEW, JSON.stringify(again?.wait));
+    const after = await loadTask(db, task.id);
+    assert.equal(after?.state, "queued");
+    assert.equal(after?.infraFailures, task.infraFailures);
+    assert.equal(after?.notBefore ?? null, null);
   } finally {
     await t.close();
   }

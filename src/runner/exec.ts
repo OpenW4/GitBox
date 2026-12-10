@@ -267,6 +267,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !(await loadLiveConfig(db)).pipelineEnabled),
     // The pulse reads the row's started_at, the runner's claim time, which the deadline counts from.
     timeUp: async () => sliceMs !== null && await pulse.timeUp(sliceMs),
+    sliceEndsAt: () => (sliceMs === null ? null : Date.parse(startedAt) + sliceMs),
   };
   setCallContext({ jobId: id, step: step.name, stage: step.stage, class: step.priority ?? 0, ...(typeof params.repo === "string" && { repo: params.repo }), cancelled: ctx.cancelled,
     // Model calls (local and remote) are withdrawn when the pipeline is switched off, not during a drain: running jobs finish with their calls.

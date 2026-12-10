@@ -9,7 +9,7 @@ import { boundCallsOf, boundCallsQuery, envsColumns, envsOf, envWorkspacesQuery,
 import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, type CallSummary } from "../runners/index.ts";
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
-import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
+import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
 import { liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
@@ -32,7 +32,7 @@ type TaskDbRow = {
   id: number | string; repo: string; number: number | string; kind: string; scope: string | null; pushes: number | string; instruction: string | null;
   trigger: string | null; requested_by: string | null; requested_via: string | null; head_at_start: string | null; state: string; outcome: string | null;
   result: string | null; pushed_head: string | null; tries: number | string; infra_failures: number | string; not_before: string | null;
-  session_id: number | string | null; created_at: string; ended_at: string | null;
+  session_id: number | string | null; created_at: string; ended_at: string | null; restricted?: number | string | null;
 };
 const TASK_COLS = kx.cols("tasks");
 
@@ -44,6 +44,7 @@ const taskOf = (r: TaskDbRow): Task => ({
   headAtStart: r.head_at_start, state: r.state as TaskState, outcome: r.outcome as Task["outcome"], result: parse<TaskResult | null>(r.result, null),
   pushedHead: r.pushed_head, tries: Number(r.tries), infraFailures: Number(r.infra_failures), notBefore: r.not_before,
   sessionId: r.session_id === null ? null : Number(r.session_id), createdAt: r.created_at, endedAt: r.ended_at,
+  ...(Number(r.restricted ?? 0) === 1 && { restricted: true as const }),
 });
 
 /**
@@ -87,6 +88,17 @@ export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<strin
 /** The live tasks of `pairs`, oldest first (liveTasksMany's statement). */
 export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).where("state", "in", ["queued", "running"]).orderBy("id");
+
+/**
+ * The repo's PRs whose conflict resolution on AutoCraft's side is being made now (a live `conflict` task with `batchResolve`), each at
+ * the head it resolves with the time its task was made, oldest task first.
+ */
+export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string; at: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", repo).where("kind", "=", "conflict")
+    .where("state", "in", ["queued", "running"]).orderBy("id"));
+  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart, at: t.createdAt }] : []));
+}
 
 /** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
 export function tasksFrom(rows: readonly unknown[], out = new Map<string, Task[]>()): Map<string, Task[]> {
@@ -200,7 +212,7 @@ export async function latestReviewsAt(db: Db, heads: readonly (ItemKey & { head:
   for (const part of kx.chunks(heads.map((h): [string, number, string] => [h.repo, h.number, h.head]))) {
     const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS)
       .where((eb) => kx.tupleIn(db, [eb.ref("repo"), eb.ref("number"), eb.ref("head_at_start")], part, ["text", "bigint", "text"]))
-      .where("kind", "=", "review").where("state", "=", "done").where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
+      .where("kind", "=", "review").where("state", "=", "done").where("restricted", "=", 0).where((eb) => eb.or([eb("outcome", "is", null), eb("outcome", "<>", "failed")]))
       .where((eb) => eb.or([eb("scope", "is", null), eb("scope", "not in", ["post-merge", "fix-check", "issue", "investigate"])])).orderBy("id"), { label: "task.reviewsAt" });
     // Oldest first: the newest of each PR stays.
     for (const r of rows) { const t = taskOf(r as TaskDbRow); out.set(keyOf(t.item), t); }
@@ -239,7 +251,7 @@ export async function latestBreaksOf(db: Db, prs: readonly ItemKey[]): Promise<M
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
     const newest = q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
       .select((eb) => eb.fn.max("t.id").as("id")).where(kx.refIn(db, "t", part))
-      .where("t.kind", "=", "review").where("t.state", "=", "done").where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
+      .where("t.kind", "=", "review").where("t.state", "=", "done").where("t.restricted", "=", 0).where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision"]))
       .where((eb) => eb.or([eb("t.scope", "is", null), eb("t.scope", "=", "full")])).whereRef("t.head_at_start", "=", "i.head_oid").groupBy(["t.repo", "t.number"]);
     const rows = await q.all(q.k.selectFrom("main.tasks").select(["repo", "number", "result"]).where("id", "in", newest), { label: "task.latestBreaks" });
     for (const r of rows) {
@@ -630,8 +642,9 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
     const stopped = r.end_kind === "infra" && isStopLayer(r.layer as string | null);
     const unread = r.end_kind === "infra" && r.layer === UNREAD_LAYER;
     // A source over its size limit is no try and no infra failure; only the newest end's reading holds the item (lastSource).
-    // So is a commit AutoCraft's clone lacks objects of after a repair, which holds it as lastClone; both count as `sourceSize` here.
-    const sourceSize = r.end_kind === "infra" && (r.layer === SOURCE_SIZE_LAYER || r.layer === CLONE_INCOMPLETE_LAYER);
+    // So is a commit AutoCraft's clone lacks objects of after a repair, which holds it as lastClone, and a toolchain image that
+    // lacks packages the CI gate installs, which holds it as lastPackages; all count as `sourceSize` here.
+    const sourceSize = r.end_kind === "infra" && (r.layer === SOURCE_SIZE_LAYER || r.layer === CLONE_INCOMPLETE_LAYER || r.layer === PACKAGES_LAYER);
     // A run whose task stopped running while it ran (CancelledEnd, and old runner-layer ends of such a stop) is no try, no infra
     // failure and no end of the task's that decides a hold: it counts toward nothing, as a call given back does not.
     const cancelled = cancelledRun(r.end_kind as string | null, r.layer as string | null, r.error as string | null);
@@ -688,8 +701,14 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
       delete e.lastUnread;
       delete e.lastSource;
       delete e.lastClone;
+      delete e.lastPackages;
       if (r.end_kind === "infra" && own) e.lastFault = true;
       else if (unread) e.lastUnread = (r.error as string | null) ?? "";
+      else if (sourceSize && r.layer === PACKAGES_LAYER) {
+        const d = parse<Partial<PackagesMissingData>>(r.end_data as string | null, {});
+        const packages = Array.isArray(d.packages) ? d.packages.filter((p): p is string => typeof p === "string") : [];
+        if (typeof d.toolchain === "string" && d.toolchain && typeof d.image === "string" && d.image) e.lastPackages = { toolchain: d.toolchain, image: d.image, packages, ...(typeof d.more === "number" && d.more > 0 && { more: d.more }) };
+      }
       else if (sourceSize && r.layer === CLONE_INCOMPLETE_LAYER) {
         const d = parse<Partial<CloneIncompleteData>>(r.end_data as string | null, {});
         if (d.head && (d.on === "pr" || d.on === "default")) {
@@ -817,6 +836,13 @@ type SourceSizeData = Omit<SourceSizeEnd, "end" | "error">;
 export const CLONE_INCOMPLETE_LAYER = "clone-incomplete";
 type CloneIncompleteData = Omit<CloneIncompleteEnd, "end" | "error">;
 /**
+ * A gate build task's toolchain image that lacks packages the CI gate installs (PackagesMissingEnd) is stored as end_kind `infra`
+ * with this layer, which no InfraLayer takes, as a source over its size limit is: no try and no infra failure. Its error is the
+ * end's `error`, the rest is in `end_data`.
+ */
+export const PACKAGES_LAYER = "packages-missing";
+type PackagesMissingData = Omit<PackagesMissingEnd, "end" | "error">;
+/**
  * A run whose task stopped running while it ran (CancelledEnd) is stored as end_kind `infra` with this layer, which no InfraLayer
  * takes, as an unread diff is: no try and no infra failure.
  */
@@ -857,6 +883,7 @@ function endOf(r: RunDbRow): RunEnd | null {
     return { end: "stopped", limit: d.limit, error: r.error ?? "", note: d.note, ...(wentOn !== undefined && { wentOn }), ...(d.fromStop && { fromStop: true as const }) };
   }
   if (r.end_kind === "infra" && r.layer === UNREAD_LAYER) return { end: "unread", head: parse<UnreadData>(r.end_data, { head: "" }).head, error: r.error ?? "" };
+  if (r.end_kind === "infra" && r.layer === PACKAGES_LAYER) return { end: "packages-missing", ...parse<PackagesMissingData>(r.end_data, { toolchain: "", image: "", packages: [] }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === CLONE_INCOMPLETE_LAYER) return { end: "clone-incomplete", ...parse<CloneIncompleteData>(r.end_data, { head: "", on: "pr", missing: [], lacks: 0 }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === SOURCE_SIZE_LAYER) return { end: "source-size", ...parse<SourceSizeData>(r.end_data, { head: "", on: "pr", bytes: 0, limitBytes: 0, setting: "" }), error: r.error ?? "" };
   if (r.end_kind === "infra" && r.layer === CANCELLED_LAYER) return { end: "cancelled", error: r.error ?? "" };
@@ -912,6 +939,15 @@ export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" |
   });
 }
 
+/**
+ * Marks a task as run on its starter's restricted Task Runner, or not (src/remote/restricted.ts): each claim sets it by the route it
+ * took, so a try a trusted runner takes after a restricted one is trusted again. Joins the caller's write.
+ */
+export async function setTaskRestricted(db: Db, taskId: number, restricted: boolean): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("main.tasks").set({ restricted: restricted ? 1 : 0 }).where("id", "=", taskId).where("restricted", "<>", restricted ? 1 : 0));
+}
+
 /** Ends a live run once; false when it had ended. */
 /** Ends an open run; false when it had ended. `turns` and `cost` replace what the run's turns added (noteRun) only when given. */
 export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; turns?: number; cost?: number; transcript?: string | null }): Promise<boolean> {
@@ -934,6 +970,9 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   } else if (end.end === "clone-incomplete") {
     error = end.error;
     endData = json({ head: end.head, on: end.on, missing: end.missing, lacks: end.lacks } satisfies CloneIncompleteData);
+  } else if (end.end === "packages-missing") {
+    error = end.error;
+    endData = json({ toolchain: end.toolchain, image: end.image, packages: end.packages, ...(end.more && { more: end.more }) } satisfies PackagesMissingData);
   } else if (end.end === "stopped") {
     error = end.error;
     endData = json({ limit: end.limit, note: end.note, ...(end.fromStop && { fromStop: true as const }) } satisfies StoppedData);
@@ -943,8 +982,8 @@ export async function endRun(db: Db, id: number, end: RunEnd, o: { at: string; t
   }
   else endData = json({ result: end.result, ...(end.pushedHead ? { pushedHead: end.pushedHead } : {}) } satisfies OutcomeData);
   const set = {
-    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
-    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
+    ended_at: o.at, end_kind: end.end === "fault" || end.end === "stopped" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.end === "cancelled" ? "infra" : end.end, outcome: end.end === "outcome" ? end.outcome : null,
+    layer: end.end === "infra" ? end.layer : end.end === "stopped" ? STOP_LAYERS.stopped : end.end === "unread" ? UNREAD_LAYER : end.end === "source-size" ? SOURCE_SIZE_LAYER : end.end === "clone-incomplete" ? CLONE_INCOMPLETE_LAYER : end.end === "packages-missing" ? PACKAGES_LAYER : end.end === "cancelled" ? CANCELLED_LAYER : own ? "harness" : null, fault: own ? "own" : null, error, end_data: endData,
     ...(o.turns !== undefined && { turns: o.turns }), ...(o.cost !== undefined && { cost: o.cost }), transcript: o.transcript ?? null,
   };
   const keepsRecord = end.end === "stopped" || end.end === "infra";

@@ -12,6 +12,7 @@ import {
 } from "./contract.ts";
 import { DIFF_UNREAD_MAX, HARNESS_KINDS, HEALTH_LAYERS, INFRA_BACKOFF_MS, isIssueReview, TASK_KINDS, type HealthLayer, type Task, type TaskKind, type TaskSpec } from "../task/contract.ts";
 import { isSourceSizeRefusal } from "../build/source-limit.ts";
+import { parsePackagesMissing } from "../build/pods.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
@@ -32,7 +33,7 @@ import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
-import { envSettings, sessionEnvProblem, workspaceSlotsOf } from "../build/envs.ts";
+import { envSettings, sessionEnvProblem, toolchainImagesOf, workspaceSlotsOf } from "../build/envs.ts";
 import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
 import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
 import { loadJobs } from "../data/jobs/index.ts";
@@ -582,7 +583,11 @@ export function workflowDiffChanged(before: string, after: string): boolean {
 export const coveredHead = (t: Pick<Task, "headAtStart" | "result">): string | null => t.result?.steeredTo ?? t.headAtStart;
 
 /** A review task that ended with a reading of the code (not failed, not cancelled). */
-const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
+/**
+ * A review that read the code and counts for the item's decisions. One that ran on its author's restricted Task Runner never does
+ * (src/remote/restricted.ts): the facts read it as no review, so a maintainer's start or approval reviews the item on a trusted runner.
+ */
+const readCode = (t: Task): boolean => t.kind === "review" && t.state === "done" && !t.restricted && (t.outcome === "replied" || t.outcome === "needs-decision" || t.outcome === "nothing-to-do");
 
 /** Whether `head` is `base` or is reached from it through those of AutoCraft's own pushes that `keeps` lets through. */
 function reachedThrough(edges: readonly OwnEdge[], base: string, head: string, keeps: (e: OwnEdge) => boolean): boolean {
@@ -835,7 +840,8 @@ const UNRUN_CONCLUSIONS: ReadonlySet<string> = new Set(["timed_out", "cancelled"
  * GitHub shows (a rerun restarted it, or its new end is not posted yet), so the check is pending, never rerun again. `unrun`
  * (CiFacts.ownCiUnrun): the check and the run ended timed_out or cancelled, without a verdict on the code; `tries` counts the
  * reruns at the head since the item's tries were last reset (`triesSince`, an answer), `noEnv` says its build failed before
- * any step ran (no environment can take it), and `layer` is where it failed (the network for a failed fetch, else the pod layer),
+ * any step ran (no environment can take it), `packages` the packages its toolchain image lacks when that is why no step ran
+ * (parsePackagesMissing), and `layer` is where it failed (the network for a failed fetch, else the pod layer),
  * with whether that layer's health check passes now. Nothing when the check is not failing, or is on the repo's optional list.
  */
 function ownCiOf(item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks">, checks: readonly StoredCheck[], o: { effects: readonly EffectRow[]; triesSince: string | null }, ask: Ask): { running?: true; unrun?: NonNullable<CiFacts["ownCiUnrun"]> } {
@@ -850,7 +856,10 @@ function ownCiOf(item: ItemKey, head: string, sum: Pick<CiFacts, "failingChecks"
   const tries = o.effects.filter((e) => e.effect.kind === "rerun-failed" && e.effect.head === head && (o.triesSince === null || e.createdAt > o.triesSince)).length;
   const bad = task?.results.find((r) => r.exitCode !== 0 || r.timedOut || r.oomKilled);
   const layer = bad && !bad.oomKilled && task?.plan.find((p) => p.name === bad.step)?.network === "fetch" ? "network" : "pod";
-  return { unrun: { reason, at: run.endedAt, tries, layer, layerHealthy: ask({ kind: "healthy", layer }), ...(task?.state === "failed" && task.results.length === 0 ? { noEnv: true as const } : {}) } };
+  // A build whose toolchain image lacks packages the CI gate installs failed before any step too, but an environment took it.
+  const packages = task && task.results.length === 0 ? parsePackagesMissing(task.summary) : null;
+  const noEnv = task?.state === "failed" && task.results.length === 0 && !packages;
+  return { unrun: { reason, at: run.endedAt, tries, layer, layerHealthy: ask({ kind: "healthy", layer }), ...(noEnv ? { noEnv: true as const } : {}), ...(packages && { packages }) } };
 }
 
 /** The stored check list (JSON text or parsed); none when unreadable. */
@@ -2323,6 +2332,8 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, instructions, batchChecks,
   } = g;
   const out = new Map<string, Facts>();
+  // Each toolchain's image now, which a hold on packages a toolchain image lacked compares with (next.ts packagesHeld).
+  const toolchainImages = toolchainImagesOf(envs);
   const rowOf = (k: ItemKey): ItemRow => rows.get(keyOf(k))!;
   const foundOf = (k: ItemKey): ItemLink[] => foundLinks(links, k, rowOf(k));
   const headOfItem = (k: ItemKey): string | null => (rowOf(k).kind === "pr" ? prs.get(keyOf(k))?.item.head_oid ?? null : null);
@@ -2441,7 +2452,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     const ownSourceMax = cfg.repo(k.repo).sourceMaxMib;
     const sourceMaxBytes = (ownSourceMax ?? cfg.sourceMaxMib) * 1024 ** 2;
     const sourceSetting = ownSourceMax !== null ? settingKey(REPO_SETTINGS.sourceMaxMib.name, k.repo) : SETTINGS.sourceMaxMib.name;
-    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, sourceMaxBytes, sourceSetting, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
+    const base = { item: k, row, now, question, asker, live: liveTasks, tries: t, runner, ownRunners, pods, paused, sourceMaxBytes, sourceSetting, toolchainImages, infra, ...(releasedAt !== null && { released: releasedAt }), layerChecks, repins, links: linkFacts, paced: pacedOf(effects) };
 
     if (row.kind === "issue") {
       const it = issues.get(key);

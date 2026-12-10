@@ -3,8 +3,12 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, test } from "node:test";
+import { SCRATCH } from "./scratch.ts";
+import { sqliteOnly } from "./test-db.ts";
 import type { Db } from "../src/db/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { flushPaths, mergePaths, metered, minuteOf, notePath, noteUnits, PATHS_KIND, receivePaths, resetPathsForTests, startPathFlush, takePaths } from "../src/db/path-meter.ts";
@@ -332,4 +336,32 @@ test("the idle round trip is timed in a process whose job runs inside one meter,
     const row = (await loadPathStats(db, minuteOf(Date.now() - 5 * 60_000))).find((r) => r.scope === "process:metered");
     assert.ok(row && row.idle_rtt_ms > 0, "the reading was taken");
   });
+});
+
+// A job process on SQLite: no IPC channel and nothing else left on its event loop once its work ended, so only the minute tick's
+// own wait keeps it alive while stop() waits for that tick; without that Node exits 13 with stop() pending.
+const JOB = `
+import { connectDb } from ${JSON.stringify(new URL("../src/db/open.ts", import.meta.url).href)};
+import { startPathFlush } from ${JSON.stringify(new URL("../src/db/path-meter.ts", import.meta.url).href)};
+const db = await connectDb(process.argv[1]);
+const paths = startPathFlush(db, "job", { everyMs: 20 });
+// A write open across a tick: the tick finds the database busy and waits for an idle moment.
+await db.write(async () => { await new Promise((r) => setTimeout(r, 300)); });
+await paths.stop();
+console.log("stopped");
+`;
+
+test("a job process whose write was open across a minute tick exits normally after stop()", { timeout: 30_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
+  const file = join(mkdtempSync(join(SCRATCH, "paths-")), "t.db");
+  const proc = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", JOB, file], { stdio: ["ignore", "pipe", "pipe"] });
+  let out = "", err = "";
+  proc.stdout.on("data", (d: Buffer) => { out += String(d); });
+  proc.stderr.on("data", (d: Buffer) => { err += String(d); });
+  try {
+    const [code] = await once(proc, "close") as [number | null];
+    assert.equal(code, 0, `the child exited ${code}: ${err}`);
+    assert.ok(out.includes("stopped"), out);
+  } finally {
+    proc.kill();
+  }
 });

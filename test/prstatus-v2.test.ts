@@ -119,7 +119,7 @@ test("a part the open question fixes carries no follow-up tag, in the comment an
   const question = (yesRuns: Command[]): View["question"] => ({ id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "recommendation", text: "Fix?", yesRuns, yesLine: "fix", options: [] });
   const unapproved = { startedBy: "ann", approvedBy: null, heldBy: null, answeredBy: null };
   const v: View = { ...base, state: "asking", label: "Needs answer", goal: "review", people: unapproved, parts, question: question([{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }]) };
-  const discord: ItemView = { ref: { repo: "acme/r", number: 7 }, key: "r#7", url: "https://x.example", status: "Needs answer.", detail: "full", head: "", result: { key: "q:1", parts, rec: "Fix 1, 2, then merge?", shown: partsShown(v) } };
+  const discord: ItemView = { ref: { repo: "acme/r", number: 7 }, key: "r#7", url: "https://x.example", status: "Needs answer.", detail: "full", head: "", state: "asking", result: { key: "q:1", asked: 1, parts, rec: "Fix 1, 2, then merge?", shown: partsShown(v) } };
   const tagged = (text: string, n: number): boolean => new RegExp(`\\*\\*${n}\\*\\* Finding ${n} \\(follow-up\\)`).test(text);
   for (const text of [statusText(v, o).line, fullResult(discord)]) {
     assert.ok(!tagged(text, 1) && !tagged(text, 2), text);

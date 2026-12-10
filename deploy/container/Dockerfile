@@ -5,7 +5,8 @@
 # backup | any `autocraft` subcommand).
 #
 # Build from the repository root:  docker build -f deploy/container/Dockerfile -t autocraft .
-# (add --build-arg PREVIOUS_IMAGE=no-previous-image without access to the published image, see PREVIOUS_IMAGE)
+# (add --build-arg PREVIOUS_IMAGE=no-previous-image without access to the published image, see PREVIOUS_IMAGE;
+# --build-arg BRANDING=neutral builds a dashboard without the ArtCraft marks, see BRANDING)
 #
 # Bases are Docker Hardened Images for Node 26 on Debian 13. The dev variant is
 # the toolchain (bash, apt, npm) and only ever appears in the build stages; the
@@ -42,11 +43,19 @@ COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm-store \
     pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm-store \
  && pnpm rebuild esbuild
+# The dashboard's branding (src/dash/branding.ts): artcraft, the ArtCraft mark, or
+# neutral, the AutoCraft mark and no ArtCraft file. Declared after the install, so
+# the install layer is the same for both.
+ARG BRANDING=artcraft
 # src/ and docs/ are read by the web build too (shared API types, About page text).
 COPY src /app/src
 COPY docs /app/docs
+COPY scripts/web-branding.ts /app/scripts/web-branding.ts
 COPY web ./
-RUN pnpm exec vite build --outDir dist --emptyOutDir
+# scripts/web-branding.ts applies the branding, records it in dist/branding.json
+# and fails the build when the package does not match it.
+RUN VITE_BRANDING="$BRANDING" pnpm exec vite build --outDir dist --emptyOutDir \
+ && VITE_BRANDING="$BRANDING" node /app/scripts/web-branding.ts dist
 
 ################################################################################
 # The new bundle plus the hashed asset files the previous image served, those of
@@ -54,7 +63,8 @@ RUN pnpm exec vite build --outDir dist --emptyOutDir
 # dates in web/assets-manifest.json). With replicas rolling over and tabs left
 # open across deploys, a page of one build asks any pod for its chunks, so every
 # pod serves the chunks of every recent build. Only files under dist/assets/ are
-# carried; index.html is always the new build's.
+# carried; index.html is always the new build's. Files carry only from a previous
+# image of the same branding (dist/branding.json; none counts as artcraft).
 FROM ${NODE_DEV_IMAGE} AS no-previous-image
 FROM ${PREVIOUS_IMAGE} AS previous
 FROM ${NODE_DEV_IMAGE} AS web-assets

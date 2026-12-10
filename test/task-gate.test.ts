@@ -296,8 +296,11 @@ const freshLintDb = async (): Promise<Db> => {
   await reloadRepoOwners(db);
   return db;
 };
-/** Runs the lint on `i`, ends its task as failed with clippy stopped as `clippy` says (or with `only` as its results), and returns the task and what the lint threw. */
-const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[]): Promise<{ id: number; thrown: unknown }> => {
+/**
+ * Runs the lint on `i`, ends its task as failed with clippy stopped as `clippy` says (or with `only` as its results, and `log` as
+ * the log of its first step), and returns the task and what the lint threw.
+ */
+const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[], log?: string): Promise<{ id: number; thrown: unknown }> => {
   const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
   let id: number | undefined;
   for (let n = 0; n < 1000 && id === undefined; n++) {
@@ -306,6 +309,7 @@ const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, on
   }
   const [fetch, format] = lintPlan(["src/lib.rs"])!.map((s) => s.name);
   const results = only ?? [{ step: fetch, exitCode: 0, durationMs: 1000, timedOut: false }, { step: format, exitCode: 0, durationMs: 1000, timedOut: false }, { step: "clippy", exitCode: null, durationMs: 3_600_000, timedOut: false, ...clippy }];
+  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id!, String(results[0]!.step), log);
   await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id!);
   await taskEnded(db, [id!]);
   return { id: id!, thrown: await linted };
@@ -344,6 +348,21 @@ test("a lint time-out asks only for a step that ran to its cap, and a fetch time
     const r = await runLint(fetchDb, i, {}, [{ step: fetchName, exitCode: null, durationMs: 900_000, timedOut: true }]);
     assert.ok(r.thrown instanceof InfraError && r.thrown.layer === "network", `try ${n + 1}: ${String(r.thrown)}`);
   }
+});
+
+test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 20_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  const fetchName = lintPlan(["src/lib.rs"])![0]!.name;
+  const failed = [{ step: fetchName, exitCode: 101, durationMs: 1000, timedOut: false }];
+  const refusal = "error: cannot update the lock file /src/Cargo.lock because --locked was passed to prevent this";
+  const stale = await runLint(await freshLintDb(), i, {}, failed, `    Updating crates.io index\n${refusal}\n`);
+  assert.ok(!(stale.thrown instanceof InfraError), `not retried as infra: ${String(stale.thrown)}`);
+  assert.ok(stale.thrown instanceof GateCannot && stale.thrown.cannot.rule === "stale-lock", String(stale.thrown));
+  const detail = (stale.thrown as GateCannot).cannot.detail;
+  for (const want of [BASE.slice(0, 8), refusal, String(stale.id)]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+
+  const down = await runLint(await freshLintDb(), i, {}, failed, "error: failed to download from `https://index.crates.io/config.json`\n");
+  assert.ok(down.thrown instanceof InfraError && down.thrown.layer === "network", String(down.thrown));
 });
 
 test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 30_000 }, async () => {

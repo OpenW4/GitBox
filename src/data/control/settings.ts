@@ -251,6 +251,8 @@ export const SETTINGS = {
   /** The raw `remote_models` object (model families per tier and effort floors); the runners module checks and applies it. */
   remoteModels: reg<Record<string, unknown>>("remote_models", "json", {}, { owner: "runners" }, (r) => { const v = jsonOf(r); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {}; }),
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
+  /** The most calls one restricted Task Runner (src/remote/restricted.ts) holds at once, whatever Max calls at once it reports. */
+  restrictedRunnerMaxCalls: reg("restricted_runner_max_calls", "int", 4, { owner: "runners" }, (r) => intIn(r, 1, 20, 4)),
   /** An item session's turn is stopped after this long without progress (src/task/contract.ts SESSION_LIMIT_DEFAULTS). */
   sessionIdleMinutes: reg("session_idle_minutes", "int", SESSION_LIMIT_DEFAULTS.idleMinutes, { owner: "core" }, (r) => intIn(r, 1, 24 * 60, SESSION_LIMIT_DEFAULTS.idleMinutes)),
   /** The hard cap of an item session's turn, however it progresses. */
@@ -316,7 +318,7 @@ export const STATE_SETTINGS = [
   "warm_report", "warm_bytes", "warm_gc_at", "warm_trimmed_publish", "warm_rebuild", "worker_update_pending", "worker_update_failures", "worker_update_attempts", "org_high_water", "full_sync_cursor", "classify_run",
   "liveness_at", "liveness_open", "runner_heartbeat", "main_ci_polled_at", "releases_polled_at", "releases_offset", "search_catchup_at", "repos_refreshed_at", "pipeline_planned_at",
   "pipeline_seqs_seen", "pipeline_wake_at", "pipeline_status", "pipeline_review_cursor", "pipeline_verify_cursor", "review_stale", "review_rerun", "review_fail", "mergeable_unknown",
-  "author_ids_error", "author_ids_backfilled", "jev_unavailable", "security_poll_at", "diff_facts_built", "leader:runner:endpoint", "app_install_sweep_at", "tracking_started_at",
+  "author_ids_error", "author_ids_backfilled", "jev_unavailable", "jev_rate_limit", "security_poll_at", "diff_facts_built", "leader:runner:endpoint", "app_install_sweep_at", "tracking_started_at",
   "sync_rate_remaining", "sync_rate_reset_at", "choices_converted", "discord_role_channel", "discord_role_id", "discord_role_panel",
 ] as const;
 
@@ -480,6 +482,15 @@ export async function readSettingsSnapshot(db: Db): Promise<SettingsSnapshot> {
 export async function setting(db: Db, key: string): Promise<string | undefined> {
   const snap = await snapshotOf(db, key);
   if (snap) return snap.get(key) ?? undefined;
+  const q = queryDb(db);
+  return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
+}
+
+/**
+ * The stored value read from the table itself, never from a snapshot: for a read-modify-write inside a write transaction, which a
+ * snapshot taken earlier (or by another connection's write) would make stale.
+ */
+export async function settingFresh(db: Db, key: string): Promise<string | undefined> {
   const q = queryDb(db);
   return (await q.get(q.k.selectFrom("main.settings").select("value").where("key", "=", key)))?.value ?? undefined;
 }

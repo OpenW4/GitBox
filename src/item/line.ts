@@ -212,6 +212,9 @@ function queueSaid(close: QueueWait | undefined): Draft {
   if (close.kind === "unreadable") {
     return said(t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) }), t("Waiting in the landing queue: its head could not be read"));
   }
+  if (close.kind === "resolution") {
+    return said(t("Waiting in the landing queue: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the landing queue for #{n}'s conflict resolution", { n: close.behind }));
+  }
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
     : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");
@@ -448,6 +451,13 @@ function waitDraft(wait: Wait): Draft {
         return said(t("Paused: AutoCraft's clone of the repo lacks {n} objects of {head} ({ids}) that a fresh fetch did not bring; ends when the head moves.", vars),
           t("Paused: AutoCraft's clone lacks objects of {head}", vars), t("Paused: AutoCraft's copy of the source is incomplete"));
       }
+      if (wait.detail.by === "packages") {
+        // Publicly without the image reference: it names AutoCraft's own registry, as the setting of a size limit is its own.
+        const d = wait.detail;
+        const vars = { toolchain: d.toolchain, image: d.image, packages: d.packages.join(", ") + (d.more ? ` (and ${d.more} more)` : "") };
+        return said(t("Paused: the {toolchain} build image ({image}) lacks packages the repo's CI gate installs ({packages}), and build pods cannot install packages; ends when the toolchain's image changes.", vars),
+          t("Paused: the {toolchain} build image lacks {packages}", vars), t("Paused: the build image lacks packages the repo's CI gate installs ({packages})", vars));
+      }
       if (wait.detail.by === "dry-run") {
         const repo = refTail(wait.ref);
         return shown(said(t("Merges of {repo} run dry: AutoCraft records what it would merge and merges nothing; ends when a maintainer turns dry run off.", { repo }), t("Merges of {repo} run dry", { repo })));
@@ -522,6 +532,7 @@ function cannotWhy(rule: string | null): string {
     case "package-sources": return t("The repository's packages come from sources AutoCraft does not fetch from");
     case "base-unbuildable": return t("The merge queue's base cannot be built in AutoCraft");
     case "lint-timeout": return t("Its lint keeps hitting its time limit");
+    case "stale-lock": return t("Its Cargo.lock is missing or does not match its manifests");
     default: return t("Only a person can do the next step");
   }
 }

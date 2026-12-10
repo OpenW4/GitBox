@@ -12,7 +12,8 @@ import type { AddressInfo } from "node:net";
 import { LOGIN, checkGithubId, getAccess } from "../../access.ts";
 import { audit, auditRefusedSignIn } from "../audit.ts";
 import type { Res, Role, Route, User } from "../types.ts";
-import { isLoopbackHost, type Config } from "./config.ts";
+import { readBranding, type Branding } from "../branding.ts";
+import { ConfigError, isLoopbackHost, type Config } from "./config.ts";
 import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
@@ -44,8 +45,11 @@ import { CI_LOG_PATH, ciLogPage } from "../../autoci/log-page.ts";
 import { loadVisibilityInputs } from "../../data/views/visibility.ts";
 import { readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../../data/control/index.ts";
 import * as sessions from "../../data/access/index.ts";
+import { localEmbedder } from "../../embed/model.ts";
+import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { loadToken, pruneTokens, type McpCaller } from "../mcp/tokens.ts";
+import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
 import * as remote from "../../remote/calls.ts";
@@ -65,7 +69,7 @@ import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
 import { handleDelivery, WEBHOOK_BODY_LIMIT, WEBHOOK_PATH } from "../../github/webhooks.ts";
-import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate } from "./util.ts";
+import { esc, HttpError, parseCookies, plainPage, previewTags, RateLimiter, safeReturnTo, share, shareRate, useBranding } from "./util.ts";
 import { exclusive } from "../../async-seq.ts";
 import { refreshReadIdentity } from "../../github/read.ts";
 import type { Db } from "../../db/index.ts";
@@ -90,7 +94,6 @@ const toolBodyLimit = (server: string): number => (server === WORKSPACE_SERVER ?
 const HELPER_FILE = new URL("../../../worker/autocraft.mjs", import.meta.url);
 /** The routes answered without a dashboard session (a trailing slash: every path below it). */
 const SESSIONLESS = ["/auth/", "/mcp", ROUTES.helperMcp, "/api/remote/", `${ROUTES.mcp}/`, WEBHOOK_PATH];
-const PUBLIC_FILES = new Set(["/artcraft-mark.svg", "/artcraft-mark.png"]);
 const FILE_TYPES: Record<string, string> = {
   css: "text/css; charset=utf-8", js: "text/javascript; charset=utf-8", svg: "image/svg+xml",
   png: "image/png", ico: "image/x-icon", woff2: "font/woff2", json: "application/json",
@@ -127,15 +130,16 @@ export type AppOptions = {
   live?: LiveOptions;        // GET /api/live timing; defaults suit production
   githubUserId?: (login: string) => Promise<number | null>; // numeric GitHub id of a login for new access entries; default: GitHub's API
   githubApi?: string;        // base URL of the GitHub API for the GitHub App calls; default: api.github.com
+  vectors?: VectorIndex;     // the item vectors the MCP connector's find_related_items ranks; without them the tool is unavailable. createApp gives them only to the connector: startServer shares them with the default routes (defaultRoutes), a caller with its own routes passes the same index to its apiRoutes
   commandItems?: TokenBucket; // the per-login command-item budget (tests give one that does not refill); default: 120 a minute, burst 200
 };
 
 type Compiled = Route & { parts: string[] };
 
 
-export async function defaultRoutes(githubUserId?: AppOptions["githubUserId"]): Promise<Route[]> {
+export async function defaultRoutes(githubUserId?: AppOptions["githubUserId"], vectors?: VectorIndex): Promise<Route[]> {
   const { apiRoutes } = await import("../api/index.ts");
-  return apiRoutes({ ...(githubUserId && { githubUserId }) });
+  return apiRoutes({ ...(githubUserId && { githubUserId }), ...(vectors && { vectors }) });
 }
 
 function compile(routes: Route[]): Compiled[] {
@@ -266,6 +270,30 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   bindSecrets(config.secrets, dbAppKeys);
   useAppKeys(dbAppKeys);
   useTranscriptSealer(box);
+  // The pages and session-free files follow the branding the build this server serves records, read at startup (a record it
+  // cannot read stops the server) and again at each request, so a build made in place with the other branding is followed.
+  let branding: Branding;
+  try { branding = readBranding(config.webDist); } catch (e) { throw new ConfigError((e as Error).message); }
+  useBranding(branding);
+  let publicFiles = new Set(branding.publicFiles);
+  let brandingFault = "";
+  const followBranding = (): void => {
+    let now: Branding;
+    try {
+      now = readBranding(config.webDist);
+    } catch (e) {
+      // A record that went bad while running: keep the branding in use, and say so once.
+      const message = (e as Error).message;
+      if (message !== brandingFault) console.error(`dashboard branding: ${message}; keeping ${branding.name}`);
+      brandingFault = message;
+      return;
+    }
+    brandingFault = "";
+    if (now.name === branding.name) return;
+    branding = now;
+    useBranding(now);
+    publicFiles = new Set(now.publicFiles);
+  };
   // Without the runner's disk, build artifacts are asked of the runner (src/remote/runner-client.ts).
   const runnerBase = runnerUrl();
   useRunnerClient(runnerBase ? { url: runnerBase, sessionKey: config.secrets.sessionKey } : null);
@@ -285,7 +313,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const verifyStatusLimit = new RateLimiter(share(120), 10 * 60_000);
   const ciLogLimit = new RateLimiter(share(60), 60_000);
   const verifyStarts = new TokenBucket(share(30), shareRate(0.5));
-  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck() };
+  // A restricted Task Runner's posting authorization is kept as the login's GitHub App user token (src/remote/restricted.ts).
+  const keepTokens = async (login: string, githubId: number, tokens: Tokens): Promise<void> => await saveUserTokens(db, box, login, githubId, tokens);
+  const verifyDeps: VerifyDeps = { db, baseUrl: config.baseUrl, discord: () => discordOAuthFromEnv(), github: appProviderNow, keys: discordKeys, check: mergedCheck(), keepTokens: () => keepTokens };
   const writeLimitSession = new RateLimiter(share(120), 60_000);
   const writeLimitIp = new RateLimiter(share(600), 60_000);
   const imageIndex = new ImageIndex(db);
@@ -665,6 +695,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
    * src/db/path-meter.ts); a request that ran many statements is logged. The live stream is not a request-sized unit.
    */
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    followBranding();
     const pathname = (req.url ?? "").split("?")[0] ?? "";
     if (pathname === "/api/live") return await serve(req, res);
     const t = Date.now();
@@ -712,7 +743,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       if (Date.now() - lastPrune > 3_600_000) {
         lastPrune = Date.now();
         await pruneExpired(db);
-        await pruneTokens(db);
+        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
         apart(() => void vault.sweepRevocations().catch(() => {}));
       }
       // Dev auth lets anyone who reaches the port sign in as any login, so
@@ -765,7 +796,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return send(res, nonce, { status: page.status, body: method === "HEAD" || page.status === 304 ? Buffer.alloc(0) : Buffer.from(page.text), headers: { ...plain, ...caching } });
       }
       // Public: the favicon and the preview image, which sign-in pages and link-preview crawlers load without a session.
-      if (method === "GET" && PUBLIC_FILES.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
+      if (method === "GET" && publicFiles.has(url.pathname)) return await sendWeb(res, nonce, url.pathname);
       const cookieId = cookies.get(SESSION_COOKIE);
       // A read request's handler shares what is read with its session.
       const isRead = method === "GET" && url.pathname.startsWith("/api/") && url.pathname !== "/api/live";
@@ -847,6 +878,8 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
     if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
+    if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, "this Task Runner has no agent access; tick Agent access for it on the dashboard's Connect page"));
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
@@ -864,6 +897,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
       db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
+      ...(opts.vectors && { vectors: opts.vectors }),
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
@@ -929,15 +963,15 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (req.method !== method) return reply(405, { error: `use ${method}` }, { allow: method });
     const tooMany = (): void => reply(429, { error: "too many requests; wait a minute" }, { "retry-after": "60" });
     const db = rdb;
-    /** The runner credential's caller, or null once the refusal is sent. */
-    const runner = async (): Promise<McpCaller | null> => {
+    /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
+    const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
       const caller = await loadToken(db, bearer);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
         else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
-      if (caller.kind === "runner") return caller;
+      if (caller.kind === "runner" || isRestricted(caller)) return caller;
       reply(403, { error: "MCP Connector tokens cannot run tasks; log the Task Runner in with autocraft login" });
       return null;
     };
@@ -965,6 +999,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         res.once("close", () => { if (!res.writableEnded) gone.abort(); });
         if (req.socket.destroyed) gone.abort();
         const claim = remote.parseClaim(await readRemoteJson(req));
+        // A restricted Task Runner leases only its owner's review-channel reviews (src/remote/restricted.ts), with no permission read.
+        if (isRestricted(caller)) {
+          const out = await claimRestricted(db, caller, claim, Date.now());
+          return reply(200, { ...out, encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies ClaimReply);
+        }
         // The permission reader's session read runs with the claim's first reads, which also read the mode: in the server mode the claim takes nothing.
         let errors: Map<string, string> | null = null;
         const perm = claimPermission(caller.login, caller.role).then((p) => (errors = p.errors, p));
@@ -1238,7 +1277,9 @@ const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname
 const REQUEST_STATEMENTS_LOGGED = 100;
 
 export async function startServer(opts: AppOptions): Promise<{ server: Server; url: string; app: Awaited<ReturnType<typeof createApp>>; close(): Promise<void> }> {
-  const app = await createApp({ ...opts, routes: opts.routes ?? (await defaultRoutes(opts.githubUserId)) });
+  // With the default routes, semantic search and the connector's find_related_items share one index and its embedding gate.
+  const vectors = opts.vectors ?? (opts.routes ? undefined : new VectorIndex(localEmbedder({ threads: 2 })));
+  const app = await createApp({ ...opts, ...(vectors && { vectors }), routes: opts.routes ?? (await defaultRoutes(opts.githubUserId, vectors)) });
   const server = createServer({ requestTimeout: 30_000, headersTimeout: 15_000 }, (req, res) => void app.handle(req, res));
   // Job processes expire user-local leases only while this process stamps that it serves (src/remote/liveness.ts). The
   // stamp uses the helper routes' short busy timeout: a busy database skips a tick rather than stalling the event loop.

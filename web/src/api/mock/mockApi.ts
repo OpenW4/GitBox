@@ -100,6 +100,7 @@ export function createMockApi(): Api {
         name: `channel-${i + 1}`,
         watched: new URLSearchParams(location.search).get("inuse") === "1" && i === 3,
         review: false,
+        runner: false,
         defaultRepo: null,
         category: i % 10 < 5 ? "Community" : "Development",
       };
@@ -107,6 +108,10 @@ export function createMockApi(): Api {
     rolePanel: new URLSearchParams(location.search).get("rolepanel") === "off"
       ? { channelId: null, roleId: null, guildId: null, posted: null }
       : { channelId: "900000000000102", roleId: "9000000000000777", guildId: "9000000000000001", posted: { messageId: "9000000000005555", error: null, at: new Date(Date.now() - 2 * 3_600_000).toISOString() } },
+    runnerRoles: [
+      { guildId: "9000000000000001", roles: [{ id: "9000000000000801", name: "Moderator" }, { id: "9000000000000802", name: "Senior Contributor" }, { id: "9000000000000777", name: "Contributor" }], allowed: [] },
+      { guildId: "9100000000000001", roles: [{ id: "9100000000000801", name: "Maintainers" }], allowed: [] },
+    ],
   };
   const mcpMock = createMcpMock(me, changed);
   const api: Api = {
@@ -127,6 +132,19 @@ export function createMockApi(): Api {
       setChannelReview(channelId, review) {
         if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
         discord.channels.find((c) => c.channelId === channelId)!.review = review;
+        changed();
+        return wait(structuredClone(discord));
+      },
+      setChannelRunner(channelId, runner) {
+        if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
+        discord.channels.find((c) => c.channelId === channelId)!.runner = runner;
+        changed();
+        return wait(structuredClone(discord));
+      },
+      setRunnerRoles(guildId, roleIds) {
+        if (mockRole() !== "operator") throw new Error("only operators change the Discord settings");
+        const g = discord.runnerRoles.find((x) => x.guildId === guildId);
+        if (g) g.allowed = [...new Set(roleIds)].sort();
         changed();
         return wait(structuredClone(discord));
       },

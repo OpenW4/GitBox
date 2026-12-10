@@ -3,6 +3,8 @@
 import { t } from "../i18n/index.ts";
 import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manifest.ts";
 import { trackedDep } from "../owners.ts";
+import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
+import { scrub } from "../runner/scrub.ts";
 import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
@@ -709,9 +711,11 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "ask-author":
         r.authorAsk = { by, at: by.at, ...(c.words ? { text: c.words } : {}) };
         if (o.author) {
+          // Words over GitHub's comment limit are posted whole in several comments (commentPieces); the mention starts the first.
+          const [body, ...more] = commentPieces(scrub(c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply.")), GITHUB_COMMENT_MAX - 1_000 - o.author.length - 2);
           effects.push({
             item: row.item, as: null, key: `ask-author:${itemId(row.item)}:${by.login}:${by.at}`, kind: "ask-author", author: o.author,
-            body: c.words ?? t("Could you finish or fix this? AutoCraft goes on after your next push or reply."),
+            body: body ?? "", ...(more.length && { more }),
           });
         }
         lines.push(t("Asked the author; AutoCraft waits for their push or reply."));

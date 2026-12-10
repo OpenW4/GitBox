@@ -21,7 +21,15 @@ async function serve(): Promise<void> {
   // The helper routes' own connection: they wait at most REMOTE_BUSY_MS for a write lock and then answer 503. Their lone
   // writes (heartbeats, status, the liveness stamp, token use) are row-local and take no writer lock.
   const remoteDb = await connectDb(config.dbTarget, { busyTimeoutMs: REMOTE_BUSY_MS, role: "dashboard-remote", rowWrites: true });
-  const { url, close } = await startServer({ config, db, remoteDb });
+  let started;
+  try {
+    started = await startServer({ config, db, remoteDb });
+  } catch (e) {
+    if (!(e instanceof ConfigError)) throw e;
+    console.error(`dash serve: ${e.message}`);
+    process.exit(2);
+  }
+  const { url, close } = started;
   console.log(`dashboard listening on ${url}${config.devAuth ? " (development sign-in)" : ""}`);
   // The `dashboard` and `mcp` paths' minutes and this process's reading (src/db/path-meter.ts), written once a minute and at the stop.
   const paths = startPathFlush(db, "dashboard");

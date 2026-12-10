@@ -757,12 +757,19 @@ function notOursAsk(f: PrFacts): Ask | null {
  * it runs again OWN_CI_RERUNS times at once, then once after each period of OWN_CI_BACKOFF_MS from its last end. Past those it
  * waits `infra` on the layer it failed on while that layer's health check fails and runs once more when it passes; with the layer
  * healthy only a person can find out why, so it asks `cannot` (ci-unrun). The tries count from the last answer, so a yes starts
- * the series again; a new head ends it.
+ * the series again; a new head ends it. A build whose toolchain image lacks packages the repo's CI gate installs (`packages`) waits
+ * `paused` on `packages:<repo>` while that image is the toolchain's, whatever its tries, and runs once more when it changes.
  */
 function ownCiAgain(f: PrFacts, unrun: NonNullable<PrFacts["ci"]["ownCiUnrun"]>): Next {
   const ci = f.ci, head = f.github.head;
   const reruns = ci.rerunsAtHead + 1;
   const rerun: Effect = { item: f.item, as: null, key: `rerun-failed:${itemId(f.item)}:${head}:${reruns}`, kind: "rerun-failed", head, runIds: [CI_RERUN_ID] };
+  if (unrun.packages) {
+    const p = unrun.packages;
+    const error = `AutoCraft CI could not run at ${short(head)}: the ${p.toolchain} image lacks ${p.packages.join(", ")}${p.more ? ` (and ${p.more} more)` : ""}`;
+    if (imageUnchanged(f, p)) return wait(packagesWait(f, p), [], error);
+    return wait(ciWait(f, reruns), [rerun], `${error}; the toolchain's image changed: run it again`);
+  }
   if (unrun.noEnv) {
     const error = `AutoCraft CI could not run at ${short(head)}: ${unrun.reason}`;
     // The wait names the hour's end, after which the rerun goes: the narrow re-check (src/item/wait-check.ts) keeps it only before.
@@ -884,8 +891,9 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
   if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
   // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since; an
-  // incomplete clone: the last run found AutoCraft's clone lacks objects of the commit after a repair, and the head has not moved.
-  const held = sourceHeld(task, tries, f) ?? cloneHeld(task, tries, f);
+  // incomplete clone: the last run found AutoCraft's clone lacks objects of the commit after a repair, and the head has not moved;
+  // missing packages: the last run's toolchain image lacks packages the CI gate installs, and that image has not changed.
+  const held = sourceHeld(task, tries, f) ?? cloneHeld(task, tries, f) ?? packagesHeld(tries, f);
   if (held) return held;
   // infra. AutoCraft's own fault has no backoff series: the task waits until a deploy releases it.
   const failures = Math.max("infraFailures" in task ? task.infraFailures : 0, tries?.infra ?? 0);
@@ -1124,7 +1132,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
     }
     case "cannot":
-      if (f.kind === "issue") return c.rule === "protected-file" || (c.rule === "package-sources" && f.github.defaultHead === c.head)
+      if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
         || (c.rule === "infra-repeats" && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt) && !infraRepeatsCleared(c, question.askedAt, f))
         || (c.rule === "lint-timeout" && !lintTimeoutCleared(question.askedAt, f));
       switch (c.rule) {
@@ -1143,6 +1151,8 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "fork-workflows": return f.github.head === c.head && !(f.row.triesSince !== null && f.row.triesSince > question.askedAt);
         // Until the head or the default branch's head moves: the sources are the default branch's, which only a person changes.
         case "package-sources": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
+        // Until the head or the default branch's head moves: a person updates Cargo.lock at either.
+        case "stale-lock": return f.github.head === c.head && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
         // While the train still refuses the head onto that base, until the head or the default branch's head moves.
         case "base-unbuildable": return f.github.head === c.head && f.merge.refused?.conflict?.main === c.base
           && (c.defaultHead === undefined || f.github.defaultHead === c.defaultHead);
@@ -2056,6 +2066,32 @@ function cloneHeld(task: Task | TaskSpec, tries: Tries | undefined, f: Facts): P
   if (!c || !seedsAt(task, c, f)) return null;
   const ref = refs.clone(f.item.repo);
   return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "clone-incomplete", head: c.head, missing: c.missing, lacks: c.lacks } };
+}
+
+/**
+ * The packages wait of a task whose newest run ended because its toolchain image lacks packages the repo's CI gate installs
+ * (Tries.lastPackages), while that image is still the toolchain's (imageUnchanged); null otherwise. Build pods cannot install
+ * packages, so only a new image ends it: the task then runs once, and a failure on the new image holds it again.
+ */
+function packagesHeld(tries: Tries | undefined, f: Facts): PausedWait | null {
+  const p = tries?.lastPackages;
+  return p && imageUnchanged(f, p) ? packagesWait(f, p) : null;
+}
+
+/**
+ * Whether toolchain `p.toolchain`'s image references now (FactsBase.toolchainImages) still include `p.image`: a task claimed by
+ * an environment that gives the toolchain that image can land on it again, so with several environments (one per arch, or one not
+ * yet updated) the hold stands until none gives it. False when the facts name no image (not read, or the toolchain has none any
+ * more: nothing to wait for).
+ */
+function imageUnchanged(f: Facts, p: { toolchain: string; image: string }): boolean {
+  const now = f.toolchainImages?.[p.toolchain];
+  return !!now && now.includes(p.image);
+}
+
+function packagesWait(f: Facts, p: { toolchain: string; image: string; packages: string[]; more?: number }): PausedWait {
+  const ref = refs.packages(f.item.repo);
+  return { kind: "paused", ref, since: since(f, "paused", ref), detail: { by: "packages", toolchain: p.toolchain, image: p.image, packages: p.packages, ...(p.more && { more: p.more }) } };
 }
 
 function pausedWait(f: Facts, p: Pause): PausedWait {
