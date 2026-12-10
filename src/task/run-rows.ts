@@ -80,6 +80,8 @@ export class RunRows {
   #once: Once = { calls: new Map(), origins: new Map(), bound: new Map(), repos: new Map(), items: new Map(), workspaces: new Map() };
   /** The calls the last wake read, not taken by their readers. */
   #woken = new Map<number, CallSummary | null>();
+  /** The calls of the run's passes record the last wake read: dropped after a wait (dropSlow), in which they may have ended. */
+  #passCalls: readonly number[] = [];
 
   constructor(db: Db, taskId: number, runId: number | null = null) {
     this.#db = db;
@@ -144,6 +146,7 @@ export class RunRows {
       this.#history = { runs: r.runs, tries: r.tries, earlier, records: r.records ?? null };
     }
     this.#woken = new Map([...wake.callIds, ...(r.passCalls ?? [])].map((id) => [id, r.calls?.get(id) ?? null]));
+    this.#passCalls = r.passCalls ?? [];
     this.#once = {
       ...this.#once,
       sessions: r.sessions ?? [], ...(r.pass !== undefined && { pass: r.pass }),
@@ -269,6 +272,10 @@ export class RunRows {
     this.#envsStale = true;
     this.#once.repos.clear();
     this.#once.items.clear();
+    for (const id of this.#passCalls) {
+      this.#woken.delete(id);
+      this.#once.calls.delete(id);
+    }
   }
 
   /** The task's runs, oldest first, as the wake read them and the run changed them since; undefined with no history read. */

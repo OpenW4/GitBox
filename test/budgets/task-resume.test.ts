@@ -1,8 +1,8 @@
 // The round-trip budget of a parked task run's wake (src/task/session.ts runTask through the core's task step): a review whose
 // specialist passes run as sibling calls on a Task Runner parks its job while they wait; the end of one call wakes the job, which
 // takes that call's reply, keeps the pass and parks again on the passes still open. A review with N passes is woken N times, so
-// a wake may not cost more for each pass still open: it takes back only the call that ended. The units are the passes still open
-// at the wake. The wake runs as a stopping job's does, so each wait parks at its first look (the clock stands still in the
+// a wake may not cost more for each pass still open: the passes that start together take back their open calls in one statement,
+// and those still queued stay queued for the next wake to take back. The units are the passes still open at the wake. The wake runs as a stopping job's does, so each wait parks at its first look (the clock stands still in the
 // measured run, test/budgets/budget.ts, and a wait would otherwise sit out PARK_AFTER_MS in memory).
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -121,7 +121,9 @@ const unit = async (k: number) => {
     },
     close: async () => {
       const plan = (await db.get(db.k.selectFrom("task_runs").select("pass_record").where("id", "=", run.id)))!.pass_record;
+      const open = await db.all(db.k.selectFrom("remote_calls").select(["id", "state", "consumed_at"]).where("id", "!=", lease.id));
       await raw.close();
+      assert.equal(open.filter((c) => c.state === "queued" && c.consumed_at === null).length, k, "the passes still open stay queued, for the next wake to take back");
       assert.equal(Object.keys((JSON.parse(String(plan)) as { plan: { done: object } }).plan.done).length, 1, "the answered pass is kept");
     },
   };

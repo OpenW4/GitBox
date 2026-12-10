@@ -828,12 +828,24 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const cut = new Map<string, string>();
     const own = run.runner?.login ?? null;
     let router: ReturnType<typeof loadPassRouter> | null = null;
-    // The open calls of the record that the wake read, taken back together at the first pass that takes one (adoptCalls).
-    let taken: Promise<Set<number>> | null = null;
-    const takeBack = (first: string): Promise<Set<number>> => (taken ??= adoptCalls(db, [first, ...book.untaken()].map(Number).filter((id) => {
-      const c = rows.wokenCall(id);
-      return c !== undefined && earlierOfCall(c) === "open";
-    })));
+    // The open calls of the record that the wake read, taken back together by the passes that start in the same tick (adoptCalls):
+    // a call no pass of this execution turns is not taken.
+    let gathering: { ids: number[]; taken: Promise<Set<number>> } | null = null;
+    const takeBack = (id: string): Promise<Set<number>> => {
+      if (!gathering) {
+        const g: { ids: number[]; taken: Promise<Set<number>> } = { ids: [], taken: Promise.resolve(new Set()) };
+        g.taken = new Promise<void>((r) => setImmediate(r)).then(async () => {
+          if (gathering === g) gathering = null;
+          return await adoptCalls(db, g.ids.filter((n) => {
+            const c = rows.wokenCall(n);
+            return c !== undefined && earlierOfCall(c) === "open";
+          }));
+        });
+        gathering = g;
+      }
+      gathering.ids.push(Number(id));
+      return gathering.taken;
+    };
     // No runner that takes the pass has room and the review's own runner cannot take calls (passRouter): the pass is given back at
     // once, so no call is queued for a runner that would give it back.
     const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
@@ -885,7 +897,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         const key = o.key;
         const earlier = resume === null && key !== undefined ? book.take(key) : null;
         const woken = earlier && !deps.earlierCall ? rows.call(Number(earlier.call)) : undefined;
-        const was: EarlierCall = !earlier ? "ended" : woken !== undefined ? earlierOfCall(woken) : await earlierOf(db, earlier.call);
+        let was: EarlierCall = !earlier ? "ended" : woken !== undefined ? earlierOfCall(woken) : await earlierOf(db, earlier.call);
         // A call taken back is waited for as before the park, which the task's stop wakes; the wake read the task. Any other turn
         // checks the task first.
         if (was !== "open") await stopIfEnded();
@@ -903,7 +915,13 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         const started = Date.now();
         let adopt = was === "open" ? earlier!.call : undefined;
         // Taken back with the other open calls the wake read, in one statement.
-        const adopted = adopt !== undefined && woken !== undefined ? (await takeBack(adopt)).has(Number(adopt)) : undefined;
+        let adopted = adopt !== undefined && woken !== undefined ? (await takeBack(adopt)).has(Number(adopt)) : undefined;
+        if (adopted === false) {
+          // Open when the wake read it, ended before this pass took it back: the pass goes on from the call as it is now.
+          was = await earlierOf(db, earlier!.call);
+          adopt = was === "open" ? earlier!.call : undefined;
+          adopted = undefined;
+        }
         const fresh = was === "ended" ? undefined : withNotes(text, at);
         const from = was === "read" ? earlier!.call : resume;
         const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
@@ -1154,8 +1172,6 @@ function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>
 type PassBook = {
   record: PassRecord;
   take(key: string): PassRecord["calls"][string] | null;
-  /** The calls of an earlier execution no pass has taken yet. */
-  untaken(): string[];
   note(key: string, call: string, login: string | undefined, model: string | undefined): Promise<void>;
   save(plan: unknown): Promise<void>;
   /** Writes the record as it is. */
@@ -1182,7 +1198,6 @@ function passBook(db: Db, runId: number, record: PassRecord, earlier = false, re
       left.delete(key);
       return c;
     },
-    untaken: () => [...left.values()].map((c) => c.call),
     note: async (key, call, login, model) => {
       record.calls[key] = { call, ...(login && { login }), ...(model && { model }) };
       await write();

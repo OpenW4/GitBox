@@ -36,6 +36,12 @@ const TRIPS = 48;
 const STATEMENTS = 62;
 /** What K tool calls or beats may add: none. */
 const NONE = { perUnit: 0 };
+/**
+ * What each tool call adds when the run's job serves it (workspace_tool_host `job`): the serves run in the job's workspace server,
+ * outside the run's own statements; a served tool call's wake can bring a read of the call forward, about one read per ten tool
+ * calls (8 more statements for 99 more tool calls on Postgres).
+ */
+const JOB_TOOL = { perUnit: 0.1 };
 
 /**
  * Before the meter, the measured handle listens for the wakes of waits, as a running job's does: a wait on a handle not listening
@@ -57,13 +63,17 @@ const inputs: SessionDeps["inputs"] = {
   reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, consumers: async () => [],
 };
 
-/** A review run whose session makes `tools` tool calls and sends `beats` progress beats in its first turn. */
-const unit = (o: { tools: (k: number) => number; beats: (k: number) => number }) => async (k: number) => {
+/**
+ * A review run whose session makes `tools` tool calls and sends `beats` progress beats in its first turn. `host`: who serves the
+ * tool calls, the pool's tool host (default) or the run's job itself (workspace_tool_host `job`, the self-hosting default).
+ */
+const unit = (o: { tools: (k: number) => number; beats: (k: number) => number; host?: "pool" | "job" }) => async (k: number) => {
+  const host = o.host ?? "pool";
   allocation.pollMs = 10;
   const file = join(tmpdir("budget-task-turns"), "t.db");
   const raw = await connectDb(file);
   const db = withLocalNotify(raw);
-  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "workspace_tool_host", value: "pool" }], "test");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "workspace_tool_host", value: host }], "test");
   await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
   const now = new Date().toISOString();
   await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
@@ -86,11 +96,11 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number })
     const runId = Number((await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", b.callId)))!.run_id);
     if (n === 0 && o.tools(k) > 0) {
       // The pool's tool host serves the session's tool calls on a handle of its own, as it does beside a parked or waiting run.
-      const host = await WorkspaceServer.open(db, b.callId);
+      const server = host === "pool" ? await WorkspaceServer.open(db, b.callId) : null;
       try {
         for (let i = 0; i < o.tools(k); i++) assert.ok((await relayWorkspaceCall(db, { id: b.callId, runId }, "read", { path: `src/${i}.rs` }, { live: async () => true })).text);
       } finally {
-        await host?.end();
+        await server?.end();
       }
     }
     if (n === 0) {
@@ -131,3 +141,6 @@ test("a task run waiting on a running call costs nothing per progress beat", { t
   await expectBudget("task turns: progress beats", unit({ tools: () => 0, beats: (k) => k }), NONE);
 });
 
+test("a task run whose job serves its session's tool calls costs a bounded number of statements per tool call", { timeout: 600_000 }, async () => {
+  await expectBudget("task turns: tool calls served by the job", unit({ tools: (k) => k, beats: () => 0, host: "job" }), JOB_TOOL);
+});
