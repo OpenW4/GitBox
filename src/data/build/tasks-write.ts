@@ -192,15 +192,18 @@ export async function claimRun(db: Db, a: { envId: string; taskId: number; keyHa
 export async function claimTasks(db: Db, envId: string, picks: { id: number; head?: string; base?: string; plan?: unknown }[], at: string): Promise<number[]> {
   if (picks.length === 0) return [];
   const q = queryDb(db);
-  return await db.write(async () => {
-    const won = new Set((await q.all(q.k.updateTable("build_tasks").set((eb) => ({ state: "claimed", env_id: envId, attempts: eb("attempts", "+", 1), claimed_at: at, heartbeat_at: at }))
-      .where(kx.inList(db, "id", picks.map((p) => p.id), "bigint")).where("state", "=", "queued").returning("id"))).map((r) => r.id));
-    const heads = picks.filter((p) => won.has(p.id) && p.head !== undefined).map((p) => ({ id: p.id, head_sha: p.head!, base_sha: p.base ?? null, plan: JSON.stringify(p.plan) }));
-    if (heads.length) await kx.updateFrom(db, "build_tasks", ["id"], heads);
-    const plans = picks.filter((p) => won.has(p.id) && p.head === undefined && p.plan !== undefined).map((p) => ({ id: p.id, plan: JSON.stringify(p.plan) }));
-    if (plans.length) await kx.updateFrom(db, "build_tasks", ["id"], plans);
-    return picks.map((p) => p.id).filter((id) => won.has(id));
-  }, { locks: [envDomain(envId)] });
+  // One statement: each pick moves to claimed with the head, base and plan its pick chose (`mode`: 2 head, base and plan; 1 plan; 0 neither).
+  const v = kx.valuesTable(db, picks.map((p) => ({
+    id: p.id, mode: p.head !== undefined ? 2 : p.plan !== undefined ? 1 : 0, head_sha: p.head ?? null, base_sha: p.base ?? null, plan: p.plan === undefined ? null : JSON.stringify(p.plan),
+  })), { id: "bigint", mode: "bigint", head_sha: "text", base_sha: "text", plan: "text" }, "v");
+  const [out] = await q.batch([q.k.updateTable("build_tasks").from(v).set((eb: any) => ({
+    state: "claimed", env_id: envId, attempts: eb("build_tasks.attempts", "+", 1), claimed_at: at, heartbeat_at: at,
+    head_sha: eb.case().when("v.mode", "=", 2).then(eb.ref("v.head_sha")).else(eb.ref("build_tasks.head_sha")).end(),
+    base_sha: eb.case().when("v.mode", "=", 2).then(eb.ref("v.base_sha")).else(eb.ref("build_tasks.base_sha")).end(),
+    plan: eb.case().when("v.mode", ">", 0).then(eb.ref("v.plan")).else(eb.ref("build_tasks.plan")).end(),
+  })).whereRef("build_tasks.id", "=", "v.id").where("build_tasks.state", "=", "queued").returning("build_tasks.id as id")], { locks: [envDomain(envId)] });
+  const won = new Set(out!.rows.map((r) => Number((r as { id: unknown }).id)));
+  return picks.map((p) => p.id).filter((id) => won.has(id));
 }
 
 /** Fails queued tasks no environment can run, each with its own summary (cut to 300 characters); returns how many were still queued. 1 statement. */

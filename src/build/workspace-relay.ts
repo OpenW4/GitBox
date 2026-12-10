@@ -16,9 +16,9 @@ import { assertFence, isFenced } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
 import type { WorkspaceCallRow } from "../data/build/types.ts";
 import { OWN_CALLS, WAIT_LIMIT, WorkspaceSession, type ClaimedRow, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
-import { CALL_GRACE_MS, capJson, cleanOutput, isWorkspaceInfra, LIVE_STATES } from "./workspaces.ts";
+import { CALL_GRACE_MS, capJson, cleanOutput, isWorkspaceInfra } from "./workspaces.ts";
 import { INFRA_LAYERS, type InfraLayer } from "../task/contract.ts";
-import { atomically, retryRows } from "../db/rows.ts";
+import { retryRows } from "../db/rows.ts";
 
 /** Dashboard to job: a tool call was queued. Payload: the workspace id. */
 export const CALL_CHANNEL = "workspace_call";

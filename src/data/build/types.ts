@@ -148,7 +148,11 @@ export type ClaimInputs = {
   env: EnvRecord | null; running: number; candidates: TaskRecord[]; otherEnvs: EnvRecord[]; sizings: Map<string, RepoSizing>; warm: Map<string, WarmFacts>;
   startedRefs: Set<Ref>; batches: Map<number, BatchByTask>; repinMovers: Map<number, number[]>; tracked: Map<string, TrackedRepo>;
   pendingUpdate: UpdateSpec | null;
+  /** With the claim's look for them: the open tasks whose worker stopped answering (loadStaleTasks), to lose before a pick. */
+  stale?: number[];
 };
+/** The toolchain image whose warm facts a warm writer's claim reads (loadClaimInputs). */
+export type WarmImage = { version: string; rev: number; image: string | null };
 /**
  * `runs`: every pod run, placed on a node or not, with its current pod and what it reserved (limits null on runs of before
  * they were stored), so the quota can count the share a run holds beyond its current pod (src/build/launcher.ts readView).
