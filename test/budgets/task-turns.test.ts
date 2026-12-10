@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { allocation } from "../../src/agents/call.ts";
-import { CALL_CHANNEL, relayWorkspaceCall } from "../../src/build/workspace-relay.ts";
+import { relayWorkspaceCall, WorkspaceServer } from "../../src/build/workspace-relay.ts";
 import { onWake, wakeKey, wakeListening } from "../../src/data/jobs/index.ts";
 import type { Db } from "../../src/db/index.ts";
 import { STEER_HELPER } from "../../src/remote/calls.ts";
@@ -26,26 +26,26 @@ import { asJob, expectBudget } from "./budget.ts";
 const item = { repo: "demo", number: 9 };
 const HEAD = "1".repeat(40);
 const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
-/** Round trips of the two turns on Postgres: per turn its prompt, its queueing and binding, its wait's reads and its end. */
-const TRIPS = 53;
+/**
+ * Round trips of the two turns on Postgres: per turn its prompt, its queueing and binding, its wait's reads and its end. The wait
+ * reads its call at each wake that finds the call changed (leased, then ended), one read when both land before it looks: 39 to 47
+ * in repeated runs.
+ */
+const TRIPS = 48;
 /** Statements of the same on SQLite. */
-const STATEMENTS = 76;
+const STATEMENTS = 62;
 /** What K tool calls or beats may add: none. */
 const NONE = { perUnit: 0 };
 
 /**
- * Before the meter, the measured handle listens for the wakes of waits and of workspace tool calls, as a running job's does: a wait
- * on a handle not listening yet polls at its short interval until its LISTEN is in effect, so the run's reads would depend on how
- * long the connection took. The subscriptions stay open through the run; `close` ends them.
+ * Before the meter, the measured handle listens for the wakes of waits, as a running job's does: a wait on a handle not listening
+ * yet polls at its short interval until its LISTEN is in effect, so the run's reads would depend on how long the connection took.
+ * The subscription stays open through the run.
  */
 async function listening(on: Db): Promise<() => void> {
   const off = onWake(on, [wakeKey.task(0)], () => {});
-  const sub = on.listen(CALL_CHANNEL, () => {});
-  for (let i = 0; i < 500 && !(wakeListening(on) && (sub?.listening() ?? true)); i++) await new Promise((r) => setTimeout(r, 10));
-  return () => {
-    off();
-    sub?.off();
-  };
+  for (let i = 0; i < 500 && !wakeListening(on); i++) await new Promise((r) => setTimeout(r, 10));
+  return off;
 }
 
 const review: KindModule = {
@@ -63,7 +63,7 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number })
   const file = join(tmpdir("budget-task-turns"), "t.db");
   const raw = await connectDb(file);
   const db = withLocalNotify(raw);
-  await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+  await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "workspace_tool_host", value: "pool" }], "test");
   await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
   const now = new Date().toISOString();
   await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
@@ -84,8 +84,16 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number })
   const runner = await fakeTaskRunner(db, async (b, beat) => {
     const n = asked++;
     const runId = Number((await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", b.callId)))!.run_id);
+    if (n === 0 && o.tools(k) > 0) {
+      // The pool's tool host serves the session's tool calls on a handle of its own, as it does beside a parked or waiting run.
+      const host = await WorkspaceServer.open(db, b.callId);
+      try {
+        for (let i = 0; i < o.tools(k); i++) assert.ok((await relayWorkspaceCall(db, { id: b.callId, runId }, "read", { path: `src/${i}.rs` }, { live: async () => true })).text);
+      } finally {
+        await host?.end();
+      }
+    }
     if (n === 0) {
-      for (let i = 0; i < o.tools(k); i++) assert.ok((await relayWorkspaceCall(db, { id: b.callId, runId }, "read", { path: `src/${i}.rs` }, { live: async () => true })).text);
       for (let i = 0; i < o.beats(k); i++) {
         await beat(`step ${i}`);
         await new Promise((r) => setTimeout(r, 20));
