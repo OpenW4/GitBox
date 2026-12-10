@@ -41,7 +41,7 @@ const TRIES = { n: 5, ms: 60_000 };
 const VERIFY_PATH = "/verify";
 const AUTHORIZE_PATH = "/verify/runner";
 /** The custom_id prefix of the Approve and Deny buttons: `rconn:<a|d>:<code>:<signature>`. */
-const BUTTON = "rconn";
+export const RUNNER_BUTTON = "rconn";
 
 export type RunnerConnectDeps = { db: Db; keys: DiscordKeys; baseUrl: string | null; now?: () => number };
 
@@ -145,12 +145,12 @@ export function installRunnerCommands(ix: Interactions, d: RunnerConnectDeps): v
         t("Approve only if you started it yourself, on your own computer, just now. Whoever runs it posts reviews as you."),
       ].join("\n"),
       components: [{ type: 1, components: [
-        { type: 2, style: 3, label: t("Approve"), custom_id: `${BUTTON}:a:${code}:${sig}` },
-        { type: 2, style: 4, label: t("Deny"), custom_id: `${BUTTON}:d:${code}:${sig}` },
+        { type: 2, style: 3, label: t("Approve"), custom_id: `${RUNNER_BUTTON}:a:${code}:${sig}` },
+        { type: 2, style: 4, label: t("Deny"), custom_id: `${RUNNER_BUTTON}:d:${code}:${sig}` },
       ] }],
     });
   });
-  ix.component(BUTTON, async (call) => {
+  ix.component(RUNNER_BUTTON, async (call) => {
     const [, act, code, sig] = (call.interaction.data?.custom_id ?? "").split(":");
     if (!call.userId || !code || (act !== "a" && act !== "d") || sig !== signOf(call.userId, code)) return void (await call.reply({ content: t("Only the person who sent the code can answer it.") }));
     await call.ack();

@@ -23,11 +23,11 @@ import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
 import { installRunnerCommands, watchRunnerMembers } from "./runner-connect.ts";
 import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
-import { Alerts, installAlertCommands } from "./alerts.ts";
+import { Alerts, installAlertCommands, type DmRest } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
 import { dropIssueTexts, installIssueNew } from "./issue-new.ts";
 import { installPanel, postPanel } from "./panel.ts";
-import { installRolePanel, roleConfig, RoleConfigError, rolePanelState, setRoleConfig, watchRoleGrants, watchRolePanel } from "./role-panel.ts";
+import { installRolePanel, roleConfig, type MergedCheck, type RoleRest, RoleConfigError, rolePanelState, setRoleConfig, watchRoleGrants, watchRolePanel } from "./role-panel.ts";
 import { DiscordConfigError, readKeyFile, readTokenFile, type DiscordKeys } from "./keys.ts";
 import { forgetAuthor, forgetMessages, handleDispatch, setStatus } from "./store.ts";
 import { forgetFollowsOf } from "./threads.ts";
@@ -110,14 +110,29 @@ export function dispatcher(db: Db, keys: DiscordKeys, interactions: Interactions
 }
 
 /** Workflow alerts by direct message. The GitHub permissions of a linked login are read as the dashboard reads them, from the dashboard's configuration when this process has it, else from the cached permissions only. */
-function installAlerts(db: Db, keys: DiscordKeys, rest: RestClient, interactions: Interactions, signal: AbortSignal, log: (l: string) => void): void {
+function alertsOf(db: Db, keys: DiscordKeys, rest: RestClient, log: (l: string) => void): Alerts {
   let config: Config | null = null;
   try { config = loadConfig(process.env); } catch (e) { log(`runner: Discord alerts use cached permissions only: ${(e as Error).message}`); }
   const appKeys = processAppKeys();
   if (config && appKeys) bindSecrets(config.secrets, appKeys);
-  const alerts = new Alerts({ db, keys, rest, log, baseUrl: config?.baseUrl ?? envVar("BASE_URL") ?? null });
-  installAlertCommands(interactions, alerts);
-  alerts.start(signal);
+  return new Alerts({ db, keys, rest, log, baseUrl: config?.baseUrl ?? envVar("BASE_URL") ?? null });
+}
+
+export type InteractionDeps = {
+  db: Db; keys: DiscordKeys; rest: DmRest & RoleRest; search: Search; alerts: Alerts; log: (l: string) => void; baseUrl: string | null;
+  /** Replaced in tests: the role panel's merged-pull-request check. */
+  roleCheck?: MergedCheck;
+};
+
+/** Every slash command, message command and component the bot answers, on `ix`. */
+export function installInteractions(ix: Interactions, d: InteractionDeps): void {
+  const { db, keys, search, log, baseUrl } = d;
+  installSearchCommands(ix, { db, keys, search });
+  installAccountCommands(ix, { db, keys });
+  installRunnerCommands(ix, { db, keys, baseUrl });
+  installPanel(ix, db, installIssueNew(ix, { db, keys, search, log }));
+  installAlertCommands(ix, d.alerts);
+  installRolePanel(ix, { db, keys, rest: d.rest, log, baseUrl, ...(d.roleCheck && { check: d.roleCheck }) });
 }
 
 /** Starts the gateway when configured. A bad configuration or a failed connection is logged and never stops the caller. */
@@ -144,12 +159,9 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   }
   const search = new Search({ db, embedder, index, log });
   const interactions = new Interactions(rest, log);
-  installSearchCommands(interactions, { db, keys, search });
-  installAccountCommands(interactions, { db, keys });
-  installRunnerCommands(interactions, { db, keys, baseUrl: envVar("BASE_URL") ?? null });
-  installPanel(interactions, db, installIssueNew(interactions, { db, keys, search, log }));
-  installAlerts(db, keys, rest, interactions, signal, log);
-  installRolePanel(interactions, { db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null });
+  const alerts = alertsOf(db, keys, rest, log);
+  installInteractions(interactions, { db, keys, rest, search, alerts, log, baseUrl: envVar("BASE_URL") ?? null });
+  alerts.start(signal);
   watchRolePanel(db, rest, log, signal);
   watchRoleGrants(db, keys, rest, log, signal);
   watchRunnerMembers(db, keys, rest, log, signal);
