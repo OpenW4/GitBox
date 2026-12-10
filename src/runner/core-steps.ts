@@ -108,13 +108,13 @@ export const LAYER_PROBE_MS = 5 * 60_000;
  * a limit's `until`, an infra wait's hourly mark) goes through the reducer again, after the layers' health (healthFlips).
  * Events themselves are applied where they are emitted (src/item/events.ts); this is the one time-driven re-check.
  */
-export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, _o?: StepOptions): Promise<StepReport> {
+export async function itemStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   if (!(await coreOn(db))) return OFF;
   // The facts of the items it reduces read the queue ahead of each (core-route.ts aheadFor): one pass, outside the writes.
   await primeAhead(db, Date.parse(now)).catch((e: unknown) => console.error(`core: queue ahead not read for the item lines: ${e instanceof Error ? e.message : String(e)}`));
   const flips = await healthFlips(db, now, deps);
   // Events a commit stored and never applied (a crash, a failed reduce whose retry came due): one `core-inbox` round (src/db/path-meter.ts).
-  const drained = await metered(db, "core-inbox", () => drainInbox(db, now));
+  const drained = await metered(db, "core-inbox", () => drainInbox(db, now, undefined, o.timeUp ? { timeUp: o.timeUp } : {}));
   const mark = (await freshConfig(db, [SETTINGS.coreDueAt.name])).coreDueAt;
   if (mark !== null && mark >= now) return { did: flips + drained };
   // One `core-item` round: the items re-checked; waitsDue ages each timed wait from when it came due.

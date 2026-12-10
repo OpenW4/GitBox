@@ -7,8 +7,11 @@ import * as kx from "../../db/kx.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { inboxKey } from "./inbox-key.ts";
 
-/** `createdAt`: when the row was stored, where the reader read it (claimDueInbox). */
-export type InboxRow = { id: number; event: Event; tries: number; nextAt: string; createdAt?: string };
+/**
+ * `createdAt`: when the row was stored, where the reader read it (claimDueInbox). `resumeAfter`: of a re-check applied in parts, the
+ * last item an earlier part tried (src/item/reduce.ts RecheckRounds).
+ */
+export type InboxRow = { id: number; event: Event; tries: number; nextAt: string; createdAt?: string; resumeAfter?: string | null };
 
 /**
  * Stores events, one row per event (its key, inboxKey): an event that has a row already, a failed one waiting for its retry or a
@@ -101,19 +104,31 @@ export async function retryInbox(db: Db, id: number, o: { tries: number; nextAt:
     .set({ tries: o.tries, error: o.error.slice(0, 500), ...(o.nextAt === null ? { failed_at: o.at } : { next_at: o.nextAt }) }).where("id", "=", id))));
 }
 
-/** Rows due by `now`, oldest first, each claimed until `leaseUntil` so two item steps apply a row once. */
+/**
+ * Rows due by `now`, oldest first, each claimed until `leaseUntil` so two item steps apply a row once: one statement, whose
+ * condition on `next_at` a second claimer finds false on a row the first one took.
+ */
 export async function claimDueInbox(db: Db, now: string, leaseUntil: string, limit: number): Promise<InboxRow[]> {
   const q = queryDb(db);
-  return await db.write(async () => {
-    const rows = await q.all(q.k.selectFrom("main.item_event_inbox").select(["id", "event", "tries", "next_at", "created_at"])
-      .where("failed_at", "is", null).where("next_at", "<=", now).orderBy("id").limit(limit));
-    const out: InboxRow[] = [];
-    for (const r of rows) {
-      const hit = await q.run(q.k.updateTable("main.item_event_inbox").set({ next_at: leaseUntil }).where("id", "=", r.id).where("next_at", "=", r.next_at));
-      if (hit.changes > 0) out.push({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: leaseUntil, createdAt: r.created_at });
-    }
-    return out;
-  });
+  const due = q.k.selectFrom("main.item_event_inbox").select("id").where("failed_at", "is", null).where("next_at", "<=", now).orderBy("id").limit(limit);
+  const rows = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_event_inbox").set({ next_at: leaseUntil })
+    .where("id", "in", due).where("failed_at", "is", null).where("next_at", "<=", now)
+    .returning(["id", "event", "tries", "created_at", "resume_after"]))));
+  return rows.map((r) => ({ id: Number(r.id), event: JSON.parse(r.event) as Event, tries: Number(r.tries), nextAt: leaseUntil, createdAt: r.created_at, resumeAfter: r.resume_after }))
+    .sort((a, b) => a.id - b.id);
+}
+
+/** A re-check applied in part: the row keeps where the next part goes on (`after`) and is due again at `nextAt`. */
+export async function resumeInbox(db: Db, id: number, after: string | null, nextAt: string): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.item_event_inbox").set({ resume_after: after, next_at: nextAt }).where("id", "=", id))));
+}
+
+/** Rows a drain claimed and did not get to: due again at `nextAt`, in one statement. */
+export async function releaseInbox(db: Db, ids: readonly number[], nextAt: string): Promise<void> {
+  if (!ids.length) return;
+  const q = queryDb(db);
+  await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.item_event_inbox").set({ next_at: nextAt }).where(kx.inList(db, "id", [...ids], "bigint")))));
 }
 
 /** Whether a row is due by `now`. */

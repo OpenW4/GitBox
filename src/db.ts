@@ -779,6 +779,9 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
+  // A re-check event the inbox drain applies in parts (src/item/events.ts drainInbox): the id (`repo#number`) of the last item it
+  // tried, after which the next part goes on. NULL: none tried yet.
+  ["item_event_inbox", "resume_after", "TEXT"],
   // Restricted Task Runners (src/remote/restricted.ts): a runner credential a Discord member connected from an allowed channel, with
   // no agent, answering or command scope, that leases only the reviews its owner started from a review channel. `discord_user` is the
   // keyed hash of the Discord user who connected it.

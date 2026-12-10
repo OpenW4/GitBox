@@ -21,7 +21,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, removeInbox, removeInboxEvent, removeInboxMany, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -390,6 +390,15 @@ export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<{ item
     }
   }
   return out;
+}
+
+/** The rows waiting on a Task Runner under any of `refs` (`login:<login>`, `repo:<repo>`), in one statement, by repo and number. */
+export async function runnerWaitRows(db: Db, refs: readonly string[]): Promise<ItemRow[]> {
+  if (!refs.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("state", "=", "waiting").where("wait_kind", "=", "runner")
+    .where(kx.inList(db, "wait_ref", [...new Set(refs)])).orderBy("repo").orderBy("number"));
+  return [...itemRowsFrom(rows).values()];
 }
 
 /** Items in any of the states, ordered by repo and number; `after` continues a page after that item. */
