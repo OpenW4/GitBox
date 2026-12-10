@@ -354,6 +354,18 @@ export async function recheckItem(db: Db, item: ItemKey, at: string, cause: "rec
 }
 
 /**
+ * Re-checks a set of items a caller found itself (a setting or a health change of their repo), in rounds (reduceRound): one
+ * facts load and one write for up to roundSize() of them, as a keyed re-check's. `event` names the re-check in the history
+ * lines. Gives each item's outcome by its id (each item once).
+ */
+export async function recheckItems(db: Db, items: readonly ItemKey[], at: string, event: EventKind, deps?: Partial<ReduceDeps>): Promise<Map<string, RoundOutcome>> {
+  const seen = new Set<string>();
+  const todo = items.filter((item) => { const id = itemId(item); if (seen.has(id)) return false; seen.add(id); return true; });
+  if (!todo.length) return new Map();
+  return await reduceRound(db, todo.map((item) => ({ item, events: [], at, kind: event })), depsOf(deps), { ownIfLoadFails: true });
+}
+
+/**
  * The sweep's re-run of one item on what its page read (src/item/sweep.ts): the row, the item's facts (null: loadFacts gives
  * none) and the page's facts load. The step's body runs in memory, with no transaction and no statement: every seam that
  * reads or writes refuses, the row and the facts are the ones given. The step's result when it changes nothing; null when it

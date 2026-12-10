@@ -2,7 +2,7 @@
 // they say about items and counts comes from the public status layer (src/public/status.ts).
 import { COMMAND_TEXT_MAX } from "../commands/parsed.ts";
 import { audit } from "./audit.ts";
-import { publicRepoNames, publicStats, publicStatus, type PublicStats, type PublicStatus } from "../public/status.ts";
+import { publicRepoNames, publicStats, publicStatuses, type PublicStats, type PublicStatus } from "../public/status.ts";
 import type { Call, Interactions } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { forgetReporter } from "./file-issue.ts";
@@ -55,7 +55,8 @@ const NO_ITEM = "No item found. Use the form repo#123.";
  */
 export async function statusReply(db: Db, refs: readonly ItemKey[]): Promise<{ content: string; components: unknown[] }> {
   const shown = refs.slice(0, STATUS_ITEMS);
-  const found = await Promise.all(shown.map(async (r) => ({ r, s: await publicStatus(db, r.repo, r.number) })));
+  const statuses = await publicStatuses(db, shown);
+  const found = shown.map((r) => ({ r, s: statuses.get(`${r.repo}#${r.number}`) ?? null }));
   const buttons = found.flatMap(({ s }) => s ? [{ type: 2, style: 5, label: s.ref.slice(0, 80), url: s.url }] : []);
   if (!buttons.length && shown.length <= 1) return { content: NO_ITEM, components: [] };
   const blocks = found.map(({ r, s }) => s ? formatStatus(s) : t("{ref}: no item found.", { ref: `${r.repo}#${r.number}` }));
