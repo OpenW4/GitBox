@@ -1,26 +1,28 @@
 // The repos' merge lanes (src/data/merge/lanes.ts): who may claim a lane, and when it is due again after a pass.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimMergeLanes, finishMergeLane, keepMergeLane, loadMergeLanes, wakeMergeLane, wakeMergeLanes } from "../src/data/merge/index.ts";
+import { claimMergeLanes, finishMergeLane, keepMergeLane, loadMergeLanes, wakeMergeLane, wakeMergeLanes, type LaneHolder } from "../src/data/merge/index.ts";
 import { enqueue } from "../src/effects/outbox.ts";
 import { setup } from "./helpers/queue-world.ts";
 
 const at = (min: number): string => new Date(Date.parse("2026-01-02T00:00:00Z") + min * 60_000).toISOString();
 const KINDS = ["request-merge", "leave-merge"];
+/** Job `job` under claim `epoch` (its jobs.hold_epoch). */
+const H = (job: number, epoch = 1): LaneHolder => ({ job, epoch });
 
-/** Repo "app" with PR 1 in its merge queue, its lane due at minute 0, and merge jobs 1 and 2 running. */
+/** Repo "app" with PR 1 in its merge queue, its lane due at minute 0, and merge jobs 1 and 2 running under claim 1. */
 async function lanes() {
   const w = await setup(1);
   for (const id of [1, 2]) {
-    await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, requested_at, state) VALUES (?, 'merge', '{}', 'core', ?, 'running')").run(id, at(0));
+    await w.db.prepare("INSERT INTO jobs (id, step, params, requested_by, requested_at, state, hold_epoch) VALUES (?, 'merge', '{}', 'core', ?, 'running', 1)").run(id, at(0));
   }
   await wakeMergeLane(w.db, "app", at(0));
-  const claim = (holder: number, min: number, o: { own?: boolean } = {}) =>
-    claimMergeLanes(w.db, { holder, at: at(min), leaseUntil: at(min + 60), limit: 8, ...o }).then((l) => l.map((x) => x.repo));
-  const finish = (holder: number, min: number, queued?: string[]) =>
-    finishMergeLane(w.db, { repo: "app", holder, at: at(min), passMs: 1000, again: null, failed: false, pollAt: at(min + 1), ...(queued ? { queued } : {}) });
+  const claim = (job: number, min: number, o: { own?: boolean; limit?: number; epoch?: number } = {}) =>
+    claimMergeLanes(w.db, { holder: H(job, o.epoch), at: at(min), leaseUntil: at(min + 60), limit: o.limit ?? 8, ...(o.own ? { own: true } : {}) }).then((l) => l.map((x) => x.repo));
+  const finish = (job: number, min: number, queued?: string[]) =>
+    finishMergeLane(w.db, { repo: "app", holder: H(job), at: at(min), passMs: 1000, again: null, failed: false, pollAt: at(min + 1), ...(queued ? { queued } : {}) });
   const due = async () => (await loadMergeLanes(w.db)).find((l) => l.repo === "app")?.dueAt ?? null;
-  const jobState = (id: number, state: string) => w.db.prepare("UPDATE jobs SET state = ? WHERE id = ?").run(state, id);
+  const jobState = (id: number, state: string, epoch = 1) => w.db.prepare("UPDATE jobs SET state = ?, hold_epoch = ? WHERE id = ?").run(state, epoch, id);
   return { w, claim, finish, due, jobState };
 }
 
@@ -29,10 +31,10 @@ test("a lane is held while its holder job runs, whatever the time, and is free o
   assert.deepEqual(await claim(1, 1), ["app"]);
   await wakeMergeLane(w.db, "app", at(2));
   assert.deepEqual(await claim(2, 30), [], "a running holder keeps its lane past the time a pass takes");
-  assert.equal(await keepMergeLane(w.db, "app", 1, at(90)), true, "the holder still holds it before its push");
+  assert.equal(await keepMergeLane(w.db, "app", H(1), at(90)), true, "the holder still holds it before its push");
   await jobState(1, "queued");
   assert.deepEqual(await claim(2, 31), ["app"], "a holder sent back to the queue holds nothing");
-  assert.equal(await keepMergeLane(w.db, "app", 1, at(95)), false, "the old holder learns it lost the lane before it pushes");
+  assert.equal(await keepMergeLane(w.db, "app", H(1), at(95)), false, "the old holder learns it lost the lane before it pushes");
   await wakeMergeLane(w.db, "app", at(32));
   await jobState(1, "running");
   assert.deepEqual(await claim(1, 90), [], "job 2 holds the lane while it runs, within its lease");
@@ -66,4 +68,24 @@ test("a merge wake of a repo no longer tracked is settled, so it does not keep a
   await wakeMergeLanes(w.db, KINDS, at(1), at(1));
   const left = await w.rows("SELECT state FROM effects WHERE repo = 'gone'");
   assert.deepEqual(left.map((r) => r.state), ["done"]);
+});
+
+test("a job claimed again by another process holds nothing under its old claim: its lane is free and its old pass may not push", async () => {
+  const { w, claim, jobState } = await lanes();
+  assert.deepEqual(await claim(1, 1), ["app"]);
+  await jobState(1, "running", 2);
+  assert.equal(await keepMergeLane(w.db, "app", H(1, 1), at(5)), false, "the stalled process's pass learns it lost the lane before it pushes");
+  assert.deepEqual(await claim(1, 2, { own: true, epoch: 2 }), [], "the new claim does not take the lane as its own while it is not due");
+  await wakeMergeLane(w.db, "app", at(3));
+  assert.deepEqual(await claim(2, 4), ["app"], "the lane is free for any job once due");
+});
+
+test("a resumed job's first claim takes its own asleep lanes before the due lanes of other repos, however many are due", async () => {
+  const { w, claim } = await lanes();
+  assert.deepEqual(await claim(1, 1), ["app"]);
+  for (let i = 1; i <= 3; i++) {
+    await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 't', ?, 0)").run(`app${i}`, at(0));
+    await wakeMergeLane(w.db, `app${i}`, at(0));
+  }
+  assert.deepEqual(await claim(1, 2, { own: true, limit: 1 }), ["app"]);
 });

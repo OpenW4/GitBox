@@ -41,7 +41,7 @@ import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { claimRun, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
-import { claimMergeLanes, finishMergeLane, MERGE_LANE_LEASE_MS, mergeLanesDue, wakeMergeLanes, type ClaimedLane } from "../data/merge/index.ts";
+import { claimMergeLanes, finishMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, mergeLanesDue, wakeMergeLanes, type ClaimedLane, type LaneHolder } from "../data/merge/index.ts";
 import { release, take } from "./leases.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
@@ -725,7 +725,7 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   const log = o.log ?? (() => {});
   const timeUp = o.timeUp;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
-  const holder = job.id;
+  const holder: LaneHolder = { job: job.id, epoch: job.epoch ?? null };
   // The lanes' clock: the step's time, advanced by how long the step has run (the wall clock, or the simulator's).
   const t0 = Date.parse(clock());
   const laneMs = (): number => Date.parse(now) + Date.parse(clock()) - t0;
@@ -831,7 +831,11 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
         });
       } catch (e) {
         // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
-        if (e instanceof StoppedError) { stopped ??= e; left = true; } else {
+        if (e instanceof StoppedError) { stopped ??= e; left = true; } else if (e instanceof MergeLaneLost) {
+          // Another job's pass has the repo now: not a fault of the repo's pass, and its stored fault is that pass's to clear.
+          log(`merge pass: ${repo}: ${e.message}`);
+          unread.push({ pass: "merge", repo });
+        } else {
           const error = e instanceof Error ? e.message : String(e);
           log(`merge pass: ${repo}: ${error}`);
           passes.push({ pass: "merge", repo, error });

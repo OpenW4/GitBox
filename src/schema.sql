@@ -3570,6 +3570,7 @@ CREATE TABLE IF NOT EXISTS merge_lanes (
   due_at TEXT,                        -- when the next pass is due; null: asleep until a wake
   waited_from TEXT,                   -- the due_at the current or last claim took (its queue age runs from it)
   holder_job INTEGER,                 -- jobs.id of the merge job that holds it; held only while that job runs. null: free
+  holder_epoch INTEGER,               -- that job's hold_epoch when it claimed the lane: a later claim of the job holds nothing here. null: a run no claim leased
   lease_until TEXT,                   -- fallback: a holder whose job still reads running past this is taken to be gone
   claimed_at TEXT,
   passed_at TEXT,                     -- when the last pass ended
