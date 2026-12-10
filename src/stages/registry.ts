@@ -259,6 +259,9 @@ export const REVIEW_TAKEOVER_DEFAULT_MS = 24 * 3_600_000;
 /** The period at which the planner checks again a PR whose reviews could not be read at the landing (src/merge/changes-requested.ts); it stays held until a read succeeds. */
 export const REVIEW_READ_RETRY_MS = 10 * 60_000;
 
+/** The waits after Jev answered 429 without a Retry-After, one per rate-limited period in a row (the last repeats). */
+export const JEV_RATE_LIMIT_BACKOFF_MIN: readonly number[] = [1, 2, 4, 8, 15];
+
 /** Items AutoCraft writes labels to in one clock hour on items no person started (a backfill after a label set changes), counted as audit rows of label writes, one per item; the rest wait for the next hour. */
 export const LABEL_AUTO_PER_HOUR = 300;
 
@@ -299,5 +302,6 @@ export const CORE_TIMERS: CoreTimer[] = [
   { name: "Shared runner room wait", why: "A call of a person's work goes to a shared Task Runner first and to the person's own when no shared runner has room. When the shared runners report room and none takes the call within this period (its settings, harness or login refresh keep it from claiming), the person's own Task Runner may take it as well", everyMs: POOL_ROOM_WAIT_MS, showsAs: "The model queue's wait text of the call" },
   { name: "Discord shared runner first", why: "A Discord call goes to a shared Task Runner's Interactive slot first. While a shared runner reports a free Interactive slot for it, other Task Runners whose settings take the call pass it over for this period; then any of them may take it", everyMs: DISCORD_SHARED_FIRST_MS, showsAs: "The call stays queued in the model queue" },
   { name: "Label pacing", why: `Labels on items no person started are written to at most ${LABEL_AUTO_PER_HOUR} items a clock hour (counting every item whose labels were written in the hour, one per item, whoever started it), so a pass over every open item after the label set changes does not flood GitHub's update times and the mirror's re-reads; the rest wait for the next hour. Items a person started or approved are labelled at once and are not held`, everyMs: 3600_000, showsAs: "The labels lane's note; the labels-apply job summary" },
+  { name: "Jev rate-limit wait", why: "Jev answered 429: no further Jev call of the classify chunk starts, and Jev calls of classify and priority wait until the time its Retry-After names or, without one, each period in turn (a 429 after a wait ended takes the next; the last repeats; a call that answers ends the series). It is not an outage: rate-limited items wait for Jev and do not go to Haiku. A classify job sleeps through a wait that ends within its time slice and then goes on with them; otherwise it ends and leaves them to the next job", everyMs: JEV_RATE_LIMIT_BACKOFF_MIN.map((m) => m * 60_000), showsAs: "The classify job's progress and log (Jev is rate limiting; retry at hh:mm UTC)" },
   { name: "Effect retry series", why: "A write that failed is retried after each period in turn; the next failure after the last is final and health lists it", everyMs: INFRA_BACKOFF_MS, showsAs: "History line; health check `core`" },
 ];

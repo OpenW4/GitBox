@@ -7,9 +7,14 @@
 // - Answers cannot be read (JEV_UNREADABLE_LIMIT in a row, counted from the recorded Jev runs): same hourly retry; one readable answer ends it.
 //
 // The state is one settings row, settings.jev_unavailable, shown to operators.
+//
+// A rate limit (status 429) is not an outage: Jev is up and refuses requests for a while. It is a timed wait in its own row,
+// settings.jev_rate_limit, until the time Retry-After names or, without one, a growing backoff (JEV_RATE_LIMIT_BACKOFF_MIN).
+// Classify and priority send no Jev call while it runs, and their rate-limited items wait for Jev instead of going to Haiku.
 import { accessSync, constants } from "node:fs";
 import { delimiter, join } from "node:path";
 import { jevCloudflareConfig } from "./jev-cloudflare.ts";
+import { JEV_RATE_LIMIT_BACKOFF_MIN } from "../stages/registry.ts";
 import { audit } from "../dash/audit.ts";
 import type { Db } from "../db/index.ts";
 import { loadRecentJevSummaries } from "../data/inference/index.ts";
@@ -102,11 +107,69 @@ export async function markJevUnavailable(db: Db, kind: "missing" | "account" | "
   await put(db, JEV_UNAVAILABLE_KEY, JSON.stringify({ kind, reason, since: prev?.kind === kind ? prev.since : at, at } satisfies JevOutage));
 }
 
-/** A call that started at `startedMs` went through: an earlier outage is over. An outage recorded after the call started (by a parallel call) stays. */
+/**
+ * A call that started at `startedMs` went through: an earlier outage or rate limit is over. One recorded after the call started (by a
+ * parallel call) stays.
+ */
 export async function markJevWorking(db: Db, startedMs: number): Promise<void> {
   const o = await jevOutage(db);
   if (o && o.kind !== "off" && Date.parse(o.at) < startedMs) await clear(db);
+  const l = await jevRateLimit(db);
+  if (l && Date.parse(l.at) < startedMs) await deleteSetting(db, JEV_RATE_LIMIT_KEY);
 }
+
+export const JEV_RATE_LIMIT_KEY = "jev_rate_limit";
+
+/** A rate-limit wait: Jev calls wait until `until`; `at` is the last 429 recorded, `streak` the rate-limited periods in a row (from 0). */
+export type JevRateLimit = { until: string; at: string; streak: number };
+
+export async function jevRateLimit(db: Db): Promise<JevRateLimit | null> {
+  try {
+    const l = JSON.parse(await get(db, JEV_RATE_LIMIT_KEY) ?? "null") as JevRateLimit | null;
+    return l && typeof l.until === "string" && typeof l.at === "string" && Number.isFinite(Date.parse(l.until)) && Number.isFinite(Date.parse(l.at)) && Number.isInteger(l.streak) && l.streak >= 0 ? l : null;
+  } catch { return null; }
+}
+
+/**
+ * The wait a 429 names, in ms from `nowMs`: the Retry-After value (seconds, or an HTTP date) that the Cloudflare path prints with
+ * the response's limit headers (limitHeaders). null when it names none or it cannot be read.
+ */
+export function jevRetryAfterMs(stderr: string, nowMs: number = Date.now()): number | null {
+  const v = /retry-after:\s*([^;)\n]+)/i.exec(stderr)?.[1]?.trim();
+  if (!v) return null;
+  if (/^\d+(?:\.\d+)?$/.test(v)) return Math.round(Number(v) * 1000);
+  const at = Date.parse(v);
+  return Number.isFinite(at) ? Math.max(0, at - nowMs) : null;
+}
+
+/**
+ * Records a 429: Jev calls wait `retryAfterMs` (at least a second), or without it the backoff period of the streak. A 429 while a
+ * wait still runs (a parallel call hit the same limit) keeps the streak; one after the wait ended takes the next period. The wait
+ * never ends earlier than one already recorded.
+ */
+export async function markJevRateLimited(db: Db, retryAfterMs: number | null, nowMs: number = Date.now()): Promise<JevRateLimit> {
+  const prev = await jevRateLimit(db);
+  const prevUntil = prev ? Date.parse(prev.until) : 0;
+  const streak = prev ? (prevUntil > nowMs ? prev.streak : prev.streak + 1) : 0;
+  // At least a second, so a Retry-After of 0 does not let a pass send its next chunk into the same limit at once.
+  const waitMs = retryAfterMs === null ? JEV_RATE_LIMIT_BACKOFF_MIN[Math.min(streak, JEV_RATE_LIMIT_BACKOFF_MIN.length - 1)]! * 60_000 : Math.max(retryAfterMs, 1000);
+  const row: JevRateLimit = { until: new Date(Math.max(nowMs + waitMs, prevUntil)).toISOString(), at: new Date(nowMs).toISOString(), streak };
+  await put(db, JEV_RATE_LIMIT_KEY, JSON.stringify(row));
+  return row;
+}
+
+/** When the running rate-limit wait ends (ms), or null when none runs. */
+export async function jevRateLimitedUntil(db: Db, nowMs: number = Date.now()): Promise<number | null> {
+  const l = await jevRateLimit(db);
+  const until = l ? Date.parse(l.until) : 0;
+  return until > nowMs ? until : null;
+}
+
+/** The time a wait ends, as hh:mm UTC. */
+export const jevRetryAt = (ms: number): string => `${new Date(ms).toISOString().slice(11, 16)} UTC`;
+
+/** The line a classify job logs and shows while Jev rate-limits it. */
+export const jevRateLimitLine = (untilMs: number): string => `Jev is rate limiting; retry at ${jevRetryAt(untilMs)}`;
 
 /**
  * Marks Jev unavailable when the latest JEV_UNREADABLE_LIMIT finished Jev runs (any process) were all unreadable answers.

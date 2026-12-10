@@ -113,6 +113,8 @@ export type StepContext = {
    * Always false for a run without a runner deadline (a command-line run).
    */
   timeUp(): Promise<boolean>;
+  /** When the job's time slice ends (ms since the epoch: the moment `timeUp` turns true), or null without a runner deadline. */
+  sliceEndsAt(): number | null;
 };
 
 export type StepDef = {

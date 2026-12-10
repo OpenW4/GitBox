@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import { loadLiveConfig } from "../data/control/index.ts";
 import { askJevCloudflare, jevCloudflareConfig } from "../agents/jev-cloudflare.ts";
-import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
+import { JEV_UNREADABLE_SUMMARY, jevAvailable, jevEnv, jevFailure, jevRateLimitedUntil, jevRetryAfterMs, markJevRateLimited, markJevUnavailable, markJevUnreadable, markJevWorking, jevStatus } from "../agents/jev.ts";
 import { allocation, itemRepos, NoTakerError, poolRoom, repoBatches, runAsUnit, type PoolRoom, type PoolUnit, startJevRun, isHalt } from "../agents/call.ts";
 import { finishRun } from "../agents/runs.ts";
 import { fixTurnMessage, mergeFixFields, needsFixTurn, type Lint, type LintProblem } from "../replylint.ts";
@@ -631,6 +631,8 @@ export async function askJev(id: JevPromptId, item: Item | DupePair | DupeAsk | 
     const outage = jevFailure(r);
     if (outage) await markJevUnavailable(db, outage.kind, outage.reason);
     else if (r.code === 0 && tokens) await markJevWorking(db, Date.parse(start));
+    // A rate limit is a timed wait, not an outage (src/agents/jev.ts).
+    else if (jevStatus(r.stderr) === "429") await markJevRateLimited(db, jevRetryAfterMs(r.stderr));
     if (r.code === 0 && tokens) await finishRun(db, runId, { state: "done", tokens, costUsd: tokens.input * JEV_USD_PER_INPUT_TOKEN, summary: "answered", output: r.stdout });
     else await finishRun(db, runId, { state: "failed", error: scrubError(`${exitClass(r.code)} ${r.stderr}`), summary: r.code === 0 ? JEV_UNREADABLE_SUMMARY : exitClass(r.code), output: r.stdout });
     if (r.code === 0 && !tokens) await markJevUnreadable(db);
@@ -672,8 +674,11 @@ export async function runHaiku(db: Db, runId: string, items: Item[], batchSize =
  */
 /** Answers of the extra questions a chunk's classify requests carried (renderClassifyJev), by ref; only valid ones. */
 export type JevExtraAnswers = { impact: Map<string, JevImpact>; area: Map<string, AreaAnswer> };
-/** `statuses`: the API statuses of the chunk's calls that were not OK, with their counts. */
-export type JevRun = { saved: Set<string>; statuses: Map<string, number> } & JevExtraAnswers;
+/**
+ * `statuses`: the API statuses of the chunk's calls that were not OK, with their counts. `limited`: the items left without an
+ * answer because Jev rate-limited the chunk (a 429, or a wait already running); no jev_failed row is written for them.
+ */
+export type JevRun = { saved: Set<string>; statuses: Map<string, number>; limited: Item[] } & JevExtraAnswers;
 
 /**
  * The usage row of a classify request split into one row per step it asked for, each step's share in proportion to the length of
@@ -705,27 +710,39 @@ function splitUsage(row: UsageRow, item: Item, extra: ClassifyExtras, a: Classif
  * Jev classifies `items`, one request per item. `extras`: the questions of priority.jev and areas.jev due for an item, asked in
  * the same request; their valid answers are returned for the caller to settle and store, and the request's usage is split over
  * the steps (splitUsage). `keepEarlier`: usage rows of an earlier pass under the same names are renamed, so their cost stays on
- * record. The chunk's usage and verdicts are stored in one transaction.
+ * record. The chunk's usage and verdicts are stored in one transaction. Once a call gets status 429 (or when a rate-limit wait
+ * already runs) no further call or retry starts: the items without an answer are returned in `limited`, with no jev_failed row, so
+ * they stay due for Jev and the priority step's hold stays.
  */
 export async function runJev(db: Db, runId: string, items: Item[], width?: number, hashes?: ReadonlyMap<string, string>, extras?: ReadonlyMap<string, ClassifyExtras>, o: { keepEarlier?: boolean } = {}): Promise<JevRun> {
   if (width === undefined) width = (await loadLiveConfig(db)).jevParallel;
   // Read once per chunk; a failed call reads it again, since a call that fails is how an outage shows.
   let up = await jevAvailable(db);
+  let limited = await jevRateLimitedUntil(db) !== null;
   const sinkUsage: UsageRow[] = [], verdicts: { v: Verdict; hash?: string }[] = [], failed: JevFailed[] = [];
-  const out: JevRun = { saved: new Set(), impact: new Map(), area: new Map(), statuses: new Map() };
+  const out: JevRun = { saved: new Set(), impact: new Map(), area: new Map(), statuses: new Map(), limited: [] };
+  const onJevProc = (p: { stderr: string }): void => {
+    const s = jevStatus(p.stderr);
+    if (s === null) return;
+    out.statuses.set(s, (out.statuses.get(s) ?? 0) + 1);
+    if (s === "429") limited = true;
+  };
   try {
     await pool(items.map((item) => async () => {
       // Once a call shows Jev is unavailable, the items still waiting are left for Haiku.
       if (!up) return;
+      // Once Jev rate-limits the chunk, the items still waiting are left for Jev after the wait.
+      if (limited) { out.limited.push(item); return; }
       const ref = refOf(item), extra = extras?.get(ref) ?? {};
       const mine: UsageRow[] = [];
-      const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc: (p) => { const s = jevStatus(p.stderr); if (s !== null) out.statuses.set(s, (out.statuses.get(s) ?? 0) + 1); }, available: async () => up, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && !(up = await jevAvailable(db)) } });
+      const r = await runModelStep(db, CLASSIFY_JEV, { item, ...extra }, { onJevProc, available: async () => up && !limited, usage: { run: runId, agent: `jev-${ref}`, stage: "classify", sink: mine, items: (ok) => (ok ? 1 : 0), withoutUsage: true, skipWhen: async (x) => !x.ok && (limited || !(up = await jevAvailable(db))) } });
       for (const row of mine) sinkUsage.push(...splitUsage(row, item, extra, r.ok ? r.value : null));
       if (r.ok) {
         verdicts.push({ v: r.value.verdict, ...(hashes?.has(ref) && { hash: hashes.get(ref)! }) });
         if (r.value.impact) out.impact.set(ref, r.value.impact);
         if (r.value.area) out.area.set(ref, r.value.area);
-      } else if (up = await jevAvailable(db)) {
+      } else if (limited) out.limited.push(item);
+      else if (up = await jevAvailable(db)) {
         console.error(`jev: no valid answer for ${ref}`);
         if (hashes?.has(ref)) failed.push({ repo: item.repo, number: item.number, hash: hashes.get(ref)! });
       }
