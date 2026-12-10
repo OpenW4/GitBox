@@ -3,7 +3,7 @@
 // this process beside its other jobs (a job worker's, src/jobworker/main.ts: src/runner/job-run.ts), with output to a per-job
 // log file. The host renews the jobs' leases, stops a job past its deadline, without progress or whose cancel was requested,
 // copies the jobs' logs and records each end (endJob). Claiming a job is the caller's (src/runner/runner.ts, src/jobworker/main.ts).
-import { copyLogs, type JobLogCopy } from "./job-log.ts";
+import { JobLogs, type JobLogCopy } from "./job-log.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { appendFileSync, statSync, closeSync, openSync, readFileSync } from "node:fs";
 import { niceChild } from "./nice.ts";
@@ -22,6 +22,7 @@ import { JOB_HOLD_MS, loadRunningStates, markDeadlineStops, renewJobHolds, taken
 import { exclusive } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { forwardListens, forwardsListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
+import { receivePaths } from "../db/path-meter.ts";
 import { WorkerPool, type PoolEnd } from "./pool.ts";
 import { runScopedJob } from "./job-run.ts";
 
@@ -48,7 +49,7 @@ export type JobHostOptions = {
   holder?: string;
   /** In-process jobs: how long an ended job's leftover work may run on before `onStuck` (default SETTLE_MS). */
   settleMs?: number;
-  /** In-process jobs: a job's ended work still runs `settleMs` after its end. */
+  /** In-process jobs: a job's ended work still runs `settleMs` after its end (its kill or cut, or its outcome stored while its step still ran). */
   onStuck?: (id: number) => void;
 };
 
@@ -88,6 +89,8 @@ function killGroup(pid: number, signal: NodeJS.Signals): void {
 export class JobHost {
   readonly db: Db;
   readonly running = new Map<number, Running>();
+  /** The log copies of the jobs this host runs. */
+  readonly logs = new JobLogs();
   /** Ended jobs whose end could not be recorded, with the claim number of their lease: every tick records them again, so their rows reach a final state. */
   readonly unrecorded = new Map<number, { e: PoolEnd; epoch: number }>();
   /** This process as the holder of its jobs' leases (src/build/holder.ts). */
@@ -170,7 +173,7 @@ export class JobHost {
 
   /** The new log lines of every running job, in one write (each job at most every JOB_LOG_FLUSH_MS). */
   async copyRunningLogs(): Promise<void> {
-    await section("logs", () => copyLogs(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
+    await section("logs", () => this.logs.copy(this.db, [...this.running.values()].map((r) => r.logCopy))).catch((e: Error) => this.o.log(`job logs not stored: ${e.message}`));
   }
 
   async checkRunning(states: RunningState[]): Promise<void> {
@@ -263,7 +266,7 @@ export class JobHost {
             this.o.log(`job ${id}: end not recorded: ${(err as Error).message}`);
           })
           // After the end is recorded (or not): resumeJob and the deadline notes append to the file first.
-          .then(() => copyLogs(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
+          .then(() => this.logs.copy(this.db, [logCopy], true).catch((err: Error) => this.o.log(`job ${id}: log not stored: ${err.message}`)))
           .finally(() => {
             this.running.delete(id);
             resolve();
@@ -282,7 +285,8 @@ export class JobHost {
       proc = { pid: started.pid, mode, term: () => pool.stop(id), kill: () => pool.kill(id), abandon: () => {} };
     } else if (mode === "inproc") {
       // The job's end is recorded once: at its run's end, or at a kill, which cuts its scope (its database and GitHub access
-      // throw from then on) and does not wait for its step, which may never yield.
+      // throw from then on) and does not wait for its step, which may never yield. The cut also starts the settle watch (job-run.ts),
+      // so a step that never yields still reaches `onStuck` after `settleMs`.
       let once = false;
       const end = (e: PoolEnd): void => { if (!once) { once = true; ended(e); } };
       const run = section("inproc-start", () => runScopedJob({ db: this.db, id, lease: { holder: this.holder, epoch }, logPath, deadlineMin, step: stepName, ...(this.o.settleMs !== undefined && { settleMs: this.o.settleMs }), onStuck: (j) => this.o.onStuck?.(j) }));
@@ -331,7 +335,11 @@ export class JobHost {
       closeSync(fd);
     }
     niceChild(child, this.o.log);
-    if (viaRunner) forwardListens(this.db, child);
+    if (viaRunner) {
+      forwardListens(this.db, child);
+      // The job's per-path rows come over the same channel as it ends (src/runner/exec.ts); this process writes them.
+      receivePaths(child);
+    }
     return child;
   }
 
@@ -391,7 +399,8 @@ export class JobHost {
 
   /**
    * Stops every running job (SIGTERM, then SIGKILL after the grace time) and waits for them; each unfinished job is queued to resume
-   * (endJob). Then the pool closes and the ends not recorded yet are tried once more.
+   * (endJob). Their ends are recorded before the pool closes, which can take a worker's after-commit settle (HOST_CLOSE_MS) and
+   * must not hold them back past the runner's stop time; then the pool closes and the ends not recorded yet are tried once more.
    */
   async stop(): Promise<void> {
     this.stopping = true;
@@ -400,6 +409,7 @@ export class JobHost {
     await cancels.run();
     await this.idle();
     clearInterval(timer);
+    await this.recordEnds();
     await this.pool?.close();
     await this.recordEnds();
     this.stopRenewing();

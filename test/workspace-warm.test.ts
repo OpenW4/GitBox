@@ -20,6 +20,7 @@ import { setGateWorkflow } from "../src/build/gate-settings.ts";
 import { PREPARE_RETRY_MS, PREPARE_TRIES, WARM_FULL_MARK_MS, WARM_NODE_TRIES, WARM_PLACE_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
 import { LAYOUT_CI, WARM_CHANGED_FILES, warmOf, workspaceEnvHash } from "../src/build/workspace-layout.ts";
 import { WS_POD_PATH } from "../src/build/workspace.ts";
+import { reloadRepoOwners } from "../src/repos.ts";
 import { createWorkspace, endWorkspace, getWorkspace } from "../src/build/workspaces.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { STATUS_DATA_KEY, STATUS_LABEL } from "../src/warm/sync-agent.ts";
@@ -32,6 +33,7 @@ const db = await connectDb(join(dir, "ws.db"));
 const REPO = "photocraft";
 await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, owner, visibility) VALUES ('${REPO}', 'storytold', 'public') ON CONFLICT DO NOTHING;
   INSERT INTO build_sizes (repo, memory_request_bytes, memory_limit_bytes, updated_at, reason, warm_target) VALUES ('${REPO}', 1, 2, '2026-01-01T00:00:00Z', 'op', 'pvc')`);
+await reloadRepoOwners(db);
 after(async () => {
   await db.close();
   rmSync(dir, { recursive: true, force: true });

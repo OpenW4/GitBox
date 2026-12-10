@@ -1,10 +1,10 @@
-// `repos` rows for tests. Every row names its owner (the column has no default); a row the tracked-repo seed of an app
-// database already made (src/db/owners-explicit.ts) is updated rather than refused.
+// `repos` rows for tests. Every row names its owner (the column has no default); a row that already exists is updated
+// rather than refused.
 import { loadOwners } from "../../src/owners.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { Db } from "./raw-db.ts";
 
-/** The owner of the repos tests insert without naming one: the seed's owner. */
+/** The owner of the repos tests insert without naming one. */
 export const TEST_OWNER = "storytold";
 
 type RepoInsert = {

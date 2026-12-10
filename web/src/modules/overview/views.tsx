@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { t, tk } from "../../../../src/i18n/index.ts";
 import { useQuery } from "../../api/client";
-import type { MonitorFinding, MonitorResponse, MonitorUnread, OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
+import type { OverviewCount, OverviewOldest, OverviewRebuildReason, OverviewResponse, OverviewSlots, OverviewWaitKind } from "../../api/v2";
 import { num, span } from "../../lib/format";
 import type { ViewProps } from "../../registry/types";
 import { Pending } from "../../ui/atoms/Pending";
@@ -16,8 +16,6 @@ import { Page } from "../../ui/organisms/Page";
 import { Columns, type Column } from "../progress/charts";
 
 const POLL_MS = 15_000;
-/** The monitor reads a day of rows: once a minute. */
-const MONITOR_POLL_MS = 60_000;
 const OURS = "var(--st-c1)";
 const OTHERS = "rgb(var(--st-fg-rgb) / 0.35)";
 
@@ -184,7 +182,7 @@ function Throughput({ d }: { d: OverviewResponse["throughput"] }) {
 
 function Trains({ trains, waitMinutes }: { trains: OverviewResponse["train"]; waitMinutes: number }) {
   return (
-    <Block title={t("Merge trains")}>
+    <Block title={t("Landing queues")}>
       {trains.length === 0 && <Note>{t("Nothing is queued to merge.")}</Note>}
       {trains.map((r) => (
         <div key={r.repo} className="mb-4 last:mb-0">
@@ -290,84 +288,12 @@ function Service({ s }: { s: OverviewResponse["service"] }) {
   );
 }
 
-/** One finding: its key and rule, impact, age, first and last seen, the newest evidence with links, and the findings it causes under it. */
-function Finding({ f }: { f: MonitorFinding }) {
-  return (
-    <li className="border-b border-line py-2 last:border-b-0">
-      <div className="flex flex-wrap items-baseline gap-x-2">
-        {f.link ? <Link to={f.link} className="code font-semibold text-accent-ink underline-offset-2 hover:underline">{f.key}</Link> : <span className="code font-semibold">{f.key}</span>}
-        <span className="text-xs text-ink/60">{t("impact {n} · {b} blocked · for {age}", { n: num(f.impact), b: num(f.blockedCount), age: span(f.ageMs) })}</span>
-      </div>
-      <div className="text-xs text-ink/60">{f.rule}</div>
-      <div className="text-xs text-ink/60">
-        {t("first seen")} <TimeAgo iso={f.firstSeen} /> · {t("last seen")} <TimeAgo iso={f.lastSeen} /> · {t("{n} seen", { n: num(f.count) })}
-      </div>
-      <ul className="mt-1 flex flex-col gap-0.5 text-sm">
-        {f.evidence.slice(0, 3).map((e) => (
-          <li key={e.id} className="min-w-0 break-words">
-            {e.link ? <Link to={e.link} className="code text-accent-ink underline-offset-2 hover:underline">{e.id}</Link> : <span className="code">{e.id}</span>} <span className="text-ink/75">{e.note}</span>
-          </li>
-        ))}
-      </ul>
-      {f.folded.length > 0 && (
-        <ul aria-label={t("Caused by {key}", { key: f.key })} className="ml-4 mt-1 border-l border-line pl-3">
-          {f.folded.map((x) => <Finding key={x.key} f={x} />)}
-        </ul>
-      )}
-    </li>
-  );
-}
-
-const UNREAD_LABEL: Record<MonitorUnread, string> = { records: tk("stall, rate, question and train records"), health: tk("health checks"), "runner-waits": tk("Task Runner waits") };
-
-/** The monitor (GET /api/v2/monitor): the current problems ranked by impact, each repo's train line and, for staff, capacity. */
-function Monitor({ m, error }: { m: MonitorResponse | undefined; error: Error | null | undefined }) {
-  return (
-    <Block title={t("Monitor")} aside={t("ranked by items blocked × time")} className="lg:col-span-2 2xl:col-span-3">
-      {error && <p role="alert" className="text-sm text-bad">{t("Could not load the monitor: {error}", { error: error.message })}</p>}
-      {!m ? (error ? null : <Note>{t("Loading.")}</Note>) : (
-        <>
-          {m.unread.length > 0 && <p role="status" className="text-sm text-bad">{t("Not read, so problems may be missing: {what}", { what: m.unread.map((u) => t(UNREAD_LABEL[u])).join(", ") })}</p>}
-          {m.findings.length === 0 ? (m.unread.length === 0 && <Note>{t("No problems right now.")}</Note>) : <ul className="flex flex-col">{m.findings.map((f) => <Finding key={f.key} f={f} />)}</ul>}
-          {m.trains.length > 0 && (
-            <>
-              <Sub>{t("Merge trains")}</Sub>
-              <Facts>
-                {m.trains.map((r) => (
-                  <Row key={r.repo} label={<Link to={r.link} className="text-accent-ink underline-offset-2 hover:underline">{r.repo}</Link>}
-                    sub={<>{t("last landing")} {r.lastLanding ? <TimeAgo iso={r.lastLanding} /> : t("none in 7 days")}{r.oldestRed && <> · {t("oldest red car since")} <TimeAgo iso={r.oldestRed} /></>}</>}>
-                    <span className="num font-semibold">{t("{n} cars · {e} ejected in 24 hours", { n: num(r.cars), e: num(r.ejections) })}</span>
-                  </Row>
-                ))}
-              </Facts>
-            </>
-          )}
-          {m.capacity && (
-            <>
-              <Sub>{t("Capacity")}</Sub>
-              <Facts>
-                <Row label={t("Task Runners · call slots in use")}><span className="num font-semibold">{t("{r} · {busy} of {total}", { r: num(m.capacity.runners), busy: num(m.capacity.slots.busy), total: num(m.capacity.slots.total) })}</span></Row>
-                <Row label={t("Model calls waiting for a slot")} sub={m.capacity.oldestWait ? <>{t("oldest since")} <TimeAgo iso={m.capacity.oldestWait} /></> : undefined}><span className="num font-semibold">{num(m.capacity.waiting)}</span></Row>
-                <Row label={t("Build pods · workspace pods in use")}>
-                  <span className="num font-semibold">{t("{b} of {bs} · {w} of {ws}", { b: num(m.capacity.buildPods.inUse), bs: num(m.capacity.buildPods.slots), w: num(m.capacity.workspacePods.inUse), ws: num(m.capacity.workspacePods.slots) })}</span>
-                </Row>
-              </Facts>
-            </>
-          )}
-        </>
-      )}
-    </Block>
-  );
-}
-
 export function OverviewView(_: ViewProps) {
   const { data: d, error } = useQuery("v2:overview", (a) => a.v2.overview(), { pollMs: POLL_MS });
-  const { data: m, error: monitorError } = useQuery("v2:monitor", (a) => a.v2.monitor(), { pollMs: MONITOR_POLL_MS });
   if (!d) return <Pending error={error} />;
   return (
     <Page title={t("Overview")}>
       <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2 2xl:grid-cols-3">
-        <Monitor m={m} error={monitorError} />
         <Capacity c={d.capacity} />
         <Flow f={d.flow} />
         <Throughput d={d.throughput} />

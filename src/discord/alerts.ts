@@ -5,7 +5,7 @@
 import { loadAccess, loadPermissionsOfLogins, permKey, readsUseApp, isWrite, savePermissions, type PermEntry } from "../data/access/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { addSentAlerts, loadAlertOptIns, loadAlertState, pruneSentAlerts, removeAlertOptIns, saveAlertOptIn } from "../data/discord/index.ts";
-import { openQuestionsFor } from "../data/item/index.ts";
+import { openQuestionsForMany } from "../data/item/index.ts";
 import { loadShown } from "../data/mirror/index.ts";
 import type { Role } from "../dash/types.ts";
 import { t } from "../i18n/index.ts";
@@ -96,8 +96,8 @@ export const alertsOn = async (db: Db, keys: DiscordKeys, userId: string): Promi
 export function buildQuestionMessage(q: Question, title: string, baseUrl: string | null): string {
   const item = `${soft(q.item.repo, 60)}#${q.item.number}`;
   const lines = [`**${item}** ${soft(title, 120)}`, soft(q.text, 600)];
-  if (q.recommendation.length) {
-    lines.push(soft(t("A yes runs: {commands}.", { commands: commandsText(q.recommendation) }), 300));
+  if (q.recommendation.length || (q.cause.kind === "cannot" && q.cause.carry)) {
+    lines.push(soft(q.recommendation.length ? t("A yes runs: {commands}.", { commands: commandsText(q.recommendation) }) : t("A yes carries it to a pull request of AutoCraft's own."), 300));
     lines.push(t("Answer with /autocraft do, for example: yes {ref}", { ref: item }));
   } else {
     lines.push(t("Answer with /autocraft do and what to do, for example: hold {ref}", { ref: item }));
@@ -208,7 +208,7 @@ export class Alerts {
     ]));
     const logins = [...new Set(state.alerters.map((a) => a.login))];
     const asked = new Map<string, Question[]>();
-    for (const login of logins) asked.set(login, (await openQuestionsFor(db, login)).filter((q) => q.askedAt > since && tracked.has(q.item.repo)));
+    for (const [login, open] of await openQuestionsForMany(db, logins)) asked.set(login, open.filter((q) => q.askedAt > since && tracked.has(q.item.repo)));
     const rows = [...new Map([...asked.values()].flat().map((q) => [q.id, q])).values()];
     const [access, permRows, shown] = await db.together(() => Promise.all([
       loadAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((q) => q.item)),

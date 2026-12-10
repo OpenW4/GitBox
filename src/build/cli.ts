@@ -8,7 +8,6 @@ import type { CacheReport, EnvKind, KubeSettings } from "../../web/src/api/types
 import { envVar } from "../env.ts";
 import { addWorkspaceCalls, claimSession, loadCheckpoint, loadRepoToolchains, loadSessions, loadToolCalls, loadWorkspaceCalls, loadWorkspacePage, loadWorkspaces, patchSessions } from "../data/build/index.ts";
 import { loadTrackedRepos, readConfig, saveSettings, SETTINGS } from "../data/control/index.ts";
-import { loadRepos } from "../data/mirror/index.ts";
 import { loadCallReply } from "../data/runners/index.ts";
 import { warmLineText } from "./warm-status.ts";
 import { cacheReport } from "./caches.ts";
@@ -25,6 +24,7 @@ import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_IN
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { nodePlan } from "../worker/node.ts";
 import { isNodeToolchain, repoToolchain, repoToolchains, setRepoToolchain } from "./toolchain-choice.ts";
+import { setSourceMaxMib, sourceLimit, type SourceLimit } from "./source-limit.ts";
 import { WorkspaceSession } from "./workspace-tools.ts";
 import { LAYOUT_CI, warmOf } from "./workspace-layout.ts";
 import { listHelpers } from "../remote/helpers.ts";
@@ -43,6 +43,7 @@ const USAGE = `usage: autocraft-server envs list
            --workspace-ephemeral-request Q --workspace-ephemeral-limit Q --workspace-storage Q --sccache-url URL|none
            --crate-mirror IP|none  --display yes|no  --warm-writer yes|no --cache-write-url URL|none --writer-secret NAME|none --signing-secret NAME|none
            --capacity cluster|fixed --priority-class NAME|auto --node-reserve-cpu Q --node-reserve-memory Q --max-pod-memory Q
+           --workspace-priority craft|cluster-default   (cluster-default: workspaces and their session pods name no priority class)
            --postgres-image REF|none   (the Postgres server a step with @postgres runs beside; none: no such step runs here)
        autocraft-server envs rotate-key <id> (--out FILE | --print)
        autocraft-server envs warm-repos [add|exclude|remove <owner/name>]   (repos the warm producer builds: every pipeline repo once a publish was trimmed; add and exclude override, remove undoes either)
@@ -55,6 +56,8 @@ const USAGE = `usage: autocraft-server envs list
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
        autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
+       autocraft-server envs source-max [<MiB>|default] [--repo <repo>]   (the largest source tree a workspace is seeded with and a build
+         pod unpacks; with --repo the repo's own limit, default: the instance's applies. A write re-checks the items it holds)
        autocraft-server tasks list [--state S] [--env ID] [--repo NAME] [--limit N]
        autocraft-server tasks show <id>
        autocraft-server tasks cancel <id>
@@ -134,7 +137,7 @@ const POD_OPTIONS: Record<string, keyof KubeSettings> = {
   "workspace-ephemeral-limit": "workspaceEphemeralLimit", "workspace-storage": "workspaceStorage", "sccache-url": "sccacheUrl",
   "crate-mirror": "crateMirror", "warm-writer": "warmWriter", display: "display", "cache-write-url": "cacheWriteUrl", "writer-secret": "writerSecret", "signing-secret": "signingSecret",
   capacity: "capacity", "priority-class": "priorityClassName", "node-reserve-cpu": "nodeReserveCpu", "node-reserve-memory": "nodeReserveMemory", "max-pod-memory": "maxPodMemory",
-  "postgres-image": "postgresImage",
+  "workspace-priority": "workspacePriority", "postgres-image": "postgresImage",
 };
 const NULLABLE = new Set<keyof KubeSettings>(["runtimeClassName", "sccacheUrl", "crateMirror", "cacheWriteUrl", "writerSecret", "signingSecret", "postgresImage"]);
 
@@ -146,6 +149,7 @@ function podSettings(opt: Map<string, string>, current: KubeSettings | null): Pa
     const v = opt.get(name)!;
     if ((key === "warmWriter" || key === "display") && v !== "yes" && v !== "no") die(`--${name} must be yes or no`);
     if (key === "priorityClassName" && v === "none") die("--priority-class takes a priority class name, or auto for each build pod's own class");
+    if (key === "workspacePriority" && v !== "craft" && v !== "cluster-default") die("--workspace-priority must be craft or cluster-default");
     out[key] = key === "deadlineSec" || key === "maxStepSec" || key === "testTargetSec" || key === "testCpuMax" || key === "workspaceSlots" ? Number(v) : key === "warmWriter" || key === "display" ? v === "yes"
       : (key === "image" && v === "runner") || (key === "priorityClassName" && v === "auto") || (NULLABLE.has(key) && v === "none") ? null : v;
   }
@@ -161,7 +165,7 @@ function podSettings(opt: Map<string, string>, current: KubeSettings | null): Pa
 
 const settingsLine = (s: KubeSettings): string =>
   `namespace ${s.namespace}, image ${s.image ?? "the runner's own"}, toolchains ${Object.entries(s.toolchainImages).map(([t, i]) => `${t}=${i}`).join(" ") || "none"}, ` +
-  `capacity ${s.capacity}${s.capacity === "cluster" ? ` (node reserve cpu ${s.nodeReserveCpu}, memory ${s.nodeReserveMemory})` : ""}, priority class ${s.priorityClassName ?? "automatic"}, ` +
+  `capacity ${s.capacity}${s.capacity === "cluster" ? ` (node reserve cpu ${s.nodeReserveCpu}, memory ${s.nodeReserveMemory})` : ""}, priority class ${s.priorityClassName ?? "automatic"}, workspace priority ${s.workspacePriority}, ` +
   `step cpu ${s.cpuRequest}/${s.cpuLimit}, memory ${s.memoryRequest}/${s.memoryLimit} (at most ${s.maxPodMemory}), ephemeral ${s.ephemeralRequest}/${s.ephemeralLimit}, volume ${s.storage} (${s.storageClass}), ` +
   `deadline ${s.deadlineSec} s, step limit ${s.maxStepSec} s, test target ${s.testTargetSec} s (at most ${s.testCpuMax} cores)${s.runtimeClassName ? `, runtime class ${s.runtimeClassName}` : ""}, ` +
   `workspaces ${s.workspaceSlots} (cpu ${s.workspaceCpuRequest}/${s.workspaceCpuLimit}, memory ${s.workspaceMemoryRequest}/${s.workspaceMemoryLimit}, ` +
@@ -268,6 +272,19 @@ async function envs(args: string[]): Promise<void> {
     try { v = await setRepoToolchain(db, repo, name, "cli"); } catch (e) { die((e as Error).message); }
     const c = await repoToolchain(db, repo);
     console.log(`${repo}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
+  } else if (sub === "source-max") {
+    const { pos, opt } = options(rest);
+    const repo = opt.get("repo") ?? null;
+    if (pos.length > 1 || [...opt.keys()].some((k) => k !== "repo")) die(USAGE);
+    const v = pos[0];
+    if (v !== undefined && v !== "default" && !/^\d+$/.test(v)) die("give the limit as a whole number of MiB, or default");
+    let limit: SourceLimit | null = null;
+    try {
+      limit = v !== undefined ? await setSourceMaxMib(db, repo, v === "default" ? null : Number(v), "cli") : repo !== null ? await sourceLimit(db, repo) : null;
+    } catch (e) { die((e as Error).message); }
+    const instance = (await readConfig(db, [SETTINGS.sourceMaxMib.name])).sourceMaxMib;
+    console.log(`${SETTINGS.sourceMaxMib.name} ${instance} MiB`);
+    if (repo !== null && limit) console.log(`${repo}: ${limit.bytes / 1024 ** 2} MiB (from ${limit.setting})`);
   } else if (sub === "warm-interval") {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
@@ -447,8 +464,6 @@ async function enqueueTest(db: Db, args: string[]): Promise<void> {
   if (!os || !repo || !sha) die(USAGE);
   if (!OS.includes(os)) die(`--env-requires must be one of ${OS.join(", ")}`);
   if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
-  const vis = (await loadRepos(db, { names: [repo], all: true })).get(repo)?.visibility;
-  if (vis?.toLowerCase() !== "public") die(`${repo} is not public; workers fetch source anonymously`);
   const build = opt.has("build");
   const tc = build ? await repoToolchain(db, repo) : null;
   const id = await run(async () => await createTask(db, {
@@ -625,7 +640,7 @@ async function parkWaits(db: Db, args: string[]): Promise<void> {
 }
 
 export const commands = {
-  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto", run: async (args: string[]) => await envs(args) },
+  envs: { summary: "build environments: list | add <id> | set <id> | rotate-key <id> | warm-repos | warm-interval [<minutes>] | gate-workflow | ext-checkouts | caches | toolchains | toolchain <repo> <name>|auto | source-max [<MiB>|default] [--repo <repo>]", run: async (args: string[]) => await envs(args) },
   tasks: { summary: "build tasks: list | show <id> | cancel <id> | mem | sizes list|set|clear | enqueue-test", run: async (args: string[]) => await tasks(args) },
   workspace: { summary: "workspace pods: start <repo> <sha> | list | show <id> | run <id> -- <cmd> | tool <id> <tool> <json> | try <repo> <sha> | end <id> | park-waits [on|off]", run: async (args: string[]) => await workspace(args) },
 };

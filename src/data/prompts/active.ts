@@ -4,7 +4,7 @@
 // ensurePrompts before it renders a prompt, so a save reaches the next call in any of them.
 import type { Db, Subscription } from "../../db/index.ts";
 import { BASE_SCOPE, GUIDANCE_PROMPT_ID, setPromptSource } from "../../prompts/index.ts";
-import { loadActive } from "./revisions.ts";
+import { activeOf, loadActive } from "./revisions.ts";
 import type { PromptRevision } from "./types.ts";
 
 const SAFETY_MS = 10_000;
@@ -125,6 +125,29 @@ export async function ensurePrompts(db: Db): Promise<void> {
   const c = cacheFor(db);
   if (fresh(c)) return;
   await (c.inflight ??= refresh(c).finally(() => { c.inflight = null; }));
+}
+
+/** What a statement read for promptsRead: when it started and the notifications counted by then (Postgres). */
+export type PromptsRead = { held: number | null; startedAt: number; invalidations: number };
+
+/**
+ * What a statement that also brings the cache up to date reads for it, where ensurePrompts would read now: the active rows
+ * (activeQuery) and the `prompts` counter, the rows only when the counter is not `held`, the one the rows held were read at (null:
+ * none held, and always on Postgres). Undefined when ensurePrompts would read nothing (Postgres between notifications) or a read of
+ * its own is under way.
+ */
+export function promptsRead(db: Db): PromptsRead | undefined {
+  const c = cacheFor(db);
+  if (c.inflight || fresh(c)) return undefined;
+  return { held: db.dialect === "postgres" ? null : c.held?.seq ?? null, startedAt: Date.now(), invalidations: c.invalidations };
+}
+
+/** Keeps what a statement read for promptsRead `read`: the counter and the active rows, or null rows when the counter had not moved. */
+export function holdPrompts(db: Db, read: PromptsRead, seq: number, rows: readonly Record<string, unknown>[] | null): void {
+  const c = cacheFor(db);
+  if (rows === null) return;
+  if (db.dialect === "postgres") hold(c, activeOf(rows), null, read.invalidations === c.invalidations ? read.startedAt : 0);
+  else if (c.held?.seq !== seq) hold(c, activeOf(rows), seq, 0);
 }
 
 /**

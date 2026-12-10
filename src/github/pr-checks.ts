@@ -1,17 +1,17 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
-import { MERGE_CHECK_NAME } from "../item/contract.ts";
+import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
+import { optionalChecks } from "../optional-checks.ts";
 import type { Querier } from "../mirror.ts";
-import { overallsAt, type Suite } from "../merge/ci-approval.ts";
+import { overallsFrom, type Suite } from "../merge/ci-approval.ts";
 import type { Db } from "../db/index.ts";
 import { loadPrHeadFailures, loadRunApprovals, recordRuns } from "../data/merge/index.ts";
 import { learnFlakes, passedChecks, passedSince, testsOf } from "../merge/flakes.ts";
 import { githubIdentity } from "../github/identity.ts";
 import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 
-/** PRs per query: 100 check contexts each keeps a query well under GitHub's node limit. */
-export const CHECKS_PER_QUERY = 40;
+export { CHECKS_PER_QUERY };
 /** Check contexts read per PR head: a reading with this many may lack some. */
 const CONTEXTS_READ = 100;
 
@@ -277,13 +277,20 @@ export async function checksOf(db: Db, repo: string, number: number): Promise<St
   return (await checksOfAll(db, [{ repo, number }])).get(`${repo}#${number}`);
 }
 
-export type StoredChecks = { head_oid: string; overall: Overall; mergeable: string | null; maintainer_can_modify: number | null };
+/** `failing`: the names of the checks stored as failed (none for an older row that kept no check names). */
+export type StoredChecks = { head_oid: string; overall: Overall; mergeable: string | null; maintainer_can_modify: number | null; failing: string[] };
 
-/** checksOf for many PRs, by `repo#number`, in two waves whatever their number; a PR without stored checks has no entry. */
+/**
+ * checksOf for many PRs, by `repo#number`, in one wave whatever their number (the checks rows, the runs waiting for approval and the
+ * repos' optional checks); a PR without stored checks has no entry.
+ */
 export async function checksOfAll(db: Db, refs: readonly { repo: string; number: number }[]): Promise<Map<string, StoredChecks>> {
   if (!refs.length) return new Map();
-  const rows = await loadChecks(db, [...refs]);
+  const repos = [...new Set(refs.map((r) => r.repo))];
+  const [rows, runs, optional] = await db.together(() => Promise.all([
+    loadChecks(db, [...refs]), loadRunApprovals(db, [...refs]), Promise.all(repos.map(async (repo) => [repo, await optionalChecks(db, repo)] as const)),
+  ]));
   const found = refs.flatMap((ref) => { const r = rows.get(`${ref.repo}#${ref.number}`); return r ? [{ ...ref, r }] : []; });
-  const overall = await overallsAt(db, found.map(({ repo, number, r }) => ({ repo, number, head: r.head_oid, overall: r.overall })));
-  return new Map(found.map(({ repo, number, r }) => [`${repo}#${number}`, { head_oid: r.head_oid, overall: overall.get(`${repo}#${number}`) as Overall, mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify }]));
+  const overall = overallsFrom(found.map(({ repo, number, r }) => ({ repo, number, head: r.head_oid, overall: r.overall })), { checks: rows, optional: new Map(optional), runs });
+  return new Map(found.map(({ repo, number, r }) => [`${repo}#${number}`, { head_oid: r.head_oid, overall: overall.get(`${repo}#${number}`) as Overall, mergeable: r.mergeable, maintainer_can_modify: r.maintainer_can_modify, failing: parseStored(r.checks).filter((c) => c.state === "failure").map((c) => c.name) }]));
 }

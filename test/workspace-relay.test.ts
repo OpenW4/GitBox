@@ -10,7 +10,7 @@ import { allocation } from "../src/agents/call.ts";
 import { addLogin } from "../src/access.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { createHash } from "node:crypto";
-import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
+import { dependencyFetchDown, IMAGE_KEEP_MS, KEPT_IMAGES, pruneWorkspaceImages, QUEUED_LIMIT_MS, relayWorkspaceCall, STOPPED_STREAK, WorkspaceRows, WorkspaceServer, workspaceStopped, workspaceStoppedFor, type ToolSession } from "../src/build/workspace-relay.ts";
 import { WAIT_LIMIT } from "../src/build/workspace-tools.ts";
 import { WorkspaceInfraError } from "../src/build/workspaces.ts";
 import { calls, image } from "../src/dash/api/workspaces.ts";
@@ -21,7 +21,7 @@ import { connectDb } from "./helpers/raw-db.ts";
 import { awaitCall, claimCall, submitCall, type Caller } from "../src/remote/calls.ts";
 import { PROTOCOL_VERSION, type TaskBundle } from "../src/remote/protocol.ts";
 import { SCRATCH } from "./scratch.ts";
-import { loadWorkspacePass } from "../src/data/build/index.ts";
+import { claimQueuedCalls, loadWorkspacePass } from "../src/data/build/index.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
 import { putRepos } from "./helpers/repos.ts";
@@ -162,7 +162,8 @@ describe("workspace relay", async () => {
       }
       return await all(q, o);
     }) as typeof db.all);
-    const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls" }, { live: async () => true });
+    // Arguments the row keeps cut, so the claim writes twice.
+    const relayed = relayWorkspaceCall(db, s, "shell", { command: "ls", stdin: "x".repeat(5000) }, { live: async () => true });
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
     assert.ok(failed);
@@ -261,6 +262,35 @@ describe("workspace relay", async () => {
     await submitCall(db, s.secret, ok);
   });
 
+  test("every claimed call starts when the check for a read-only sibling fails on one of them", { timeout: 20_000 }, async () => {
+    const s = await session();
+    const at = new Date().toISOString();
+    for (let i = 0; i < 3; i++) await db.run(db.k.insertInto("workspace_calls").values({ workspace_id: s.ws, run_id: s.runId, tool: "shell", args: JSON.stringify({ command: `echo ${i}` }), state: "queued", created_at: at }));
+    const ran = new Map<number, boolean | undefined>();
+    const fake: ToolSession = {
+      call: async (_name, _args, row, o) => {
+        ran.set(row, o?.sibling);
+        await db.run(db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify({ text: "ran" }), finished_at: new Date().toISOString() }).where("id", "=", row));
+        return { text: "ran" };
+      },
+    };
+    const rows = new WorkspaceRows(db, s.ws, fake, "relay-test:1");
+    let checks = 0;
+    const check = (): boolean => {
+      if (++checks === 2) throw new Error("lock timeout");
+      return true;
+    };
+    await rows.serve(async (d) => await claimQueuedCalls(db, s.ws, s.id, "relay-test:1", d), () => s.id, check);
+    const ids = (await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).orderBy("id"))).map((r) => Number(r.id));
+    for (let i = 0; i < 200 && (ran.size < ids.length || rows.running); i++) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual([...ran.keys()].sort((a, b) => a - b), ids, "each claimed call ran once");
+    assert.equal(ran.get(ids[1]!), undefined, "the call whose check failed runs as the workspace's own call's");
+    assert.ok(ran.get(ids[0]!) && ran.get(ids[2]!), "the others run as a sibling's, as their checks said");
+    const left = await db.all(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws).where("state", "=", "running"));
+    assert.deepEqual(left, [], "no claimed call is left running");
+    await submitCall(db, s.secret, ok);
+  });
+
   test("a model call whose last tool calls the workspace's infrastructure failed has seen the workspace stop", { timeout: 20_000 }, async () => {
     const s = await session();
     let down = false;
@@ -280,12 +310,26 @@ describe("workspace relay", async () => {
     await waiting;
   });
 
-  test("a streak of tool calls whose exec never started is the cluster's failure, one with any other infrastructure failure the workspace's", () => {
+  test("a streak of infrastructure failures is the workspace's failure, also when every call's exec never started", () => {
     const row = (result: object) => ({ result: JSON.stringify(result) });
     const start = row({ text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
     const pod = row({ text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
-    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "cluster");
+    assert.equal(workspaceStopped(Array.from({ length: STOPPED_STREAK }, () => start))?.layer, "workspace");
     assert.equal(workspaceStopped([...Array.from({ length: STOPPED_STREAK - 1 }, () => start), pod])?.layer, "workspace");
+  });
+
+  test("fetch_dependencies calls that AutoCraft's infrastructure failed neither make nor break a workspace's stop streak", () => {
+    const row = (tool: string, result: object) => ({ tool, result: JSON.stringify(result) });
+    const pod = row("shell", { text: "failed: workspace 3: its pod is not running", isError: true, infra: true });
+    const start = row("shell", { text: "failed: workspace exec could not start: connect timed out", isError: true, infra: true, layer: "cluster", start: "exec" });
+    const mirror = row("fetch_dependencies", { text: "failed: the crate mirror did not accept connections", isError: true, infra: true, layer: "network" });
+    const fetched = row("fetch_dependencies", { text: "cargo fetch finished in 3 s through the crate mirror." });
+    const streak = <T>(r: T, n = STOPPED_STREAK) => Array.from({ length: n }, () => r);
+    assert.deepEqual(workspaceStopped([pod, mirror, ...streak(pod, STOPPED_STREAK - 1)]), { text: "failed: workspace 3: its pod is not running", layer: "workspace" }, "a mirror failure inside the streak");
+    assert.equal(workspaceStopped([start, mirror, ...streak(start, STOPPED_STREAK - 1)])?.layer, "workspace");
+    assert.equal(workspaceStopped(streak(mirror)), null, "mirror failures alone are the fetch's");
+    assert.equal(workspaceStopped([pod, ...streak(mirror, STOPPED_STREAK - 1)]), null, "too few other failures");
+    assert.equal(workspaceStopped([...streak(pod, STOPPED_STREAK - 1), fetched, pod]), null, "a fetch that worked breaks the streak");
   });
 
   test("a claimed call with no result by its deadline is answered with an error, and the workspace's next call gets its result", { timeout: 20_000 }, async (t) => {

@@ -71,6 +71,10 @@ test("commands send their tool with their arguments", async () => {
       const r = await cli(url, args);
       assert.equal(r.code, 0, `${args.join(" ")}: ${r.err}`);
     }
+    // monitor --json asks the tool for its JSON and prints that text alone, without the MCP result around it.
+    const mj = await cli(url, ["monitor", "--json"]);
+    assert.equal(mj.code, 0, mj.err);
+    assert.equal(mj.out.trim(), "ok");
     rmSync(file);
     assert.deepEqual(calls, [
       { name: "list_merge_queue", arguments: { repo: "photocraft" } },
@@ -84,11 +88,12 @@ test("commands send their tool with their arguments", async () => {
       { name: "run_skill", arguments: { item: "photocraft#12", skill: "fix-up", parts: [1, 3], approveMerge: true, instructions: "merge main first" } },
       // Each word after the workspace is one whole command line, commas included.
       { name: "workspace_build", arguments: { files: ["shots/*.png"], workspace: 7, steps: ["cargo build -p a,b", "cargo test"] } },
+      { name: "monitor", arguments: { format: "json" } },
     ]);
     // A tool the credential lacks gets one line.
     tools = [...TOOLS];
     assert.equal((await cli(url, ["queue", "nope"])).code, 2);
-    assert.equal(calls.length, 10);
+    assert.equal(calls.length, 11);
     // A missing argument says what is missing, the usage, and the way back.
     tools = [...WORKFLOW_READ_TOOLS];
     const m = await cli(url, ["item"]);
@@ -104,7 +109,7 @@ test("commands send their tool with their arguments", async () => {
     const bad = await cli(url, ["skill", "photocraft#12", "deploy"]);
     assert.equal(bad.code, 2);
     assert.match(bad.err, /`autocraft skill <item>` lists the skills/);
-    assert.equal(calls.length, 10);
+    assert.equal(calls.length, 11);
   } finally { server.close(); }
 });
 

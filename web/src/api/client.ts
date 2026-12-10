@@ -2,7 +2,7 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse, MonitorResponse } from "./v2";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
 import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
 import type {
   DownloadsReport,
@@ -119,10 +119,8 @@ export interface Api {
     statsCost(days: number): Promise<CostResponse>;
     /** Model calls per step per hour (24h) or day (7d). */
     statsRates(window: "24h" | "7d"): Promise<RatesResponse>;
-    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, merge trains, queues and service. */
+    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, landing queues, other queues and service. */
     overview(): Promise<OverviewResponse>;
-    /** What is wrong right now and where: the current problems ranked by impact, each repo's train line and, for staff, capacity. */
-    monitor(q?: { repo?: string; since?: string }): Promise<MonitorResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
   };
@@ -199,6 +197,8 @@ export interface Api {
     setRole(login: string, role: Role): Promise<AccessOverview>;
     revokeSession(id: number): Promise<AccessOverview>;
     revokeToken(id: number): Promise<AccessOverview>;
+    /** Sets an operator's limits for one login's agents; null clears one (the instance setting applies), a field left out stays. */
+    setLimits(login: string, limits: { workspaces?: number | null; builds?: number | null }): Promise<AccessOverview>;
     audit(filter: AuditFilter): Promise<AuditPage>;
   };
   /** Operator only. */
@@ -222,6 +222,11 @@ export interface Api {
   discord: {
     setup(): Promise<DiscordSetup>;
     setChannel(channelId: string, watched: boolean): Promise<DiscordSetup>;
+    setChannelReview(channelId: string, review: boolean): Promise<DiscordSetup>;
+    /** Allows or stops `/autocraft runner` (connecting restricted Task Runners) in a channel. */
+    setChannelRunner(channelId: string, runner: boolean): Promise<DiscordSetup>;
+    /** Sets the roles of a server that allow connecting a restricted Task Runner (none: nobody can). */
+    setRunnerRoles(guildId: string, roleIds: string[]): Promise<DiscordSetup>;
     setChannelRepo(channelId: string, repo: string | null): Promise<DiscordSetup>;
     setContact(contact: string): Promise<DiscordSetup>;
     setReact(on: boolean): Promise<DiscordSetup>;
@@ -259,7 +264,7 @@ export interface Api {
     /** Operator only: lets every item now held for the author through. */
     releaseAuthor(author: string): Promise<{ released: number }>;
     setOutsideLimits(input: Partial<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>): Promise<Pick<OutsideState, "prsPerDay" | "issuesPerDay" | "surgePerHour">>;
-    /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit. */
+    /** Operator only: clears the warning about jobs of a step the runner stopped for running past their limit, or that ended at the crash limit. */
     ackDeadline(step: string): Promise<{ ok: true }>;
   };
 

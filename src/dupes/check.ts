@@ -2,6 +2,7 @@
 // pairs Jev is not sure about, and for every pair while Jev is unavailable.
 import { loadLiveConfig } from "../data/control/index.ts";
 import { poolRoom, repoBatches } from "../agents/call.ts";
+import { inRound } from "../agents/runs.ts";
 import { jevAvailable } from "../agents/jev.ts";
 import { askClaude, pool } from "../classify/run.ts";
 import { jevRequestHash, runModelStep } from "../agents/step.ts";
@@ -14,12 +15,16 @@ import { loadItems } from "../data/mirror/index.ts";
 import { ensurePrompts } from "../data/prompts/index.ts";
 import { savePairVerdicts, type PairKey, type PairVerdictPut } from "../data/triage/index.ts";
 import type { Db } from "../db/index.ts";
+import { hasConnectionLost, isConflict, isConnectionLost, isLockTimeout, isStatementTimeout } from "../db/errors.ts";
+import { isFenced } from "../db/fence.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
 
 /** The two items of a pair, as its call names them. */
 const pairRefs = (p: DupePair): { repo: string; number: number }[] => [{ repo: p.repo, number: p.a.number }, { repo: p.repo, number: p.b.number }];
 
 const HAIKU = CLAUDE_PROMPTS["dupes.haiku"];
+/** Jev requests whose answers are stored in one write while the requests run. */
+const SAVE_EVERY = 50;
 
 export type { PairKey };
 
@@ -72,6 +77,14 @@ export type CheckOptions = {
 export type CheckCounts = { checked: number; jev: number; haiku: number; haikuAlone: number; verdicts: Record<string, number>; unanswered: number };
 
 type Verdicted = { key: PairKey; jev: number | null; haiku: PairVerdict | null; verdict: PairVerdict };
+
+/**
+ * Whether a failed store failed for the whole write rather than for one of its rows: a lock, statement or answer that timed out,
+ * a conflict, a lost connection or a fenced writer. Writing each entry again on its own would fail each the same way, after
+ * the same wait.
+ */
+const failsWhole = (e: unknown): boolean =>
+  isLockTimeout(e) || isConflict(e) || hasConnectionLost(e) || isConnectionLost(e) || isStatementTimeout(e) || isFenced(e);
 
 /**
  * Stores the verdicts and the kept-answer changes in one write; the canonical item of each duplicate comes from one load of its
@@ -144,7 +157,11 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
    * more than one write: each waits on the job's one pool connection, and a queue of writes there outlasts any wait.
    */
   const writeQueued = async (): Promise<void> => {
-    /** Writes `group` in one store and resolves its callers. When the store fails, a lone entry's caller is rejected; a larger group is left for the caller to retry. */
+    /**
+     * Writes `group` in one store and resolves its callers; false when the store failed and the group is left for the caller to
+     * retry. A failed store rejects every caller at once when the group is a lone entry or the error fails the whole write
+     * (failsWhole).
+     */
     const writeGroup = async (group: typeof queued): Promise<boolean> => {
       const rows = group.flatMap((b) => b.rows);
       const settled = new Set(rows.map((r) => pairRef(r.key.repo, r.key.a, r.key.b)));
@@ -153,8 +170,9 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
       try {
         await store(db, rows, at, { drop, keep: unsettled.map((ref) => ({ ref, hash: kept.hashOf.get(ref)!, answer: JSON.stringify(jevP.get(ref)), at })) });
       } catch (e) {
-        if (group.length === 1) group[0]!.reject(e);
-        return false;
+        if (group.length > 1 && !failsWhole(e)) return false;
+        for (const b of group) b.reject(e);
+        return true;
       }
       for (const ref of drop) keep.delete(ref);
       for (const ref of unsettled) keep.add(ref);
@@ -165,9 +183,11 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
       for (const b of group) b.resolve();
       return true;
     };
-    while (queued.length) {
+    // While the Jev requests run, a write waits until SAVE_EVERY saves are queued.
+    while (queued.length && (!gathering || queued.length >= SAVE_EVERY)) {
       const batch = queued.splice(0);
-      // A failed batch is written again one entry at a time, so one bad row rejects only its own caller.
+      // A batch that failed for one of its rows is written again one entry at a time, so one bad row rejects only its own caller.
+      // A batch that failed whole (a timeout, a conflict, a lost connection) was rejected whole: each entry would fail the same way.
       if (!await writeGroup(batch)) for (const b of batch.length > 1 ? batch : []) await writeGroup([b]);
     }
     writing = null;
@@ -180,9 +200,11 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
     if (!rows.length && !unsettled.length) return Promise.resolve();
     return new Promise<void>((resolve, reject) => {
       queued.push({ rows, unsettled, resolve, reject });
-      writing ??= writeQueued();
+      if (!gathering || queued.length >= SAVE_EVERY) writing ??= writeQueued();
     });
   };
+  /** While the Jev requests run, their saves are written SAVE_EVERY at a time and once they end, not one write per request. */
+  let gathering = false;
   const row = (ref: string, haiku: PairVerdict | null, verdict: PairVerdict): Verdicted => ({ key: pairs.get(ref)!.k, jev: jevP.get(ref) ?? null, haiku, verdict });
   const jevVerdict = (ref: string): PairVerdict | null => alone.has(ref) ? null : settlePair(jevP.get(ref) ?? null, null);
   /** Stores the pairs among `refs` Jev's answer settles and keeps Jev's unsure answers of the others. */
@@ -196,26 +218,37 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
     }
     await save(first, unsettled);
   };
-  // One request per item; the candidates whose answer is kept are not asked again. Each request's answers are stored by the next
-  // write, so a job interrupted later (a restart while it waits for a Task Runner) does not ask Jev for them again.
-  await pool(asks.map((full) => async () => {
-    const ask = { ...full, candidates: full.candidates.filter((c) => !kept.answers.has(c.ref)) };
-    if (!ask.candidates.length) return;
-    if (await stop()) return;
-    const usable = await deps.jevUsable?.() ?? true;
-    const got = usable ? await deps.jev(ask, stop) : {};
-    const stopped = await stop();
-    for (const { ref } of ask.candidates) {
-      const p = got[ref] ?? null;
-      // A stopped candidate without an answer is asked again by a later job, not handed to Haiku.
-      if (p === null && stopped) continue;
-      jevP.set(ref, p);
-      if (p === null && !(await deps.jevUsable?.() ?? true)) alone.add(ref);
-      else c.jev++;
-      o.onHandled?.(sent.add(ref).size);
-    }
-    await settle(ask.candidates.map((x) => x.ref));
-  }), (await loadLiveConfig(db)).jevParallel);
+  // One request per item; the candidates whose answer is kept are not asked again. The requests' answers are stored SAVE_EVERY
+  // requests at a time and when the requests end, so a job interrupted later (a restart while it waits for a Task Runner) does
+  // not ask Jev for them again. Their runs are one round (src/agents/runs.ts inRound), written together the same way.
+  const saving: Promise<{ e: unknown } | null>[] = [];
+  gathering = true;
+  try {
+    await inRound(db, async () => await pool(asks.map((full) => async () => {
+      const ask = { ...full, candidates: full.candidates.filter((c) => !kept.answers.has(c.ref)) };
+      if (!ask.candidates.length) return;
+      if (await stop()) return;
+      const usable = await deps.jevUsable?.() ?? true;
+      const got = usable ? await deps.jev(ask, stop) : {};
+      const stopped = await stop();
+      for (const { ref } of ask.candidates) {
+        const p = got[ref] ?? null;
+        // A stopped candidate without an answer is asked again by a later job, not handed to Haiku.
+        if (p === null && stopped) continue;
+        jevP.set(ref, p);
+        if (p === null && !(await deps.jevUsable?.() ?? true)) alone.add(ref);
+        else c.jev++;
+        o.onHandled?.(sent.add(ref).size);
+      }
+      // Awaited once the requests end; a failed write is held as a value meanwhile, so it is no unhandled rejection, and thrown then.
+      saving.push(settle(ask.candidates.map((x) => x.ref)).then(() => null, (e: unknown) => ({ e })));
+    }), (await loadLiveConfig(db)).jevParallel));
+  } finally {
+    gathering = false;
+    if (queued.length) writing ??= writeQueued();
+    await writing;
+  }
+  for (const failed of await Promise.all(saving)) if (failed) throw failed.e;
   await settle([...kept.answers.keys()]);
   // In pair order, so a resumed job makes the same Haiku batches and adopts their calls.
   const second = [...pairs.keys()].filter((ref) => jevP.has(ref) && !jevVerdict(ref));

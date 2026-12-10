@@ -23,8 +23,16 @@ export function keepSnapshot(db: Db, now: number, snapshot: Promise<RunnerSnapsh
   return snapshot;
 }
 
+const dropHooks: ((db: Db) => void)[] = [];
+
+/** Registers a function that forgets a cache derived from the snapshot (the facts' routing view), called with every drop of it. */
+export const onSnapshotDrop = (fn: (db: Db) => void): void => void dropHooks.push(fn);
+
 /** Forgets the cached snapshot: a runner status, cool-off, pick, lease or setting changed in this process. */
-export const dropSnapshotCache = (db: Db): void => { caches.delete(db); };
+export const dropSnapshotCache = (db: Db): void => {
+  caches.delete(db);
+  for (const h of dropHooks) h(db);
+};
 
 // The snapshot embeds the queue: every drop of the queue cache drops it too.
 onQueueDrop(dropSnapshotCache);

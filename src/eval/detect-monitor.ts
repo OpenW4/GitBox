@@ -2,7 +2,7 @@
 // and flip-flopping questions, stale CI waits, stalled train cars, infrastructure retries and merge droughts. detectAll runs both
 // sets; `autocraft monitor` (src/eval/monitor.ts) and the hourly eval (src/eval/run.ts) read the same groups. Pure.
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
-import { isStopLayer } from "../data/task/index.ts";
+import { cancelledRun, isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
 import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
 import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
@@ -166,38 +166,48 @@ function stalledRuns(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void
 /** Since when a car is red: its first failed job. A car failed through its build stores none; its last update stands in (as the train's hold does). */
 export const redSince = (c: MonitorFacts["cars"][number]): string | null => c.firstFailedAt ?? (c.buildState === "failed" ? c.updatedAt : null);
 
+type CarFact = MonitorFacts["cars"][number];
+
+const carBounds = (ciP95: Map<string, number>, repo: string) => {
+  const L = MONITOR_LIMITS, p = ciP95.get(repo) ?? 0;
+  return { fail: Math.max(L.carFactor * p, L.carFailFloorMs), still: Math.max(L.carFactor * p, L.carStillFloorMs) };
+};
+
+/** Whether a live car has work running on it: an open CI run or check, a pending build, a live fix task, or a recently asked fix or rerun. */
+function carRunsOn(m: MonitorFacts, now: number, ciP95: Map<string, number>): (c: CarFact) => boolean {
+  const runs = groupBy(m.carRuns, (r) => String(r.batchId)), checks = groupBy(m.carChecks, (c) => String(c.batchId));
+  const liveTasks = new Set(m.liveTasks.map((t) => t.id));
+  return (c) => (runs.get(String(c.id)) ?? []).some((r) => !r.cancelled && r.completedAt === null)
+    || (checks.get(String(c.id)) ?? []).some((k) => k.status !== "completed")
+    || c.buildState === "pending"
+    || (c.fixTask !== null && liveTasks.has(c.fixTask))
+    // A fix or rerun asked a moment ago has its bound to start.
+    || [c.fixAt, c.ciRerunAt].some((t) => t !== null && now - at(t) < carBounds(ciP95, c.repo).fail);
+}
+
+/** Cars strictly below `c` in the stack (bounded against cycles). */
+function carsBelow(cars: readonly CarFact[], byId: ReadonlyMap<number, CarFact>, c: CarFact): CarFact[] {
+  const chain: CarFact[] = [];
+  for (let b = c.belowId === null ? undefined : byId.get(c.belowId); b && chain.length < cars.length; b = b.belowId === null ? undefined : byId.get(b.belowId)) chain.push(b);
+  return chain;
+}
+
 /**
  * Open cars (not beside the train) with nothing running on them or below them: red with no CI run, build or fix started after
  * their first failure, or unchanged, past twice the repo's car CI p95. Only the lowest such car of a train is reported; the
  * cars above it and their PRs are what it blocks.
  */
-function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, number>): void {
-  const L = MONITOR_LIMITS;
+function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, number>, runsOn: (c: CarFact) => boolean): void {
   const cars = m.cars.filter((c) => !c.side);
   const byId = new Map(cars.map((c) => [c.id, c]));
-  const runs = groupBy(m.carRuns, (r) => String(r.batchId)), checks = groupBy(m.carChecks, (c) => String(c.batchId));
-  const liveTasks = new Set(m.liveTasks.map((t) => t.id));
-  const bounds = (repo: string) => {
-    const p = ciP95.get(repo) ?? 0;
-    return { fail: Math.max(L.carFactor * p, L.carFailFloorMs), still: Math.max(L.carFactor * p, L.carStillFloorMs) };
-  };
-  const runsOn = (c: (typeof cars)[number]): boolean => (runs.get(String(c.id)) ?? []).some((r) => !r.cancelled && r.completedAt === null)
-    || (checks.get(String(c.id)) ?? []).some((k) => k.status !== "completed")
-    || c.buildState === "pending"
-    || (c.fixTask !== null && liveTasks.has(c.fixTask))
-    // A fix or rerun asked a moment ago has its bound to start.
-    || [c.fixAt, c.ciRerunAt].some((t) => t !== null && now - at(t) < bounds(c.repo).fail);
-  const below = (c: (typeof cars)[number]): (typeof cars)[number][] => {
-    const chain = [];
-    for (let b = c.belowId === null ? undefined : byId.get(c.belowId); b && chain.length < cars.length; b = b.belowId === null ? undefined : byId.get(b.belowId)) chain.push(b);
-    return chain;
-  };
-  const above = (c: (typeof cars)[number]) => cars.filter((x) => below(x).some((b) => b.id === c.id));
+  const runs = groupBy(m.carRuns, (r) => String(r.batchId));
+  const below = (c: CarFact) => carsBelow(cars, byId, c);
+  const above = (c: CarFact) => cars.filter((x) => below(x).some((b) => b.id === c.id));
   const stalled = new Set<number>();
   for (const c of [...cars].sort((a, b) => below(a).length - below(b).length || a.id - b.id)) {
     const chain = below(c);
     if (chain.some((b) => stalled.has(b.id)) || runsOn(c) || chain.some(runsOn)) continue;
-    const { fail, still } = bounds(c.repo);
+    const { fail, still } = carBounds(ciP95, c.repo);
     const started = Math.max(0, ...(runs.get(String(c.id)) ?? []).map((r) => at(r.startedAt ?? r.createdAt)));
     const redAt = redSince(c);
     const red = redAt !== null && now - at(redAt) >= fail && started <= at(redAt);
@@ -238,13 +248,20 @@ function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string,
   }
 }
 
-/** Repos whose queued PRs wait past twice their landed cars' p95 with no landing since the oldest was queued. */
-function droughts(out: Out, m: MonitorFacts, now: number): void {
+/** Repos whose queued PRs wait past twice their landed cars' p95 with no landing since the oldest was queued and no live car with running CI or a pending fix. */
+function droughts(out: Out, m: MonitorFacts, now: number, runsOn: (c: CarFact) => boolean): void {
   const L = MONITOR_LIMITS;
+  const cars = m.cars.filter((c) => !c.side);
+  const byId = new Map(cars.map((c) => [c.id, c]));
+  const carsByRepo = groupBy(cars, (c) => c.repo);
   // As the merge queue counts them (working or waiting), without those that wait on people or a pause.
   const queued = groupBy(m.items.filter((i) => i.kind === "pr" && i.mergeQueuedAt !== null
     && (i.state === "working" || (i.state === "waiting" && !PEOPLE_WAITS.has(i.waitKind ?? "")))), (i) => i.repo);
   for (const [repo, rows] of queued) {
+    const queuedPrs = new Set(rows.map((i) => i.number));
+    const repoCars = carsByRepo.get(repo) ?? [];
+    // A repo with a queued PR in a live car that still has CI running or a fix pending is making progress; stalls with nothing running are reported by car-stalled.
+    if (repoCars.some((c) => c.prs.some((n) => queuedPrs.has(n)) && (runsOn(c) || carsBelow(cars, byId, c).some(runsOn)))) continue;
     const landed = m.landed.filter((c) => c.repo === repo);
     const bound = Math.max(L.droughtFactor * (landed.length >= L.historyMin ? p95(landed.map((c) => at(c.at) - at(c.createdAt))) ?? 0 : 0), L.droughtFloorMs);
     const oldest = rows.reduce((a, b) => (a.mergeQueuedAt! <= b.mergeQueuedAt! ? a : b)).mergeQueuedAt!;
@@ -291,9 +308,10 @@ type TaskRunRow = EvalFacts["taskRuns"][number];
 const noRoom = (r: TaskRunRow): boolean => r.endKind === "infra" && (r.error ?? "").startsWith(NO_ROOM);
 /**
  * A run end that says nothing about a failure, as the retry rule counts (src/data/task triesAt): a progress stop (kept as
- * `infra`), no room, a call given back by its Task Runner or a report lost with its session.
+ * `infra`), a source over its size limit (kept so too), a run whose task was cancelled while it ran (cancelledRun), no room, a call
+ * given back by its Task Runner or a report lost with its session.
  */
-const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || noRoom(r)
+const noFailure = (r: TaskRunRow): boolean => r.endKind === "infra" && (isStopLayer(r.layer) || r.layer === SOURCE_SIZE_LAYER || cancelledRun(r.endKind, r.layer, r.error) || noRoom(r)
   || (r.layer === "runner" && ((r.error ?? "").startsWith(GIVEN_BACK) || (r.error ?? "").startsWith(REPORT_LOST))));
 
 function rateDrops(out: Out, f: EvalFacts, m: MonitorFacts, now: number): void {
@@ -324,7 +342,8 @@ function repeatedAsks(out: Out, m: MonitorFacts): void {
       const ref = { repo: q.repo, number: q.number };
       out.add(`asks:${q.kind}:${hash8(`${q.taskKind ?? ""}\u0000${causeOf(q)}`)}`, "repeated-asks", {
         id: `question:${q.id}`, at: q.askedAt, ref,
-        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h): ${(q.taskError ?? q.text).slice(0, 200)}`,
+        note: `${q.kind} question on ${refKey(ref)}${q.taskId !== null ? ` after ${q.taskKind ?? "a"} task ${q.taskId}` : ""} (${plural(rows.length, "such question")} on ${plural(items.size, "item")} in 24 h)${q.taskError !== null ? "" : `: ${q.text.slice(0, 200)}`}`,
+        ...(q.taskError !== null && { detail: q.taskError.slice(0, 200) }),
       }, { blocked: [ref], causes });
     }
   }
@@ -368,7 +387,7 @@ function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): voi
     if (rows.length < L.infraPerLayer || !hour.some((r) => r.endKind === "outcome" && !failing.has(r.taskId))) continue;
     for (const r of rows) {
       const ref = { repo: r.repo, number: r.number };
-      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally): ${(r.error ?? "").slice(0, 200)}` }, { blocked: [ref] });
+      out.add(`infra:${layer}`, "infra-retries", { id: `run:${r.id}`, at: r.endedAt!, ref, note: `${r.kind} task ${r.taskId} run ended on ${layer} (${plural(rows.length, "such end")} in the last hour while other runs ended normally)`, detail: (r.error ?? "").slice(0, 200) }, { blocked: [ref] });
     }
   }
 }
@@ -377,12 +396,12 @@ function infraRetries(out: Out, f: EvalFacts, m: MonitorFacts, now: number): voi
 export function detectMonitor(x: DetectInput): Group[] {
   const m = x.monitor;
   if (!m) return [];
-  const out = new Out(), now = x.nowMs, ciP95 = carCiP95(m);
+  const out = new Out(), now = x.nowMs, ciP95 = carCiP95(m), runsOn = carRunsOn(m, now, ciP95);
   stalledItems(out, m, now);
   stalledRuns(out, x.facts, m, now);
-  stalledCars(out, m, now, ciP95);
+  stalledCars(out, m, now, ciP95, runsOn);
   staleCiWaits(out, m, now, ciP95);
-  droughts(out, m, now);
+  droughts(out, m, now, runsOn);
   rateDrops(out, x.facts, m, now);
   repeatedAsks(out, m);
   flipFlops(out, m, now);

@@ -5,9 +5,13 @@ import { loadWorkspacePass } from "../data/build/index.ts";
 import type { WorkspacePass } from "../data/build/index.ts";
 import { liveSessions, liveTasksMany } from "../data/task/index.ts";
 import type { ItemKey } from "../item/contract.ts";
-import { itemSessionOf, type WorkspaceRow } from "./workspaces.ts";
+import { SESSION_LIMITS } from "./workspace-tools.ts";
+import { itemSessionOf, RESUME_TRIES, type WorkspaceRow } from "./workspaces.ts";
 
-/** Grace past a background command's own limit before the launcher stops counting it as running (the helper's kill -k 5). */
+/**
+ * Grace past a background command's own limit, or past the session's shell limit for a command whose build pod is made later,
+ * before the launcher stops counting it as running (the helper's kill -k 5).
+ */
 const BACKGROUND_GRACE_MS = 30_000;
 /**
  * A ready workspace that got ready or had a call less than this long ago holds its slot: a session between two calls (an agent
@@ -26,15 +30,45 @@ export function boundCall(pass: WorkspacePass, w: Pick<WorkspaceRow, "id">): "qu
   return pass.bound.get(w.id) ?? null;
 }
 
+/** The state of the call a parked workspace resumes for (`bound`, boundCall), while it has resumes left, or null. */
+export const resumesFor = (w: Pick<WorkspaceRow, "resume_tries">, bound: "queued" | "leased" | null): "queued" | "leased" | null =>
+  w.resume_tries < RESUME_TRIES ? bound : null;
+
+/**
+ * Whether a parked workspace stays parked though its bound call is queued: an item session's, while `waitPark` (workspace_wait_park
+ * is on and the pool has requests waiting). It comes back once a Task Runner leases the call, or a session asks.
+ */
+export const waitHolds = (w: Pick<WorkspaceRow, "owner">, waitPark: boolean): boolean => waitPark && itemSessionOf(w) !== null;
+
+/**
+ * Whether the launcher brings a parked workspace back for its bound call (`bound`, boundCall): it has resumes left (resumesFor) and
+ * is not held while its call is only queued (waitHolds). The one rule the launcher (src/build/workspace-launch.ts advance) and the
+ * claim's slot count (src/item/facts.ts workspacePool, which counts such a row as holding a slot) share.
+ */
+export function resumePending(w: Pick<WorkspaceRow, "owner" | "resume_tries">, bound: "queued" | "leased" | null, waitPark: boolean): boolean {
+  const b = resumesFor(w, bound);
+  return b !== null && !(b === "queued" && waitHolds(w, waitPark));
+}
+
+/**
+ * Whether the job `j` (undefined: gone) keeps its review's workspace: it runs, or is queued to resume. A review workspace whose job
+ * does not is ended by the launcher before it resumes anything (src/build/workspace-launch.ts reviewWorkspaceDone), so the claim's
+ * slot count (src/item/facts.ts resumingParked) leaves it out by this rule too.
+ */
+export const jobKeepsWorkspace = (j: { state: string; resumes: number } | undefined): boolean => !!j && (j.state === "running" || (j.state === "queued" && j.resumes > 0));
+
 /**
  * Whether a background shell command the session started in the current pod may still run, by the session's bookkeeping
- * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit.
+ * on its rows (WorkspaceSession): started, not seen ending by a shell_status or shell_kill, and within its own limit. A command
+ * whose build pod is made later (`later`, waiting in line) counts until it is seen ending, for at most the session's shell limit
+ * (SESSION_LIMITS.shellMs) plus the grace of wall time from its row's start, the wait in line included: its wait has no bound of
+ * its own. This is not the shell time it is charged, which counts from its start in the build pod.
  */
 export function backgroundRunning(pass: WorkspacePass, w: Pick<WorkspaceRow, "id">, now: number): boolean {
   const rows = pass.calls.get(w.id)?.background ?? [];
   const ended = new Set(rows.filter((r) => r.tool !== "shell" && r.ended === 1).map((r) => r.ref));
   return rows.some((r) => r.tool === "shell" && r.bg === 1 && !ended.has(r.id) && r.startedAt !== null
-    && Date.parse(r.startedAt) + (r.limit ?? 0) * 1000 + BACKGROUND_GRACE_MS > now);
+    && Date.parse(r.startedAt) + (r.later === 1 ? SESSION_LIMITS.shellMs : (r.limit ?? 0) * 1000) + BACKGROUND_GRACE_MS > now);
 }
 
 /** When the ready workspace last did something: its last call, or when it got ready. */

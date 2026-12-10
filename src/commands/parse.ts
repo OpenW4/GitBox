@@ -4,26 +4,33 @@
 //
 //   merge / review and merge / hold   a skill name, alias or listed sequence: commands joined by commas, `and` or `then`
 //   investigate and implement         (investigate, implement and merge);
-//                                     `it` after a command word is the item (plan it, then implement it)
+//                                     `it` or `this` after a command word is the item (plan it, then implement this)
 //   fix 1 and 3, drop 2, then merge   plan parts by number
 //   urgent / weight 8                 a weight, alone or beside commands
-//   merge urgent / implement weight 3 a weight after a command word, in the same list item (statedWeight finds these for the router)
+//   merge urgent / implement weight 3 a weight after a command word or numbered parts (fix 1 urgent, drop 2 low), in the same
+//                                     list item (statedWeight finds these for the router)
 //   yes / lgtm / go                   runs the open recommendation (alone, or with a weight)
 //   yes but drop 3                    a yes, then the commands that change it
-//   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate of an item
-//   ask author [<words>]              the person's words for the author run to the end
+//   close as duplicate of #12         a close with its reason: completed, not planned, or duplicate (dupe, dup) of an item
+//   ask author [<words>]              the person's words for the author run to the end; after `ask author:` they are taken as
+//                                     written and never scanned (a later addressed line of the comment is the router's). In a
+//                                     model's recommendation (`titles`) they are trimmed like a person's, kept whatever they say,
+//                                     unless a command follows them (`, close`, `, then merge`, a new line)
 //   autorepin <pr> [via <branch>], ignore <pr> | [owner/]<repo>@<commit>
 //   implement and merge after #443    goal work that waits until the items named after `after` (`#n` or `owner/repo#n`, joined by
 //                                     commas or `and`) have landed; only at the end of the commands, beside goal work
 //   merge: photocraft#12 #15          a list of items after a colon; a bare number takes the repo before it
 //   review photocraft#12 urgent       items written inline: repo#n, owner/repo#n, a GitHub link, or #n after one (or in an item's context)
-//   fix-up and merge: <words>         an entry word's colon: everything after it is the instructions, as written, command words
-//                                     included; commands go before the colon. A clause after it about the process counts
-//                                     (doubt.ts colonEnd): one that puts the merge off ("keep it open") is don't merge, any other
-//                                     runs nothing; after a merge, words that doubt or take it back anywhere in the tail
-//                                     ("merge: cancel that") are the router's, and a tail of only yes or thanks adds nothing
-//   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; words that
-//                                     doubt or take it back, a condition or a clause about the process are the router's
+//   fix-up and merge: <words>         a work word's colon (review, fix-up, implement, plan, update): everything after it is that
+//                                     work's instructions, verbatim and never scanned, command words included; commands go
+//                                     before the colon and only they decide whether the work merges. After a bare merge, words
+//                                     that doubt or take it back anywhere in the tail ("merge: cancel that") are the router's,
+//                                     and a tail of only yes or thanks adds nothing
+//   close [as <reason>]: <words>      a close's colon: the words are the closing comment, posted before it closes; a reason
+//                                     right after the colon (`close: not planned: <words>`) is read first, and only the words
+//                                     after it are the comment; words that doubt or take it back, a condition or a clause about
+//                                     the process are the router's. After a bare close the words may open with the reason, then
+//                                     a colon, comma, full stop or space (close: duplicate of #12, same bug)
 //   Fix-up please. <words>            a first sentence that is only entry commands, then their instructions: the colon form
 //   please stop / merge, thanks       politeness around the whole message (please, thanks); a leading no and a trailing
 //                                     "for now" only beside a hold ("no, wait", "hold for now")
@@ -33,7 +40,7 @@ import { commentLines } from "../github/comment-lines.ts";
 import { parsePinRef, parsePrRef } from "../task/kinds/repin-manifest.ts";
 import { parseBranch } from "../github/branch-name.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type CloseReason, type CommandPart, type ItemRef, type Parsed, type WeightWord } from "./parsed.ts";
-import { CONDITION, codeCondition, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
+import { CONDITION, colonEnd, GUARD, HEDGE, MEANING_WORDS } from "./doubt.ts";
 import { commandOf, HOLD_WORDS, weightWord, YES_TRAILERS, YES_WORDS } from "./vocab.ts";
 
 export type ParseOptions = {
@@ -60,7 +67,17 @@ const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
 const closeText = (r: CloseReason): string =>
   r.as === "duplicate" ? `as duplicate of ${r.of.repo ?? ""}#${r.of.number}` : r.as === "not-planned" ? "as not planned" : "as completed";
 
-const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?duplicate\s+of\s+(\S+))$/i;
+const CLOSE_RE = /^close\s+(?:as\s+)?(?:(completed)|(not[-\s]planned)|(?:a\s+)?(?:duplicate|dupe|dup)\s+of\s+(\S+))$/i;
+/**
+ * A reason at the start of a bare close's colon tail, then a comma, semicolon, full stop or space and the comment
+ * (`close: duplicate of #12, same bug`). A full stop ends the reason only before a space or the end, so `a.b#12` stays one ref.
+ * `completed` and `not planned` end only at a comma, semicolon or full stop: a space after them starts a sentence (`completed by #99`).
+ */
+const LEAD_REASON = /^(?:((?:as\s+)?(?:completed|not[-\s]planned))[,.;](?:\s+|$)|((?:as\s+)?(?:a\s+)?(?:duplicate|dupe|dup)\s+of\s+[^\s,;]+?)(?:[,.;](?:\s+|$)|\s+))([\s\S]*)$/i;
+/** An item named in words after a duplicate's reason (`#13`, `issue 13`, `photocraft#13`, an issue or pull URL). */
+const NAMES_ITEM = /#\d|\b(?:issues?|prs?|pull(?:\s+requests?)?)\s+\d|\/(?:issues|pull)\/\d/i;
+/** A tail that opens with a duplicate wording: it never becomes a plain close, as its reason is the duplicate. */
+const DUPLICATE_LEAD = /^(?:as\s+)?(?:a\s+)?(?:duplicate|dupe|dup)(?![\w-])/i;
 
 /** The reason after `close`, or null for anything else. */
 export function readClose(seg: string): CloseReason | null {
@@ -130,6 +147,9 @@ function withoutPoliteness(s: string): { core: string; holdOnly: boolean } | nul
   return core && core !== start ? { core, holdOnly } : null;
 }
 
+/** Work words: after their colon the tail is verbatim instructions. */
+const WORK: ReadonlySet<string> = new Set(["review", "fix-up", "implement", "plan", "update"]);
+
 /** A tail that says nothing beyond yes or thanks ("merge: ok", "merge: thanks"): the command before the colon, with no instructions. */
 function emptyTail(tail: string): boolean {
   let s = norm(tail.replace(/[,;.!]+/g, " "));
@@ -141,13 +161,11 @@ const LEADING_CONDITION = /^(?:once|when|whenever|after|until|till|before|as\s+s
 
 /**
  * Whether the words after an entry word's colon are instructions: words with letters that are not a refusal, a condition, a hold, a
- * yes, a doubt or a question. Anything else is for the router. `plans`: the head only plans, so a question mark asks the plan a
- * question. A condition word that opens a description of the code is the instructions' own (codeCondition).
+ * yes, a doubt or a question. Anything else is for the router.
  */
-function instructionTail(words: string, o: { plans: boolean; final: boolean }): boolean {
+function instructionTail(words: string): boolean {
   const plain = words.replace(/`[^`\n]*`/g, " x ").replace(/\s+/g, " ").trim();
-  if (!/\p{L}/u.test(plain) || HEDGE.test(o.plans ? plain.replace(/\?/g, ".") : plain)) return false;
-  if (!o.final && codeCondition(plain)) return true;
+  if (!/\p{L}/u.test(plain) || HEDGE.test(plain)) return false;
   const lead = plain.toLowerCase().replace(/[,;.!]+/g, " ").split(/\s+/).filter(Boolean);
   while (lead.length && TAIL_LEAD.has(lead[0]!)) lead.shift();
   // "ok" alone is a yes (emptyTail); before other words ("ok, wait") it is a lead-in.
@@ -157,6 +175,17 @@ function instructionTail(words: string, o: { plans: boolean; final: boolean }): 
   // "stop the exporter from resetting zoom" describes code; "stop" alone, or "wait for me", holds.
   const holds = HOLD_WORDS.includes(rest) || (HOLD_WORDS.includes(first) && first !== "stop");
   return !(CONDITION.test(first) || GUARD.test(first) || REFUSES.test(first) || holds || YES_WORDS.includes(rest) || LEADING_CONDITION.test(rest));
+}
+
+/**
+ * Whether any clause of a model's words for the author (split at commas, semicolons, line ends and a following `and` or `then`) is
+ * itself a command in the registry's words ("Which version do you run?, close", "then merge").
+ */
+function followedByCommand(words: string, repo: string | undefined): boolean {
+  return words.split(/[,;\n]+|\s+(?=(?:and|then)\s)/i).some((clause) => {
+    const c = clause.trim().replace(/^(?:(?:and|then)\s+)+/i, "");
+    return c !== "" && list(c, repo === undefined ? {} : { repo }).kind === "commands";
+  });
 }
 
 /** Reads text written to AutoCraft: commands in the registry's words, or `ambiguous` for the router. */
@@ -169,9 +198,16 @@ export function parse(text: string, opts: ParseOptions = {}): Parsed {
   if (!s) return ambiguous("", "");
   const author = /^ask\s+(?:the\s+)?author(?![\w-])([\s\S]*)$/i.exec(s);
   if (author) {
-    const words = author[1]!.replace(/^[\s,:]+/, "").replace(/^(?:to|for|that)\s+/i, "").replace(/[\s,;.!]+$/, "").trim();
-    // Words that doubt the command, or speak about the process ("then merge when they push"), are for the router.
-    if (words && (HEDGE.test(words) || /^(?:or|if|unless|probably|possibly)(?![\w-])/i.test(words) || colonEnd(words) !== null)) return ambiguous("ask-author", words);
+    const colonWords = opts.titles ? null : /^\s*:([\s\S]*)$/.exec(author[1]!);
+    // A person's `ask author: <words>`: the words after the colon are the author's, verbatim and never scanned.
+    const words = colonWords ? colonWords[1]!.trim().slice(0, COMMAND_TEXT_MAX)
+      : author[1]!.replace(/^[\s,:]+/, "").replace(/^(?:to|for|that)\s+/i, "").replace(/[\s,;.!]+$/, "").trim();
+    // In a person's words without the colon, words that doubt the command, or speak about the process ("then merge when they
+    // push"), are for the router. A model's recommendation (`titles`) may carry conditions and questions for the author, but a
+    // command after them (`, close`, `, then merge`, a line of a list) is for the router too.
+    if (words && !colonWords && (opts.titles
+      ? followedByCommand(words, opts.repo)
+      : HEDGE.test(words) || /^(?:or|if|unless|probably|possibly)(?![\w-])/i.test(words) || colonEnd(words) !== null)) return ambiguous("ask-author", words);
     return { kind: "commands", items: [], parts: [{ word: "ask-author", ...(words ? { args: words } : {}) }] };
   }
   // "yes but drop 3", "ok but skip 2": a yes, then the commands that change it.
@@ -214,6 +250,9 @@ function list(s: string, opts: ParseOptions): Parsed {
   return { kind: "commands", items: r.items, parts: withWeight(r.parts, r.weight), ...(r.yes ? { yes: true } : {}) };
 }
 
+/** Whether a line sent as a whole message reads as a command, a yes or a weight, politeness around it included. */
+const readsAlone = (line: string, repo: string | undefined): boolean => list(line, repo === undefined ? {} : { repo }).kind !== "ambiguous";
+
 const withWeight = (parts: CommandPart[], weight: number | null): CommandPart[] => (weight === null ? parts : [...parts, { word: "weight", weight }]);
 
 /** `<commands>: <items>` (the list form) or `<commands>: <instructions>` after an entry word. */
@@ -228,40 +267,65 @@ function colonForm(head: string, tail: string, whole: string, repo: string | und
   }
   // A tail that is only a yes or thanks adds no instructions.
   if (r.parts.length && !r.items.length && !r.yes && emptyTail(tail)) return { kind: "commands", items: [], parts: withWeight(r.parts, r.weight) };
-  // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router.
+  // After a work word's colon the whole tail is that work's instructions, verbatim and never scanned; only the head decides
+  // whether the work merges. A bare `fix:` is the instructions alone.
+  if (r.parts.some((p) => WORK.has(p.word))) {
+    if (r.items.length || r.yes) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+    const text = tail.slice(0, COMMAND_TEXT_MAX);
+    // `fix after #n:` is that bare `fix:` held back.
+    const heads = norm(afterClause(head)?.text ?? head) === "fix" ? r.parts.filter((p) => p.word === "after") : r.parts;
+    return { kind: "commands", items: [], parts: withWeight([...heads, { word: "fix", part: text, text, colon: true }], r.weight) };
+  }
+  // A close with no work, items or yes beside it. `close: duplicate of #12` names the reason after the colon, as
+  // `close duplicate of #12` does; any words after it are the comment. The reason is read before the doubt check, so the `not`
+  // of `close: not planned` doubts nothing.
+  const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word)) && !r.items.length && !r.yes;
+  const bare = closes && r.parts.some((p) => p.word === "close" && !p.reason);
+  // A reason may end with a full stop or exclamation mark: `close: not planned.`
+  const unended = (s: string) => s.trim().replace(/\s*[.!]+$/, "");
+  // `dupe` and `dup` name a duplicate as `duplicate` does; words after the reason, past a second colon, a comma, a semicolon, a
+  // full stop or a space, are the comment.
+  const asWhole = bare ? readClose(`close ${unended(tail)}`) : null;
+  const split = bare && !asWhole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
+  const byColon = split ? readClose(`close ${unended(split[1]!)}`) : null;
+  const lead = bare && !asWhole && !byColon ? LEAD_REASON.exec(tail) : null;
+  const byLead = lead ? readClose(`close ${lead[1] ?? lead[2]!}`) : null;
+  const named = asWhole ?? byColon ?? byLead;
+  const rest = byColon ? split![2]! : byLead ? lead![3]! : "";
+  const said = asWhole ? "" : named ? (emptyTail(rest) ? "" : rest.trim()) : tail;
+  // Beside a merge or close, words that doubt or take it back anywhere in the tail leave the whole message to the router; after a
+  // close's reason, only the comment after it is checked.
   const plainTail = tail.replace(/`[^`\n]*`/g, " ");
+  const doubted = (named ? said : tail).replace(/`[^`\n]*`/g, " ");
   const final = r.parts.some((p) => p.word === "merge" || p.word === "close");
-  // With work before the merge ("fix-up and merge: ..."), the tail is that work's instructions and may say "don't", "but", "if";
-  // only a leading refusal (instructionTail) or a take-back leaves it to the router.
-  const works = r.parts.some((p) => p.word !== "merge" && p.word !== "close" && ENTRY.has(p.word));
-  if (final && (TAKES_BACK.test(plainTail) || (!works && (GUARD.test(plainTail) || MEANING_WORDS.test(plainTail))))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+  if (final && (TAKES_BACK.test(doubted) || GUARD.test(doubted) || MEANING_WORDS.test(doubted))) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
   if (r.parts.some((p) => p.word === "merge") && NAMES_BRANCH.test(plainTail.trim())) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
-  // An update's instructions run as a change: words that take it back ("merge main: cancel that") leave it to the router too.
-  if (r.parts.some((p) => p.word === "update") && TAKES_BACK.test(plainTail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
-  // A close with no work beside it: the words after the colon are the closing comment, unless they read as a condition or a
-  // clause about the process.
-  const closes = r.parts.some((p) => p.word === "close") && !r.parts.some((p) => ENTRY.has(p.word));
-  if (closes && !r.items.length && !r.yes) {
-    // `close: duplicate of #12` names the reason after the colon, as `close duplicate of #12` does; any words after it are the comment.
-    const bare = r.parts.some((p) => p.word === "close" && !p.reason);
-    const whole = bare ? readClose(`close ${tail}`) : null;
-    const split = bare && !whole ? /^([^:]*?)\s*:\s*([\s\S]+)$/.exec(tail) : null;
-    const named = whole ?? (split ? readClose(`close ${split[1]!}`) : null);
-    const said = whole ? "" : named ? split![2]!.trim() : tail;
-    if (said ? instructionTail(said, { plans: false, final: true }) && colonEnd(said) === null : named !== null) {
+  // The words after the colon, or after the reason there, are the closing comment, unless they read as a condition or a clause
+  // about the process. A duplicate wording whose reason cannot be read is the router's, never a plain close.
+  const startsOnNewLine = (said: string): boolean => /\n\s*$/.test(whole.slice(0, whole.lastIndexOf(said)));
+  if (closes) {
+    // A comment after a duplicate's reason that names more items leaves the choice of item to the router.
+    if ((byColon ?? byLead)?.as === "duplicate" && NAMES_ITEM.test(rest)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+    if (bare && !named && DUPLICATE_LEAD.test(tail)) return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+    if (said ? instructionTail(said) && colonEnd(said) === null : named !== null) {
+      // A command on a later line ("merge photocraft#5") is the router's, not part of the closing comment; prose lines stay in it.
+      // When the colon ends its line, the first line of the tail is a later line too.
+      const lines = said.split("\n");
+      const later = (said && startsOnNewLine(said) ? lines : lines.slice(1)).map((line) => line.trim()).filter(Boolean);
+      if (later.some((line) => readsAlone(line, repo))) {
+        return ambiguous(describe(withWeight(r.parts, r.weight)), tail);
+      }
       const comment = said.slice(0, COMMAND_TEXT_MAX);
       const parts = r.parts.map((p): CommandPart => (p.word === "close" ? { ...p, ...(named ? { reason: named } : {}), ...(comment ? { comment } : {}) } : p));
       return { kind: "commands", items: [], parts: withWeight(parts, r.weight) };
     }
   }
-  const plans = r.parts.length > 0 && r.parts.every((p) => p.word === "plan" || p.word === "review" || p.word === "after");
-  if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail, { plans, final })) {
+  if (r.items.length || r.yes || !r.parts.some((p) => ENTRY.has(p.word)) || !instructionTail(tail)) {
     return ambiguous(r.parts.length ? describe(withWeight(r.parts, r.weight)) : "", tail);
   }
-  // A bare `fix:` is the instructions alone; any other head keeps its commands.
-  const heads = norm(head) === "fix" ? [] : r.parts;
+  const heads = r.parts;
   const fix: CommandPart = { word: "fix", part: tail.slice(0, COMMAND_TEXT_MAX), text: tail.slice(0, COMMAND_TEXT_MAX), colon: true };
-  const end = colonEnd(tail, { reports: plans });
+  const end = colonEnd(tail);
   if (end !== null && end !== "waits") return ambiguous(describe([...heads, fix]), end.words);
   // A merge on the command line and words after the colon that put it off contradict each other: nothing runs.
   if (end === "waits" && heads.some((p) => p.word === "merge")) return ambiguous(describe([...heads, fix]), "merge");
@@ -335,7 +399,8 @@ function listSegments(text: string): string[] {
 
 /**
  * The weight a message states in the exact match's own forms, for the router (read.ts), which reads the rest: a list item that is
- * a weight (`low`, `weight 3`) or a command word with one after it (`implement low`), the items split as a command list splits.
+ * a weight (`low`, `weight 3`), or a command word or numbered plan parts with one after it (`implement low`, `fix 1 urgent`,
+ * `drop 2 low`, the `3 urgent` of `fix 1 and 3 urgent`), the items split as a command list splits.
  * Weight words inside prose ("fix the low contrast"), after a colon on their line ("levels: high, low") or on quoted lines never
  * count. null when there is none, or two different ones.
  */
@@ -345,11 +410,19 @@ export function statedWeight(text: string, opts: Pick<ParseOptions, "slug" | "re
   if (names.length) s = s.replace(mentionRe(names), "");
   const lines = commentLines(s).map((line) => line.replace(/:(?!\/\/)[\s\S]*$/, ""));
   const weights = new Set<number>();
+  // The word of the numbered fix or drop the list item before ends with, which bare numbers continue ("fix 1 and 3 urgent").
+  let continues: "fix" | "drop" | null = null;
   for (const seg of listSegments(pullItems(lines.join("\n"), opts.repo).text)) {
     const low = norm(seg.replace(POLITE_LEAD, "").replace(TRAILER_RE, ""));
     const joined = JOINED_WEIGHT.exec(low);
-    const n = weightOf(low) ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!)) ? weightOf(joined[2]!) : null);
+    const numbered: ReturnType<typeof numberedParts> = numberedParts(low, continues) ?? (joined ? numberedParts(joined[1]!, continues) : null);
+    const alone = weightOf(low);
+    const n = alone ?? (joined && (YES_WORDS.includes(joined[1]!) || bareCommand(joined[1]!) || numbered) ? weightOf(joined[2]!) : null);
     if (n !== null) weights.add(n);
+    // A weight or a yes, alone or with its weight ("yes urgent"), names no part, so the numbers after it still continue the fix or
+    // drop before it.
+    const yes = YES_WORDS.includes(low) || (joined !== null && YES_WORDS.includes(joined[1]!));
+    if (alone === null && !yes) continues = numbered?.word ?? null;
   }
   return weights.size === 1 ? [...weights][0]! : null;
 }
@@ -363,25 +436,32 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   if (/^weight \d+$/.test(low)) return false;
   const reason = readClose(seg);
   if (reason) { push({ word: "close", reason }); return true; }
-  const named = /^(fix|drop|skip|leave out)\s+(?:(?:parts?|findings?)\s+)?(.+)$/i.exec(seg);
-  const numbers = partNumbers(named ? named[2]! : seg);
-  if (named && numbers) {
-    const word = /^fix$/i.test(named[1]!) ? "fix" : "drop";
-    for (const n of numbers) push({ word, part: n });
+  // "fix 1 and 2": a bare number continues the numbered fix or drop before it.
+  const last = parts[parts.length - 1];
+  const continues = last && (last.word === "fix" || last.word === "drop") && typeof last.part === "number" ? last.word : null;
+  const numbered = numberedParts(low, continues);
+  if (numbered) {
+    for (const n of numbered.numbers) push({ word: numbered.word, part: n });
     return true;
   }
+  // "fix 1 urgent", "drop 2 low", "3 urgent" after "fix 1": numbered parts with their weight after them.
+  const joined = JOINED_WEIGHT.exec(low);
+  const weighted = joined ? numberedParts(joined[1]!, continues) : null;
+  if (weighted) {
+    const n = weightOf(joined![2]!);
+    if (n === null) return false;
+    for (const p of weighted.numbers) push({ word: weighted.word, part: p });
+    weights.add(n);
+    return true;
+  }
+  const named = NAMED_PART.exec(seg);
   if (named && titles && !/^(?:up|all|everything)$/i.test(named[2]!.trim())) {
     const words = named[2]!.trim();
     push(/^fix$/i.test(named[1]!) ? { word: "fix", part: words, text: words } : { word: "drop", part: words });
     return true;
   }
-  if (!named && numbers) {
-    // "fix 1 and 2": a bare number continues the fix or drop before it.
-    const last = parts[parts.length - 1];
-    if (!last || (last.word !== "fix" && last.word !== "drop") || typeof last.part !== "number") return false;
-    for (const n of numbers) push({ word: last.word, part: n });
-    return true;
-  }
+  // Bare numbers with no numbered fix or drop before them.
+  if (!named && partNumbers(seg)) return false;
   const repin = /^auto[-\s]?repin(?:\s+(.+))?$/i.exec(seg);
   if (repin) {
     const args = repin[1]?.trim().replace(/\s+/g, " ") ?? "";
@@ -396,7 +476,6 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
     return true;
   }
   // "merge urgent", "implement weight 3": a command word with its weight after it.
-  const joined = JOINED_WEIGHT.exec(low);
   if (joined) {
     const n = weightOf(joined[2]!);
     if (n === null) return false;
@@ -417,6 +496,21 @@ function readSegment(seg: string, parts: CommandPart[], push: (p: CommandPart) =
   return true;
 }
 
+/** A fix or drop of plan parts and what it names: `fix 1`, `drop parts 2 3`, `skip finding 4`, `fix the header`. */
+const NAMED_PART = /^(fix|drop|skip|leave out)\s+(?:(?:parts?|findings?)\s+)?(.+)$/i;
+
+/**
+ * The parts a numbered fix or drop names (`fix 1`, `drop parts 2 3`, `fix 1-3`), or bare part numbers when `continues` is the word
+ * of the numbered fix or drop just before them ("fix 1 and 3"); null for anything else.
+ */
+function numberedParts(text: string, continues: "fix" | "drop" | null): { word: "fix" | "drop"; numbers: number[] } | null {
+  const named = NAMED_PART.exec(text);
+  const numbers = partNumbers(named ? named[2]! : text);
+  if (!numbers) return null;
+  if (named) return { word: /^fix$/i.test(named[1]!) ? "fix" : "drop", numbers };
+  return continues ? { word: continues, numbers } : null;
+}
+
 /** A list item's words before a trailing weight, and the weight as written: `merge urgent`, `implement it weight 3`. */
 const JOINED_WEIGHT = new RegExp(`^(.+?) (${Object.keys(WEIGHT_WORDS).join("|")}|weight \\d+)$`);
 
@@ -428,11 +522,13 @@ function weightOf(low: string): number | null {
   return n >= WEIGHT_MIN && n <= WEIGHT_MAX ? n : null;
 }
 
-/** The command a bare command word names, `it` after it allowed ("plan it"); null for anything else. */
+/** The command a bare command word names, `it` or `this` after it allowed ("plan it", "implement this"); null for anything else. */
 function bareCommand(low: string): CommandPart | null {
   // "plan it", "review it": the item the message is on, as "merge it" is.
   const c = commandOf(low) ?? commandOf(low.replace(OBJECT, ""));
   if (!c || c.word === "drop" || c.word === "autorepin" || c.word === "ignore") return null;
+  // "fix this" on an issue means implement it, not the fix-up of a review's findings: it stays free text.
+  if (c.word === "fix" && /\s+this$/.test(low)) return null;
   // `fix` with no part is the fix-up: it fixes every finding nobody dropped.
   return { word: c.word === "fix" ? "fix-up" : c.word };
 }
@@ -440,8 +536,8 @@ function bareCommand(low: string): CommandPart | null {
 /** Work that runs before a merge, never after it. */
 const AFTER_MERGE: ReadonlySet<string> = new Set(["review", "investigate", "plan", "implement", "fix-up", "fix"]);
 
-/** The item as a command word's object: "plan it", "implement it". */
-const OBJECT = /\s+it$/;
+/** The item as a command word's object: "plan it", "implement this" (never "fix this"). */
+const OBJECT = /\s+(?:it|this)$/;
 
 /** Part numbers written as digits or `#n`, joined by spaces or written as a range (`1-3`); null for anything else. */
 function partNumbers(arg: string): number[] | null {
@@ -473,6 +569,10 @@ export function parseComment(body: unknown, slug: string | readonly string[], op
   if (!a) return null;
   const p = parse(a.texts.join("\n"), opts);
   if (p.kind === "commands" && p.parts.every((x) => x.word === "hold")) return p;
+  // An `ask author:` line is verbatim words for the author; a later addressed line is a command of its own, not part of them.
+  if (a.texts.length > 1 && !opts.titles && /^\s*ask\s+(?:the\s+)?author(?![\w-])\s*:/i.test(a.texts[0]!.trim().replace(/[‘’]/g, "'"))) {
+    return ambiguous("ask-author", a.texts.join("\n"));
+  }
   if (a.condition === null) return p;
   if (p.kind === "ambiguous") return { ...p, rest: [p.rest, a.condition].filter(Boolean).join(", ") };
   return ambiguous(p.kind === "yes" ? "yes" : describe(p.parts, p.items), a.condition);
@@ -586,7 +686,7 @@ function pullItems(text: string, repo: string | undefined): { text: string; item
   let last = repo ?? null;
   const out = text.replace(/(^|[\s,;(])(https?:\/\/[^\s,;]+|(?:[\w.-]+\/)?[\w.-]*#\d+)(?=$|[\s,;)!?]|\.(?:\s|$))/g, (m, pre: string, raw: string, at: number) => {
     const before = text.slice(0, at + pre.length);
-    if (/auto[-\s]?repin\s*$/i.test(before) || /\bignore\s*$/i.test(before) || /\bduplicate\s+of\s*$/i.test(before)) return m;
+    if (/auto[-\s]?repin\s*$/i.test(before) || /\bignore\s*$/i.test(before) || /\b(?:duplicate|dupe|dup)\s+of\s*$/i.test(before)) return m;
     const tok = raw.replace(/[.)!?]+$/, "");
     let ref = refOf(tok);
     if (!ref && /^#\d+$/.test(tok)) {

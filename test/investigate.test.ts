@@ -11,6 +11,8 @@ import { applyCommands } from "../src/commands/apply.ts";
 import { parse } from "../src/commands/parse.ts";
 import { commandsOf } from "../src/commands/request.ts";
 import { reviewEnd } from "../src/task/kinds/review.ts";
+import { investigationSection } from "../src/prstatus/status.ts";
+import { GITHUB_COMMENT_MAX } from "../src/github/note.ts";
 import { investigationContext, planPrompt } from "../src/task/kinds/plan.ts";
 import type { OutcomeEnd, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../src/task/contract.ts";
 
@@ -96,6 +98,72 @@ describe("investigation routing", () => {
     assert.equal(issueInvestigates({ labels: ["missing feature"], settled: null, row: a.row, tasks: [queued] }), true);
   });
 
+  // A person's `investigate` on an issue that is not a bug, whose investigation failed and is queued again.
+  const LATER = { login: "mira", at: "2026-12-03T10:30:00.000Z", via: "github" as const };
+  const commandsFor = (text: string) => {
+    const p = parse(text);
+    assert.notEqual(p.kind, "ambiguous");
+    return commandsOf(p as Exclude<typeof p, { kind: "ambiguous" }>, { repo: REPO, parts: [] });
+  };
+  // A person's task as stored: requestedBy.at is its creation time, when the command was processed, which for a command read late
+  // is after a review written later (LATER).
+  const stored = (at: string, over: Partial<Task> = {}): Task => investigateTask({ requestedBy: { ...MIRA, at }, createdAt: at, ...over });
+  const PROCESSED = "2026-12-03T10:45:00.000Z";
+  const failedInvestigation = () => {
+    const a = applyCommands(row(), commandsFor("investigate"), MIRA, { question: null, head: "fff0000", live: { pushing: null, readOnly: [] } });
+    const failed = stored(PROCESSED, { state: "done", outcome: "failed", endedAt: PROCESSED });
+    const retry = investigateTask({ id: 32, state: "queued" });
+    return { row: a.row, failed, retry, live: { pushing: null, readOnly: [{ task: retry, claimed: false }] } };
+  };
+  const startedScope = (r: ItemRow, tasks: Task[]): unknown => {
+    const investigates = issueInvestigates({ labels: ["missing feature"], settled: "missing feature", row: r, tasks });
+    const n = next(facts(r, { investigates }));
+    assert.equal(n.type, "start-task");
+    return n.type === "start-task" ? [n.task.kind, n.task.scope] : null;
+  };
+
+  for (const [text, afterReview] of [["review", null], ["review and implement", "implement"], ["review and plan", "plan"]] as const) {
+    test(`a ${text} after a failed investigation of a feature request reviews the issue`, () => {
+      const f = failedInvestigation();
+      const b = applyCommands(f.row, commandsFor(text), LATER, { question: null, head: "fff0000", live: f.live });
+      assert.deepEqual([b.row.goal, b.row.afterReview], ["review", afterReview]);
+      assert.ok(Array.isArray(b.cancel) && b.cancel.includes(f.retry.id), "the queued investigation gives way to the review");
+      assert.deepEqual(startedScope(b.row, [f.failed]), ["review", "issue"]);
+    });
+  }
+
+  test("without a later review a failed investigation is retried as one, and a later investigate investigates again", () => {
+    const f = failedInvestigation();
+    assert.deepEqual(startedScope(f.row, [f.failed]), ["review", "investigate"]);
+    const reviewed = applyCommands(f.row, commandsFor("review"), LATER, { question: null, head: "fff0000", live: f.live });
+    const AGAIN = { login: "mira", at: "2026-12-03T11:00:00.000Z", via: "github" as const };
+    const again = applyCommands(reviewed.row, commandsFor("investigate"), AGAIN, { question: null, head: "fff0000", live: { pushing: null, readOnly: [] } });
+    assert.deepEqual(again.tasks.map((t) => [t.kind, t.scope]), [["review", "investigate"]]);
+    const asked = stored("2026-12-03T11:00:01.000Z", { id: 33, state: "queued" });
+    assert.deepEqual(startedScope(again.row, [f.failed, asked]), ["review", "investigate"]);
+  });
+
+  test("an investigate after a review in one message investigates", () => {
+    const f = failedInvestigation();
+    const b = applyCommands(f.row, [...commandsFor("review"), ...commandsFor("investigate")], LATER, { question: null, head: "fff0000", live: f.live });
+    assert.deepEqual(startedScope(b.row, [f.failed]), ["review", "investigate"]);
+  });
+
+  test("a review after an issue review has replied leaves a live investigation running", () => {
+    const f = failedInvestigation();
+    const live = { pushing: null, readOnly: [{ task: stored(PROCESSED, { id: 33 }), claimed: true }] };
+    const b = applyCommands(f.row, commandsFor("review"), LATER, { question: null, head: "fff0000", live, reviewed: { ended: true, recommendation: null } });
+    assert.deepEqual(b.cancel, []);
+  });
+
+  test("a review of a bug leaves its live investigation running and keeps the failed tries", () => {
+    const f = failedInvestigation();
+    const event: ItemEvent = { item: ISSUE, at: LATER.at, kind: "command", by: LATER, text: "review", commands: commandsFor("review") };
+    const it = applyIntent(f.row, event, { facts: facts(f.row, { bug: true, investigates: true, live: f.live }) });
+    assert.deepEqual(it.cancel, []);
+    assert.equal(it.row.triesSince, f.row.triesSince);
+  });
+
   test("confirmed implements, and the plan gets the root cause and the failing test", () => {
     const task = investigateTask();
     const end = reviewEnd(task, report(CONFIRMED));
@@ -114,6 +182,25 @@ describe("investigation routing", () => {
     };
     const prompt = planPrompt(input);
     for (const want of ["src/export/csv.rs:42", "tests/it/export.rs", "fn csv_header()", CONFIRMED.rootCause.text]) assert.ok(prompt.includes(want), `the plan prompt names ${want}`);
+  });
+
+  test("steps and a question of 20,000 characters each are posted whole to the reporter in several comments, and the status comment stays short", () => {
+    const long = (tag: string): string => Array.from({ length: 1600 }, (_, i) => `${tag}w${i}`).join(" ");
+    const tried = Array.from({ length: 15 }, (_, i) => long(`s${i}`)), question = long("q");
+    const task = investigateTask();
+    const end = reviewEnd(task, report({ ...CANNOT, tried, question }));
+    const result: TaskResult = (end as OutcomeEnd).result;
+    const ask = result.recommendation?.commands[0];
+    const words = ask?.word === "ask-author" ? ask.words ?? "" : "";
+    assert.ok(words.length > GITHUB_COMMENT_MAX * 2);
+    const a = applyCommands(row(), [{ word: "ask-author", words }], MIRA, { question: null, head: "fff0000", live: { pushing: null, readOnly: [] }, author: "lee" });
+    const effect = a.effects.find((e) => e.kind === "ask-author");
+    assert.ok(effect?.kind === "ask-author" && effect.more?.length, "the words are split");
+    const pieces = effect?.kind === "ask-author" ? [effect.body, ...(effect.more ?? [])] : [];
+    assert.ok(pieces.every((p) => p.length < GITHUB_COMMENT_MAX - 1000), "each comment fits");
+    assert.equal(pieces.join("\n"), words, "the pieces hold the words whole, in order");
+    const shown = investigationSection({ taskId: 1, head: null, investigation: { verdict: "cannot-reproduce", reproduction: [], tried, question } });
+    assert.ok(shown.length < 20_000, "the status comment holds a bounded part of the prose");
   });
 
   test("cannot-reproduce asks the author with the steps tried and comes back", () => {

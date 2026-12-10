@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { endRun, insertRun, insertTask, itemRunCost, markStop, moveTask, noteRun, runsOf, taskStops, triesAt } from "../src/data/task/index.ts";
 import type { ItemKey } from "../src/item/contract.ts";
-import { GIVEN_BACK, type RunEnd } from "../src/task/contract.ts";
+import { GIVEN_BACK, type PackagesMissingEnd, type RunEnd, type StoppedEnd } from "../src/task/contract.ts";
+import { retryRule } from "../src/task/retry.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 
 const T0 = "2026-11-29T10:00:00.000Z";
@@ -64,6 +65,43 @@ test("a progress stop stays pending across an infra end; the stop after one that
   assert.equal((await triesAt(db, item, "h1", null, at(10)))[`do:${task.id}`]?.work, 2);
 });
 
+test("a stop that went on and whose workspace a later run found gone counts as dropped, and the task's next stop goes on", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const key = `do:${task.id}` as const;
+  const begin = async (min: number) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    return (await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: "w1", claimedAt: at(min) })).id;
+  };
+  const finish = async (id: number, min: number, end: RunEnd) => {
+    await endRun(db, id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  const stop: StoppedEnd = { end: "stopped", limit: "idle", error: "no progress", note: "" };
+  const infra: RunEnd = { end: "infra", layer: "pod", error: "pod lost" };
+  await finish(await begin(1), 1, infra);
+  const first = await begin(2);
+  await finish(first, 2, stop);
+  // The run after the stop goes on from it and ends on infra.
+  const lost = await begin(3);
+  await markStop(db, first, true);
+  await finish(lost, 3, infra);
+  // The run after the backoff finds the stop's workspace gone and starts at the seed.
+  const next = await begin(4);
+  await markStop(db, first, false);
+  assert.deepEqual(await taskStops(db, task.id).then((s) => [s.pending, s.wentOn]), [null, 0], "the stop is no longer pending and did not go on");
+  const dropped = (await runsOf(db, task.id)).find((r) => r.id === first)?.end;
+  assert.ok(dropped?.end === "stopped" && dropped.wentOn === false, "the stop reads as dropped");
+  const before = (await triesAt(db, item, "h1", null))[key]!;
+  assert.equal(before.infraBound, 1, "the bound still starts after the stop a run had gone on from");
+  await endRun(db, next, stop, { at: at(4) });
+  const decision = retryRule(before, stop, at(4), (await taskStops(db, task.id, next)).wentOn, task.id);
+  assert.equal(decision.type, "continue", "the task's next stop goes on");
+  await moveTask(db, task.id, ["running"], { state: "queued", at: at(4) });
+  assert.equal((await taskStops(db, task.id)).pending?.id, next);
+  assert.equal((await triesAt(db, item, "h1", null))[key]?.work, 0, "no failed work try");
+});
+
 test("a turn that reported no cost is counted apart from the reported costs, for the run and the item", async () => {
   const db = await connectDb(":memory:");
   const task = await insertTask(db, { item, kind: "do", scope: "read-only", pushes: false, instruction: "check it", trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
@@ -91,4 +129,55 @@ test("a call given back after an infra failure leaves that failure the newest en
   await run(2, { end: "infra", layer: "runner", error: `${GIVEN_BACK} the Task Runner can no longer take it (login-refresh)` });
   const after = (await triesAt(db, item, "h1", null))[key];
   assert.deepEqual([after?.lastLayer, after?.lastEndedAt, after?.infra], [failed?.lastLayer, failed?.lastEndedAt, failed?.infra]);
+});
+
+test("runs whose task was cancelled while they ran count toward no infra failure, also old runner-layer ends of such a stop", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const run = async (min: number, end: RunEnd) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+    await endRun(db, r.id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  await run(1, { end: "infra", layer: "pod", error: "pod lost" });
+  const failed = (await triesAt(db, item, "h1", null)).review;
+  await run(2, { end: "cancelled", error: `the job was stopped: task ${task.id} is cancelled` });
+  await run(3, { end: "infra", layer: "runner", error: `the job was stopped: task ${task.id} is cancelled` });
+  await run(4, { end: "infra", layer: "runner", error: `the job was stopped: task ${task.id} is gone` });
+  const after = (await triesAt(db, item, "h1", null)).review;
+  assert.deepEqual([after?.infra, after?.infraBound, after?.sameInfra, after?.lastLayer, after?.lastEndedAt],
+    [failed?.infra, failed?.infraBound, failed?.sameInfra, failed?.lastLayer, failed?.lastEndedAt]);
+  // A stop of the job itself still counts.
+  await run(5, { end: "infra", layer: "runner", error: "the job was stopped: the pipeline was switched off" });
+  const off = (await triesAt(db, item, "h1", null)).review;
+  assert.ok((off?.infra ?? 0) > (after?.infra ?? 0) && (off?.infraBound ?? 0) > (after?.infraBound ?? 0));
+  assert.equal(off?.lastLayer, "runner");
+});
+
+test("ends on packages a toolchain image lacks hold the task every time, count toward no infra failure, and name the newest image", async () => {
+  const db = await connectDb(":memory:");
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: "h1" }, at(0));
+  const run = async (min: number, end: RunEnd) => {
+    await moveTask(db, task.id, ["queued"], { state: "running", at: at(min) });
+    const r = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "m", helper: null }, callId: null, workspaceId: null, claimedAt: at(min) });
+    await endRun(db, r.id, end, { at: at(min) });
+    await moveTask(db, task.id, ["running"], { state: "queued", at: at(min) });
+  };
+  const lacks = (image: string): PackagesMissingEnd => ({ end: "packages-missing", toolchain: "rust-stable", image, packages: ["ffmpeg"], error: `lint task 7: the lint task failed before any step ran: packages missing: toolchain rust-stable, image ${image}, packages ffmpeg; build pods cannot install packages` });
+  await run(1, { end: "infra", layer: "pod", error: "pod lost" });
+  const failed = (await triesAt(db, item, "h1", null)).review!;
+  // More ends in a row than the infra bound allows: each is a hold, never a backoff, an infra wait or an infra-repeats question.
+  for (let n = 0; n < 8; n++) {
+    const before = (await triesAt(db, item, "h1", null)).review!;
+    assert.deepEqual(retryRule(before, lacks(`rust:${n}`), at(10 + n), 0, task.id), { type: "hold" });
+    await run(10 + n, lacks(`rust:${n}`));
+  }
+  const held = (await triesAt(db, item, "h1", null)).review!;
+  assert.deepEqual([held.infra, held.infraBound, held.sameInfra, held.work], [failed.infra, failed.infraBound, failed.sameInfra, failed.work]);
+  assert.deepEqual(held.lastPackages, { toolchain: "rust-stable", image: "rust:7", packages: ["ffmpeg"] });
+  assert.equal(held.lastLayer, undefined, "no infra hold reads it");
+  // Any later end clears it.
+  await run(30, { end: "infra", layer: "pod", error: "pod lost" });
+  assert.equal((await triesAt(db, item, "h1", null)).review?.lastPackages, undefined);
 });

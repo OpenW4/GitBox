@@ -3,7 +3,7 @@
 // item's state. The two exceptions of design 3.6, a refused merge and a missing token, come from the merge mechanics as
 // MergeEvents (src/merge/adapter.ts), never from an effect's outcome.
 import type { ItemKey, ReplyFollow, ReplyLine } from "../item/contract.ts";
-import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass } from "../task/contract.ts";
+import { INFRA_BACKOFF_MS, type DescriptionEdit, type FindingClass, type Severity } from "../task/contract.ts";
 
 export const EFFECT_KINDS = [
   "comment", "comment-edit", "status-comment", "merge-check", "reply", "approve-runs", "rerun-failed", "restart-ci", "build-check", "close", "delete-branch",
@@ -18,23 +18,34 @@ export type EffectKind = (typeof EFFECT_KINDS)[number];
  * `key` makes it the same write: a second effect with the key is not added (effects.effect_key).
  */
 export type Effect = { item: ItemKey; as: string | null; key: string | null } & (
-  /** `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. */
-  | { kind: "comment"; body: string; note?: { kind: string; model: string | null } }
+  /**
+   * `note`: a task reply's kind and model, which the writer passes to src/github/write.ts as the model note line. `own`: a review that
+   * ran on its author's own restricted Task Runner (src/remote/restricted.ts), posted as that author (`as`) with their GitHub App user
+   * authorization and never as AutoCraft; without one nothing is posted and the poster is told how to authorize where they asked
+   * (`replyRef`, a Discord reply; null: nowhere).
+   */
+  | { kind: "comment"; body: string; note?: { kind: string; model: string | null }; own?: { replyRef: string | null }; more?: string[] }
   | { kind: "comment-edit"; commentId: string; body: string }
-  /** The one status comment per started item, edited when the state line changes. */
-  | { kind: "status-comment"; line: string; body: string }
+  /**
+   * The one status comment per started item, edited when the state line changes. Set by the queue pass (absent on rows queued
+   * before they were added): `person`, a person started or approved the item; `final`, it is merged or closed; `issue`, it is an issue.
+   */
+  | { kind: "status-comment"; line: string; body: string; final?: boolean; person?: boolean; issue?: boolean }
   /**
    * The item's "AutoCraft merge" check run (src/merge/check.ts): in progress while it is queued, neutral once it left. Its writer
-   * writes what the item should show when it is sent.
+   * sends the payload as queued, or skips it when the posted check shows it is stale. Set by the queue pass (absent on rows
+   * queued before they were added): `final`, the check is complete and stays so while the item and the repo's check are as they are
+   * (the queue pass writes again once the item is queued again or the repo's check is turned back on); `person`, a person started or
+   * approved the item; `seen`, the `updatedAt` of the posted check the pass saw (null: none), by which a check written since is told.
    */
-  | { kind: "merge-check"; head: string; status: "in_progress" | "success" | "neutral"; text: string }
+  | { kind: "merge-check"; head: string; status: "in_progress" | "success" | "neutral"; text: string; final?: boolean; person?: boolean; seen?: string | null }
   /**
    * A reply on the surface that asked (a Discord interaction, an agent call), besides the item's conversation. A message's reply
    * (ReplyEvent) also carries every item's line and what a follow records: on Discord its thread follows the items that ran.
    */
   | { kind: "reply"; via: "github" | "discord" | "agent" | "dashboard"; ref: string | null; body: string; items?: ReplyLine[]; follow?: ReplyFollow }
   | { kind: "approve-runs"; head: string }
-  | { kind: "rerun-failed"; head: string; runIds: string[]; /** The CI fix task that found the failure not the PR's, whose rerun this is (next.ts check 17). */ afterTask?: number }
+  | { kind: "rerun-failed"; head: string; runIds: string[]; /** The CI fix task that found the failure not the PR's, or whose undiagnosed end a person answered, whose rerun this is (next.ts check 18). */ afterTask?: number }
   /**
    * CI at the head never reported a check within its bound (design 5.1): cancels the head's workflow runs still queued or in
    * progress and reruns each once. Its result (`RestartResult`) tells next() whether the head had any run at all.
@@ -52,9 +63,11 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * A follow-up issue for a non-blocking finding, or a blocking finding found after the merge. `regression`: the follow-up of a
    * classed blocking post-merge finding (any class; the name stays for stored rows), implemented at once once filed
    * (src/effects/followups.ts onPostMergeFinding); `class`: that finding's class. `repo`: the tracked repo it is filed in when
-   * that is not the item's (a placement finding's upstream).
+   * that is not the item's (a placement finding's upstream). `file` and `line`: where the finding points (the body's Location),
+   * by which a follow-up of the same place is told apart and an open issue of the same file is compared; `severity`: how much it
+   * matters (none: medium; a blocking finding counts as high), which orders the filings under the daily cap.
    */
-  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; class?: FindingClass; repo?: string }
+  | { kind: "open-issue"; title: string; body: string; part?: number; regression?: boolean; class?: FindingClass; repo?: string; file?: string; line?: number; severity?: Severity; blocking?: boolean }
   | { kind: "open-red-main-pr"; branch: string; base: string; title: string; body: string }
   | { kind: "close-red-main-pr"; branch: string }
   /**
@@ -63,7 +76,7 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
    * start (Carry.at), which tells one carry of the head from a later one.
    */
   | { kind: "carry-pr"; head: string; at: string; branch: string }
-  | { kind: "ask-author"; author: string; body: string }
+  | { kind: "ask-author"; author: string; body: string; more?: string[] }
   /** A notice to a person (an overdue wait's holder, at most daily). */
   | { kind: "notify"; login: string; text: string }
   /**
@@ -98,8 +111,12 @@ export type Effect = { item: ItemKey; as: string | null; key: string | null } & 
 
 export type EffectState = "pending" | "done" | "failed";
 
-/** What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran; `ciRun`: the AutoCraft CI run it ran again (counted in `runs`). */
-export type RestartResult = { runs: number; cancelled: number[]; rerun: number[]; ciRun?: number };
+/**
+ * What a `restart-ci` send did: the workflow runs it found at the head, those it cancelled and those it reran; `ciRun`: the
+ * AutoCraft CI run it ran again (counted in `runs`); `ours`: the repo's CI is run by AutoCraft, so a later restart can rerun its
+ * run even where this one reran nothing.
+ */
+export type RestartResult = { runs: number; cancelled: number[]; rerun: number[]; ciRun?: number; ours?: true };
 
 /** One outbox row. */
 export type EffectRow = {

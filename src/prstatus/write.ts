@@ -10,11 +10,14 @@ import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "./limit.ts";
 import { loadItemRow, recentUnstarted, statusCandidates, type UnstartedScope } from "../data/item/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import type { Effect, EffectRow } from "../effects/contract.ts";
-import { exec as realExec, type Exec } from "../github/exec.ts";
+import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
 import { appSlug } from "../github/identity.ts";
-import { mentionName, shownMention } from "../github/slugs.ts";
+import { mentionName, mentionNames, shownMention } from "../github/slugs.ts";
 import { ghComment, ghEditComment, type Writer } from "../github/write.ts";
 import { envVar } from "../env.ts";
+import { isCounted } from "../github/counted.ts";
+import { isFenced } from "../db/fence.ts";
+import { applyLocal, type CommentInsert } from "../data/mirror/index.ts";
 import { AUTO_RULE, itemId, type ItemKey, type View } from "../item/contract.ts";
 import { view, views } from "../item/view.ts";
 import { statusText } from "./status.ts";
@@ -81,8 +84,13 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
       }
       const s = statusWith(v, slug);
       if (line === s.line) continue;
-      const effect: Effect = { item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body };
-      if (line === null) firsts.push({ effect, person: byPerson(v.people.startedBy) || byPerson(v.people.approvedBy) });
+      const person = byPerson(v.people.startedBy) || byPerson(v.people.approvedBy);
+      // What the writer needs of the item goes with the comment, so the send reads no item state.
+      const effect: Effect = {
+        item, as: null, key: `status:${itemId(item)}:${hash(s.line)}`, kind: "status-comment", line: s.line, body: s.body,
+        person, final: v.state === "merged" || v.state === "closed", issue: v.kind === "issue",
+      };
+      if (line === null) firsts.push({ effect, person });
       else edits.push(effect);
     }
   }
@@ -124,25 +132,39 @@ async function firstPostRoom(db: Db, at: string): Promise<number> {
 
 const byPerson = (login: string | null | undefined): boolean => !!login && login !== AUTO_RULE;
 
-/** The sender of the `status-comment` effect (install it with installEffectWriters). */
+/**
+ * What the write needs of the item, as the queue pass stored it in the effect: whether a person started or approved it, whether
+ * the line is final (merged or closed), and whether it is an issue. A row queued before they were stored reads the item's row, and so
+ * does a final one: the item may have been reopened since, and its comment must then be rendered again, not kept as final.
+ */
+async function statusFlagsOf(db: Db, e: StatusEffect): Promise<{ person: boolean; final: boolean; issue: boolean }> {
+  if (e.person !== undefined && e.final === false && e.issue !== undefined) return { person: e.person, final: false, issue: e.issue };
+  const it = await loadItemRow(db, e.item);
+  const closed = it?.state === "merged" || it?.state === "closed";
+  return {
+    person: e.person ?? (byPerson(it?.started?.login) || byPerson(it?.approved?.login)),
+    final: e.final === true ? !it || closed : (e.final ?? closed),
+    issue: e.issue ?? it?.kind === "issue",
+  };
+}
+
+/** The sender of the `status-comment` effect (install it with installEffectWriters): it writes the comment as the queue pass stored it. */
 export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow, o: { exec?: Exec; mint?: Writer["mint"]; now?: () => Date; runId?: string } = {}): Promise<{ commentId: string | null }> {
   const { repo, number } = e.item;
   const prev = await loadStatusRow(db, repo, number);
   // Deleted on GitHub (final with no comment id): never posted again.
   if (prev?.final && prev.comment_id === null && prev.line !== null) return { commentId: null };
   const at = (o.now?.() ?? new Date()).toISOString();
-  // The item's row holds all the write reads of it (kind, state, who started and approved it); its view is not built.
-  const it = await loadItemRow(db, e.item);
+  const { person, final, issue } = await statusFlagsOf(db, e);
   // An item a person started or approved needs neither switch for its comment: their start is its approval. The automatic rule is not a person.
-  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: byPerson(it?.started?.login) || byPerson(it?.approved?.login) }] });
+  const g = await guardRepo(db, repo, "status", "pipeline", undefined, { members: [{ ok: person }] });
   if ("refused" in g) throw new Error(g.refused);
-  const issue = it?.kind === "issue";
   const w: Writer = { db, login: ACTOR, ...(o.mint ? { mint: o.mint } : {}) };
   const run = o.exec ?? realExec;
   const details = { run: o.runId ?? `effect:${row.id}`, line: e.line.split("\n")[0]! };
-  const r = prev?.comment_id
+  const r: ExecResult & { before?: string | null } = prev?.comment_id
     ? await ghEditComment(w, g, run, "pr-status-comment-edit", { repo, number, commentId: prev.comment_id }, { by: "fixed" }, e.body, details)
-    : await ghComment(w, g, run, "pr-status-comment", { repo, number, pr: !issue }, { by: "fixed" }, e.body, details);
+    : await ghComment(w, g, run, "pr-status-comment", { repo, number, pr: !issue, stored: true }, { by: "fixed" }, e.body, details);
   if (r.code !== 0) {
     if (prev?.comment_id && /404|not found/i.test(`${r.stderr} ${r.stdout}`)) {
       // Deleted on GitHub: final with no comment id, never posted again on this item.
@@ -151,8 +173,46 @@ export async function writeStatusComment(db: Db, e: StatusEffect, row: EffectRow
     }
     throw new Error(oneLine(r.stderr || r.stdout) || `exit code ${r.code}`);
   }
+  if (r.code === 0) await storeOwnComment(db, repo, number, r, !prev?.comment_id);
   const commentId = prev?.comment_id ?? commentIdOf(r.stdout);
   const base: StatusRow = prev ?? { repo, number, comment_id: null, author: null, line: null, steps: "[]", final: 0, failures: 0, retry_at: null, updated_at: at, pinged: null, ping_failures: 0 };
-  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: it?.state === "merged" || it?.state === "closed" ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
+  await saveStatusComments(db, [{ ...base, comment_id: commentId, line: e.line, final: final ? 1 : 0, failures: 0, retry_at: null, updated_at: at }]);
   return { commentId };
+}
+
+/**
+ * A comment as GitHub's REST API answers its write, in the mirror's row (as src/mirror.ts commentRows builds it); null for another
+ * answer. `names` are the names a comment can address the pipeline by (mentionNames), which set `mentions_pipeline`.
+ */
+export function restCommentRow(repo: string, number: number, stdout: string, names: string[]): CommentInsert | null {
+  let c: { node_id?: unknown; body?: unknown; created_at?: unknown; html_url?: unknown; author_association?: unknown; user?: { login?: unknown; type?: unknown } | null } | null;
+  try { c = JSON.parse(stdout) as typeof c; } catch { return null; }
+  if (typeof c?.node_id !== "string" || typeof c.body !== "string" || typeof c.created_at !== "string") return null;
+  // The mirror stores an app's login without its `[bot]` suffix, as GitHub's GraphQL API gives it.
+  const author = typeof c.user?.login === "string" ? c.user.login.replace(/\[bot\]$/, "") : null;
+  const association = typeof c.author_association === "string" ? c.author_association : null;
+  const body = c.body.toLowerCase();
+  return {
+    repo, number, id: c.node_id, kind: "comment", author, created_at: c.created_at, body: c.body, review_state: null, commit_oid: null,
+    counted: Number(isCounted({ author, association, bot: c.user?.type === "Bot", body: c.body })), author_association: association,
+    mentions_pipeline: names.some((n) => n && body.includes(`@${n.toLowerCase()}`)) ? 1 : 0, url: typeof c.html_url === "string" ? c.html_url : null,
+  };
+}
+
+/**
+ * Stores the status comment GitHub answered the write with in the mirror, so the write's own webhook delivery queues no re-read
+ * of the item (src/github/webhooks.ts holdsOwnChange). A new comment also moves the item's comment count and update time, from the
+ * update time read just before the post to the comment's time, where the mirror held the item at the first (LocalPatch `comment`).
+ * An answer that is not the comment (a write an earlier run made) stores nothing, and the delivery reads the item again; so does a
+ * failed store, which is logged.
+ */
+async function storeOwnComment(db: Db, repo: string, number: number, r: ExecResult & { before?: string | null }, created: boolean): Promise<void> {
+  try {
+    const comment = restCommentRow(repo, number, r.stdout, await mentionNames(db, appSlug()));
+    if (!comment) return;
+    await applyLocal(db, [{ kind: "comment", repo, number, comment, created, ...(created && r.before ? { updatedAt: { before: r.before, after: comment.created_at! } } : {}) }]);
+  } catch (e) {
+    if (isFenced(e)) throw e;
+    console.log(`${repo}#${number}: status comment not stored in the mirror: ${oneLine(String((e as Error)?.message ?? e))}`);
+  }
 }

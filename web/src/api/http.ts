@@ -130,7 +130,6 @@ export function createHttpApi(): Api {
       statsCost: (days) => get(`/api/v2/stats/cost${qs({ days })}`),
       statsRates: (window) => get(`/api/v2/stats/rates${qs({ window })}`),
       overview: () => get("/api/v2/overview"),
-      monitor: (q) => get(`/api/v2/monitor${qs({ repo: q?.repo, since: q?.since })}`),
       request: (body) => post("/api/v2/request", body),
     },
     mainCi: () => get("/api/main-ci"),
@@ -183,6 +182,7 @@ export function createHttpApi(): Api {
       setRole: (login, role) => post("/api/access/role", { login, role }),
       revokeSession: (id) => post("/api/access/sessions/revoke", { id }),
       revokeToken: (id) => post("/api/access/tokens/revoke", { id }),
+      setLimits: (login, limits) => post("/api/access/limits", { login, ...limits }),
       audit: (filter) => get(`/api/audit${qs(filter)}`),
     },
     githubApp: {
@@ -198,6 +198,9 @@ export function createHttpApi(): Api {
     discord: {
       setup: () => get("/api/admin/discord"),
       setChannel: (channelId, watched) => put("/api/admin/discord/channel", { channelId, watched }),
+      setChannelReview: (channelId, review) => put("/api/admin/discord/channel", { channelId, review }),
+      setChannelRunner: (channelId, runner) => put("/api/admin/discord/channel", { channelId, runner }),
+      setRunnerRoles: (guildId, roleIds) => put("/api/admin/discord/runner-roles", { guildId, roleIds }),
       setChannelRepo: (channelId, repo) => put("/api/admin/discord/channel-repo", { channelId, repo }),
       setContact: (contact) => put("/api/admin/discord/contact", { contact }),
       setReact: (on) => put("/api/admin/discord/react", { on }),

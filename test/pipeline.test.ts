@@ -15,7 +15,7 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", i
 
 const { addLogin } = await import("../src/access.ts");
 const { connect } = await import("../src/db.ts");
-const { scopeToTracked } = await import("../src/repos.ts");
+const { scopeToTracked, trackRepo } = await import("../src/repos.ts");
 const { apiRoutes } = await import("../src/dash/api/index.ts");
 const { loadConfig } = await import("../src/dash/server/config.ts");
 const { startServer } = await import("../src/dash/server/index.ts");
@@ -37,6 +37,7 @@ before(async () => {
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
+  await trackRepo(db, "cli", "storytold/photocraft");
   await scopeToTracked(db);
   const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_DB: dbFile, AUTOCRAFT_DEV_PERMS: permsFile });
   const s = await startServer({ config, db, provider: new FakeProvider(permsFile), routes: apiRoutes() });

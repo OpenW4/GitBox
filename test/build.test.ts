@@ -11,6 +11,7 @@ import { authenticate, BuildError, createEnv, hello, listEnvs, rotateKey, update
 import { setCallContext } from "../src/agents/call.ts";
 import { loadClaimInputs } from "../src/data/build/index.ts";
 import { addCarRepin } from "../src/data/merge/index.ts";
+import { liveOutput, stepLines } from "../src/autoci/report.ts";
 import { appendLog, MAX_LOG_BYTES, cancelTask, claim, cloneTask, createTask, finishTask, getTask, pickTasks } from "../src/build/tasks.ts";
 import { startWorkerServer } from "../src/build/worker-api.ts";
 import { useRunnerClient } from "../src/remote/runner-client.ts";
@@ -61,6 +62,31 @@ describe("task source", () => {
 });
 
 describe("claim", () => {
+  test("a worker claims a parallel plan without `parallel`: the check lists its steps one after another and runs one at a time", async () => {
+    await clear();
+    const e = await env();
+    const plan = [
+      { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
+      { name: "a", cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "ci" },
+      { name: "b", cmd: ["true"], network: "none" as const, timeoutSec: 600, parallel: "ci" },
+    ];
+    const id = await task({ plan });
+    const claimed = (await claim(db, e.id, 1)).tasks.find((t) => t.id === id)!;
+    const stored = (await getTask(db, id))!;
+    for (const p of [claimed.plan, stored.plan]) {
+      assert.ok(p.every((s) => s.parallel === undefined), "the worker runs the steps in order");
+      assert.deepEqual(p.map((s) => s.name), plan.map((s) => s.name), "the steps and their order stay");
+    }
+    const results = plan.map((s) => ({ step: s.name, exitCode: 0, durationMs: 1000, timedOut: false }));
+    const lines = stepLines(stored.plan, results);
+    assert.ok(!lines.some((l) => l.includes("at the same time")));
+    assert.deepEqual(lines.map((l) => l.split(":")[0]), plan.map((s) => `- ${s.name}`), "one line per step");
+    const live = liveOutput({ state: "running", plan: stored.plan, results: results.slice(0, 1) }, "compiling", "a");
+    const running = live.summary.split("\n").filter((l) => l.includes("running:"));
+    assert.deepEqual(running, ["- running: a"], "only the step the log is on runs");
+    assert.ok(live.summary.includes("- waiting: b"));
+    assert.ok(!live.title.includes("b"));
+  });
 
 
 
@@ -115,6 +141,22 @@ describe("worker API", () => {
     assert.equal(await pick([1, 2]), 0);
     assert.equal(await pick([1]), 1);
     assert.equal(await pick([]), 0);
+  });
+
+  test("in a repo that is off, the build of a task a person asked for on an item with no goal is claimed, an automatic one is not", async () => {
+    await clear();
+    const e = await env();
+    const at = "2026-01-01T00:00:00Z";
+    await db.run(db.k.insertInto("tasks").values([
+      { repo: "vault", number: 5, kind: "do", scope: "push", pushes: 1, trigger: "{}", requested_by: "maintainer", requested_via: "agent", state: "running", created_at: at },
+      { repo: "vault", number: 6, kind: "ci-fix", pushes: 1, trigger: "{}", requested_by: null, state: "running", created_at: at },
+    ]));
+    try {
+      const asked = await task({ repo: "vault", number: 5, step: "gate-lint" });
+      await task({ repo: "vault", number: 6, step: "gate-lint" });
+      const { picks } = await pickTasks(db, e.id, 2, Date.now());
+      assert.deepEqual(picks.map((p) => p.id), [asked]);
+    } finally { await db.run(db.k.deleteFrom("tasks")); }
   });
 
   test("a car repin's lockfile task in a repo that is off is claimed only when a person started the members that moved the pins", async () => {

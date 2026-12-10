@@ -2,7 +2,7 @@
 // runner sends it side by side, each in its own scope (src/runner/job-scope.ts) with its own log file, on one database pool
 // (role `worker`) and the runner's listening connection (src/db/ipc-listener.ts). Messages on the IPC channel:
 //   runner → worker  start {id, step, logPath, deadlineMin, holder, epoch}  stop {id}  hosts {fewest}
-//   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}
+//   worker → runner  ready  ended {id, code}  stuck {id}  beat {rssMb, lagMs, jobs, hosts}; and path-stats {rows} (src/db/path-meter.ts)
 // `ended` carries the exit code the job's own process would have exited with (src/runner/exec.ts), so the runner records
 // every end the same way (endJob). `holder` and `epoch` are the lease of the runner's claim, which the job's writes are fenced
 // to (src/db/fence.ts).
@@ -10,6 +10,7 @@ import { appendFileSync } from "node:fs";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { startWorkspaceHost, toolHostMode, type WorkspaceHost } from "../build/workspace-host.ts";
 import { openDb } from "../db/open.ts";
+import { handOffPaths, startPathFlush } from "../db/path-meter.ts";
 import { routeConsoleToJobs } from "./job-scope.ts";
 import { runScopedJob, SETTLE_MS, stallName, watchJobStalls, type JobRun } from "./job-run.ts";
 
@@ -40,7 +41,10 @@ export const WORKER_LAG_MAX_MS = 500;
  */
 export const HOST_YIELD_MS = 100;
 export const HOST_YIELD_MAX_MS = 1_000;
-/** Longest wait at a stop for the workspace host to give its serve leases up. */
+/**
+ * Longest wait at a stop for the workspace host to give its serve leases up; then, once the jobs have ended, as long again for
+ * the database's after-commit work left running in the background (Db.settled).
+ */
 export const HOST_CLOSE_MS = 5_000;
 
 export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
@@ -69,7 +73,10 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     // A job whose ended work still runs SETTLE_MS later is reported, and the runner retires the worker once its other jobs ended.
     const run = runScopedJob({ db, id: m.id, lease, logPath: m.logPath, deadlineMin: m.deadlineMin, step: m.step ?? null, settleMs, onStuck: (id) => send({ k: POOL_KIND, op: "stuck", id }) });
     jobs.set(m.id, run);
-    void run.done.then((code) => {
+    void run.done.then(async (code) => {
+      // The job's per-path rows first, so the runner has them when it records the end. It stays in `jobs` until `ended` is sent,
+      // so a stop of the worker does not exit in between and leave a finished job to be resumed.
+      await handOffPaths(null);
       jobs.delete(m.id);
       send({ k: POOL_KIND, op: "ended", id: m.id, code });
     });
@@ -93,9 +100,14 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
   const hostStop = new AbortController();
   let host: WorkspaceHost | null = null;
   // A stop of the worker stops each job as SIGTERM stopped a job's process, and gives up the serve leases of the workspaces it
-  // hosts where nothing runs, so other workers take them at once; the worker exits once all its jobs have ended and the leases
-  // are given up.
-  process.once("SIGTERM", () => {
+  // hosts where nothing runs, so other workers take them at once. Once all its jobs have ended and the leases are given up, it
+  // waits up to HOST_CLOSE_MS for the after-commit work its jobs' writes left running in the background (re-checks of freed
+  // workspaces, a gate's build cancel, an item's re-step), which the exit would lose, then exits. The pool signals a retiring or
+  // restarting worker again at each check, and once more at its close: a stop already under way ignores those.
+  let stopping = false;
+  process.on("SIGTERM", () => {
+    if (stopping) return;
+    stopping = true;
     hostStop.abort();
     let closed = false;
     let timer: NodeJS.Timeout | undefined;
@@ -105,9 +117,24 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
       new Promise<void>((r) => { timer = setTimeout(r, HOST_CLOSE_MS); }),
     ]).then(() => { clearTimeout(timer); closed = true; });
     for (const r of jobs.values()) void r.job.stop();
-    const leave = setInterval(() => { if (!jobs.size && closed) process.exit(0); }, 100);
+    const leave = setInterval(() => {
+      if (jobs.size || !closed) return;
+      clearInterval(leave);
+      void settleThenExit();
+    }, 100);
     leave.unref();
   });
+  const settleThenExit = async (): Promise<void> => {
+    let limit: NodeJS.Timeout | undefined;
+    const settled = await Promise.race([
+      // Nothing to wait for when the database never opened. settled() never rejects: each callback's error is logged.
+      (db?.settled() ?? Promise.resolve()).then(() => true),
+      new Promise<boolean>((r) => { limit = setTimeout(() => r(false), HOST_CLOSE_MS); }),
+    ]);
+    clearTimeout(limit);
+    if (!settled) console.error(`worker: the database's after-commit work still runs ${HOST_CLOSE_MS / 1000} s after the jobs ended; exiting without it`);
+    process.exit(0);
+  };
 
   db = await openDb();
   const opened = db;
@@ -123,6 +150,8 @@ export async function workerMain(o: { settleMs?: number } = {}): Promise<void> {
     yieldMs: () => (fewest === null ? 0 : Math.min(HOST_YIELD_MAX_MS, Math.max(0, (host?.held.length ?? 0) - fewest) * HOST_YIELD_MS)),
   });
   for (const m of waiting.splice(0)) handle(m);
+  // Its process reading and its jobs' per-path rows go to the runner each minute (src/db/path-meter.ts), which writes them.
+  startPathFlush(opened, "worker", { toParent: true });
   // Not unref'd: the beat keeps an idle worker alive, waiting for the runner's next start.
   setInterval(() => {
     lagMs = Math.round(lag.percentile(99) / 1e6);

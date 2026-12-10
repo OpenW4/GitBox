@@ -14,7 +14,8 @@ import * as security from "../security/index.ts";
 import type { RunnerHealth, UserSettings } from "../runners/types.ts";
 import type { HealthThresholds } from "../runners/views.ts";
 import type { EndpointStatus } from "../build/types.ts";
-import type { DeadlineStop, StepRun } from "../jobs/types.ts";
+import type { DeadlineStop, PathStatRow, StepRun } from "../jobs/types.ts";
+import { minuteOf, pathDef, WEBHOOK_FAILED_PREFIX } from "../../db/path-meter.ts";
 import type { RepoErrorRow, SyncRunRow, SyncState } from "../mirror/types.ts";
 import type { TrackedRepo, TripRow } from "../control/types.ts";
 
@@ -43,6 +44,8 @@ export type HealthFacts = {
   privateQueued: { n: number; oldest: string | null };
   envWaits: { n: number; oldest: string | null };
   syncRuns: SyncRunRow[];
+  /** Start of the oldest sync run kept: the earliest time a never-written `polled_at` can be counted from. */
+  firstSyncRunAt: string | null;
   syncState: SyncState;
   tracked: Map<string, TrackedRepo>;
   repoErrors: RepoErrorRow[];
@@ -56,14 +59,44 @@ export type HealthFacts = {
   surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
-  /** Workspace tool calls of the last START_DEADLINE_WINDOW_MS that hit a start deadline: of the exec into the pod, or of the relay. */
-  startDeadlines: { exec: number; relay: number };
+  /**
+   * Workspace tool calls of the last START_DEADLINE_WINDOW_MS that hit a start deadline: of the exec into the pod, or of the relay.
+   * `since`: the first failure of the current run (start-deadline failures less than START_DEADLINE_WINDOW_MS apart, however far back
+   * the run goes); null with none in the window.
+   */
+  startDeadlines: { exec: number; relay: number; since: string | null };
   /** The job workers and the jobs dispatched to them (src/data/jobs/workers.ts), and where jobs run (setting job_host). */
   jobWorkers: jobs.JobWorkerFacts & { host: "runner" | "workers" };
+  /**
+   * The per-path minutes (db_stats, src/db/path-meter.ts) of the last PATHS_WINDOW_MS, failure counts left out, oldest first; a path
+   * whose latest run over its target or budget reaches the start of that window has its minutes of the last PATHS_LONG_WINDOW_MS.
+   */
+  paths: PathStatRow[];
+  /** Failed webhook deliveries the delivery checks found in the last hour, by status (`502`, `no answer`), most first. */
+  webhookFailed: { status: string; n: number }[];
+  /**
+   * The items opened in the core in the last hour (their `opened` event) that GitHub created at most NEW_ITEM_SPAN_MS before it:
+   * ms from GitHub's created_at to the event. An item first seen long after it was created (a repo just tracked) is left out.
+   */
+  newItemLatencies: number[];
 };
+
+/** The span of HealthFacts.paths: long enough for a queue age over its target for the fail threshold, with room. */
+export const PATHS_WINDOW_MS = 20 * 60_000;
+/**
+ * How far back the minutes of a path whose run over its target (or its round-trip budget) reaches the start of that window are
+ * read, so the run's start and length show beyond PATHS_WINDOW_MS. A run longer than this is shown as starting here.
+ */
+export const PATHS_LONG_WINDOW_MS = 24 * 3600_000;
+/** The span of HealthFacts.webhookFailed and newItemLatencies. */
+export const FAILED_WINDOW_MS = 3600_000;
+/** An item counts toward the new-item latency only when GitHub created it at most this long before the window starts. */
+const NEW_ITEM_SPAN_MS = 3600_000;
 
 /** The window of HealthFacts.startDeadlines. */
 export const START_DEADLINE_WINDOW_MS = 3600_000;
+/** How many of the newest sync runs the health facts load; a streak that fills them is longer than they show. */
+export const SYNC_RUN_WINDOW = 20;
 
 export type HealthOptions = {
   thresholds: HealthThresholds; leaderStaleMs: number; taskQueuedMs: number; foreignWarnMs: number;
@@ -91,16 +124,43 @@ export async function loadTakerRows(db: Db, nowMs: number): Promise<TakerRow[]> 
   })) as TakerRow[];
 }
 
+/** The `webhook-failed:<status>` minutes added up by status, most first. */
+function failedByStatus(rows: readonly PathStatRow[]): HealthFacts["webhookFailed"] {
+  const by = new Map<string, number>();
+  for (const r of rows) by.set(r.scope.slice(WEBHOOK_FAILED_PREFIX.length), (by.get(r.scope.slice(WEBHOOK_FAILED_PREFIX.length)) ?? 0) + r.units);
+  return [...by].filter(([, n]) => n > 0).map(([status, n]) => ({ status, n })).sort((a, b) => b.n - a.n || a.status.localeCompare(b.status));
+}
+
 function failureOf(value: string | undefined): HealthFacts["tickFailure"] {
   try { return value ? JSON.parse(value) as HealthFacts["tickFailure"] : null; } catch { return null; }
+}
+
+/**
+ * `rows` (the last PATHS_WINDOW_MS) with the minutes of the last PATHS_LONG_WINDOW_MS for each path whose first minute is at the
+ * window's start and over its target or twice its round-trip budget: its run may reach back further than the rows show.
+ * (The checks in src/health-checks.ts decide the same over-ness.) Reads nothing more when no path is over at the start.
+ */
+async function longRuns(db: Db, nowMs: number, rows: readonly PathStatRow[]): Promise<PathStatRow[]> {
+  const first = new Map<string, PathStatRow>();
+  for (const r of rows) if (!first.has(r.scope)) first.set(r.scope, r);
+  const edge = nowMs - PATHS_WINDOW_MS + 60_000;
+  const longer = [...first.values()].filter((r) => {
+    const d = pathDef(r.scope);
+    if (!d || Date.parse(`${r.minute}:00Z`) > edge) return false;
+    return (d.targetMs !== null && Math.max(r.queue_p95_ms, r.queue_oldest_ms) > d.targetMs) || (d.budget !== null && r.units > 0 && r.round_trips / r.units > 2 * d.budget);
+  }).map((r) => r.scope);
+  if (!longer.length) return [...rows];
+  const since = minuteOf(nowMs - PATHS_LONG_WINDOW_MS);
+  const more = (await Promise.all(longer.map(async (scope) => (await jobs.loadPathStats(db, since, { prefix: scope })).filter((r) => r.scope === scope)))).flat();
+  return [...rows.filter((r) => !longer.includes(r.scope)), ...more].sort((a, b) => a.minute.localeCompare(b.minute) || a.scope.localeCompare(b.scope));
 }
 
 export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): Promise<HealthFacts> {
   const q = queryDb(db);
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
-  const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers] = await db.together(() => Promise.all([
+  const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
+    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, failed, opened] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -109,7 +169,8 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     build.loadConfidentialReadyAt(db),
     build.loadQueuedStats(db, { privateOnly: true }),
     security.countEnvWaits(db),
-    mirror.loadSyncRuns(db, 20),
+    mirror.loadSyncRuns(db, SYNC_RUN_WINDOW),
+    mirror.loadFirstSyncRunAt(db),
     mirror.loadSyncState(db),
     control.loadTrackedRepos(db),
     mirror.loadRepoErrors(db),
@@ -128,9 +189,15 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     control.readConfig(db, [control.SETTINGS.coreV2.name, control.SETTINGS.jobHost.name]),
     q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind as kind", "wait_ref as ref", "wait_since as since", "wait_until as until", "wait_detail as detail"])
       .where("state", "=", "waiting").where("wait_kind", "is not", null).orderBy("wait_since")),
-    build.countStartDeadlines(db, new Date(nowMs - START_DEADLINE_WINDOW_MS).toISOString()),
+    build.countStartDeadlines(db, nowMs, START_DEADLINE_WINDOW_MS),
     jobs.loadJobWorkerFacts(db, nowMs),
+    jobs.loadPathStats(db, minuteOf(nowMs - PATHS_WINDOW_MS), { notPrefix: WEBHOOK_FAILED_PREFIX }),
+    jobs.loadPathStats(db, minuteOf(nowMs - FAILED_WINDOW_MS), { prefix: WEBHOOK_FAILED_PREFIX }),
+    q.all(q.k.selectFrom("item_events as e").innerJoin("items as i", (j) => j.onRef("i.repo", "=", "e.repo").onRef("i.number", "=", "e.number"))
+      .select(["e.at", "i.created_at"]).where("e.kind", "=", "opened").where("e.at", ">=", new Date(nowMs - FAILED_WINDOW_MS).toISOString())
+      .where("i.created_at", ">=", new Date(nowMs - FAILED_WINDOW_MS - NEW_ITEM_SPAN_MS).toISOString())),
   ]));
+  const paths = await longRuns(db, nowMs, recentPaths);
   // Reading the unbound logins costs a scan, so it waits for an error that could make it matter.
   const unbound = syncState.author_ids_error ? new Set((await mirror.loadUnboundLoginPrs(db)).map((r) => r.login)).size : 0;
   const ackAt = ack?.at ?? null;
@@ -139,9 +206,12 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     scale: lanes.get("mark|scale|")?.value ?? null,
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
-    syncRuns, syncState, tracked, repoErrors, deadlines, stepRuns,
+    syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
     userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, startDeadlines,
     jobWorkers: { ...jobWorkers, host: coreCfg.jobHost },
+    paths,
+    webhookFailed: failedByStatus(failed),
+    newItemLatencies: opened.flatMap((r) => { const ms = Date.parse(r.at) - Date.parse(r.created_at ?? ""); return Number.isFinite(ms) ? [Math.max(0, ms)] : []; }),
   };
 }

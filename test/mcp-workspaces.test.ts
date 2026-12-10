@@ -13,7 +13,7 @@ import { getWorkspace, moveWorkspace } from "../src/build/workspaces.ts";
 import type { WorkspaceToolResult } from "../src/build/workspace-tools.ts";
 import { STDIN_MAX_BYTES } from "../src/build/workspace-tool-specs.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
-import { createToken, loadToken } from "../src/dash/mcp/tokens.ts";
+import { createToken, isRestricted, loadToken } from "../src/dash/mcp/tokens.ts";
 import { connect } from "../src/db.ts";
 import { WORKSPACES_OFF_DONE, workspacesOffSqlite } from "../src/db/workspaces-off.ts";
 import type { Role } from "../src/dash/types.ts";
@@ -32,7 +32,7 @@ async function fresh(k8s = true): Promise<World> {
 }
 
 const envOf = (w: World, role: Role, login = role === "operator" ? OPERATOR : "maint", canWrite = true, canAnswer = true, mayUseWorkspaces = true): McpEnv => ({
-  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0,
+  db: w.db, baseUrl: null, credential: "connector", canAnswer, mayUseWorkspaces, expensive: () => 0, commandItems: () => 0,
   user: async () => ({ login, role, canWrite: async () => canWrite, canRead: async () => true }),
 });
 
@@ -101,8 +101,10 @@ test("the workspace tools are offered to operators and maintainers only where a 
   }
 });
 
-test("a workspace opens on the current head by default, never on an unrecorded commit, at most three per user, and its patch is queued as its setup", async () => {
-  const w = await fresh();
+test("a workspace opens on the current head by default, never on an unrecorded commit, at most agent_workspaces_per_login per user, and its patch is queued as its setup", async () => {
+  const w = await fresh(false);
+  // Workspace slots enough that the agents' share over all users (half of them) does not refuse before the per-user cap.
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 40 } }, OPERATOR);
   const maint = envOf(w, "maintainer");
   assert.equal((await call(maint, "workspace_open", { repo: "app", base: "c".repeat(40) })).isError, true);
   assert.match((await call(maint, "workspace_open", { repo: "app", patch: "diff --git a/x b/x\nGIT binary patch\n" })).text, /binary/);
@@ -111,12 +113,69 @@ test("a workspace opens on the current head by default, never on an unrecorded c
   assert.equal(v.owner, "maint");
   assert.equal(v.patch, "queued");
   assert.equal((await getWorkspace(w.db, v.id))!.owner, "agent:maint");
-  await call(maint, "workspace_open", { repo: "app" });
-  await call(maint, "workspace_open", { repo: "app" });
-  const fourth = await call(maint, "workspace_open", { repo: "app" });
-  assert.equal(fourth.isError, true);
-  assert.match(fourth.text, /already has 3 live workspaces/);
+  // The default cap is the agent_workspaces_per_login setting's default: the user opens until refused.
+  let held = 1;
+  for (;;) {
+    const r = await call(maint, "workspace_open", { repo: "app" });
+    if (r.isError) {
+      assert.match(r.text, new RegExp(`already has ${held} live workspaces .*; ${held} live workspaces, the most one user may hold`));
+      break;
+    }
+    held++;
+    assert.ok(held <= 20, "the per-user cap refuses before the agents' share");
+  }
+  assert.ok(held > 3, `a user may hold more than 3 live workspaces (held ${held})`);
+  // The setting is read at each open: lowered below what the user holds, the refusal names the new cap and the count.
+  await w.db.run(w.db.k.insertInto("settings").values([{ key: "agent_workspaces_per_login", value: "2" }]));
+  const lowered = await call(maint, "workspace_open", { repo: "app" });
+  assert.equal(lowered.isError, true);
+  assert.match(lowered.text, new RegExp(`already has ${held} live workspaces .*; 2 live workspaces, the most one user may hold`));
+  const other = envOf(w, "maintainer", "other");
+  assert.equal((await call(other, "workspace_open", { repo: "app" })).isError, false);
+  assert.equal((await call(other, "workspace_open", { repo: "app" })).isError, false);
+  assert.match((await call(other, "workspace_open", { repo: "app" })).text, /already has 2 live workspaces .*; 2 live workspaces, the most one user may hold/);
   assert.equal((await call(envOf(w, "maintainer", "maint", false), "workspace_open", { repo: "app" })).isError, true, "a maintainer needs write access");
+});
+
+test("an operator's limit for one login caps that login's live workspaces and names itself, others keep the setting, and a maintainer cannot set one", async () => {
+  const w = await fresh(false);
+  await createEnv(w.db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 2, settings: { workspaceSlots: 40 } }, OPERATOR);
+  await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
+  await addLogin(w.db, OPERATOR, "other", "maintainer", null);
+  const maint = envOf(w, "maintainer"), other = envOf(w, "maintainer", "other"), op = envOf(w, "operator");
+  const stored = async () => (await w.db.get(w.db.k.selectFrom("access").select(["agent_workspaces_max", "agent_build_slots_max"]).where("login", "=", "maint")))!;
+  const audits = async () => (await w.db.all(w.db.k.selectFrom("audit").select("login").where("action", "=", "access-agent-limits"))).length;
+  // A maintainer is not offered the tools and is refused writing their own limit: nothing is stored or audited.
+  assert.equal((await names(maint)).some((n) => n.endsWith("_agent_limits")), false);
+  for (const [name, args] of [["set_agent_limits", { login: "maint", workspaces: 50 }], ["list_agent_limits", {}]] as const) {
+    const r = await call(maint, name, args);
+    assert.equal(r.isError, true, name);
+    assert.match(r.text, /only operators/, name);
+  }
+  assert.equal((await stored()).agent_workspaces_max, null);
+  assert.equal(await audits(), 0);
+  // The operator sets maint's limit of live workspaces to 2.
+  assert.ok((await names(op)).includes("set_agent_limits"));
+  const set = await call(op, "set_agent_limits", { login: "maint", workspaces: 2 });
+  assert.equal(set.isError, false, set.text);
+  assert.equal(Number((await stored()).agent_workspaces_max), 2);
+  assert.equal((await stored()).agent_build_slots_max, null, "a limit left out stays as it was");
+  assert.equal(await audits(), 1);
+  assert.deepEqual((await json(op, "list_agent_limits", {})).logins, [{ login: "maint", workspaces: 2, builds: null }]);
+  assert.equal((await call(op, "set_agent_limits", { login: "maint", workspaces: 1001 })).isError, true);
+  // maint's third workspace is refused naming the limit of 2 and that it is an operator's; other opens a third.
+  for (let i = 0; i < 2; i++) assert.equal((await call(maint, "workspace_open", { repo: "app" })).isError, false);
+  const refused = await call(maint, "workspace_open", { repo: "app" });
+  assert.equal(refused.isError, true);
+  assert.match(refused.text, /already has 2 live workspaces .*; 2 live workspaces, the most maint may hold \(an operator's limit for maint\)/);
+  for (let i = 0; i < 3; i++) assert.equal((await call(other, "workspace_open", { repo: "app" })).isError, false, `other's workspace ${i + 1}`);
+  // maint sees its own limit in the queue; other sees the setting.
+  assert.deepEqual([(await json(maint, "workspace_queue", {})).limits.workspaces, (await json(maint, "workspace_queue", {})).limits.workspacesOverride], [2, true]);
+  assert.equal((await json(other, "workspace_queue", {})).limits.workspacesOverride, false);
+  // Cleared (0), maint has the setting again.
+  assert.equal((await call(op, "set_agent_limits", { login: "maint", workspaces: 0 })).isError, false);
+  assert.equal((await stored()).agent_workspaces_max, null);
+  assert.equal((await call(maint, "workspace_open", { repo: "app" })).isError, false);
 });
 
 test("a workspace is seen only by who opened it; an operator's use of another's is audited, and the tools reach no other workspace", async () => {
@@ -445,6 +504,54 @@ test("a resumed build line without a recorded call reattaches its start row, or 
   assert.match(b.text, /1\. failed \(exit 2\)/);
 });
 
+test("a resumed build line counts its wait and run time from when its start call returned, not from its start row's start", async () => {
+  const w = await fresh();
+  const maint = envOf(w, "maintainer");
+  const ws = (await json(maint, "workspace_open", { repo: "app" })).id;
+  // The start rows were made 10 minutes ago, and their start calls returned seconds ago (they waited for the workspace to resume).
+  const rowAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  const calledAt = new Date(Date.now() - 5_000).toISOString();
+  const insert = async (v: { tool: string; args: string; n?: number; parent_id?: number }): Promise<number> => Number((await w.db.get(w.db.k.insertInto("workspace_calls").values({ workspace_id: ws, state: "running", created_at: rowAt, started_at: rowAt, agent_login: "maint", ...v }).returning("id")))!.id);
+  // Two builds an earlier runner left with line 1 running on a recorded call.
+  const seed = async (command: string, n: number): Promise<{ build: number; start: number }> => {
+    const build = await insert({ tool: BUILD_TOOL, args: JSON.stringify({ steps: [command], step_minutes: 60, files: [], log_lines: 0 }) });
+    const dir = `${BUILD_LOG_DIR}/${build}`;
+    const start = await insert({ tool: "shell", n, parent_id: build, args: JSON.stringify({ command: `mkdir -p '${dir}' && bash -c '${command}' > '${dir}/line-1.log' 2>&1`, background: true }) });
+    const progress = { startedAt: rowAt, phase: "lines", lines: [{ line: 1, command, state: "running", exitCode: null, seconds: null, call: start, calledAt, log: `${dir}/line-1.log` }] };
+    await w.db.run(w.db.k.updateTable("workspace_calls").set({ progress: JSON.stringify(progress) }).where("id", "=", build));
+    return { build, start };
+  };
+  const a = await seed("cargo build", 7);
+  const b = await seed("cargo test", 8);
+  let looksA = 0;
+  const server = new AgentWorkspaceServer(w.db, null, () => {}, () => ({
+    whenReady: async () => {},
+    call: async (tool: string, args: any, row: number) => {
+      let res: WorkspaceToolResult;
+      // A waits in line once, then is found killed; B is found timed out at once.
+      if (tool === "shell_status" && args.id === a.start) {
+        res = ++looksA === 1
+          ? { text: "waiting for an agent build slot: 1st in line; 8 of 8 in use (bob 8); the command has not started" }
+          : { text: "killed after 3.0 s, 0 bytes of output in all\n(no new output)" };
+      } else if (tool === "shell_status" && args.id === b.start) res = { text: "timed out after 4.0 s, 0 bytes of output in all\n(no new output)" };
+      else throw new Error(`unexpected ${tool}`);
+      await w.db.run(w.db.k.updateTable("workspace_calls").set({ state: "done", result: JSON.stringify(res), finished_at: new Date().toISOString() }).where("id", "=", row));
+      return res;
+    },
+  }));
+  await server.recover();
+  await settle(server);
+  const ra = (await call(maint, "workspace_result", { workspace: ws, call: a.build, wait_sec: 5 })).text;
+  const waited = /1\. killed, (\d+) s, waited (\d+) s for an agent build slot: cargo build/.exec(ra);
+  assert.ok(waited, ra);
+  assert.equal(Number(waited[1]), 3, `the run time is the pod's, not the time since the start row: ${ra}`);
+  assert.ok(Number(waited[2]) < 60, `the wait leaves out the time before the start call returned: ${ra}`);
+  const rb = (await call(maint, "workspace_result", { workspace: ws, call: b.build, wait_sec: 5 })).text;
+  const ran = /1\. timed out, (\d+) s: cargo test/.exec(rb);
+  assert.ok(ran, rb);
+  assert.equal(Number(ran[1]), 4, `the run time is the pod's, not the time since the start row: ${rb}`);
+});
+
 test("a build line waiting for an agent build slot names the wait in its progress and result, and its time limit counts from its start", async () => {
   const w = await fresh();
   const maint = envOf(w, "maintainer");
@@ -526,7 +633,11 @@ test("maintainers have the workspaces permission by default; turning it off clos
   const w = await fresh();
   await addLogin(w.db, OPERATOR, "maint", "maintainer", null);
   await addLogin(w.db, OPERATOR, "viewer1", "viewer", null);
-  const may = async (login: string) => (await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token))!.mayUseWorkspaces;
+  const may = async (login: string) => {
+    const caller = await loadToken(w.db, (await createToken(w.db, login, "t", { canAnswer: true })).token);
+    assert.ok(caller && !isRestricted(caller), "a connector token loads as an MCP caller");
+    return caller.mayUseWorkspaces;
+  };
   assert.equal(await may("maint"), true, "a maintainer without a grant has it by default");
   assert.equal(await may("viewer1"), false, "a viewer does not");
   const maint = envOf(w, "maintainer", "maint", true, true, await may("maint"));

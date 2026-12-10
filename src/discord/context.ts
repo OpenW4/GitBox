@@ -186,7 +186,10 @@ async function focus(db: Db, keys: DiscordKeys, d: DoText, c: Conversation): Pro
   return { kind: "ask", line: t("Which one: {refs}? Reply to its message or name it. Nothing ran.", { refs: orText(open.map((o) => keyOf(o.item))) }) };
 }
 
-/** The context items the bot posted about last in the thread: its newest result or status post, or command answer. */
+/**
+ * The context items the bot posted about last in the thread: its newest question or finish post, the first status line it showed
+ * of an item, or command answer. An edit of the status message does not count.
+ */
 async function lastPosted(db: Db, thread: Follow, context: readonly ItemRef[]): Promise<ItemRef[]> {
   const [posts, rows] = await Promise.all([dc.loadFollowPostsOf(db, [thread.targetHash]), dc.loadFollows(db, [thread.targetHash])]);
   const at = new Map<string, string>();
@@ -198,3 +201,19 @@ async function lastPosted(db: Db, thread: Follow, context: readonly ItemRef[]): 
   return newest ? context.filter((i) => at.get(keyOf(i)) === newest) : [];
 }
 
+
+/**
+ * The pull request head the mirror had when the bot's last post in `thread` about `item` was written (FollowPost.head), sent with a
+ * command in the thread as the head the person saw (the post rarely shows a commit, so later commits get a delta review); null outside a thread, for an issue, or when the thread posted nothing about it with a head.
+ */
+export async function postedHead(db: Db, thread: Follow | null, item: ItemRef): Promise<string | null> {
+  if (!thread) return null;
+  const k = keyOf(item);
+  return (await dc.loadFollowPostsOf(db, [thread.targetHash])).find((p) => keyOf(p) === k)?.head || null;
+}
+
+/** The head a command shows it was sent at (postedHead): only when it acts on exactly one item. */
+export async function commandHead(db: Db, thread: Follow | null, acting: readonly ItemRef[]): Promise<string | null> {
+  const keys = new Set(acting.map(keyOf));
+  return keys.size === 1 ? await postedHead(db, thread, acting[0]!) : null;
+}

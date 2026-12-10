@@ -1,6 +1,7 @@
 // Counts the round trips and times of the runner's and the Task Runners' units of work on a Postgres database with
 // synthetic data, through the latency proxy: the runner tick, the claim (with and without a lease), the caller poll, the
-// runner snapshot, the queue view, the sync, a job's start, the effects job and a classify chunk. Dev only; it never
+// runner snapshot, the queue view, the sync, a job's start, the effects job (its writes, and a merge pass's events) and a classify
+// chunk. Dev only; it never
 // reads a real database.
 //
 //   node --no-warnings scripts/unit-bench.ts <postgres admin url> [--delay MS] [--only SUBSTR] [--sql] [--dump FILE]
@@ -28,6 +29,7 @@ import { applyProposals } from "../src/runner/autopilot.ts";
 import { Runner } from "../src/runner/runner.ts";
 import { runJev, setRunner } from "../src/classify/run.ts";
 import { withConfig } from "../src/data/control/index.ts";
+import type { MergeAdapter, MergeEvent } from "../src/merge/adapter.ts";
 import { startLatencyProxy } from "./latency-proxy.ts";
 
 const args = process.argv.slice(2);
@@ -56,7 +58,7 @@ async function insertAll(db: Db, table: string, rows: Record<string, unknown>[])
 
 async function seed(db: Db): Promise<{ callers: Caller[]; calls: number[]; running: number[] }> {
   const q = queryDb(db);
-  // The repos a new database tracks by default.
+  // Start from no repos, whatever the database held before.
   await q.run(q.k.deleteFrom("tracked_repos"));
   await q.run(q.k.deleteFrom("repos"));
   await insertAll(db, "repos", repos.map((name) => ({ name, visibility: "public", synced_at: iso(5), high_water: iso(10) })));
@@ -114,8 +116,12 @@ try {
   const remote = await connectDb(slow.toString(), { role: "dashboard-remote", rowWrites: true });
   const trips: { sql: string; site: string; ms: number }[] = [];
   for (const h of [db, remote]) h.observe((e) => { if (e.kind === "query") trips.push({ sql: e.sql.replace(/\s+/g, " "), site: e.site, ms: e.ms }); }, { sites: true });
-  /** Runs the unit `runs` times (after `warm` unmeasured ones) and prints the median time and the round trips of its last run. */
-  const unit = async (label: string, run: (i: number) => Promise<unknown>, o: { runs?: number; warm?: number; before?: () => Promise<void> | void } = {}): Promise<void> => {
+  /**
+   * Runs the unit `runs` times (after `warm` unmeasured ones) and prints the median time and the round trips of its last run; with
+   * `per`, the events its last run handled and the statements of those events alone (metered around each), also their statements
+   * per event, or that it measured none.
+   */
+  const unit = async (label: string, run: (i: number) => Promise<unknown>, o: { runs?: number; warm?: number; before?: () => Promise<void> | void; per?: () => { events: number; statements: number } } = {}): Promise<void> => {
     if (only && !label.includes(only)) return;
     const ms: number[] = [];
     let statements = 0, trip = 0;
@@ -135,7 +141,9 @@ try {
       dumps[label] = value.value === undefined ? undefined : plain(value.value);
     }
     ms.sort((a, b) => a - b);
-    console.log(`${label.padEnd(34)} ${String(Math.round(ms[Math.floor(ms.length / 2)]!)).padStart(6)} ms ${String(trip).padStart(4)} trips on the path, ${String(trips.length).padStart(4)} in all, ${String(statements).padStart(4)} statements`);
+    const per = o.per?.();
+    const perText = !per ? "" : per.events ? `, ${(per.statements / per.events).toFixed(1)} per event (${per.events} events, ${per.statements} statements)` : ", no events: nothing measured per event";
+    console.log(`${label.padEnd(34)} ${String(Math.round(ms[Math.floor(ms.length / 2)]!)).padStart(6)} ms ${String(trip).padStart(4)} trips on the path, ${String(trips.length).padStart(4)} in all, ${String(statements).padStart(4)} statements${perText}`);
     if (showSql) for (const t of trips) console.log(`    ${String(Math.round(t.ms)).padStart(4)} ms  ${t.sql.slice(0, 150)}  <- ${t.site.replace(/file:\S*?\/src\//g, "src/").slice(0, 240)}`);
   };
   console.log(`delay ${delayMs} ms each way, median`);
@@ -226,7 +234,7 @@ try {
 
   // ---- the effects job ----
   // A status comment and a merge check due for each of EFFECT_PRS started PRs queued in one repo whose merge check is on, sent by
-  // the effects step through the real writers on a fake GitHub; no CI read, no merge pass.
+  // the effects step through the real writers on a fake GitHub (the effects job runs no CI read, merge pass or status pass).
   if (!only || "effects job".includes(only)) {
     const EFFECT_PRS = 10, effectRepo = repos[1]!;
     const { effectsStep } = await import("../src/runner/core-steps.ts");
@@ -257,7 +265,51 @@ try {
         return [status, check].map((e) => ({ repo: effectRepo, number: item.number, kind: e.kind, effect_key: e.key, payload: JSON.stringify(e), by_login: null, state: "pending", tries: 0, next_at: at, created_at: at }));
       }));
     };
-    await unit(`effects job: ${EFFECT_PRS * 2} writes`, () => quiet(() => effectsStep(db, new Date().toISOString(), { querier: null, merge: { run: async () => ({ events: [], batches: [] }) } as never })), { before: effects, runs: 3 });
+    await unit(`effects job: ${EFFECT_PRS * 2} writes`, () => quiet(() => effectsStep(db, new Date().toISOString())), { before: effects, runs: 3 });
+  }
+
+  // ---- the effects job's merge events ----
+  // MERGE_PRS started PRs queued in one repo, all in one open car, and a merge pass that tells each of them, through effectsStep's
+  // apply as the train does, that it joined the car and its place (minutes left moving each run), and every fourth that it left
+  // the car. The whole step is measured as every unit is, and each event's apply on its own: the reducer's cost of each merge event.
+  // No write is due and nothing reads GitHub; the step runs in a settings snapshot, as a job runs it.
+  if (!only || "effects job with merge events".includes(only)) {
+    const MERGE_PRS = 12, mergeRepo = repos[2]!;
+    const { effectsStep } = await import("../src/runner/core-steps.ts");
+    const { openBurst } = await import("../src/data/merge/index.ts");
+    const numbers = Array.from({ length: MERGE_PRS }, (_, i) => 3000 + i);
+    const headOf = (n: number): string => `mh${n}`;
+    const q = queryDb(seedDb);
+    await q.run(q.k.insertInto("main.settings").values({ key: "core_v2", value: "1" }).onConflict((oc) => oc.column("key").doNothing()));
+    await insertAll(seedDb, "items", numbers.map((n) => ({ repo: mergeRepo, number: n, kind: "pr", state: "OPEN", title: `PR ${n}`, body: "Body ".repeat(60), author: `dev${n % 17}`, author_id: 500 + (n % 17),
+      created_at: iso(600), updated_at: iso(30), labels: "[]", head_oid: headOf(n), base_ref: "main", ci_state: "SUCCESS", mergeable: "MERGEABLE" })));
+    await insertAll(seedDb, "item_state", numbers.map((n) => ({ repo: mergeRepo, number: n, kind: "pr", state: "waiting", goal: "merge", started_by: "mt1", started_at: iso(50), started_via: "dashboard",
+      approved_by: "mt1", approved_at: iso(50), accepted_head: headOf(n), wait_kind: "ci", wait_ref: `queue:${mergeRepo}`, wait_since: iso(40), merge_head: headOf(n), merge_mode: "batch", merge_queued_at: iso(40), updated_at: iso(40) })));
+    const [car] = await openBurst(seedDb, [{ repo: mergeRepo, base: "base0", tip: "tip0", below: null, root: "base0", state: "checking", members: numbers.map((n) => ({ number: n, head: headOf(n), resolved: false })) }], iso(30), `bench:${mergeRepo}`);
+    let round = 0, applied = 0, eventStatements = 0;
+    const merge: MergeAdapter = {
+      run: async (_db, repo, _job, apply) => {
+        if (repo !== mergeRepo || !apply || !car) return { events: [], batches: [] };
+        round++;
+        const told = async (e: MergeEvent): Promise<void> => {
+          applied++;
+          eventStatements += (await db.meter(() => apply(e))).stats.statements;
+        };
+        for (const [k, number] of numbers.entries()) {
+          const item = { repo, number }, head = headOf(number);
+          await told({ kind: "joined-car", item, head, car: car.id, place: { in: "car", car: car.id, index: 1, of: 1, minutesLeft: null } });
+          await told({ kind: "car-place", item, head, place: { in: "car", car: car.id, index: 1, of: 1, minutesLeft: 30 + round } });
+          if (k % 4 === 0) await told({ kind: "left-car", item, car: car.id, reason: `bench round ${round}` });
+        }
+        return { events: [], batches: [] };
+      },
+    };
+    // Without a car the fake pass tells nothing, so there would be nothing to measure.
+    if (!car) console.log(`${"effects job with merge events".padEnd(34)} not measured: the bench's car could not be opened`);
+    else {
+      await unit("effects job with merge events", () => quiet(() => withConfig(db, () => effectsStep(db, new Date().toISOString(), { querier: null, merge, send: async () => ({ ok: true, result: null }) }), { watchWrites: true })),
+        { before: () => { applied = 0; eventStatements = 0; }, per: () => ({ events: applied, statements: eventStatements }), runs: 3 });
+    }
   }
 
   // ---- classify ----

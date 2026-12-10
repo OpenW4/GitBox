@@ -12,7 +12,7 @@ import { eventApplied } from "../../src/data/item/index.ts";
 import type { Surface } from "../../src/item/contract.ts";
 import { setRepoSwitches } from "../../src/data/control/repos.ts";
 import { setMainFixApproval } from "../../src/data/control/mainfix-approval.ts";
-import { loadEjectionsAt, loadReleasedHeads, saveMainFailures } from "../../src/data/merge/index.ts";
+import { ejectionReleased, loadEjectionsAt, loadReleasedHeads, saveMainFailures } from "../../src/data/merge/index.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { FakeGithub } from "./contract.ts";
 import { atSimTime } from "./clock.ts";
@@ -144,8 +144,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
 
   /**
    * Invariant (b): no head the train ejected is reachable from the default branch, by the landing guard's rule (an ejection not
-   * found wrong and not set aside with `batch-again`), unless it is there as the parent of a later head of the same PR that landed
-   * (a fix pushed on top after the ejection; (a) checked its run).
+   * found wrong and not set aside with a `batch-again` made at or after it; a later ejection at the same head holds again), unless it
+   * is there as the parent of a later head of the same PR that landed (a fix pushed on top after the ejection; (a) checked its run).
    */
   const checkEjected = async (r: RepoSim): Promise<void> => {
     const rows = await q.all(q.k.selectFrom("main.merge_ejections").select(["number", "head"]).where("repo", "=", r.name));
@@ -153,7 +153,7 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     const ejected = await loadEjectionsAt(state.db, reached);
     const released = await loadReleasedHeads(state.db, reached);
     for (const [key, e] of ejected) {
-      if (released.has(key)) continue;
+      if (ejectionReleased(released, key, e)) continue;
       const later = state.items.get(itemId({ repo: r.name, number: e.number }))?.head;
       if (later && later !== e.head && r.onMain.has(later) && reaches(state, later, e.head, r)) continue;
       if (state.trainFindings.some((f) => f.check === "b" && f.repo === r.name && f.detail.includes(e.head))) continue;
@@ -382,7 +382,8 @@ export function fakeGithub(state: SimState, ciMsDefault: number): SimGithub {
     const k = input.task.item;
     const it = itemOf(k);
     if (it.kind === "pr" && it.head !== input.base) return { ok: false, detail: "the head moved" };
-    const w: Write = { at: now(), item: k, kind: "push", as: null, head: input.commit, detail: input.task.kind };
+    const person = input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE ? input.task.requestedBy.login : undefined;
+    const w: Write = { at: now(), item: k, kind: "push", as: null, head: input.commit, detail: input.task.kind, ...(person !== undefined && { askedBy: person }) };
     // A `do` task a maintainer asked for carries their own authority at the head they asked at (the gate's item lease), so I8's goal and accepted-head rule does not apply to its push.
     const asked = input.task.kind === "do" && input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
     if (!asked) await checkI8(w, k, input.base, false);

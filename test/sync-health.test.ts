@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { computeChecks, serveChecks } from "../src/health-checks.ts";
 import { GithubError, reconcileNext, runSync } from "../src/mirror.ts";
-import { reloadRepoOwners } from "../src/repos.ts";
+import { reloadRepoOwners, setHomeOwner } from "../src/repos.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { excluded } from "../src/db/kx.ts";
@@ -16,7 +16,7 @@ import { putRepos } from "./helpers/repos.ts";
 
 async function scratchDb() {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "synchealth-")), "m.db"));
-  await db.run(db.k.deleteFrom("tracked_repos"));
+  await setHomeOwner(db, "t", "storytold");
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "a", added_by: "t", added_at: "x" }, { name: "b", added_by: "t", added_at: "x" }]));
   return db;
 }
@@ -110,7 +110,7 @@ test("GET /healthz/checks answers 503 with a stale worker and shows no repo name
   await db.run(db.k.insertInto("build_envs").values({ id: "sandbox", label: "Sandbox", kind: "local-sandbox", enabled: 1, slots: 2, key_hash: "h", last_seen_at: at(6 * 60_000), created_at: at(86_400_000) }));
   await db.run(db.k.insertInto("sync_repo_errors").values({ repo: "a", kind: "not-found", message: "x", since: at(1000), at: at(1000) }));
   // The header stands in for a staff session: anonymous callers get names and states only.
-  const server = createServer(async (req, res) => { if (!await serveChecks(req, res, db, now, 0, async (r) => r.headers["x-staff"] === "1")) res.writeHead(404).end(); });
+  const server = createServer((req, res) => void (async () => { if (!await serveChecks(req, res, db, now, 0, async (r) => r.headers["x-staff"] === "1")) res.writeHead(404).end(); })());
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/healthz/checks`;
   try {

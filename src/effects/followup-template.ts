@@ -3,8 +3,12 @@
 import { cleanLine, outsideCode } from "../task/review/post-format.ts";
 import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts";
 
+/** The label of every follow-up issue AutoCraft files, by which grooming and the comparison of new follow-ups find them. */
+export const FOLLOWUP_LABEL = { name: "autocraft-followup", color: "c5def5", description: "Follow-up work AutoCraft found in a pull request" };
+
 export const ISSUE_TITLE_MAX = 120;
-export const ISSUE_BODY_MAX = 6000;
+/** Well above the 20,000 characters a finding's detail keeps, and under GitHub's 65,536 for an issue body with its note line and marker. */
+export const ISSUE_BODY_MAX = 30_000;
 
 // {found} is empty, or, for a security or data-loss finding of a post-merge review, ", which merged: its post-merge review found a security problem" (or "data loss").
 export const ISSUE_TEMPLATE = "_AI-generated issue ({model}). Not a maintainer decision._\n\nFollow-up to #{number}{found}.\n\n{body}\n\nLocation: `{file}:{line}` (only when the finding names a file)";
@@ -63,13 +67,22 @@ export function refusal(texts: string[], login: string): string | null {
   return null;
 }
 
+/** The file and line of a follow-up body's Location line (issueBody), or null when it has none. */
+export function locationOf(body: string): { file: string; line: number | null } | null {
+  const m = /^Location: `([^`\n]+?)(?::(\d+))?`[ \t]*$/m.exec(body);
+  return m ? { file: m[1]!, line: m[2] ? Number(m[2]) : null } : null;
+}
+
 /**
  * `from`: the pull request as named in another repo's issue (`owner/repo#n`); `#n` in the item's own repo. `found`: the class
  * of the post-merge finding it follows up, named in the first line.
  */
 export function issueBody(o: { number: number; body: string; file: string | null; line: number | null; from?: string; found?: NamedClass }): string {
   const where = o.file ? `\n\nLocation: \`${o.file.replace(/`/g, "")}${o.line ? `:${o.line}` : ""}\`` : "";
-  const text = `${cleanBody(o.body)}${where}`.slice(0, ISSUE_BODY_MAX);
+  // A body over the limit is cut before the Location line goes on (grooming and the comparison of new follow-ups read that line),
+  // and says so.
+  const room = Math.max(0, ISSUE_BODY_MAX - where.length), cleaned = cleanBody(o.body);
+  const text = `${cleaned.length > room ? `${cleaned.slice(0, room)}\n\n[The rest of the text is cut here: it is over ${ISSUE_BODY_MAX} characters.]` : cleaned}${where}`;
   const found = o.found ? `, which merged: its post-merge review found ${CLASS_FOUND[o.found]}` : "";
   return `Follow-up to ${o.from ?? `#${o.number}`}${found}.\n\n${text}\n`;
 }

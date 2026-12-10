@@ -4,17 +4,21 @@
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
 import { test } from "node:test";
 import { SCRATCH } from "./scratch.ts";
+import { sqliteOnly } from "./test-db.ts";
 import { connectDb, type Db as RawDb } from "./helpers/raw-db.ts";
 import type { Db } from "../src/db/index.ts";
-import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { ensureItemRow, insertQuestion, writeItemRow } from "../src/data/item/index.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
-import { changeContext, dependencies, gate, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
+import { changeContext, dependencies, gate, lease, mechanical, pushPrHead, type GateDeps } from "../src/task/gate.ts";
 import { writeSetting } from "../src/data/control/index.ts";
 import { createTask, MAX_PATCH_BYTES } from "../src/build/tasks.ts";
 import { cancelTasks, failQueuedTasks, loadTasks } from "../src/data/build/index.ts";
-import { awaitBuildTask, errorLines, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { awaitBuildTask, errorLines, GateCannot, licencesOnPod, LINT_STEP, lintOnPod, newErrors } from "../src/task/build-check.ts";
+import { taskEnded } from "../src/data/build/ended.ts";
+import { InfraError } from "../src/effects/infra.ts";
 import { lintPlan } from "../src/task/lint/index.ts";
 import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
@@ -236,6 +240,21 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   assert.equal(pushes.length, 1);
 });
 
+test("a rate-limited live read before a task's push is a refusal, not an error that ends the run", async () => {
+  const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const { db, task } = await world(BASE, "fix");
+  await writeSetting(db, "core_v2", "1");
+  const pushes: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    if (args.includes("push")) pushes.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const live = async () => { throw new Error("secondary rate limit"); };
+  const r = await pushPrHead(db, input(task, clean), { exec, root: mkdtempSync(join(SCRATCH, "gate-push-")), live });
+  assert.ok(!r.ok && /live read failed/.test(r.detail), JSON.stringify(r));
+  assert.equal(pushes.length, 0);
+});
+
 test("a merge's lint task checks out the default-branch parent and gets the change from it, not from the PR head", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
@@ -265,6 +284,112 @@ test("a merge's lint task checks out the default-branch parent and gets the chan
   assert.deepEqual(await sent(input(taskOf("fix"), [rs])), { head: BASE, patch: `diff --git a/src/lib.rs b/src/lib.rs\n# ${BASE}..${PUSHED}\n` });
 });
 
+/** The tree the lint tests patch: one `.rs` file changed. */
+const lintTree = (): TreeReader => ({
+  git: async (args) => ({ code: 0, stdout: args[0] === "ls-remote" ? `${"d".repeat(40)}\tHEAD\n` : args[0] === "diff" ? "diff --git a/src/lib.rs b/src/lib.rs\n" : "" }),
+  file: async () => ({ ok: false }),
+});
+const lintFile = { path: "src/lib.rs", status: "modified" as const, patch: "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b" };
+const freshLintDb = async (): Promise<Db> => {
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
+  await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  await reloadRepoOwners(db);
+  return db;
+};
+/**
+ * Runs the lint on `i`, ends its task as failed with clippy stopped as `clippy` says (or with `only` as its results, and `log` as
+ * the log of its first step), and returns the task and what the lint threw.
+ */
+const runLint = async (db: Db, i: GateInput, clippy: Record<string, unknown>, only?: Record<string, unknown>[], log?: string): Promise<{ id: number; thrown: unknown }> => {
+  const linted = lintOnPod(db, i, lintTree()).then(() => null, (e: unknown) => e);
+  let id: number | undefined;
+  for (let n = 0; n < 1000 && id === undefined; n++) {
+    await new Promise((r) => setImmediate(r));
+    id = (await (db as unknown as RawDb).prepare("SELECT max(id) AS id FROM build_tasks WHERE state = 'queued'").get() as { id: number | null }).id ?? undefined;
+  }
+  const [fetch, format] = lintPlan(["src/lib.rs"])!.map((s) => s.name);
+  const results = only ?? [{ step: fetch, exitCode: 0, durationMs: 1000, timedOut: false }, { step: format, exitCode: 0, durationMs: 1000, timedOut: false }, { step: "clippy", exitCode: null, durationMs: 3_600_000, timedOut: false, ...clippy }];
+  if (log !== undefined) await (db as unknown as RawDb).prepare("INSERT INTO build_task_logs (task_id, seq, step, chunk) VALUES (?, 1, ?, ?)").run(id!, String(results[0]!.step), log);
+  await (db as unknown as RawDb).prepare("UPDATE build_tasks SET state = 'failed', results = ?, ended_at = ? WHERE id = ?").run(JSON.stringify(results), new Date().toISOString(), id!);
+  await taskEnded(db, [id!]);
+  return { id: id!, thrown: await linted };
+};
+const isInfra = (e: unknown): boolean => e instanceof InfraError && e.layer === "lint";
+const isLintTimeout = (e: unknown): boolean => e instanceof GateCannot && e.cannot.rule === "lint-timeout";
+
+test("a lint step stopped for time is infra the first time and a person's question the second at the same head; a memory kill stays infra", { timeout: 20_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  const db = await freshLintDb();
+  const first = await runLint(db, i, { timedOut: true });
+  assert.ok(first.thrown instanceof InfraError && first.thrown.layer === "lint", String(first.thrown));
+  const second = await runLint(db, i, { timedOut: true });
+  assert.ok(second.id !== first.id, "the second try runs a lint task of its own");
+  assert.ok(second.thrown instanceof GateCannot && second.thrown.cannot.rule === "lint-timeout", String(second.thrown));
+  const detail = (second.thrown as GateCannot).cannot.detail;
+  for (const want of ["clippy", String(first.id), String(second.id)]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+
+  // Out of memory, also on a step marked timed out: infra every time, never a question.
+  const oom = await freshLintDb();
+  for (const clippy of [{ oomKilled: true }, { oomKilled: true, timedOut: true }]) {
+    const r = await runLint(oom, i, clippy);
+    assert.ok(r.thrown instanceof InfraError && r.thrown.layer === "lint", String(r.thrown));
+  }
+});
+
+test("a lint time-out asks only for a step that ran to its cap, and a fetch time-out is a network failure", { timeout: 20_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  const db = await freshLintDb();
+  // Stopped long before the plan's cap: a lost pod or a lower step limit, so the cap is not known and it never asks.
+  for (let n = 0; n < 3; n++) assert.ok(isInfra((await runLint(db, i, { timedOut: true, durationMs: 60_000 })).thrown), `try ${n + 1} of a step stopped early`);
+  // The dependency fetch stopped for time is a network failure however often it repeats, not a question about the lint's cap.
+  const fetchDb = await freshLintDb();
+  const fetchName = lintPlan(["src/lib.rs"])![0]!.name;
+  for (let n = 0; n < 3; n++) {
+    const r = await runLint(fetchDb, i, {}, [{ step: fetchName, exitCode: null, durationMs: 900_000, timedOut: true }]);
+    assert.ok(r.thrown instanceof InfraError && r.thrown.layer === "network", `try ${n + 1}: ${String(r.thrown)}`);
+  }
+});
+
+test("a fetch cargo refused for a lock file stale at the pod base asks a person once, and an unreachable registry stays a network failure", { timeout: 20_000 }, async () => {
+  const i = input(taskOf("fix"), [lintFile]);
+  const fetchName = lintPlan(["src/lib.rs"])![0]!.name;
+  const failed = [{ step: fetchName, exitCode: 101, durationMs: 1000, timedOut: false }];
+  const refusal = "error: cannot update the lock file /src/Cargo.lock because --locked was passed to prevent this";
+  const stale = await runLint(await freshLintDb(), i, {}, failed, `    Updating crates.io index\n${refusal}\n`);
+  assert.ok(!(stale.thrown instanceof InfraError), `not retried as infra: ${String(stale.thrown)}`);
+  assert.ok(stale.thrown instanceof GateCannot && stale.thrown.cannot.rule === "stale-lock", String(stale.thrown));
+  const detail = (stale.thrown as GateCannot).cannot.detail;
+  for (const want of [BASE.slice(0, 8), refusal, String(stale.id)]) assert.ok(detail.includes(want), `${want} named in ${detail}`);
+
+  const down = await runLint(await freshLintDb(), i, {}, failed, "error: failed to download from `https://index.crates.io/config.json`\n");
+  assert.ok(down.thrown instanceof InfraError && down.thrown.layer === "network", String(down.thrown));
+});
+
+test("a merge's lint time-outs count per PR head, not per default-branch parent", { timeout: 30_000 }, async () => {
+  const db = await freshLintDb();
+  const spec = { item: { repo: "app", number: 7 }, kind: "update" as const, scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null };
+  const H1 = "1".repeat(40), H2 = "2".repeat(40);
+  let last: number | null = null;
+  const started = async (head: string): Promise<GateInput> => {
+    // One task of the item is live at a time: the one before ends first.
+    if (last !== null) await moveTask(db, last, ["queued"], { state: "done", at: new Date().toISOString(), outcome: "failed", result: null });
+    await new Promise((r) => setTimeout(r, 5));
+    const task = await insertTask(db, { ...spec, headAtStart: head }, new Date().toISOString());
+    last = task.id;
+    await new Promise((r) => setTimeout(r, 5));
+    return { ...input(task, [lintFile]), base: head, parents: [MOVED] };
+  };
+  // Two PR heads on one default-branch commit: each head's first time-out backs off, its second asks.
+  const a = await runLint(db, await started(H1), { timedOut: true });
+  assert.ok(isInfra(a.thrown), String(a.thrown));
+  const b = await runLint(db, await started(H2), { timedOut: true });
+  assert.ok(isInfra(b.thrown), `a first time-out at a new head backs off: ${String(b.thrown)}`);
+  const c = await runLint(db, await started(H2), { timedOut: true });
+  assert.ok(isLintTimeout(c.thrown), String(c.thrown));
+  const detail = (c.thrown as GateCannot).cannot.detail;
+  assert.ok(detail.includes(H2.slice(0, 8)) && !detail.includes(MOVED.slice(0, 8)) && detail.includes(String(b.id)) && !detail.includes(String(a.id)), `the head and the earlier task at it named in ${detail}`);
+});
+
 test("a change too large for a build task is a problem of the change, with no build task queued", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   await (db as unknown as RawDb).prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
@@ -284,7 +409,7 @@ test("a change too large for a build task is a problem of the change, with no bu
   assert.equal(queued, 0);
 });
 
-test("the gate's wait for its build task ends when any write ends the task, with no timer", { timeout: 10_000 }, async () => {
+test("the gate's wait for its build task ends at once when a write in its process ends the task", { timeout: 10_000 }, async () => {
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "gate-")), "t.db"));
   const queue = async () => await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
   for (const end of [(id: number) => cancelTasks(db, { ids: [id] }, "mira"), (id: number) => failQueuedTasks(db, [{ id, summary: "no environment" }], AT)]) {
@@ -295,6 +420,42 @@ test("the gate's wait for its build task ends when any write ends the task, with
     assert.equal(ended, false, "a queued task holds the wait");
     await end(id);
     await wait;
+  }
+});
+
+// A job process on SQLite: no NOTIFY reaches it and it holds no IPC channel, so only the wait itself keeps the process alive
+// until another process ends the task; without that Node exits 13 with the wait pending.
+const WAITER = `
+import { connectDb } from ${JSON.stringify(new URL("../src/db/open.ts", import.meta.url).href)};
+import { awaitBuildTask } from ${JSON.stringify(new URL("../src/task/build-check.ts", import.meta.url).href)};
+const db = await connectDb(process.argv[1]);
+const wait = awaitBuildTask(db, Number(process.argv[2]));
+console.log("waiting");
+await wait;
+console.log("ended");
+`;
+
+test("a job process on SQLite stays alive in the gate's wait until another process ends the build task", { timeout: 30_000, skip: sqliteOnly("the child process opens the SQLite file itself") }, async () => {
+  const file = join(mkdtempSync(join(SCRATCH, "gate-")), "t.db");
+  const db = await connectDb(file);
+  const id = await createTask(db, { step: LINT_STEP, repo: "app", number: 7, headSha: BASE, baseSha: null, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: lintPlan(["src/lib.rs"])! });
+  const child = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", WAITER, file, String(id)], {
+    stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, AUTOCRAFT_REMOTE_TIME_SCALE: "0.01" },
+  });
+  let out = "", err = "";
+  child.stderr.on("data", (d: Buffer) => { err += String(d); });
+  const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      child.stdout.on("data", (d: Buffer) => { out += String(d); if (out.includes("waiting")) resolve(); });
+      child.on("close", () => reject(new Error(`the child ended before it waited: ${err}`)));
+    });
+    await cancelTasks(db, { ids: [id] }, "mira");
+    const code = await closed;
+    assert.equal(code, 0, `the child exited ${code}: ${err}`);
+    assert.ok(out.includes("ended"), out);
+  } finally {
+    child.kill();
   }
 });
 
@@ -367,4 +528,15 @@ test("a yes to a task question's recommended option is the maintainer's choice, 
   // The maintainer's own words asking for it pass the same check.
   const own = await answered([{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }]);
   assert.ok(!own.codes.includes("test-deleted tests/roundtrip.rs"), own.codes.join(", "));
+});
+
+test("a person's pushing task pushes beside an open question; AutoCraft's own waits for the answer", async () => {
+  for (const kind of ["fix", "conflict"] as const) {
+    for (const requestedBy of [MIRA, null]) {
+      const w = await world(BASE, kind, { requestedBy, row: { state: "asking" } });
+      await insertQuestion(w.db, { item: w.task.item, kind: "decision", text: "Keep the second change?", recommendation: [], options: [], cause: { kind: "decision", head: BASE, taskId: null }, taskId: null, askedAt: AT, inbox: ["mira"] });
+      const problems = codes(await lease(w.db, input(w.task, [])));
+      assert.equal(problems.includes("question-open"), requestedBy === null, `${kind} asked by ${requestedBy?.login ?? "AutoCraft"}: ${problems.join(", ")}`);
+    }
+  }
 });

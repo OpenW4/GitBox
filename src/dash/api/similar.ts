@@ -7,10 +7,12 @@ import { itemText } from "../../embed/text.ts";
 import { VectorIndex, type Hit } from "../../embed/vectors.ts";
 import { Semaphore } from "../server/limits.ts";
 import { HttpError } from "../server/util.ts";
+import { loadQuiet } from "../../data/security/index.ts";
 import { classifyRun, loadSettled } from "../../data/triage/index.ts";
 import { loadItems } from "../../data/mirror/index.ts";
 import type { Req } from "../types.ts";
 import { itemState } from "./shown.ts";
+import { canSeeInternals } from "./staff.ts";
 import { needVisible, visibleRepos } from "./visible.ts";
 import type { Db } from "../../db/index.ts";
 
@@ -89,9 +91,32 @@ export async function similar(db: Db, req: Req, index: VectorIndex, gate?: Semap
   return await describe(db, await visibleHits(db, req, index, q, limitOf(req, 10), `${repo}#${n}`));
 }
 
-export async function semanticSearch(db: Db, req: Req, index: VectorIndex, gate?: Semaphore): Promise<SimilarHit[]> {
-  const q = (req.query.get("q") ?? "").trim().slice(0, 500);
+/** The longest query text semantic search embeds; the rest is cut. */
+export const SEMANTIC_QUERY_MAX = 500;
+
+export type SemanticOptions = {
+  /** Also leave quiet PRs out of a viewer's search across every visible repo, not only of a search in one repo. */
+  hideQuietEverywhere?: boolean;
+};
+
+export async function semanticSearch(db: Db, req: Req, index: VectorIndex, gate?: Semaphore, opts: SemanticOptions = {}): Promise<SimilarHit[]> {
+  const repo = req.query.get("repo")?.trim();
+  if (repo !== undefined) await needVisible(db, req, repo);
+  const q = [...(req.query.get("q") ?? "").trim()].slice(0, SEMANTIC_QUERY_MAX).join("");
   if (!q) return [];
   await needVectors(db, index);
-  return await describe(db, await visibleHits(db, req, index, await embedOne(index, q, "query", gate), limitOf(req, 20)));
+  const vector = await embedOne(index, q, "query", gate);
+  const limit = limitOf(req, 20);
+  const staff = canSeeInternals(req);
+  if (repo === undefined && (staff || !opts.hideQuietEverywhere)) return await describe(db, await visibleHits(db, req, index, vector, limit));
+  // Rank within the chosen repo, or the visible ones. Viewers can only discover PRs visible on the Items page.
+  const fetch = staff ? limit : Math.min(limit * OVERFETCH, 200);
+  let hits: Hit[];
+  if (repo === undefined) {
+    const visible = new Set(await visibleRepos(db, req));
+    hits = await index.nearest(db, vector, fetch, undefined, visible);
+  } else hits = await index.nearest(db, vector, fetch, undefined, repo);
+  if (staff) return await describe(db, hits);
+  const quiet = await loadQuiet(db, hits.map((h) => `${h.repo}#${h.number}`));
+  return await describe(db, hits.filter((h) => !quiet.has(`${h.repo}#${h.number}`)).slice(0, limit));
 }

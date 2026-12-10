@@ -20,8 +20,9 @@
 //         (resource_estimates, src/data/sched estimateOf) over the units it has now, in minutes; the largest share, at least C_FLOOR.
 //         A kept workspace volume drops the seeding stage; the item's size rating scales its session and model calls.
 //
-// With `sched_strict_people_first` on (the default), a person's task adds STRICT_SPLIT inside its band, above the tiers: people's
-// work before automatic work in each band, as the claim classes did. A score orders only the next free unit:
+// With `sched_strict_people_first` on (the default), a person's task adds STRICT_SPLIT inside its band, above the tiers, and the
+// claim order (claimRankOf) puts people's work before automatic work in bands 0 and 1: a person's band-0 task goes before an
+// automatic band-1 one. A score orders only the next free unit:
 // nothing running is pre-empted.
 import { estimateOf, type EstimateTable } from "../data/sched/index.ts";
 import { AUTO_RULE, onMergePath, WEIGHT_WORDS, type ItemRow } from "../item/contract.ts";
@@ -191,6 +192,20 @@ function runnableSince(task: { createdAt: string; notBefore?: string | null }): 
 export const bandOfScore = (s: number): number => Math.floor(s / BAND_SPAN);
 
 /**
+ * The claim rank of a score, higher first: band 2 (a red main's work) above all; below it, with strict people-first on (a person's
+ * score carries STRICT_SPLIT), people's work before automatic work, so an automatic merge path never holds back what a person asked
+ * for, and the merge path first inside each. Without people-first, the band.
+ */
+export function claimRankOf(s: number): number {
+  const band = bandOfScore(s);
+  if (band >= 2) return 4;
+  return (s - band * BAND_SPAN >= STRICT_SPLIT ? 2 : 0) + Math.max(0, band);
+}
+
+/** Claim order of two scores (for sort): claim rank, then score, both highest first. */
+export const byClaim = (a: number, b: number): number => claimRankOf(b) - claimRankOf(a) || b - a;
+
+/**
  * A score as stored: its band, people-first split and tier, and 3 significant digits of the rest, so aging rewrites a row only now
  * and then.
  */
@@ -210,27 +225,48 @@ export const BUILD_BAND_SPAN = 30;
 export const TRAIN_PRIORITY = 2 * BUILD_BAND_SPAN - 1;
 
 const gateBand = (s: number): number => Math.max(0, Math.min(2, bandOfScore(s)));
-/** The most a gate build's in-band part adds to its band's floor: a fully ready one's (topPriorityOf). */
+/** The most a gate build's in-band part adds to its band's floor (gatePriority stays at or below it). */
 const gateTop = (band: number): number => (band === 1 ? TRAIN_PRIORITY - BUILD_BAND_SPAN - 1 : BUILD_BAND_SPAN - 1);
 
+/** The rest of a score (W × A / C) from which a gate build has the top slot of its part. */
+const GATE_REST_TOP = 1000;
+
 /**
- * build_tasks.priority of a gate build of a task with score `s`: its band's span, placed in it on a log scale, below the band's
- * top (topPriorityOf); in band 1 below TRAIN_PRIORITY. At least 0, so above pr-build, warm and nightly.
+ * A gate build's priority in its band. The band's gateTop + 1 slots are split, in order, by the score's people-first split (only
+ * with `strict` on), its weight tier and the build's readiness: a group per people/tier pair (6 with strict on, else 3), equal
+ * slots each (where they do not divide, as in band 1, the highest groups get one fewer), a group's lower half (rounded down) for
+ * builds that are not fully ready and the rest for fully ready ones. That part's slots are spread evenly over the log of the rest of
+ * the score (W × A / C) up to GATE_REST_TOP; a part has only 2 or 3 of them with strict on and 4 or 5 off, so builds with close
+ * scores tie and the claim takes the older (byClaimOrder). So people's work goes before automatic work and urgent before lighter
+ * whether a build is ready or not, and a fully ready build only before the builds of its own group. Never above the band's floor +
+ * gateTop (in band 1 below TRAIN_PRIORITY) and never below 0.
  */
-export function priorityOf(s: number): number {
+function gatePriority(s: number, ready: boolean, strict: boolean): number {
   const band = gateBand(s), part = Math.max(0, s - band * BAND_SPAN);
-  return band * BUILD_BAND_SPAN + Math.min(gateTop(band) - 1, Math.floor(2 * Math.log2(1 + part)));
+  const person = strict && part >= STRICT_SPLIT;
+  const tier = Math.max(0, Math.min(2, Math.floor((part - (person ? STRICT_SPLIT : 0)) / TIER_SPAN)));
+  const rest = part % TIER_SPAN;
+  const groups = strict ? 6 : 3, group = (person ? 3 : 0) + tier;
+  const startOf = (g: number): number => Math.ceil((g * (gateTop(band) + 1)) / groups);
+  const start = startOf(group), size = startOf(group + 1) - start, notReady = Math.floor(size / 2);
+  const len = ready ? size - notReady : notReady;
+  const slot = Math.min(len - 1, Math.floor((len * Math.log2(1 + rest)) / Math.log2(1 + GATE_REST_TOP)));
+  return band * BUILD_BAND_SPAN + start + (ready ? notReady : 0) + slot;
 }
 
 /**
- * build_tasks.priority of a fully ready gate build (its item waits only on it) of a task with score `s`: the top of its band,
- * which no other gate build gets (priorityOf stays below it), so it goes before the band's other gate builds; in band 1 still
- * below TRAIN_PRIORITY.
+ * build_tasks.priority of a gate build of a task with score `s` (`strict`: the sched_strict_people_first setting): in its band, by
+ * people-first, then weight tier, below the fully ready builds of its people/tier group (gatePriority); in band 1 below
+ * TRAIN_PRIORITY. At least 0, so above pr-build, warm and nightly.
  */
-export const topPriorityOf = (s: number): number => {
-  const band = gateBand(s);
-  return band * BUILD_BAND_SPAN + gateTop(band);
-};
+export const priorityOf = (s: number, strict: boolean): number => gatePriority(s, false, strict);
+
+/**
+ * build_tasks.priority of a fully ready gate build (its item waits only on it) of a task with score `s`: in the upper part of its
+ * people/tier group in its band, above every build of that group that is not fully ready (priorityOf), but below the groups of
+ * people's work (with `strict` on) and of a higher tier; in band 1 still below TRAIN_PRIORITY.
+ */
+export const topPriorityOf = (s: number, strict: boolean): number => gatePriority(s, true, strict);
 
 /**
  * build_tasks.priority of an AutoCraft CI run (`autocraft-ci`): on the default branch (it tells whether main is red) and on a PR

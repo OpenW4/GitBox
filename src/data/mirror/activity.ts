@@ -1,5 +1,6 @@
 // Item trace data: events, files, commits (M02 mirror-b).
 // reads: control.tracked_repos
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
@@ -70,22 +71,24 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
   }
   const q = queryDb(db);
   const k = q.k as any;
+  // Pipelined: the writes go out together with the first read after them (the item core's, below) or the COMMIT.
+  const send = (x: Compilable<unknown>): Promise<unknown> => (q.defers() ? q.defer(x) : q.run(x));
   await db.write(async () => {
     for (const part of kx.batches([...events.values()])) {
-      await q.run(k.insertInto("main.item_activity").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "id"]).doUpdateSet(kx.excluded(["kind", "at", "actor", "label", "before_oid", "after_oid"]))));
+      await send(k.insertInto("main.item_activity").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "id"]).doUpdateSet(kx.excluded(["kind", "at", "actor", "label", "before_oid", "after_oid"]))));
     }
-    if (prs.length) for (const part of kx.chunks(prs)) await q.run(q.k.deleteFrom("main.pr_files").where(kx.refIn(db, "pr_files", part)));
+    if (prs.length) for (const part of kx.chunks(prs)) await send(q.k.deleteFrom("main.pr_files").where(kx.refIn(db, "pr_files", part)));
     for (const part of kx.batches([...files.values()])) {
-      await q.run(k.insertInto("main.pr_files").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "head", "path"]).doUpdateSet(kx.excluded(["additions", "deletions", "change_type"]))));
+      await send(k.insertInto("main.pr_files").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "head", "path"]).doUpdateSet(kx.excluded(["additions", "deletions", "change_type"]))));
     }
     for (const part of kx.batches([...commits.values()])) {
-      await q.run(k.insertInto("main.pr_commits").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "oid"]).doUpdateSet((eb: any) => ({
+      await send(k.insertInto("main.pr_commits").values(part).onConflict((oc: any) => oc.columns(["repo", "number", "oid"]).doUpdateSet((eb: any) => ({
         committed_at: eb.ref("excluded.committed_at"), author: eb.ref("excluded.author"), seen_at: eb.ref("excluded.seen_at"),
         message: eb.fn.coalesce("excluded.message", "main.pr_commits.message"), co_authors: eb.fn.coalesce("excluded.co_authors", "main.pr_commits.co_authors"),
       }))));
     }
     for (const part of kx.batches([...sync.values()])) {
-      await q.run(k.insertInto("main.activity_sync").values(part).onConflict((oc: any) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
+      await send(k.insertInto("main.activity_sync").values(part).onConflict((oc: any) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["head", "updated_at", "read_at", "error", "retry_at"]))));
     }
     // The item core hears of the files in this transaction (src/mirror-events.ts), and open PRs that pin a commit these PRs
     // hold find their links again (src/deps/links.ts).
@@ -97,7 +100,7 @@ export async function saveActivity(db: Db, o: { reads: ActivityRead[]; attempts:
       const { relinkPinners } = await import("../../deps/links.ts");
       await relinkPinners(db, held, new Date().toISOString());
     }
-  });
+  }, { pipeline: true });
 }
 
 /** Events ordered by id; `kinds` narrows them. */
@@ -110,21 +113,28 @@ export async function loadActivity(db: Db, keys: KeySource, o: { kinds?: string[
 
 /** Commits of each PR by commit time (the earlier of the commit and first-seen times), then oid. */
 export async function loadCommits(db: Db, keys: KeySource): Promise<Map<RefKey, CommitRow[]>> {
-  const q = queryDb(db);
+  return group(await queryDb(db).all(commitsQuery(db, keys)));
+}
+
+/** loadCommits' statement. */
+export function commitsQuery(db: Db, keys: KeySource) {
   const at = (eb: kx.AnyEb) => kx.least<string>(db, ["c.committed_at", eb.fn.coalesce("c.first_seen_at", "c.committed_at")], "text");
-  const rows = await q.all(q.k.selectFrom("main.pr_commits as c").innerJoin(resolveKeys(db, keys, "kk"), onKeys("c"))
-    .select(kx.cols("pr_commits", "c")).orderBy((eb) => at(eb)).orderBy("c.oid"));
-  return group(rows);
+  return queryDb(db).k.selectFrom("main.pr_commits as c").innerJoin(resolveKeys(db, keys, "kk"), onKeys("c"))
+    .select(kx.cols("pr_commits", "c")).orderBy((eb) => at(eb)).orderBy("c.oid");
 }
 
 /** Files at the item's current head, by path. */
 export async function loadFiles(db: Db, keys: KeySource): Promise<Map<RefKey, FileRow[]>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.pr_files as f").innerJoin(resolveKeys(db, keys, "kk"), onKeys("f"))
-    .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
-    .select(kx.cols("pr_files", "f")).orderBy("f.repo").orderBy("f.number").orderBy("f.path"));
-  return group(rows);
+  return group(await queryDb(db).all(filesQuery(db, keys)));
 }
+
+/** loadFiles' statement. */
+export const filesQuery = (db: Db, keys: KeySource) => queryDb(db).k.selectFrom("main.pr_files as f").innerJoin(resolveKeys(db, keys, "kk"), onKeys("f"))
+  .innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "f.repo").onRef("i.number", "=", "f.number").onRef("i.head_oid", "=", "f.head"))
+  .select(kx.cols("pr_files", "f")).orderBy("f.repo").orderBy("f.number").orderBy("f.path");
+
+/** loadCommits' and loadFiles' rows by ref, in row order. */
+export const rowsByRef = <T extends { repo: string; number: number }>(rows: readonly unknown[]): Map<RefKey, T[]> => group(rows as T[]);
 
 /** Event, commit and file counts and the newest times for each key that has any; one statement. */
 export async function loadActivityStats(db: Db, keys: KeySource): Promise<Map<RefKey, ActivityStats>> {

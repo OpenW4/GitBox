@@ -3,7 +3,10 @@
 // no-progress stop and cancel (src/runner/job-host.ts) and records every end with endJob; the pool maps them onto workers:
 // - stop: the job stops as SIGTERM stopped its own process (src/runner/exec.ts ScopedJob.stop); `ended` carries its exit code.
 // - kill (a job that did not end within the runner's kill time): its worker is restarted. The worker's other jobs stop
-//   gracefully and resume (endJob with `stopping`); the worker is killed once they ended, or after the kill time.
+//   gracefully and resume (endJob with `stopping`); once they ended the worker is stopped with SIGTERM, so the database's
+//   after-commit work it still runs settles (src/runner/worker-main.ts), and it is killed at the kill time; a worker that
+//   stopped beating cannot handle SIGTERM and is killed at once. When a restarted worker has exited, what its jobs started
+//   and left running (children that ignore SIGTERM) is killed with its process group.
 // - a worker that exits by itself takes its jobs with it: each resumes as after a stop, and a job in QUARANTINE_CRASHES worker
 //   crashes runs in a process of its own from then on.
 // - a worker whose beat stops (a job blocks its event loop) is restarted the same way; one that reports an ended job's work
@@ -18,9 +21,10 @@ import type { Db } from "../db/index.ts";
 import { dbEnv } from "../db/open.ts";
 import { EXCLUSIVE_AT_ONCE, POOL_MAX } from "../db/postgres.ts";
 import { forwardListens, LISTEN_VIA_ENV } from "../db/ipc-listener.ts";
+import { receivePaths } from "../db/path-meter.ts";
 import { envVar } from "../env.ts";
 import type { JobLease } from "./job-scope.ts";
-import { BEAT_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
+import { BEAT_MS, HOST_CLOSE_MS, isPoolMessage, POOL_KIND, WORKER_LAG_MAX_MS, type FromWorker, type ToWorker } from "./worker-main.ts";
 
 const CLI = fileURLToPath(new URL("../cli.ts", import.meta.url));
 
@@ -63,6 +67,11 @@ export const WORKER_PACK = 8;
 export { WORKER_LAG_MAX_MS };
 /** A worker with no beat for this long is restarted: a job blocks its event loop (or it never got ready). */
 export const WORKER_HUNG_MS = 60_000;
+/**
+ * How long a worker given SIGTERM may take to exit once its jobs have ended: it waits up to HOST_CLOSE_MS for the workspace host
+ * to give its leases up and as long again for the database's after-commit work (src/runner/worker-main.ts), plus a margin.
+ */
+export const WORKER_STOP_MS = 2 * HOST_CLOSE_MS + 2_000;
 /** Worker crashes a job may be in before it runs in a process of its own. */
 export const QUARANTINE_CRASHES = 2;
 
@@ -81,8 +90,13 @@ type Worker = {
   jobs: Map<number, Entry>;
   /** Takes no new job; replaced once its jobs ended. */
   retiring: boolean;
-  /** Restarting: its jobs are stopping, and it is killed once they ended or at `killAt`. */
+  /**
+   * Restarting: its jobs are stopping. Once they ended it is stopped with SIGTERM, so the database's after-commit work settles
+   * before it exits; it is killed at `killAt`, which then is at least WORKER_STOP_MS after that stop.
+   */
   killAt: number | null;
+  /** A restarting worker's stop (SIGTERM) after its jobs ended has begun: `killAt` was moved to leave it time to settle. */
+  stopping: boolean;
   beatAt: number;
   rssMb: number;
   lagMs: number;
@@ -210,22 +224,41 @@ export class WorkerPool {
   }
 
   /**
-   * Restarts: every job of the worker stops (as SIGTERM stopped its process), and the worker is killed once they ended, or after
-   * the kill time. Its jobs then resume as after a stop, but for one the runner killed.
+   * Restarts: every job of the worker stops (as SIGTERM stopped its process), and the worker is stopped with SIGTERM once they
+   * ended, or killed after the kill time. Its jobs then resume as after a stop, but for one the runner killed.
    */
   #restart(w: Worker, why: string): void {
     if (w.killAt !== null) return;
     w.killAt = Date.now() + this.#o.killAfterMs;
     this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) restarts: ${why}; its ${w.jobs.size} jobs stop and resume${w.jobs.size ? `: ${[...w.jobs.values()].map((j) => `${j.id}${j.step ? ` ${j.step}` : ""}`).join(", ")}` : ""}`);
     for (const id of [...w.jobs.keys()]) this.#stopJob(w, id);
-    if (!w.jobs.size) this.#killWorker(w);
+    if (!w.jobs.size) this.#stopIdle(w, Date.now());
+  }
+
+  /**
+   * Stops a restarting worker whose jobs have ended: SIGTERM, so its after-commit work settles, with its kill time moved to
+   * leave it WORKER_STOP_MS from the first signal (the jobs' stop may have used up the time the restart began with). A worker
+   * whose beat stopped has its event loop blocked and cannot handle SIGTERM: it is killed at once.
+   */
+  #stopIdle(w: Worker, nowMs: number): void {
+    if (!w.stopping) {
+      w.stopping = true;
+      if (w.killAt !== null) w.killAt = Math.max(w.killAt, nowMs + WORKER_STOP_MS);
+    }
+    this.#killWorker(w, this.#blocked(w, nowMs) ? "SIGKILL" : "SIGTERM");
+  }
+
+  /** The worker's event loop is blocked: its beat is missing for 3 beats (it beats every BEAT_MS also while it stops). */
+  #blocked(w: Worker, nowMs: number): boolean {
+    return nowMs - w.beatAt > 3 * BEAT_MS;
   }
 
   /** Restarts workers whose beat stopped, kills restarting workers past their kill time, and replaces drained retiring ones. */
   check(nowMs: number = Date.now()): void {
     for (const w of this.#workers.values()) {
       if (w.killAt !== null) {
-        if (nowMs >= w.killAt || !w.jobs.size) this.#killWorker(w);
+        if (nowMs >= w.killAt) this.#killWorker(w);
+        else if (!w.jobs.size) this.#stopIdle(w, nowMs);
       } else if (nowMs - w.beatAt > Math.max(WORKER_HUNG_MS, 3 * BEAT_MS)) this.#restart(w, w.ready ? `no beat for ${Math.round((nowMs - w.beatAt) / 1000)} s` : "not ready in time");
       else if (w.retiring && !w.jobs.size) this.#killWorker(w, "SIGTERM");
     }
@@ -240,8 +273,19 @@ export class WorkerPool {
   /** Once no job runs: stops the workers and waits for them. */
   async close(): Promise<void> {
     this.#closing = true;
-    for (const w of this.#workers.values()) this.#killWorker(w, w.jobs.size ? "SIGKILL" : "SIGTERM");
+    // A worker with no job is stopped with SIGTERM so its after-commit work settles; nothing else drives the kill time while the
+    // runner stops, so one that does not exit within WORKER_STOP_MS (or cannot handle the signal) is killed here.
+    const timers: NodeJS.Timeout[] = [];
+    const now = Date.now();
+    for (const w of this.#workers.values()) {
+      if (w.jobs.size || this.#blocked(w, now)) this.#killWorker(w);
+      else {
+        this.#killWorker(w, "SIGTERM");
+        timers.push(setTimeout(() => this.#killWorker(w), WORKER_STOP_MS));
+      }
+    }
     await Promise.all([...this.#workers.values()].map((w) => w.exited));
+    for (const t of timers) clearTimeout(t);
   }
 
   #workerOf(id: number): Worker | undefined {
@@ -279,11 +323,13 @@ export class WorkerPool {
     niceChild(child, this.#o.log);
     if (this.#o.forward) forwardListens(this.#o.db, child);
     let spawnError: string | null = null;
-    const w: Worker = { n, child, ready: false, queue: [], jobs: new Map(), retiring: false, killAt: null, beatAt: Date.now(), rssMb: 0, lagMs: 0, hosts: 0, fewest: undefined, exited: Promise.resolve() };
+    const w: Worker = { n, child, ready: false, queue: [], jobs: new Map(), retiring: false, killAt: null, stopping: false, beatAt: Date.now(), rssMb: 0, lagMs: 0, hosts: 0, fewest: undefined, exited: Promise.resolve() };
     child.on("error", (e) => (spawnError = e.message));
     child.on("message", (m: unknown) => {
       if (isPoolMessage(m)) this.#onMessage(w, m as FromWorker);
     });
+    // The per-path rows of its jobs, sent after each job and each minute (src/runner/worker-main.ts); this process writes them.
+    receivePaths(child);
     w.exited = new Promise<void>((resolve) => {
       child.on("close", (code, signal) => {
         if (this.#workers.get(n) === w) this.#workers.delete(n);
@@ -297,6 +343,8 @@ export class WorkerPool {
           e.onEnd(e.killed ? { code: null, signal: "SIGKILL", spawnError: null, graceful: false } : { code: null, signal: signal ?? "SIGKILL", spawnError: `The job's worker process ${how}.`, graceful: true });
         }
         w.jobs.clear();
+        // A restart stops everything its jobs started: what ignored SIGTERM, or ended with a job that was not cut, is killed with the group.
+        if (w.killAt !== null) killGroup(child.pid, "SIGKILL");
         resolve();
       });
     });
@@ -322,7 +370,7 @@ export class WorkerPool {
       this.#crashes.delete(m.id);
       // A sibling stopped by its worker's restart resumes as after a stop.
       e.onEnd({ code: m.code, signal: null, spawnError: null, graceful: w.killAt !== null && !e.killed });
-      if (w.killAt !== null && !w.jobs.size) this.#killWorker(w);
+      if (w.killAt !== null && !w.jobs.size) this.#stopIdle(w, Date.now());
     } else if (m.op === "stuck") {
       if (!w.retiring) this.#o.log(`runner: worker ${w.n} (pid ${w.child.pid}) takes no new jobs: the work of ended job ${m.id} still runs; it is replaced once its jobs ended`);
       w.retiring = true;

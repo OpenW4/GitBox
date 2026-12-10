@@ -9,6 +9,9 @@ import type { SessionReport, Task, TaskSpec } from "../src/task/contract.ts";
 import { conflictKind } from "../src/task/kinds/conflict.ts";
 import { applyIntent } from "../src/item/reduce.ts";
 import { availableEntries } from "../src/skills/registry.ts";
+import { failedTwiceAsk } from "../src/item/next.ts";
+import type { Db } from "../src/db/index.ts";
+import { SerializationGaveUp } from "../src/db/write-mode.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -70,6 +73,9 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
     write: async (_db, fn) => await fn(),
     slug: async () => [],
   };
+  // The set reads and writes readMessage makes, over the stubs above.
+  store.factsOf = async (db, items, now) => new Map(await Promise.all(items.map(async (i) => [`${i.repo}#${i.number}`, (await store.facts!(db, i, now))!] as const)));
+  store.reduceEach = async (db, es) => { for (const e of es) await store.reduce!(db, e); };
   return { store, events, notes, queued, tasks, now: () => state };
 }
 
@@ -89,6 +95,25 @@ test("merge approves without a full review; review and merge asks for one first"
   const b = world(rowOf(), null);
   await send("review and merge", b);
   assert.deepEqual([b.now().row.goal, b.now().row.approved?.login, b.now().row.fullReview], ["merge", "mira", true]);
+});
+
+test("a command whose write gives up on contention is run again and recorded once", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const w = world(rowOf(), null);
+  // The real store's write, on a database whose first writes give up: a serializable write's conflicts, then a deadlock.
+  delete w.store.write;
+  const failures: Error[] = [new SerializationGaveUp(8, new Error("could not serialize access")), Object.assign(new Error("deadlock detected"), { code: "40P01" })];
+  const db = {
+    inTransaction: () => false,
+    write: async (fn: () => Promise<unknown>) => {
+      const failure = failures.shift();
+      if (failure) throw failure;
+      return await fn();
+    },
+  } as unknown as Db;
+  const r = await request(db, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "merge", via: "github" }, { store: w.store, readers: false, now: () => AT });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual(w.events.map((e) => e.kind), ["command"]);
 });
 
 test("fix 1, drop 2, then merge answers the open recommendation as written", async () => {
@@ -252,10 +277,10 @@ test("on an item approved for merge, a reading that runs a fix merges after it: 
   assert.equal(free.kind, "applied");
   assert.equal((await send(words, world(rowOf(approved), null), {}, { readers: asFix })).kind, "ambiguous");
 
-  // Instructions after a colon that put the merge off run the fix and take the item off the merge until a person approves again.
+  // Words after a work word's colon are the instructions as written: they never take the item off the merge.
   const waits = world(rowOf(approved), null);
   assert.equal((await send("fix-up: rename the helper, let me look before it goes in", waits)).kind, "applied");
-  assert.equal(waits.now().row.approved, null);
+  assert.notEqual(waits.now().row.approved, null);
 
   // Jev chose none and Haiku reads a merge that Jev scores low: proposed, not run.
   const low = world(rowOf(), null);
@@ -500,7 +525,7 @@ test("a weight word beside a command sets the weight with the work, whether the 
   const sequence = availableEntries().find((e) => e.kind === "sequence" && e.of.join() === "review,implement")!;
   const routed = issue();
   const viaJev = { choose: async () => ({ [sequence.name]: 0.95, "none of these": 0.02 }), translate: async () => null, score: async () => null };
-  const r = await send("please review and implement this, low", routed, {}, { readers: viaJev });
+  const r = await send("please review and implement the change, low", routed, {}, { readers: viaJev });
   assert.equal(r.kind, "applied");
   assert.deepEqual([routed.now().row.goal, routed.now().row.afterReview], ["review", "implement"]);
   assert.ok(routed.now().row.weight < rowOf().weight);
@@ -509,7 +534,7 @@ test("a weight word beside a command sets the weight with the work, whether the 
   // Haiku's plan with no weight of its own gets it too.
   const haiku = issue();
   const viaHaiku = { choose: async () => ({ "none of these": 0.9 }), translate: async () => ({ plan: { kind: "skills" as const, skills: [{ skill: "review" as const }, { skill: "implement" as const }], weight: null }, confidence: 0.9 }), score: async () => 0.95 };
-  await send("please review and implement this, low", haiku, {}, { readers: viaHaiku });
+  await send("please review and implement the change, low", haiku, {}, { readers: viaHaiku });
   assert.equal(haiku.now().row.afterReview, "implement");
   assert.ok(haiku.now().row.weight < rowOf().weight);
 });
@@ -551,6 +576,66 @@ test("after holds the work behind the items it names: a wait that comes back to 
   const ended = applyCommands(rowOf({ ...started, after: [k(30)] }), work, { login: "mira", at: AT, via: "github" }, { ...ctx, holds: [{ item: k(30), source: "after" }] });
   assert.deepEqual(ended.tasks.map((x) => x.scope), ["push", "read-only"]);
   assert.equal(ended.row.after, undefined);
+});
+
+test("a router reading with after waits as the typed after does, and a proposal's after is refused on yes as a typed one is", async () => {
+  const k = (number: number) => ({ repo: "photocraft", number });
+  const text = "review, implement and merge after issue 30";
+  const plan = { kind: "skills" as const, skills: [{ skill: "review" as const }, { skill: "implement" as const }, { skill: "merge" as const }, { skill: "after" as const, targets: ["#30"] }], weight: null };
+  const readers = (score: number) => ({ choose: async () => null, translate: async () => ({ plan, confidence: 0.9 }), score: async () => score });
+  const known = (items: string[]) => async () => ({ known: new Set(items), publicRepos: new Set(["photocraft"]), edges: [] });
+
+  const ran = world(rowOf({ kind: "issue" }), null);
+  ran.store.afterGraph = known(["photocraft#30"]);
+  assert.equal((await send(text, ran, {}, { readers: readers(0.97) })).kind, "applied");
+  const e = ran.events[0]!;
+  assert.ok(e.kind === "command" && e.commands.some((c) => c.word === "after" && c.on[0]?.repo === "photocraft" && c.on[0]?.number === 30), "the event keeps the resolved item");
+  assert.deepEqual(ran.now().row.after, [k(30)]);
+  const typed = world(rowOf({ kind: "issue" }), null);
+  typed.store.afterGraph = known(["photocraft#30"]);
+  await send("review, implement and merge after #30", typed);
+  assert.deepEqual(ran.now().row, typed.now().row, "the reading starts what the typed command starts");
+
+  // Below the bar the reading is proposed, with its after resolved for the item; a yes to it is checked as sending the after is.
+  const asked = world(rowOf({ kind: "issue" }), null);
+  asked.store.afterGraph = known(["photocraft#30"]);
+  assert.equal((await send(text, asked, {}, { readers: readers(0.5) })).kind, "ambiguous");
+  const proposal = asked.events.find((x) => x.kind === "proposal");
+  assert.ok(proposal?.kind === "proposal" && proposal.recommendation.some((c) => c.word === "after" && c.on[0]?.repo === "photocraft"), "the proposal waits for the item's own #30");
+  const question = (): Question => ({
+    id: 9, item: ITEM, kind: "recommendation", text: proposal.line, recommendation: proposal.recommendation, options: [],
+    cause: { kind: "recommendation", head: "h1", taskId: null, proposal: { from: "mira", via: "github" } }, taskId: null, askedAt: AT, inbox: ["mira"], state: "open",
+  });
+  // An after that would be refused is not proposed: the reply says why, and asks for no yes.
+  const never = world(rowOf({ kind: "issue" }), null);
+  never.store.afterGraph = known([]);
+  const refused = await send(text, never, {}, { readers: readers(0.5) });
+  assert.ok(refused.kind === "ambiguous" && refused.line.includes("photocraft#30") && !/reply yes|to run it/.test(refused.line), JSON.stringify(refused));
+  assert.equal(never.events.length, 0, "no proposal is stored");
+  const unread = world(rowOf({ kind: "issue" }), question());
+  unread.store.afterGraph = known([]);
+  const no = await send("yes", unread);
+  assert.equal(no.kind, "refused", "an item AutoCraft has not read holds nothing");
+  assert.equal(unread.events.length, 0, "nothing is applied");
+  const read = world(rowOf({ kind: "issue" }), question());
+  read.store.afterGraph = known(["photocraft#30"]);
+  assert.equal((await send("yes", read)).kind, "applied");
+  assert.deepEqual(read.now().row.after, [k(30)]);
+});
+
+test("a command that ends an after names only the items that still hold: one that has landed leaves the row silently", () => {
+  const k = (number: number) => ({ repo: "photocraft", number });
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const ctx = { question: null, head: "h1", live: { pushing: null, readOnly: [] } };
+  const review = [{ word: "review" as const }];
+  const landed = applyCommands(rowOf({ after: [k(30)] }), review, by, { ...ctx, holds: [] });
+  assert.equal(landed.row.after, undefined, "the landed item leaves the row");
+  assert.doesNotMatch(landed.line ?? "", /No longer waits/, "nothing waited for it since it landed");
+
+  const mixed = applyCommands(rowOf({ after: [k(30), k(31)] }), review, by, { ...ctx, holds: [{ item: k(31), source: "after" }] });
+  assert.equal(mixed.row.after, undefined);
+  assert.match(mixed.line ?? "", /No longer waits for photocraft#31\./, "the item that still holds is named");
+  assert.doesNotMatch(mixed.line ?? "", /photocraft#30/, "the landed one is not");
 });
 
 test("an after's refused chain does not name an item of a private repo the sender cannot see", async () => {
@@ -630,6 +715,15 @@ test("free text answering a plan question changes the plan on every surface, wit
   const yes = planned();
   await send("implement", yes, {}, { readers });
   assert.equal(yes.now().row.goal, "implement");
+  // Short approvals and `implement this` answer the question and implement; they start no plan revision.
+  for (const approval of ["implement this", "great, implement", "sure", "sure thing", "👍", "lgtm 👍"]) {
+    const ok = planned();
+    await send(approval, ok, {}, { readers });
+    assert.equal(ok.now().row.goal, "implement", approval);
+    const answer = ok.events[0];
+    assert.equal(answer?.kind === "answer" && answer.questionId, 8, approval);
+    assert.ok(!ok.tasks.some((x) => x.kind === "plan"), approval);
+  }
   const why = planned();
   const q = await send("ask why the parser moves?", why, {}, { readers });
   assert.deepEqual(q.kind === "applied" && q.reading.commands.map((c) => c.word === "do" && c.form), ["read-only"]);
@@ -640,4 +734,88 @@ test("free text answering a plan question changes the plan on every surface, wit
   const n = await send(words, none, {}, { readers });
   assert.equal(n.kind, "ambiguous");
   assert.ok(asked > 0, "the router read it");
+});
+
+test("try again and retry on a failed-twice question answer it with a yes, no reader asked, and keep the goal, approval and weight", async () => {
+  const p = parse("review, implement and merge", { repo: "photocraft" });
+  assert.ok(p.kind !== "ambiguous");
+  const by = { login: "mira", at: AT, via: "github" as const };
+  const started = { ...applyCommands(rowOf({ kind: "issue" }), commandsOf(p, { repo: "photocraft", parts: null }), by, { question: null, head: null, live: { pushing: null, readOnly: [] } }).row, state: "asking" as const };
+  assert.deepEqual([started.goal, started.afterReview, started.approved?.login], ["review", "implement", "mira"], "the item is started as review, implement and merge");
+  const asked = failedTwiceAsk({ kind: "review", scope: "issue", instruction: null, trigger: {}, headAtStart: "fff0000" }, 7);
+  const failedTwice = (options = asked.options ?? []): Question => ({ ...asked, options, id: 30, item: ITEM, taskId: 7, askedAt: AT, inbox: ["mira"], state: "open" });
+  const issue = (q: Question) => {
+    const w = world(started, q);
+    w.store.facts = async () => ({ ...factsOf(w.now().row, w.now().question), kind: "issue", plan: null, implementationPr: null }) as unknown as Facts;
+    return w;
+  };
+  const readers = { choose: async () => assert.fail("no reader"), translate: async () => assert.fail("no reader"), score: async () => assert.fail("no reader") };
+  const stored = failedTwice([{ label: "Try again", commands: [] }, { label: "Hold", commands: [{ word: "hold" }] }]);
+  for (const [text, q] of [["try again", failedTwice()], ["Retry", failedTwice()], ["@autocraftbot run it again, please", failedTwice()], ["Try again.", stored]] as const) {
+    const w = issue(q);
+    const r = await send(text, w, {}, { readers, slug: "autocraftbot" });
+    assert.equal(r.kind, "applied", text);
+    assert.equal(w.events.length, 1, text);
+    const e = w.events[0]!;
+    assert.ok(e.kind === "answer" && e.questionId === 30, `${text}: answers the question`);
+    assert.deepEqual(e.kind === "answer" && e.commands, [{ word: "yes" }], text);
+    assert.equal(e.kind === "answer" && e.read?.reader, "parser", text);
+    const row = w.now().row;
+    assert.deepEqual([row.goal, row.afterReview, row.approved?.login, row.weight], [started.goal, started.afterReview, started.approved?.login, started.weight], text);
+  }
+  // On the dashboard, which reads unclear text later, the option applies at once.
+  const dash = issue(failedTwice());
+  const d = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: ITEM, items: [], text: "try again", via: "dashboard" }, { ...DASHBOARD, store: dash.store, now: () => AT, readers });
+  assert.equal(d.kind, "applied");
+  assert.deepEqual(dash.events.map((x) => x.kind), ["answer"]);
+});
+
+test("instructions sent on an issue whose implementation PR is open are planned on that PR at once, and the reply names it", async () => {
+  const issueKey = { repo: "photocraft", number: 12 };
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  let issue = rowOf({ kind: "issue", state: "waiting", goal: "merge", started: mira, approved: mira, prNumber: 31 });
+  const events: ItemEvent[] = [];
+  const facts = (): Facts => ({
+    item: issueKey, kind: "issue", row: issue, question: null, asker: null, live: { pushing: null, readOnly: [] }, github: { author: "dev" },
+    reviewEnded: false, review: null, implementationPr: { number: 31, state: "open" },
+  }) as unknown as Facts;
+  const w = world(issue, null);
+  const store: Partial<RequestStore> = {
+    ...w.store,
+    facts: async () => facts(),
+    reduce: async (_db, e) => {
+      events.push(e);
+      if (e.kind === "command" && e.item.number === issueKey.number) {
+        issue = applyCommands(issue, e.commands, e.by, { question: null, head: null, live: { pushing: null, readOnly: [] }, implementationPr: 31 }).row;
+      }
+      return {} as Reduced;
+    },
+  };
+  const r = await request(null as never, { actor: { login: "mira", githubId: 1 }, on: issueKey, items: [], text: "implement and merge: keep the alpha channel", via: "github" }, { store, readers: false, now: () => AT });
+  assert.equal(r.kind, "applied");
+  assert.match(r.kind === "applied" ? r.items.map((x) => x.line).join(" ") : "", /#31/);
+  const onPr = events.find((e) => e.item.number === 31);
+  assert.ok(onPr?.kind === "command" && onPr.commands.length === 0 && onPr.handed?.length === 1, `the PR gets the instructions: ${JSON.stringify(events)}`);
+  assert.equal(issue.parts.find((p) => p.source === "person")?.handedTo, 31, "the issue's part is handed to the PR");
+});
+
+test("a review-only request runs one plain review without the sender's write access, and nothing else", async () => {
+  const noWrite: Partial<RequestStore> = { refusal: async () => ({ code: "no-write-access", line: "no write access", noWrite: true }) };
+  for (const commands of [[{ word: "merge", fullReview: false }], [{ word: "review" }, { word: "merge", fullReview: true }], [{ word: "review", investigate: true }]] as const) {
+    const w = world(rowOf(), null);
+    const r = await send("review", w, { commands: [...commands] }, { reviewOnly: true, store: { ...w.store, ...noWrite } });
+    assert.equal(r.kind, "refused", JSON.stringify(commands));
+    assert.equal(w.events.length, 0);
+  }
+  const w = world(rowOf(), null);
+  const r = await send("review", w, { commands: [{ word: "review" }] }, { reviewOnly: true, store: { ...w.store, ...noWrite } });
+  assert.equal(r.kind, "applied");
+  assert.deepEqual([w.now().row.goal, w.now().row.approved], ["review", null]);
+  // What a maintainer decided stays: an open question, an approval for merge, a hold.
+  for (const [row, q] of [[rowOf({ state: "asking", goal: "review" }), recommendation()], [rowOf({ goal: "merge", approved: { login: "mira", at: AT, via: "github" } }), null]] as const) {
+    const kept = world(row, q);
+    const k = await send("review", kept, { commands: [{ word: "review" }] }, { reviewOnly: true, store: { ...kept.store, ...noWrite } });
+    assert.equal(k.kind, "refused");
+    assert.equal(kept.events.length, 0);
+  }
 });

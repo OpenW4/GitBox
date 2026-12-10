@@ -44,7 +44,6 @@ import * as v2Queue from "./v2/queue.ts";
 import * as v2Agents from "./v2/agents.ts";
 import * as v2Stats from "./v2/stats.ts";
 import * as v2Overview from "./v2/overview.ts";
-import * as v2Monitor from "./v2/monitor.ts";
 import * as v2Github from "./v2/github.ts";
 import * as v2Events from "./v2/events.ts";
 import * as v2Request from "./v2/request.ts";
@@ -53,6 +52,8 @@ import type { Db } from "../../db/index.ts";
 export type ApiOptions = {
   // Embeds search queries and items without a stored vector; default: the local model, loaded on first use.
   embedder?: Embedder;
+  // The in-memory item vectors semantic search ranks; the MCP connector shares it. Default: a new index over `embedder`.
+  vectors?: VectorIndex;
   // Looks up a login's numeric GitHub id when an access entry is added; default: GitHub's API. Tests fake it.
   githubUserId?: adm.GithubUserLookup;
 };
@@ -162,7 +163,7 @@ async function progress(db: Db, hidden: HiddenRepos): Promise<Progress> {
 // ---- routes --------------------------------------------------------------
 
 export function apiRoutes(opts: ApiOptions = {}): Route[] {
-  const vectors = new VectorIndex(opts.embedder ?? localEmbedder({ threads: 2 }));
+  const vectors = opts.vectors ?? new VectorIndex(opts.embedder ?? localEmbedder({ threads: 2 }));
   const get = (pattern: string, fn: (db: Db, req: Req) => Promise<unknown>): Route => ({ method: "GET", pattern, handler: ok(fn) });
   const post = (pattern: string, fn: (db: Db, req: Req) => Promise<unknown>): Route => ({ method: "POST", pattern, handler: ok(fn) });
   const heavy = (r: Route, when?: (q: URLSearchParams) => boolean): Route => ({ ...r, expensive: when ?? true });
@@ -190,8 +191,8 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     scoped(get("/api/v2/stats/cost", v2Stats.cost)),
     scoped(get("/api/v2/stats/rates", v2Stats.rates)),
     scoped(get("/api/v2/overview", v2Overview.get)),
-    scoped(get("/api/v2/monitor", v2Monitor.get)),
-    post("/api/v2/request", v2Request.send),
+    // Each selected item counts against the login's command-item budget, shared with the MCP command tools.
+    { ...post("/api/v2/request", v2Request.send), items: v2Request.itemCount },
     post("/api/v2/items/:repo/:n/withdraw", v2Request.withdraw),
     get("/api/mcp/tokens", mcp.tokens),
     post("/api/mcp/tokens", mcp.create),
@@ -228,6 +229,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     get("/api/sandbox/workspace", adm.workspaceInfo),
     { method: "GET", pattern: "/api/admin/discord", operator: true, handler: ok(discord.setup) },
     { method: "PUT", pattern: "/api/admin/discord/channel", operator: true, handler: ok(discord.putChannel) },
+    { method: "PUT", pattern: "/api/admin/discord/runner-roles", operator: true, handler: ok(discord.putRunnerRoles) },
     { method: "PUT", pattern: "/api/admin/discord/channel-repo", operator: true, handler: ok(discord.putChannelRepo) },
     { method: "POST", pattern: "/api/admin/discord/unlink", operator: true, handler: ok(discord.removeLink) },
     { method: "POST", pattern: "/api/admin/discord/filing-repos/add", operator: true, handler: ok(discord.addFiling) },
@@ -261,6 +263,7 @@ export function apiRoutes(opts: ApiOptions = {}): Route[] {
     { method: "POST", pattern: "/api/access/add", operator: true, handler: ok(async (db, req) => adm.accessAdd(db, req, opts.githubUserId ?? githubUserId)) },
     { method: "POST", pattern: "/api/access/remove", operator: true, handler: ok(adm.accessRemove) },
     { method: "POST", pattern: "/api/access/role", operator: true, handler: ok(adm.accessRole) },
+    { method: "POST", pattern: "/api/access/limits", operator: true, handler: ok(adm.accessLimits) },
     { method: "POST", pattern: "/api/access/sessions/revoke", operator: true, handler: ok(adm.revokeSession) },
     { method: "POST", pattern: "/api/access/tokens/revoke", operator: true, handler: ok(adm.revokeAgentToken) },
     get("/api/audit", adm.auditLog),

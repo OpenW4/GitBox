@@ -31,7 +31,7 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
   },
   {
     name: "labels-apply", title: "Apply labels on GitHub", stage: 4, requires: "operator", unavailable: null,
-    description: "Puts the settled type label and flags of the current classification run onto the open items of one repo on GitHub, in a repo approved for labelling.",
+    description: "Puts the settled type label and flags of the current classification run, and the priority label of rated pull requests, onto the open items of one repo on GitHub, in a repo approved for labelling.",
     params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "limit", label: "At most", kind: "int", min: 1, max: 5000, default: 500, help: "items to label in this job", required: false }],
   },
   {
@@ -40,8 +40,18 @@ const STEPS: Omit<PipelineStep, "lastJob">[] = [
     params: [{ name: "repo", label: "Repo", kind: "repo", options: REPOS, required: true }, { name: "number", label: "Item", kind: "int", min: 1, max: 1000000000, required: true, help: "the item the task works" }, { name: "task", label: "Task", kind: "int", min: 1, max: 1000000000000, required: true, help: "the task's id" }, { name: "lane", label: "Lane", kind: "enum", options: ["approved"], default: "approved", help: "approved: one job per item, beside the repo's other items", required: false }],
   },
   {
-    name: "effects", title: "Send item writes and run merge passes", stage: 6, requires: "operator", unavailable: null,
-    description: "Sends the item core's writes that are due (comments, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. Then runs a merge pass for each repo with a merge queue or a batch in flight: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items.",
+    name: "merge", title: "Run merge passes and CI reads", stage: 6, requires: "operator", unavailable: null,
+    description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",
+    params: [],
+  },
+  {
+    name: "effects", title: "Send item writes", stage: 6, requires: "operator", unavailable: null,
+    description: "Sends the item core's writes that are due (comments, status comments, merge checks, run approvals and reruns, closes, follow-up issues), each once, retried after 1, 5 and 15 minutes. A job stops starting writes at half its deadline and leaves the rest to the next one.",
+    params: [],
+  },
+  {
+    name: "status", title: "Queue status comments and merge checks", stage: 6, requires: "operator", unavailable: null,
+    description: "After merge passes or writes, queues the status comment of each item whose row changed since the last pass and whose line differs from the posted one, and the merge check of each item in a repo where a row changed. The effects step writes them. Calls no model and writes nothing to GitHub itself.",
     params: [],
   },
   {
@@ -145,7 +155,7 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       },
       job: (id) => {
         const j = find(id);
-        const d: JobDetail = { ...j, items: JOB_ITEMS[j.id] ?? [], log: j.id === 47 ? LOG : j.startedAt ? `${j.startedAt} job ${j.id}: ${j.step}\n${j.summary ?? j.error ?? ""}` : "", logTruncated: false, canCancel: me.role === "operator" || (!!j.params.repo && mayRunMock(me, String(j.params.repo))) };
+        const d: JobDetail = { ...j, items: JOB_ITEMS[j.id] ?? [], log: j.id === 47 ? LOG : j.startedAt ? `${j.startedAt} job ${j.id}: ${j.step}\n${j.summary ?? j.error ?? ""}` : "", logTruncated: false, db: null, canCancel: me.role === "operator" || (!!j.params.repo && mayRunMock(me, String(j.params.repo))) };
         return wait(d);
       },
       async cancel(id) {

@@ -81,8 +81,17 @@ export async function loadJobs(db: Db, ids: number[]): Promise<Map<number, JobRo
   if (!ids.length) return out;
   const q = queryDb(db);
   for (const part of kx.chunks(ids)) {
-    for (const r of await q.all(q.k.selectFrom("jobs").select(kx.cols("jobs")).$narrowType<{ state: JobState }>().where(kx.inList(db, "id", part, "bigint")))) out.set(r.id, r);
+    for (const r of await q.all(jobsQuery(db, part))) out.set(r.id, r);
   }
+  return out;
+}
+
+/** loadJobs' statement for one chunk of ids. */
+export const jobsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("jobs").select(kx.cols("jobs")).$narrowType<{ state: JobState }>().where(kx.inList(db, "id", [...ids], "bigint"));
+
+/** jobsQuery's rows by id, as loadJobs gives them. */
+export function jobsFrom(rows: readonly unknown[], out = new Map<number, JobRow>()): Map<number, JobRow> {
+  for (const r of rows as JobRow[]) out.set(Number(r.id), r);
   return out;
 }
 
@@ -103,13 +112,14 @@ export async function listJobs(db: Db, filter: { step?: string; state?: string; 
 
 const liveJobs = (db: Db) => {
   const q = queryDb(db);
-  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at"])
+  return q.k.selectFrom("jobs").select(["id", "step", "state", "repo", numberOf(db).as("number"), "params", "items", "requested_by", "requested_at", "resumes", "cancel_requested_at", "started_at", "pid", "wake_key", "wake_at", "saved_version"])
     .$narrowType<{ state: JobState }>().where("state", "in", LIVE_JOB_STATES).orderBy("id");
 };
 
 /** Queued, running and parked (`waiting`) jobs. */
 export async function loadLiveJobs(db: Db): Promise<LiveJob[]> {
-  return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number) }));
+  // The conversion of the bigint saved_version is defensive: the pool already parses int8 to a number.
+  return (await queryDb(db).all(liveJobs(db))).map((r) => ({ ...r, number: r.number === null ? null : Number(r.number), saved_version: r.saved_version === null ? null : Number(r.saved_version) }));
 }
 
 /** The running jobs' rows as the job host's checks read them (RunningState); `ids` limits them to those jobs. */
@@ -124,29 +134,25 @@ const runningStateOf = (r: { id: number; cancel_requested_at: string | null; err
   ({ id: r.id, cancel_requested_at: r.cancel_requested_at, error: r.error, started_at: r.started_at, queued: Number(r.remote_queued) === 1, lastLeaseAt: r.last_lease === null ? null : Number(r.last_lease) });
 
 /** The log chunks stored so far, per job, as a resumed job's log copy goes on from them. */
-function logCursorsOf(chunks: readonly { job_id: number; seq: number | bigint; next_start: number | bigint; bytes: unknown }[]): Map<number, LogCursor> {
+function logCursorsOf(chunks: readonly { job_id: number; seq: number | bigint; bytes: unknown }[]): Map<number, LogCursor> {
   const logCursors = new Map<number, LogCursor>();
   for (const c of chunks) {
-    const cur = logCursors.get(c.job_id) ?? { lastSeq: 0, lastNextStart: 0, bytes: [] };
-    cur.lastSeq = Number(c.seq);
-    cur.lastNextStart = Number(c.next_start);
-    cur.bytes.push(Number(c.bytes));
+    const cur = logCursors.get(c.job_id) ?? { kept: [] };
+    cur.kept.push({ seq: Number(c.seq), bytes: Number(c.bytes) });
     logCursors.set(c.job_id, cur);
   }
   return logCursors;
 }
 
 /**
- * Everything a runner tick reads, in one round trip of three statements. `callerStaleMs` is how long a remote-call
+ * Everything a runner tick reads, in one round trip of two statements. `callerStaleMs` is how long a remote-call
  * caller may go unseen and still hold its call in the queue.
  */
-export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: number = CALLER_STALE_MS): Promise<{ queued: QueuedJob[]; running: RunningState[]; logCursors: Map<number, LogCursor> }> {
+export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: number = CALLER_STALE_MS): Promise<{ queued: QueuedJob[]; running: RunningState[] }> {
   const q = queryDb(db);
-  const [running, queued, chunks] = await db.together(() => Promise.all([
+  const [running, queued] = await db.together(() => Promise.all([
     q.all(runningStates(db, nowMs, callerStaleMs)),
     q.all(q.k.selectFrom("jobs").select(["id", "step", "repo", "params", "requested_by", "resumes", "dispatched_at", "dispatch_rank"]).where("state", "=", "queued").orderBy("id")),
-    q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
-      .where("job_id", "in", q.k.selectFrom("jobs as rj").select("rj.id").where("rj.state", "=", "queued").where("rj.resumes", ">", 0)).orderBy("job_id").orderBy("seq")),
   ]));
   return {
     queued: queued.map((r): QueuedJob => ({
@@ -154,7 +160,6 @@ export async function loadRunnerTick(db: Db, nowMs: number, callerStaleMs: numbe
       dispatched: r.dispatched_at !== null, rank: r.dispatch_rank === null ? null : Number(r.dispatch_rank),
     })),
     running: running.map(runningStateOf),
-    logCursors: logCursorsOf(chunks),
   };
 }
 
@@ -164,11 +169,11 @@ export async function loadRunningStates(db: Db, ids: readonly number[], nowMs: n
   return (await queryDb(db).all(runningStates(db, nowMs, callerStaleMs, ids))).map(runningStateOf);
 }
 
-/** Where the stored logs of jobs `ids` end, for the copies of their resumed runs (loadRunnerTick's `logCursors` for those jobs). */
+/** Where the stored logs of jobs `ids` end, for the copies of their resumed runs (JobLogCopy.resume). One statement. */
 export async function loadLogCursors(db: Db, ids: readonly number[]): Promise<Map<number, LogCursor>> {
   if (!ids.length) return new Map();
   const q = queryDb(db);
-  return logCursorsOf(await q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", "next_start", octets(db, "chunk").as("bytes")])
+  return logCursorsOf(await q.all(q.k.selectFrom("job_log_chunks").select(["job_id", "seq", octets(db, "chunk").as("bytes")])
     .where(kx.inList(db, "job_id", [...ids], "bigint")).orderBy("job_id").orderBy("seq")));
 }
 
@@ -286,13 +291,15 @@ export async function dispatchJobs(db: Db, rows: readonly { id: number; rank: nu
  * write alone and reads them plainly. `rules` gives each row's ClaimRules, or null to leave it queued (a step this process does not
  * run); each row then takes claimJob's guarded update, which applies its block rules and takes its lease, so a row a claim earlier
  * in the same transaction blocks stays queued. A claimed job keeps its dispatch: a wake or resume queues it claimable again.
+ * It takes the jobs' fence locks exclusive in dispatch order, while a write batch of several jobs takes them shared in key order
+ * (src/db/fence.ts), so Postgres can end the claim as a deadlock whatever the write mode; the claim runs again (retryRows) then.
  * Returns the jobs claimed with their claim numbers.
  */
 export async function claimReady(db: Db, o: { holder: string; limit: number; rules: (job: ReadyJob) => ClaimRules | null }): Promise<(ReadyJob & { epoch: number })[]> {
   if (o.limit <= 0) return [];
   const q = queryDb(db);
   const page = o.limit * READY_SCAN;
-  return await jobsWrite(db, async () => {
+  return await retryRows(db, () => jobsWrite(db, async () => {
     // Fresh per try: the write runs again after a deadlock.
     const out: (ReadyJob & { epoch: number })[] = [];
     let lastRank: number | null = null, lastId = 0;
@@ -315,7 +322,7 @@ export async function claimReady(db: Db, o: { holder: string; limit: number; rul
       }
       if (out.length >= o.limit || rows.length < page) return out;
     }
-  });
+  }));
 }
 
 /**

@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { ONLINE_MS } from "./types.ts";
 import { checkoutsOf } from "../../worker/ext-checkouts.ts";
+import { runningSteps } from "../../build/plan-runs.ts"; // value import of a pure function, as sizes.ts does for warm-mount.ts
 import type { BuildEnv, EnvHealth, EnvRecord, EnvTask, IdSource, Requires, SandboxEnv, TaskRecord, TaskResult, TaskState, TaskStep } from "./types.ts";
 
 export const parseJson = <T>(s: string | null | undefined, fallback: T): T => {
@@ -63,25 +64,20 @@ export function idsIn(db: Db, eb: Eb, col: string, ids: IdSource): Expression<Sq
 
 /** The step of each listed task's newest log chunk; one windowed statement. */
 export async function lastLogSteps(db: Db, ids: IdSource): Promise<Map<number, string>> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom((eb) => eb.selectFrom("build_task_logs as l").select(["l.task_id", "l.step", (e) => e.fn.agg<number>("row_number").over((o) => o.partitionBy("l.task_id").orderBy("l.seq", "desc")).as("rn")])
-    .where((e) => idsIn(db, e, "l.task_id", ids)).as("w")).select(["w.task_id", "w.step"]).where("w.rn", "=", 1), { label: "build.lastLogSteps" });
+  const rows = await queryDb(db).all(lastLogStepsQuery(db, ids), { label: "build.lastLogSteps" });
   return new Map(rows.map((r) => [r.task_id, r.step]));
+}
+
+/** The query of lastLogSteps: `task_id` and the `step` of its newest log chunk. */
+export function lastLogStepsQuery(db: Db, ids: IdSource) {
+  const q = queryDb(db);
+  return q.k.selectFrom((eb) => eb.selectFrom("build_task_logs as l").select(["l.task_id", "l.step", (e) => e.fn.agg<number>("row_number").over((o) => o.partitionBy("l.task_id").orderBy("l.seq", "desc")).as("rn")])
+    .where((e) => idsIn(db, e, "l.task_id", ids)).as("w")).select(["w.task_id", "w.step"]).where("w.rn", "=", 1);
 }
 
 
 /** The byte length of the text in `col`. */
 export const byteLen = (db: Db, col: string): RawBuilder<number> => kx.byteLength(db, col);
-
-/** The name of the first plan step with no result yet; null when the plan or results cannot be read. */
-export function currentStep(plan: string | null, results: string | null): string | null {
-  try {
-    const done = new Set((JSON.parse(results || "[]") as { step: string }[]).map((x) => x.step));
-    return (JSON.parse(plan || "[]") as { name: string }[]).find((s) => !done.has(s.name))?.name ?? null;
-  } catch {
-    return null;
-  }
-}
 
 export const ENV_COLUMNS = [
   "e.id", "e.label", "e.kind", "e.enabled", "e.slots", "e.confidential", "e.confidential_since", "e.confidential_online_at", "e.key_hash", "e.capabilities",
@@ -97,7 +93,16 @@ export type EnvDbRow = {
 
 /** The task row of an environment's list of running tasks. */
 export type RunningRow = { id: number; env_id: string | null; step: string; repo: string; number: number | null; plan: string; results: string; started_at: string | null; claimed_at: string | null };
-export const toEnvTask = (r: RunningRow): EnvTask => ({ id: r.id, step: r.step, repo: r.repo, number: r.number, current: currentStep(r.plan, r.results), startedAt: r.started_at ?? r.claimed_at ?? "" });
+/**
+ * A running task as its environment lists it; `logStep` is the step of its log's newest chunk (lastLogSteps), null when not read.
+ * `pods`: the environment runs the steps of a parallel run at the same time (a kubernetes one); the others run them one at a time.
+ */
+export function toEnvTask(r: RunningRow, logStep: string | null, pods: boolean): EnvTask {
+  const plan = parseJson<TaskStep[]>(r.plan, []);
+  const results = parseJson<TaskResult[]>(r.results, []);
+  const steps = Array.isArray(plan) && Array.isArray(results) ? runningSteps(plan, results, logStep, pods).map((i) => plan[i]!.name) : [];
+  return { id: r.id, step: r.step, repo: r.repo, number: r.number, runningSteps: steps, startedAt: r.started_at ?? r.claimed_at ?? "" };
+}
 
 export function toEnv(r: EnvDbRow, tasks: EnvTask[], nowMs: number): EnvRecord {
   const online = r.last_seen_at !== null && nowMs - Date.parse(r.last_seen_at) < ONLINE_MS;

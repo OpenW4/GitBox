@@ -1,5 +1,6 @@
 // Comment loaders (M01 mirror-a).
 import type { Expression, SqlBool } from "kysely";
+import type { AliasedExpression } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -60,6 +61,48 @@ export async function loadCommentStats(db: Db, keys: KeySource, f: Filter = {}):
       n: Number(r.n), newest: r.newest, length: Number(r.length ?? 0), hasUrls: Number(r.urls) > 0,
       authors: kx.parseJsonRows<{ author: string }>(r.authors).map((a) => a.author),
     });
+  return out;
+}
+
+/**
+ * loadCommentStats of each item over its comments by one author: per row, what `loadCommentStats(db, [row], { authors: [row.author] })`
+ * gives, by `repo#number`, one row per item. 1 statement per chunk of 10,000 rows.
+ */
+export async function loadAuthorCommentStats(db: Db, rows: readonly { repo: string; number: number; author: string }[]): Promise<Map<RefKey, CommentStats>> {
+  const out = new Map<RefKey, CommentStats>();
+  if (!rows.length) return out;
+  const q = queryDb(db);
+  for (const part of kx.chunks(rows)) {
+    const want = kx.valuesTable(db, part.map((r) => ({ repo: r.repo, number: r.number, author: r.author })), { repo: "text", number: "bigint", author: "text" }, "k");
+    for (const [key, byAuthor] of authorCommentStatsFrom(await q.all(authorCommentStatsQuery(db, want), { label: "mirror.loadAuthorCommentStats" }))) for (const st of byAuthor.values()) out.set(key, st);
+  }
+  return out;
+}
+
+/** loadAuthorCommentStats' statement over `want`, a table named `k` with each item's repo, number and author. */
+export function authorCommentStatsQuery(db: Db, want: AliasedExpression<{ repo: string | null; number: number | null; author: string | null }, "k">) {
+  return queryDb(db).k.selectFrom("comments as c").innerJoin(want, (j) => j.onRef("k.repo", "=", "c.repo").onRef("k.number", "=", "c.number").onRef("k.author", "=", "c.author"))
+    .select((eb) => [
+      "c.repo", "c.number", eb.ref("k.author").as("for_author"), eb.fn.countAll<number>().as("n"),
+      eb.fn.max<string | null>("c.created_at").as("newest"),
+      eb.fn.sum<number | null>(eb.fn<number>("length", [eb.fn.coalesce("c.body", eb.val(""))])).as("length"),
+      eb.fn.sum<number>(eb.case().when("c.url", "is not", null).then(eb.lit(1)).else(eb.lit(0)).end()).as("urls"),
+      kx.jsonRows(db, eb.selectFrom("comments as a").select("a.author").distinct().whereRef("a.repo", "=", "c.repo").whereRef("a.number", "=", "c.number")
+        .where("a.author", "is not", null).whereRef("a.author", "=", "k.author")).as("authors"),
+    ])
+    .groupBy(["c.repo", "c.number", "k.author"]);
+}
+
+/** The rows of authorCommentStatsQuery by ref, then by author. */
+export function authorCommentStatsFrom(rows: readonly unknown[]): Map<RefKey, Map<string, CommentStats>> {
+  const out = new Map<RefKey, Map<string, CommentStats>>();
+  for (const r of rows as { repo: string; number: number; for_author: string; n: number; newest: string | null; length: number | null; urls: number; authors: string | null }[]) {
+    const authors = kx.parseJsonRows<{ author: string }>(r.authors);
+    const key = refKey(r.repo, Number(r.number));
+    (out.get(key) ?? out.set(key, new Map()).get(key)!).set(r.for_author, {
+      n: Number(r.n), newest: r.newest, length: Number(r.length ?? 0), hasUrls: Number(r.urls) > 0, authors: authors.map((a) => a.author),
+    });
+  }
   return out;
 }
 
@@ -175,4 +218,16 @@ export async function searchComments(db: Db, search: string, opts: { repos?: str
   return (rows as { repo: string; number: number; id: string; author: string | null; score: number; snippet?: string | null }[]).map((r) => ({
     ref: refKey(r.repo, r.number), id: r.id, author: r.author, score: r.score, ...(opts.snippets && r.snippet ? { snippet: r.snippet } : {}),
   }));
+}
+
+/**
+ * The update time the mirror stores for an item, and the body it stores for one of its comments (null: the mirror lacks the
+ * comment); null when it lacks the item. One statement.
+ */
+export async function loadStoredComment(db: Db, ref: { repo: string; number: number }, id: string): Promise<{ updatedAt: string | null; body: string | null } | null> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("main.items as i")
+    .leftJoin("main.comments as c", (j) => j.onRef("c.repo", "=", "i.repo").onRef("c.number", "=", "i.number").on("c.id", "=", id))
+    .select(["i.updated_at", "c.body"]).where("i.repo", "=", ref.repo).where("i.number", "=", ref.number));
+  return r ? { updatedAt: r.updated_at ?? null, body: r.body ?? null } : null;
 }

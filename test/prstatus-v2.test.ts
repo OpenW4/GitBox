@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { View } from "../src/item/contract.ts";
-import { MARKER, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
+import type { Command } from "../src/commands/contract.ts";
+import { fullResult, statusOf, type ItemView } from "../src/discord/results.ts";
+import type { ItemRow, View } from "../src/item/contract.ts";
+import { publicLine, stateSaid } from "../src/item/line.ts";
+import { labelOf } from "../src/item/view.ts";
+import { MARKER, partsShown, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
+import type { Task } from "../src/task/contract.ts";
 
 const base: View = {
   item: { repo: "r", number: 7 }, kind: "pr", state: "waiting", label: "Waiting", line: "Waiting for CI.", headline: "Waiting for CI.", public: "Waiting for CI.", delayed: false, goal: "merge", fullReview: false,
@@ -41,6 +46,25 @@ test("the GitHub comment shows the state's public form, not its sentence or head
   assert.ok(waiting.startsWith("**Waiting.** Waiting to start."));
   assert.ok(!/mira|Task Runner|offline/.test(waiting));
   assert.match(statusText({ ...base, state: "merged", label: "Merged", line: "Merged.", headline: "Merged.", public: "Merged." }, o).line, /^\*\*Merged\.\*\*\n/);
+});
+
+test("a working item whose task no Task Runner has claimed, or whose call is held, does not pair Working with a waiting sentence", () => {
+  const row = { state: "working", goal: "merge", wait: null, parked: null, mergeStarted: null } as unknown as ItemRow;
+  const review = { kind: "review", scope: null } as unknown as Task;
+  const cases = [
+    stateSaid(row, { question: null, task: review, runner: null }),
+    stateSaid(row, { question: null, task: review, runner: "mira", held: "Waiting for mira's Task Runner (offline)" }),
+  ];
+  for (const s of cases) {
+    const shown = { state: "working" as const, label: labelOf(row), public: publicLine(s) };
+    const discord = statusOf(shown);
+    assert.match(discord, /^Working: /, s.line);
+    assert.doesNotMatch(discord, /^Working: Waiting/, s.line);
+    const comment = statusText({ ...base, ...shown, line: s.line, headline: s.head }, o).line;
+    assert.match(comment, /^\*\*Working\.\*\* /m, s.line);
+    assert.doesNotMatch(comment, /\*\*Working\.\*\* Waiting/, s.line);
+    assert.doesNotMatch(comment, /mira|Task Runner/, s.line);
+  }
 });
 
 
@@ -88,4 +112,32 @@ test("a suggested description change is cut to fit the comment: long texts are s
   const out = statusText({ ...base, parts }, o).line;
   assert.ok(out.length < 30_000, "the comment stays far below GitHub's limit");
   assert.match(out, /Edits not shown here: \d+/);
+});
+
+test("a part the open question fixes carries no follow-up tag, in the comment and on Discord; one it leaves does when a yes merges", () => {
+  const parts = [1, 2, 3].map((n) => ({ n, title: `Finding ${n}`, source: "review" as const, blocking: false, state: "listed" as const }));
+  const question = (yesRuns: Command[]): View["question"] => ({ id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "recommendation", text: "Fix?", yesRuns, yesLine: "fix", options: [] });
+  const unapproved = { startedBy: "ann", approvedBy: null, heldBy: null, answeredBy: null };
+  const v: View = { ...base, state: "asking", label: "Needs answer", goal: "review", people: unapproved, parts, question: question([{ word: "fix", parts: [1, 2] }, { word: "merge", fullReview: false }]) };
+  const discord: ItemView = { ref: { repo: "acme/r", number: 7 }, key: "r#7", url: "https://x.example", status: "Needs answer.", detail: "full", head: "", state: "asking", result: { key: "q:1", asked: 1, parts, rec: "Fix 1, 2, then merge?", shown: partsShown(v) } };
+  const tagged = (text: string, n: number): boolean => new RegExp(`\\*\\*${n}\\*\\* Finding ${n} \\(follow-up\\)`).test(text);
+  for (const text of [statusText(v, o).line, fullResult(discord)]) {
+    assert.ok(!tagged(text, 1) && !tagged(text, 2), text);
+    assert.ok(tagged(text, 3), text);
+  }
+  // A fix-up of an item nobody approved for merge leaves no part for later.
+  const fixUp = statusText({ ...v, question: question([{ word: "fix", parts: null }]) }, o).line;
+  assert.ok([1, 2, 3].every((n) => !tagged(fixUp, n)), fixUp);
+  // A fix-up never fixes a part that belongs upstream: on a merging question it keeps its follow-up tag.
+  const placed = [...parts, { ...parts[2]!, n: 4, title: "Finding 4", placement: { upstream: "craft-libs", issueIn: "upstream" as const } }];
+  const merging = { ...v, parts: placed, question: question([{ word: "fix", parts: null }, { word: "merge", fullReview: false }]) };
+  const withPlacement = statusText(merging, o).line;
+  assert.ok(tagged(withPlacement, 4) && !tagged(withPlacement, 3), withPlacement);
+});
+
+test("a question whose yes carries the pull request says so in the comment, not that the reader must say what to do", () => {
+  const v: View = { ...base, state: "asking", label: "Needs answer", question: { id: 1, askedAt: "2026-12-01T00:00:00Z", kind: "cannot", text: "AutoCraft cannot push.", yesRuns: [], yesLine: "carry it to a pull request of AutoCraft's own", options: [], carries: true } };
+  const s = statusText(v, o);
+  assert.match(s.body, /@bot yes` to carry it to a pull request/);
+  assert.doesNotMatch(s.body, /with what to do/);
 });

@@ -82,6 +82,7 @@ const AGENT_BUILDS: AgentBuildQueue = {
     { place: 2, login: "alice", workspace: 50, call: 3, since: iso(3 * MIN) },
     { place: 3, login: "bob", workspace: 51, call: 11, since: iso(MIN) },
   ],
+  limits: { builds: 2, workspaces: 8, buildsOverride: false, workspacesOverride: false },
 };
 
 export function createWorkspacesMock(me: User): Pick<Api, "workspaces"> {

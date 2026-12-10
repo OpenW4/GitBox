@@ -9,6 +9,7 @@ import { Reactor, setReactEmoji } from "../src/discord/react.ts";
 import { RestError } from "../src/discord/rest.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-react-"));
@@ -16,6 +17,7 @@ const db = await connectDb(join(dir, "d.db"));
 after(async () => { await db.close(); rmSync(dir, { recursive: true, force: true }); });
 
 test("one reaction per newly recorded message", async () => {
+  await putRepos(db, { name: "photocraft" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", watched: 1 }, { channel_id: "c2", guild_id: "g1", watched: 0 }]));
   const calls: string[][] = [];

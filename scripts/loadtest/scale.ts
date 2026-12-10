@@ -119,10 +119,20 @@ if (cfg.dbLatencyMs > 0) {
   PROC_DB_URL = `${DB_URL.slice(0, DB_URL.indexOf("@") + 1)}${address}${DB_URL.slice(DB_URL.indexOf("@") + 1 + target.length)}`;
 }
 const procs = new Map<string, { p: ChildProcess; name: string }>();
+/** Set when the test stops its processes (the end of the run, or cleanup): a runner or periodic process that exits then is not started again. */
+let rigStopping = false;
+/** Respawns waiting out their delay: cleared when the test stops, so none starts after. */
+const respawnTimers = new Set<NodeJS.Timeout>();
+const stopRespawns = () => {
+  rigStopping = true;
+  for (const t of respawnTimers) clearTimeout(t);
+  respawnTimers.clear();
+};
 let cleaned = false;
 async function cleanup(): Promise<void> {
   if (cleaned) return;
   cleaned = true;
+  stopRespawns();
   for (const { p } of procs.values()) { try { process.kill(-p.pid!, "SIGKILL"); } catch { /* gone */ } }
   if (latencyProxy?.pid) { try { process.kill(-latencyProxy.pid, "SIGKILL"); } catch { /* gone */ } }
   try { execFileSync(join(ROOT, "scripts/pg-test.sh"), ["stop", container], { stdio: "ignore" }); } catch { /* best effort */ }
@@ -196,7 +206,7 @@ async function main(): Promise<number> {
   // ---- fake cluster and ledger -------------------------------------------------------------------------------------------
   const cluster = await startCluster({ startMs: POD_START_MS, toolMs: () => cfg.toolMs[0] + Math.random() * (cfg.toolMs[1] - cfg.toolMs[0]) });
   const ledger = { started: 0, answered: 0, tools: 0, toolErrors: 0, toolErrorKinds: new Map<string, number>() };
-  const ledgerServer = createServer(async (req, res) => {
+  const ledgerServer = createServer((req, res) => void (async () => {
     const chunks: Buffer[] = [];
     for await (const c of req) chunks.push(c as Buffer);
     try {
@@ -207,7 +217,7 @@ async function main(): Promise<number> {
       else if (m.ev.startsWith("toolerr ")) { const k = m.ev.slice(8, 90).replace(/\d+/g, "N"); ledger.toolErrorKinds.set(k, (ledger.toolErrorKinds.get(k) ?? 0) + 1); }
     } catch { /* ignore */ }
     res.writeHead(200).end("ok");
-  });
+  })());
   const ledgerPort = await freePort();
   await new Promise<void>((r) => ledgerServer.listen(ledgerPort, "127.0.0.1", r));
 
@@ -290,12 +300,56 @@ async function main(): Promise<number> {
   await Promise.all([startDash(0), startDash(1)]);
   note(`dashboards on :${dashPorts.join(", :")}`);
   common.AUTOCRAFT_BASE_URL = `http://127.0.0.1:${dashPorts[0]}`;
-  const runnerProc = (i: number) => spawnProc(`runner-${i}`, [...(a.profile ? ["--cpu-prof", `--cpu-prof-dir=${mk(join(dir, "profiles"))}`, `--cpu-prof-name=runner-${i}.cpuprofile`] : []), "src/cli.ts", "runner", "serve"], { AUTOCRAFT_LOCK_DIR: mk(join(dir, `lock-${i}`)), AUTOCRAFT_WORKER_LISTEN: "127.0.0.1:0", AUTOCRAFT_STOP_TIMEOUT: "20" });
-  let runnerGen = 0;
-  runnerProc(++runnerGen);
+  // The runners and the periodic copy: each process a generation of its own (runner-N, periodic-N, each with its own log). One that
+  // exits without the test stopping it (a lease loss exits LOST_LEADER_EXIT, or a crash) is started again RESPAWN_MS later, as the
+  // cluster restarts a pod; the faults that stop a runner start its replacement themselves.
+  const { LOST_LEADER_EXIT } = await import("../../src/db/leader.ts");
+  type ServiceProc = { role: "runner" | "periodic"; name: string; p: ChildProcess;
+    /** The test stopped it (a fault, the --profile stop): its exit starts no other. */
+    stopping: boolean };
+  type Respawn = { at: number; role: ServiceProc["role"]; from: string; to: string | null; cause: "lease loss" | "crash" | "fault"; exit: string;
+    /** Why the new process could not be started (the start threw), else undefined. */
+    error?: string };
+  /** A pod restart's stand-in: real ms, not scaled, as the leader lease (10 s) is not. */
+  const RESPAWN_MS = 5000;
+  const services: ServiceProc[] = [];
+  const respawns: Respawn[] = [];
+  const exitText = (p: ChildProcess) => p.signalCode ?? `code ${p.exitCode}`;
+  const respawnText = (r: Respawn) => `${r.from} -> ${r.to ?? (r.error ? `(none: the start failed: ${r.error})` : "(none: the run ended first)")} at ${Math.round((r.at - t0) / 1000)} s (${r.cause}, ${r.exit})`;
+  let runnerGen = 0, periodicGen = 0;
+  const startService = (role: ServiceProc["role"]): ServiceProc => {
+    const name = role === "runner" ? `runner-${++runnerGen}` : `periodic-${++periodicGen}`;
+    const p = role === "runner"
+      ? spawnProc(name, [...(a.profile ? ["--cpu-prof", `--cpu-prof-dir=${mk(join(dir, "profiles"))}`, `--cpu-prof-name=${name}.cpuprofile`] : []), "src/cli.ts", "runner", "serve"], { AUTOCRAFT_LOCK_DIR: mk(join(dir, `lock-${runnerGen}`)), AUTOCRAFT_WORKER_LISTEN: "127.0.0.1:0", AUTOCRAFT_STOP_TIMEOUT: "20" })
+      : spawnProc(name, ["src/cli.ts", "periodic", process.execPath, "-e", "setInterval(() => {}, 1 << 30)"]);
+    const s: ServiceProc = { role, name, p, stopping: false };
+    services.push(s);
+    p.once("exit", (code) => {
+      if (s.stopping || rigStopping) return;
+      procs.delete(name);
+      const r: Respawn = { at: Date.now(), role, from: name, to: null, cause: code === LOST_LEADER_EXIT ? "lease loss" : "crash", exit: exitText(p) };
+      respawns.push(r);
+      note(`${name} exited on its own with ${r.exit} (${r.cause}); a new ${role} starts in ${RESPAWN_MS / 1000} s; see ${join(logs, `${name}.log`)}`);
+      const t = setTimeout(() => {
+        respawnTimers.delete(t);
+        if (rigStopping) return;
+        // A throw here (a directory that cannot be made, a spawn that fails) would be an uncaught exception from a timer, outside
+        // the try/finally that cleans up: record it, and a check fails on it.
+        try {
+          r.to = startService(role).name;
+        } catch (e) {
+          r.error = (e as Error).message;
+        }
+        note(`respawn: ${respawnText(r)}`);
+      }, RESPAWN_MS);
+      respawnTimers.add(t);
+    });
+    return s;
+  };
+  startService("runner");
   await sleep(3000);
-  runnerProc(++runnerGen);
-  spawnProc("periodic", ["src/cli.ts", "periodic", process.execPath, "-e", "setInterval(() => {}, 1 << 30)"]);
+  startService("runner");
+  startService("periodic");
   // Job workers (--job-workers): each a process of its own, numbered by generation as the runners are, whose holder (the lease holder
   // and its `job_workers` row) is `<host>:<pid>`. Their jobs' logs go to <dir>/jobs (AUTOCRAFT_RUNNER_LOGS), their own to logs/.
   type JobWorkerProc = { name: string; p: ChildProcess; holder: string; stopping: boolean };
@@ -373,7 +427,7 @@ async function main(): Promise<number> {
   // ---- sampling --------------------------------------------------------------------------------------------------------------
   const { sampleLocks } = await import("../../src/db/lock-sample.ts");
   const { scaleOf } = await import("../../src/runner/scale.ts");
-  const { INFRA_ERROR, JOB_HOLD_MS, JOB_WORKER_FRESH_MS, RUNNER_STOPPED } = await import("../../src/data/jobs/index.ts");
+  const { INFRA_ERROR, JOB_HOLD_MS, JOB_WORKER_FRESH_MS, RUNNER_CRASH_LIMIT, RUNNER_STOPPED } = await import("../../src/data/jobs/index.ts");
   const { POLL_MS: WORKER_POLL_MS } = await import("../../src/jobworker/main.ts");
   type Sample = { t: number; waiters: number; oldestWaitMs: number | null; connections: number; byApp: Record<string, number>; running: number; queued: number; done: number; slots: number; runningJobs: number; taskJobs: number; heldWaiting: number; parked: number; inFlight: number;
     /** Job workers that beat within JOB_WORKER_FRESH_MS, and the worst event-loop delay (ms) and largest memory (MB) their rows report. */
@@ -455,12 +509,11 @@ async function main(): Promise<number> {
     const r = await raw<{ holder: string }>("SELECT holder FROM leader_leases WHERE role = 'runner'").catch(() => []);
     return r[0]?.holder ?? null;
   };
-  /** The runner process whose pid the lease's holder names (holder is host:pid). */
-  const leaderName = async (): Promise<string | null> => {
+  /** The live runner process whose pid the lease's holder names (holder is host:pid). */
+  const leaderService = async (): Promise<ServiceProc | null> => {
     const h = await leaderPid();
     const pid = Number(h?.split(":").pop());
-    for (const [name, { p }] of procs) if (name.startsWith("runner-") && p.pid === pid && p.exitCode === null) return name;
-    return null;
+    return services.find((s) => s.role === "runner" && s.p.pid === pid && s.p.exitCode === null && s.p.signalCode === null) ?? null;
   };
   /** SIGKILL to a process and every process below it, as a lost pod or node ends them (job processes run in groups of their own). */
   const killTree = (pid: number) => {
@@ -474,21 +527,43 @@ async function main(): Promise<number> {
     for (const x of all) { try { process.kill(x, "SIGKILL"); } catch { /* gone */ } }
   };
   const fault = (l: string) => { faults.push(`${Math.round((Date.now() - t0) / 1000)} s: ${l}`); note(`fault: ${l}`); };
-  const restartRunner = async (signal: NodeJS.Signals) => {
-    // Right after a takeover the new leader may not hold the lease yet: wait for it, up to the takeover bound.
-    let name = await leaderName();
-    for (let i = 0; !name && i < 20; i++) { await sleep(1000); name = await leaderName(); }
-    if (!name) { fault(`runner ${signal}: no leader process found`); return; }
-    const { p } = procs.get(name)!;
+  /**
+   * How long a runner fault waits for a leader: a takeover, or a pair that both lost their leases and were started again, which
+   * takes the respawn delay, their start and the lease's expiry (10 s).
+   */
+  const LEADER_WAIT_MS = 60_000;
+  /** Stops the runner leader with `signal` and starts another runner in its place; returns why it was skipped when there is no leader. */
+  const restartRunner = async (signal: NodeJS.Signals): Promise<string | void> => {
+    let s = await leaderService();
+    for (const end = Date.now() + LEADER_WAIT_MS; !s && Date.now() < end;) { await sleep(1000); s = await leaderService(); }
+    if (!s) { fault(`runner ${signal}: no leader process found in ${LEADER_WAIT_MS / 1000} s`); return "no runner leader process found"; }
+    s.stopping = true;
+    const { p, name } = s;
     fault(`runner leader ${name} ${signal}`);
     if (signal === "SIGKILL") killTree(p.pid!);
     else { try { process.kill(p.pid!, signal); } catch { /* gone */ } }
-    await new Promise((r) => (p.exitCode !== null ? r(null) : p.once("exit", r)));
+    await exited(p);
     procs.delete(name);
-    runnerProc(++runnerGen);
+    if (rigStopping) return;
+    const r: Respawn = { at: Date.now(), role: "runner", from: name, to: startService("runner").name, cause: "fault", exit: exitText(p) };
+    respawns.push(r);
+    note(`respawn: ${respawnText(r)}`);
   };
+  // Every scheduled fault: when it was due, started and ended, and why it threw or was skipped (it found no target). A check fails
+  // on one that did not start before the run ended, did not end, threw or was skipped.
+  type ScheduledFault = { name: string; dueAt: number; startedAt: number | null; endedAt: number | null; error: string | null; skipped: string | null; done: Promise<void> | null };
+  const scheduled: ScheduledFault[] = [];
   const timers: NodeJS.Timeout[] = [];
-  const at = (ms: number, f: () => Promise<void> | void) => timers.push(setTimeout(() => void Promise.resolve(f()).catch((e: Error) => note(`fault failed: ${e.message}`)), ms));
+  /** Runs fault `f` `ms` from now; `f` returns a reason when it found nothing to act on. */
+  const at = (name: string, ms: number, f: () => Promise<string | void> | string | void) => {
+    const sf: ScheduledFault = { name, dueAt: Date.now() + ms, startedAt: null, endedAt: null, error: null, skipped: null, done: null };
+    scheduled.push(sf);
+    timers.push(setTimeout(() => {
+      sf.startedAt = Date.now();
+      sf.done = Promise.resolve().then(f).then((skip) => { if (typeof skip === "string") sf.skipped = skip; }, (e: Error) => { sf.error = e.message; note(`fault ${name} failed: ${e.message}`); })
+        .finally(() => { sf.endedAt = Date.now(); });
+    }, ms));
+  };
   const span = cfg.maxMinutes * 60_000;
   // Job worker faults (--job-workers). At each one the jobs running under the worker's lease are noted with their claim number
   // (`hold_epoch`; for a SIGKILL read after the kill, as the dead holder cannot change them); the watcher reads them every WATCH_MS
@@ -561,26 +636,27 @@ async function main(): Promise<number> {
     note(`job worker ${r.name} (${r.holder}) beats in place of ${f.target}`);
   };
   // One SIGKILL (a lost pod: the worker and its isolated job processes) of the worker that runs the most jobs, replaced a scaled minute later.
-  const killWorker = async () => {
+  const killWorker = async (): Promise<string | void> => {
     const counts = new Map((await q.all(q.k.selectFrom("jobs").select(["held_by", (eb) => eb.fn.countAll<number>().as("n")]).where("state", "=", "running").groupBy("held_by"))).map((r) => [r.held_by, Number(r.n)]));
     const w = [...liveWorkers].sort((x, y) => (counts.get(y.holder) ?? 0) - (counts.get(x.holder) ?? 0))[0];
-    if (!w) { fault("job worker SIGKILL: no live job worker"); return; }
+    if (!w) { fault("job worker SIGKILL: no live job worker"); return "no live job worker"; }
     const f = await stopJobWorker(w, "SIGKILL");
     await sleep(sc(60_000));
     await replaceJobWorker(f);
   };
   // A rolling SIGTERM restart (a deploy): one worker at a time, each replaced and beating before the next stops.
-  const rollWorkers = async () => {
+  const rollWorkers = async (): Promise<string | void> => {
+    if (!liveWorkers.length) { fault("job worker rolling restart: no live job worker"); return "no live job worker"; }
     for (const w of [...liveWorkers]) {
       if (!liveWorkers.includes(w)) continue; // it exited on its own meanwhile
       await replaceJobWorker(await stopJobWorker(w, "SIGTERM"));
     }
   };
   /** Worker faults run one after the other, so a rolling restart does not start while a killed worker's replacement is still to come. */
-  let workerOps: Promise<void> = Promise.resolve();
-  const serialWorker = (name: string, f: () => Promise<void>) => () => {
+  let workerOps: Promise<string | void> = Promise.resolve();
+  const serialWorker = (name: string, f: () => Promise<string | void>) => () => {
     const run = async () => {
-      try { await f(); } catch (e) { workerFaultErrors.push(`${name} failed: ${(e as Error).message}`); throw e; }
+      try { return await f(); } catch (e) { workerFaultErrors.push(`${name} failed: ${(e as Error).message}`); throw e; }
     };
     return (workerOps = workerOps.then(run, run));
   };
@@ -602,58 +678,73 @@ async function main(): Promise<number> {
     }
   };
   // One read at a time: a read slower than WATCH_MS must not let an older one apply its reading after a newer one.
-  let watchRun: Promise<void> | null = null;
+  // Widened by hand: it is assigned in watchTick, which TypeScript does not see, so it would narrow it to null.
+  let watchRun = null as Promise<void> | null;
   /** The message of the last lease read when it failed (cleared by the next that works); a check fails on it at the end. */
   let watchError: string | null = null;
   const watchTick = (): Promise<void> => (watchRun ??= watchLost().then(() => { watchError = null; }, (e: Error) => { watchError = e.message; note(`lease watch: ${e.message}`); }).finally(() => { watchRun = null; }));
   const watchTimer = cfg.jobWorkers ? setInterval(() => void watchTick(), WATCH_MS) : null;
+  // The faults run inside a window that leaves the work a fault interrupts time to finish (a pod start and the longest call, and a
+  // margin) before the run's end, t0 + span. Their times count from now, after the setup, so the window is the time left, not the span:
+  // counted from the span, a setup longer than the window's last fifth pushed the last faults past the end, where they never ran.
+  // The first rolling restart is due 10 scaled minutes in, so when less than that is left after the setup, the faults due after
+  // t0 + span do not start (a check fails on them, unless every task had ended before they were due).
+  const window = Math.max(sc(10 * 60_000), t0 + span - Date.now() - (POD_START_MS + CALL_MS[1] + 20_000));
   if (cfg.faults && cfg.jobWorkers) {
     // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one job worker SIGKILL; one rolling job worker restart.
-    // Neither the dashboards nor the Task Runners are hit: every call and tool call must end done. All inside a window that leaves
-    // the work a fault interrupts time to finish: a pod start and the longest call, and a margin.
-    const window = Math.max(sc(10 * 60_000), span - (POD_START_MS + CALL_MS[1] + 20_000));
-    for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at(ms, () => restartRunner("SIGTERM"));
-    at(Math.round(window * 0.35), () => restartRunner("SIGKILL"));
-    at(Math.round(window * 0.55), serialWorker("job worker SIGKILL", killWorker));
-    at(Math.round(window * 0.8), serialWorker("job worker rolling restart", rollWorkers));
+    // Neither the dashboards nor the Task Runners are hit: every call and tool call must end done.
+    for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at("runner rolling restart", ms, () => restartRunner("SIGTERM"));
+    at("runner leader SIGKILL", Math.round(window * 0.35), () => restartRunner("SIGKILL"));
+    at("job worker SIGKILL", Math.round(window * 0.55), serialWorker("job worker SIGKILL", killWorker));
+    at("job worker rolling restart", Math.round(window * 0.8), serialWorker("job worker rolling restart", rollWorkers));
   } else if (cfg.faults) {
-    // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one dashboard restart; one Task Runner SIGKILL. All
-    // inside a window that leaves the work a fault interrupts time to finish: a pod start and the longest call, and a margin.
-    const window = Math.max(sc(10 * 60_000), span - (POD_START_MS + CALL_MS[1] + 20_000));
-    for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at(ms, () => restartRunner("SIGTERM"));
-    at(Math.round(window * 0.35), () => restartRunner("SIGKILL"));
-    at(Math.round(window * 0.3), async () => {
+    // Rolling runner restart every 10 scaled minutes; one leader SIGKILL; one dashboard restart; one Task Runner SIGKILL.
+    for (let ms = sc(10 * 60_000); ms <= window; ms += sc(10 * 60_000)) at("runner rolling restart", ms, () => restartRunner("SIGTERM"));
+    at("runner leader SIGKILL", Math.round(window * 0.35), () => restartRunner("SIGKILL"));
+    at("dashboard restart", Math.round(window * 0.3), async () => {
       fault("dashboard-2 restart");
       const { p } = procs.get("dashboard-2")!;
       p.kill("SIGTERM");
       await new Promise((r) => (p.exitCode !== null ? r(null) : p.once("exit", r)));
       await startDash(1);
     });
-    at(Math.round(window * 0.7), async () => {
+    at("Task Runner SIGKILL", Math.round(window * 0.7), async () => {
       const tr = trs[0]!;
       fault(`Task Runner ${tr.login} SIGKILL, back after ${sc(60_000) / 1000} s`);
       killTree(tr.proc!.pid!);
       await sleep(sc(60_000));
       startRunner(tr);
     });
-    // A worker SIGKILL fault is not built yet: this hook only says so.
-    at(Math.round(window * 0.8), () => fault("worker SIGKILL skipped: not built into the load test yet"));
+    // A worker SIGKILL fault is not built yet: not a scheduled fault, so no check counts it as one that ran.
+    note("worker SIGKILL fault: not built into the load test yet; none is scheduled");
+  }
+  if (scheduled.length) {
+    note(`faults: setup took ${Math.round((Date.now() - t0) / 1000)} s, the run ends at ${span / 1000} s; due at ${scheduled.map((f) => `${f.name} ${Math.round((f.dueAt - t0) / 1000)} s`).join(", ")}`);
   }
 
   // ---- run until every task ended or the time is up -----------------------------------------------------------------------------
   const end = t0 + span;
   let last = 0;
+  /** The loop ended because every task had ended, not because the time was up: a fault not due yet then is not a failure. */
+  let tasksEnded = false;
   while (Date.now() < end) {
     await sleep(2000);
     const s = samples.at(-1);
     if (!s) continue;
     if (Date.now() - last > 20_000) { last = Date.now(); note(`tasks: ${s.done} ended, ${s.running} running, ${s.queued} queued; jobs ${s.runningJobs}; writer waiters ${s.waiters}; connections ${s.connections}`); }
-    if (s.done >= items.length - refused && Date.now() - loadAt > 10_000) break;
+    if (s.done >= items.length - refused && Date.now() - loadAt > 10_000) { tasksEnded = true; break; }
   }
-  // A fault that has not started does not run; one that has is waited for (its stop, its replacement's beat), while the watcher
-  // and the sampler go on, so nothing it does lands after the final reading or on a closed database.
+  // A fault that has not started does not run (a check fails on it); one that has is waited for (its stop, its replacement's beat),
+  // while the watcher and the sampler go on, so nothing it does lands after the final reading or on a closed database. The wait is
+  // bounded by the longest a started fault may take: a runner fault's leader wait and the runner's stop, or the job worker faults
+  // queued one after the other, each worker's stop (40 s) and its replacement's first beat (90 s), and a margin. A fault still
+  // running then is stuck, and a check fails on it.
   for (const t of timers) clearTimeout(t);
-  await workerOps.catch(() => {});
+  const FAULT_END_MS = Math.max(LEADER_WAIT_MS + 40_000, sc(60_000) + (cfg.jobWorkers + 1) * (40_000 + 90_000)) + 30_000;
+  const running = scheduled.flatMap((f) => (f.done && f.endedAt === null ? [f.done] : []));
+  if (running.length) await Promise.race([Promise.all(running), sleep(FAULT_END_MS)]);
+  // The measurement ends here: a runner or periodic process that exits from now on is not started again.
+  stopRespawns();
   clearInterval(sampleTimer); clearInterval(permTimer);
   if (watchTimer) {
     clearInterval(watchTimer);
@@ -663,9 +754,9 @@ async function main(): Promise<number> {
   const watchEnd = Date.now();
   if (a.profile) {
     // A runner writes its profile when it stops: SIGTERM, and wait for it (its stop timeout is 20 s).
-    const rs = [...procs].filter(([n, { p }]) => n.startsWith("runner-") && p.exitCode === null).map(([, { p }]) => p);
-    for (const p of rs) { try { process.kill(p.pid!, "SIGTERM"); } catch { /* gone */ } }
-    await Promise.race([Promise.all(rs.map((p) => new Promise((r) => (p.exitCode !== null ? r(null) : p.once("exit", r))))), sleep(40_000)]);
+    const rs = services.filter((s) => s.role === "runner" && s.p.exitCode === null && s.p.signalCode === null);
+    for (const s of rs) { s.stopping = true; try { process.kill(s.p.pid!, "SIGTERM"); } catch { /* gone */ } }
+    await Promise.race([Promise.all(rs.map((s) => exited(s.p))), sleep(40_000)]);
   }
   await sample().catch(() => {});
 
@@ -682,10 +773,10 @@ async function main(): Promise<number> {
   const TAKEOVER_TEXT = "the runner restarted while this call ran";
   const takeoverRows = cfg.jobWorkers ? Number((await raw<{ n: unknown }>(`SELECT count(*) AS n FROM workspace_calls WHERE tool IN ('shell', 'read', 'grep', 'edit') AND state <> 'done' AND result ILIKE '%${TAKEOVER_TEXT}%'`).catch(() => []))[0]?.n ?? 0) : 0;
   const runErrors = await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, ''), 110) AS error, count(*) AS n FROM task_runs WHERE end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC LIMIT 5");
-  // With job workers: task runs with a fault or an infra end, jobs that failed as a stopped runner or an infra error leaves them,
+  // With job workers: task runs with a fault or an infra end, jobs that failed as a stopped runner, the crash limit or an infra error leaves them,
   // and task runs another job took over (`job_ends`: a job that resumes keeps its run and does not count).
   const runFaults = cfg.jobWorkers ? await raw<{ error: string | null; n: unknown }>("SELECT left(coalesce(error, fault, ''), 110) AS error, count(*) AS n FROM task_runs WHERE fault IS NOT NULL OR end_kind = 'infra' GROUP BY 1 ORDER BY 2 DESC") : [];
-  const failedJobs = cfg.jobWorkers ? (await raw<{ id: unknown; step: string; error: string | null }>("SELECT id, step, error FROM jobs WHERE state = 'failed'")).filter((r) => r.error === RUNNER_STOPPED || INFRA_ERROR.test(r.error ?? "")) : [];
+  const failedJobs = cfg.jobWorkers ? (await raw<{ id: unknown; step: string; error: string | null }>("SELECT id, step, error FROM jobs WHERE state = 'failed'")).filter((r) => r.error === RUNNER_STOPPED || r.error === RUNNER_CRASH_LIMIT || INFRA_ERROR.test(r.error ?? "")) : [];
   const runsTakenOver = cfg.jobWorkers ? Number((await raw<{ n: unknown }>("SELECT count(*) AS n FROM task_runs WHERE job_ends > 0"))[0]?.n ?? 0) : 0;
   await db.close?.();
   ledgerServer.close();
@@ -803,6 +894,18 @@ async function main(): Promise<number> {
   const killed = workerKills > 0;
   const allowedTakeoverRows = killed ? takeoverRows : 0, allowedTakeoverErrors = killed ? takeoverErrors : 0;
   const runFaultCount = runFaults.reduce((t, r) => t + Number(r.n), 0);
+  const secs = (ms: number) => `${Math.round((ms - t0) / 1000)} s`;
+  // When every task ended before a fault was due, the run was done: that fault is reported apart, not failed.
+  const notDue = scheduled.filter((f) => f.startedAt === null && tasksEnded).map((f) => `${f.name} due at ${secs(f.dueAt)}`);
+  const faultProblems = scheduled.flatMap((f) => {
+    const what = `${f.name} due at ${secs(f.dueAt)}`;
+    if (f.startedAt === null) return tasksEnded ? [] : [`${what} did not start: the run ended first`];
+    if (f.endedAt === null) return [`${what} did not end within ${FAULT_END_MS / 1000} s of the run's end`];
+    if (f.error !== null) return [`${what} threw: ${f.error.slice(0, 150)}`];
+    if (f.skipped !== null) return [`${what} was skipped: ${f.skipped}`];
+    return [];
+  });
+  const crashes = respawns.filter((r) => r.cause === "crash" || r.error !== undefined);
   const checks: [string, boolean, string][] = [
     ["no lock or connect timeout", timeouts.length === 0 && jobLogTimeouts === 0, `${timeouts.length} lines in process logs, ${jobLogTimeouts} job logs${timeouts[0] ? `; first: ${timeouts[0]}` : ""}`],
     ["writer wait p99 < 2 s", (pct(waitsMs, 99) ?? 0) < 2000 && (pct(markWaitP99, 99) ?? 0) < 2000, `sampled p99 ${fmt(pct(waitsMs, 99))}; runner's p99 of p99 ${fmt(pct(markWaitP99, 99))}`],
@@ -813,6 +916,10 @@ async function main(): Promise<number> {
     ["no leased call failed 'runner stopped'", stoppedCalls === 0, `${stoppedCalls}`],
     ["runner event-loop delay p99 <= 500 ms", Math.max(0, ...runnerLagP99) <= 500 && runnerStalls.length === 0, `worst p99 ${fmt(Math.max(0, ...runnerLagP99))} over ${runnerLagP99.length} marks, max ${fmt(Math.max(0, ...runnerLagMax))}; ${runnerStalls.length} stalls over 1 s logged${runnerStalls.length ? ` (longest ${Math.max(...runnerStalls.map((x) => x.s))} s during ${runnerStalls.sort((x, y) => y.s - x.s)[0]!.during})` : ""}`],
     ["no runner lost its lease", leaseLost.length === 0, `${leaseLost.length}${leaseLost[0] ? `; first: ${leaseLost[0]}` : ""}`],
+    ["no runner or periodic process crashed or failed to start again", crashes.length === 0,
+      `${crashes.length}${crashes[0] ? `; first: ${respawnText(crashes[0])}` : ""}`],
+    ...(cfg.faults ? [["every scheduled fault started, ended and found its target", faultProblems.length === 0,
+      `${scheduled.length} scheduled, ${scheduled.filter((f) => f.endedAt !== null).length} ended; ${faultProblems.length} problems${faultProblems.length ? `: ${faultProblems.slice(0, 3).join(" | ")}` : ""}${notDue.length ? `; not started, as every task had ended first: ${notDue.join(", ")}` : ""}`] as [string, boolean, string]] : []),
     // Both sides at most 1% failed: rows not done (the host's view), and calls the harness saw fail, which also counts calls
     // that never became a row (the dashboard refused them, or the relay timed out).
     ...(cfg.toolsPerMin > 0 ? [["workspace tool calls answered (>= 99% of rows done, <= 1% of the harness's calls failed)",
@@ -835,7 +942,7 @@ async function main(): Promise<number> {
         notDoneCalls.length === 0 && ledger.answered === ledger.started && ledger.toolErrors <= allowedTakeoverErrors && toolsAll - toolsDone <= allowedTakeoverRows,
         `calls not done: ${n(notDoneCalls as never) || "none"}; harness started ${ledger.started}, answered ${ledger.answered}, ${ledger.toolErrors} of ${ledger.tools} tool calls failed (${takeoverErrors} by a takeover, ${allowedTakeoverErrors} allowed); ${toolsAll - toolsDone} of ${toolsAll} tool call rows not done (${takeoverRows} by a takeover, ${allowedTakeoverRows} allowed)`],
       ["no task run with a fault or an infra end", runFaultCount === 0, `${runFaultCount}${runFaults.length ? `: ${runFaults.slice(0, 3).map((r) => `${Number(r.n)}x ${r.error || "-"}`).join(" | ")}` : ""}`],
-      ["no job failed 'runner stopped' or with an infra error", failedJobs.length === 0, `${failedJobs.length}${failedJobs.length ? `: ${failedJobs.slice(0, 3).map((r) => `job ${Number(r.id)} (${r.step}) ${(r.error ?? "").slice(0, 90)}`).join(" | ")}` : ""}`],
+      ["no job failed 'runner stopped', at the crash limit or with an infra error", failedJobs.length === 0, `${failedJobs.length}${failedJobs.length ? `: ${failedJobs.slice(0, 3).map((r) => `job ${Number(r.id)} (${r.step}) ${(r.error ?? "").slice(0, 90)}`).join(" | ")}` : ""}`],
       ["every stopping worker exited 0 in time and gave its jobs back", stopFailures.length === 0 && ungiven.length === 0,
         `${stopFailures.length} stops not clean${stopFailures[0] ? ` (first: ${stopFailures[0].target} ${stopFailures[0].stopFailed})` : ""}; ${ungiven.length} jobs still running in a stopped worker's name after its exit`],
       [`every job whose lease a worker fault took claimed again within JOB_HOLD_MS + a worker poll + a worker pass + 500 ms (${fmt(GAP_MAX_MS)})`, gaps.every((g) => g.claimed && g.ms <= GAP_MAX_MS),
@@ -864,11 +971,12 @@ async function main(): Promise<number> {
   if (cfg.jobWorkers) console.log(`  RSS per running task: not measured (the runner runs no job; the job workers' memory peak is above); pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   else console.log(`  RSS per running task: p50 ${Math.round(pct(rssPerTask, 50) ?? 0)} MB, max ${Math.round(Math.max(0, ...rssPerTask))} MB; pods created ${cluster.counts().podCreates}, execs ${cluster.counts().execs}`);
   console.log(`  faults: ${faults.join("; ") || "none"}`);
+  console.log(`  runner and periodic respawns: ${respawns.map(respawnText).join("; ") || "none"}`);
   console.log("  tasks running over time:");
   for (const l of util) console.log(`    ${l}`);
   console.log("");
   for (const [name, ok, detail] of checks) console.log(`  ${ok ? "pass" : "FAIL"}  ${name}: ${detail}`);
-  writeFileSync(join(dir, "samples.json"), JSON.stringify({ cfg, samples, marks: markList, faults, workerFaults, leaseGaps: gaps, checks }, null, 1));
+  writeFileSync(join(dir, "samples.json"), JSON.stringify({ cfg, samples, marks: markList, faults, scheduledFaults: scheduled.map(({ done: _, ...f }) => f), respawns, workerFaults, leaseGaps: gaps, checks }, null, 1));
   note("stopping processes and Postgres");
   return checks.every(([, ok]) => ok) ? 0 : 1;
 }

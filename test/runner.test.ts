@@ -18,14 +18,15 @@ process.env.AUTOCRAFT_EXTRA_STEPS = fileURLToPath(new URL("./runner-steps.ts", i
 const { connect } = await import("../src/db.ts");
 const { enqueue, getJob, jobDetail, requestCancel } = await import("../src/runner/jobs.ts");
 const { computeChecks } = await import("../src/health-checks.ts");
-const { DEFAULT_MAX_JOBS, Runner } = await import("../src/runner/runner.ts");
+const { DEFAULT_MAX_JOBS, Runner, deadlineError } = await import("../src/runner/runner.ts");
 const { STEPS } = await import("../src/runner/steps.ts");
 const { FAKE_TOKEN } = await import("./runner-steps.ts");
 const { inputHash } = await import("../src/runner/classify.ts");
-const { RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
+const { RUNNER_CRASH_LIMIT, RUNNER_STOPPED, endJob } = await import("../src/runner/jobs.ts");
 const { noteStopping, reclaimExpired, resumeJob } = await import("../src/runner/lifecycle.ts");
-const { beatJobWorker, claimJob } = await import("../src/data/jobs/index.ts");
+const { beatJobWorker, claimJob, removeJobWorker } = await import("../src/data/jobs/index.ts");
 const { saveSettings } = await import("../src/data/control/settings.ts");
+const { queueCommands } = await import("../src/data/github/index.ts");
 const { createToken } = await import("../src/dash/mcp/tokens.ts");
 const { claimCall, submitCall } = await import("../src/remote/calls.ts");
 const { PROTOCOL_VERSION } = await import("../src/remote/protocol.ts");
@@ -158,7 +159,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, left)).state, "queued");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", left));
     await second.recover();
-    assert.equal((await getJob(db, left)).error, RUNNER_STOPPED);
+    assert.equal((await getJob(db, left)).error, RUNNER_CRASH_LIMIT, "past its crash limit the job fails with an error the planner counts");
     // A command-line run is not resumed: its process belongs to the command, which may still be running it.
     const cli = Number((await db.get(db.k.insertInto("jobs").values({ step: "test-echo", params: "{}", requested_by: "cli", requested_at: new Date().toISOString(), state: "running", started_at: new Date().toISOString() }).returning("id")))!.id);
     await second.recover();
@@ -183,7 +184,7 @@ describe("runner", () => {
     assert.equal((await getJob(db, id)).state, "queued", "a handover is no crash");
     await db.run(db.k.updateTable("jobs").set({ state: "running" }).where("id", "=", id));
     await new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: () => {} }).recover();
-    assert.equal((await getJob(db, id)).error, RUNNER_STOPPED, "with no stop begun, a runner that is gone crashed");
+    assert.equal((await getJob(db, id)).error, RUNNER_CRASH_LIMIT, "with no stop begun, a runner that is gone crashed");
   });
 
   test("a runner start leaves a job another live process holds, with its work leases, and the runner takes it back once its lease runs out", async () => {
@@ -233,6 +234,16 @@ describe("runner", () => {
     assert.equal((await db.get(db.k.selectFrom("jobs").select("resumes").where("id", "=", waiting)))!.resumes, 13);
     assert.equal((await endJob(db, running, 143, null, null, true))?.state, "failed");
     assert.equal((await getJob(db, running)).error, RUNNER_STOPPED);
+    // A job told to stop at its deadline does not resume: its end keeps the deadline's error and withdraws its calls, also one an open task run waits on.
+    const late = await mk("leased");
+    const callId = (await db.get(db.k.selectFrom("remote_calls").select("id").where("job_id", "=", late)))!.id;
+    await db.run(db.k.insertInto("task_runs").values({ task_id: 1, try: 1, claimed_at: new Date().toISOString(), call_id: String(callId) }));
+    const deadline = deadlineError(30);
+    await db.run(db.k.updateTable("jobs").set({ resumes: 0, error: deadline }).where("id", "=", late));
+    assert.equal((await endJob(db, late, 143, null, null, true))?.state, "failed");
+    assert.equal((await getJob(db, late)).error, deadline);
+    assert.notEqual((await db.get(db.k.selectFrom("remote_calls").select("state").where("id", "=", callId)))!.state, "leased");
+    await db.run(db.k.deleteFrom("task_runs").where("call_id", "=", String(callId)));
   });
 
   test("a runner stop while a step writes lets the write finish, and the write it refuses is no failed item: the job resumes", async () => {
@@ -311,22 +322,26 @@ describe("runner", () => {
     let detect: () => Promise<{ proposals: []; logs: [] }> = async () => ({ proposals: [], logs: [] });
     const r = new Runner({ db, dbTarget: dbFile, logs: join(dir, "logs"), killAfterMs: 2000, log: (l) => lines.push(l), detect: () => detect() });
     const check = async () => (await computeChecks(db, Date.now() + 90_000)).find((c) => c.id === "runner")!;
-    const webhooksDue = () => { (r as unknown as { webhookAt: number }).webhookAt = 0; };
+    // The command loop runs every 2 seconds, so the passes between its runs do not run it; with a command waiting, its GitHub
+    // client fails to start.
+    const commandsDue = () => { (r as unknown as { commandAt: number }).commandAt = 0; };
     const planAgain = () => db.run(db.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", "planned_at"));
     const pass = async () => { await r.tick(); await new Promise((ok) => setTimeout(ok, 20)); };
     await pass();
-    const broken = t.mock.method(r as unknown as { webhookWork: () => Promise<unknown> }, "webhookWork", async () => { throw new Error("no webhook reads"); });
-    webhooksDue();
+    await queueCommands(db, [{ comment_id: 9_001, repo: "app", number: 1, pr: 1, login: "maint", github_id: 5, created_at: new Date().toISOString(), requested_at: new Date().toISOString(), parsed: "{}" }]);
+    const broken = t.mock.method(r as unknown as { newClient: () => Promise<unknown> }, "newClient", async () => { throw new Error("no command reads"); });
+    commandsDue();
     for (let i = 0; i < 3; i++) await pass();
     const { since } = await check();
     assert.ok(since);
-    webhooksDue();
+    commandsDue();
     for (let i = 0; i < 3; i++) await pass();
     const bad = await check();
     assert.deepEqual([bad.state, bad.since], ["warn", since]);
-    assert.match(bad.text, /no webhook reads/);
+    assert.match(bad.text, /no command reads/);
     broken.mock.restore();
-    webhooksDue();
+    await db.run(db.k.deleteFrom("github_commands").where("comment_id", "=", 9_001));
+    commandsDue();
     await pass();
     await pass();
     assert.equal((await check()).state, "ok");
@@ -396,10 +411,15 @@ describe("runner", () => {
       await beat(2, now());
       await w.tick();
       assert.deepEqual(await dispatched(), [], "a worker over its limits claims nothing, so its free room takes nothing");
+      // A draining worker (a rolling update) with a running job: neither that job nor its free room takes the healthy worker's room.
+      await beatJobWorker(wDb, { id: "pod-d:1", version: "v", saved_version: 1, started_at: now(), beat_at: now(), active: 1, room: 3, rss_mb: 100, lag_ms: 0, draining: true, over_since: null });
+      const drained = Number((await wDb.get(wDb.k.insertInto("jobs").values({ step: "test-notes", params: "{}", requested_by: "boss", requested_at: now(), state: "running", started_at: now(), held_by: "pod-d:1", held_until: new Date(Date.now() + 60_000).toISOString(), hold_epoch: 1 }).returning("id")))!.id);
       await beat(2);
       await w.tick();
       const first = await dispatched();
-      assert.equal(first.length, 2, "dispatched up to the workers' room");
+      assert.equal(first.length, 2, "dispatched up to the healthy worker's room, beside a draining worker's running job");
+      await wDb.run(wDb.k.updateTable("jobs").set({ state: "cancelled" }).where("id", "=", drained));
+      await removeJobWorker(wDb, "pod-d:1");
       assert.ok(first.every((r) => r.dispatch_rank !== null), "each with its place in the order");
       assert.equal(w.running.size, 0, "the runner runs nothing");
       assert.ok((await rows()).every((r) => r.state === "queued" && r.held_by === null), "and claims nothing");

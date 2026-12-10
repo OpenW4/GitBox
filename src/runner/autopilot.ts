@@ -10,27 +10,34 @@
 import { MERGE_PER_DAY } from "../merge/day-limit.ts";
 import { PR_STATUS_PER_DAY, PR_STATUS_STEP } from "../prstatus/limit.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import type { PipelineState, StageLimit } from "../../web/src/api/types.ts";
 import { TOPICS } from "../db/live.ts";
 import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/write.ts";
-import { defaultPerDay, lanesInOrder, limitSteps, zeroOnlySteps } from "../stages/registry.ts";
+import { defaultPerDay, lanesInOrder, limitSteps, RETRY_DEADLINE_MIN_MS, zeroOnlySteps } from "../stages/registry.ts";
 import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
 import { GROOM_MAX_FAILURES, GROOM_SWEEP_MS } from "../groom/schedule.ts";
-import { loadGroomMarks, loadReposWithDueRefs, loadReposWithNewMerges } from "../data/groom/index.ts";
-import { checkRequest, DEADLINE_ERROR, JobError, now } from "./jobs.ts";
+import { loadGroomDue } from "../data/groom/index.ts";
+import { checkRequest, JobError, now } from "./jobs.ts";
+import { jobFailureDependency, progressThisRun, RETRY_TRIES_MAX, retryVerdict } from "./retry-on.ts";
+import { codeChangedAt, coreHealthOf, loadCoreHealth } from "./core-health.ts";
+import type { InfraLayer } from "../task/contract.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
+import { jevRateLimit, jevRateLimitedUntil, jevRateLimitLine, jevUsable } from "../agents/jev.ts";
 import { loadSteps, type Params, type StepDef } from "./steps.ts";
 import { scopeRepos, type ScopeFor } from "./scope.ts";
 import { dropJobCalls } from "./lifecycle.ts";
 import { ackDeadlines, addAudit, freshConfig, loadLiveConfig, loadStageLimits, readSettingsSnapshot, resetLimitCounts, saveSettings, setStageLimit, switchesChanged, withSettingsSnapshot, limitsSignature } from "../data/control/index.ts";
-import { enqueueJobs, jobsWrite, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
+import { enqueueJobs, jobsWrite, loadCrashHold, loadDeadlineStops, loadLastJobPerStep, loadLaneInputs, loadLaneState, markCancelQueued, removeLaneState, saveLaneState, type DeadlineStop, type EndedJob, type LaneInputs, type LaneStatePut } from "../data/jobs/index.ts";
 import { loadTakerSignature } from "../data/runners/index.ts";
 import { trackedNames } from "../repos.ts";
 import { refreshOutsideHolds } from "../outside.ts";
 import { loadTriage, triageRefusal } from "../triage/select.ts";
 import type { Db } from "../db/index.ts";
 import { atomically, retryRows } from "../db/rows.ts";
+import { metered, noteUnits } from "../db/path-meter.ts";
+import type { StatRow } from "../data/jobs/index.ts";
 
 /** Fallback only: the planner normally runs on a content change, a finished job or a wait coming due. */
 export const PLAN_EVERY_MS = 5 * 60_000;
@@ -44,7 +51,7 @@ const PIPELINE_DRAIN = "drain";
 /** Names of the planner marks in lane_state. */
 const MARK_PLANNED_AT = "planned_at", MARK_SEQS_SEEN = "seqs_seen", MARK_WAKE_AT = "wake_at", MARK_STATUS = "status";
 
-/** Failed jobs of a lane are retried after 1, 2, 4, 8, 16 minutes, then every 30. */
+/** A doubling series from 1 minute, at most 30: the planner's retry of its own failed pass (src/runner/runner.ts). Failed jobs wait on src/runner/retry-on.ts. */
 const FAIL_BACKOFF_MS = 60_000, FAIL_BACKOFF_MAX_MS = 30 * 60_000;
 export const failureDelayMs = (failures: number): number => Math.min(FAIL_BACKOFF_MAX_MS, FAIL_BACKOFF_MS * 2 ** Math.max(0, failures - 1));
 
@@ -55,6 +62,11 @@ export type Candidate = {
   step: string; params: Params;
   /** Polls an external system: it may run again on unchanged inputs. */
   poll?: boolean;
+  /**
+   * The candidate's own input, for a lane whose topics cannot tell its repos apart: it goes in the fingerprint (fingerprintOf), so a job
+   * that handled nothing is not queued again for this candidate until it changes.
+   */
+  input?: string;
 };
 /** A lane of support work. `detect` lists the jobs that have work, best first. */
 export type Lane = {
@@ -124,9 +136,10 @@ const hhmm = (ms: number): string => `${new Date(ms).toISOString().slice(11, 16)
 const repoOf = (c: { params: Params }): string | null => (typeof c.params.repo === "string" ? c.params.repo : null);
 
 /** The repos whose GitHub write budget has room now; the others push a wake time and a note for `step`. */
-async function withWriteRoom(db: Db, ctx: PlanCtx, step: string, action: string, repos: string[]): Promise<string[]> {
+async function withWriteRoom(db: Db, ctx: PlanCtx, step: string, action: string, repos: string[], read?: Map<string, number>): Promise<string[]> {
   const t = Date.now();
-  const waits = await pipelineWriteWaits(db, action, repos, t);
+  // `read`: the waits of a superset of `repos`, read beside the lane's other reads.
+  const waits = read ?? await pipelineWriteWaits(db, action, repos, t);
   return repos.filter((repo) => {
     const wait = waits.get(repo);
     if (wait === undefined) return false;
@@ -140,10 +153,26 @@ async function withWriteRoom(db: Db, ctx: PlanCtx, step: string, action: string,
 /** One job of `step` while some repo is in the lane's scope: the step itself finds the items it is due for. */
 const oneJob = (step: string) => async (_db: Db, ctx: PlanCtx): Promise<Candidate[]> => (ctx.tracked.length ? [{ step, params: {} }] : []);
 
+/**
+ * The lane's Jev rate-limit wait (src/agents/jev.ts), for the lanes whose jobs hold their Jev calls while it runs. The recorded wait
+ * is part of the lane's input (`jevWaitExtra`), so a job that ended idle for the wait is queued again once it is over, and no job
+ * is queued while it runs: the planner wakes when it ends.
+ */
+const jevWaitExtra = async (db: Db): Promise<string> => (await jevRateLimit(db))?.until ?? "";
+const oneJobAfterJevWait = (step: string) => async (db: Db, ctx: PlanCtx): Promise<Candidate[]> => {
+  const until = await jevRateLimitedUntil(db);
+  if (until !== null && await jevUsable(db)) {
+    ctx.wake.push(until);
+    ctx.notes[step] ??= jevRateLimitLine(until);
+    return [];
+  }
+  return await oneJob(step)(db, ctx);
+};
+
 /** The code of each lane, keyed by name. Names, steps and order come from the stage registry. */
 const LANE_CODE: Omit<Lane, "steps">[] = [
-  { name: "classify", detect: oneJob("classify-new") },
-  { name: "priority", detect: oneJob("prioritize") },
+  { name: "classify", extra: jevWaitExtra, detect: oneJobAfterJevWait("classify-new") },
+  { name: "priority", extra: jevWaitExtra, detect: oneJobAfterJevWait("prioritize") },
   {
     // Work score from the stored priority, size, type and security flag; no model. The rank-inputs topic is its work test:
     // it moves only when something runRank reads changed (the lane's own output is not in it).
@@ -157,17 +186,44 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
   { name: "dupes-compare", detect: oneJob("dupes-compare") },
   {
     name: "labels",
+    // Global topic counters move with any change on any repo, so they cannot be this lane's idle test: a repo whose due item a job
+    // could not label (no node id, a failed mutation) would get a new idle job after every unrelated change. Each repo's candidate
+    // carries its own input instead, its due items and the classification run; the clock reading retries such items now and then.
+    topics: [],
+    extra: async () => String(Math.floor(Date.now() / (4 * 3_600_000))),
     detect: async (db, ctx) => {
-      // Only repos with an item due for labels: the lane's idle hold compares global topic counters, which move with any change on
-      // any repo, so it cannot keep a repo with nothing to label from being queued again.
+      // Only repos with an item due for labels.
       if (!ctx.tracked.length) return [];
-      // The set of repos only: loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
-      const due = new Set<string>();
-      for (const { facts, actions } of await loadTriage(db)) {
-        if (actions.some((a) => a.kind === "label" && triageRefusal(facts, a, "pipeline") === null)) due.add(facts.repo);
+      // loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
+      const due = new Map<string, { run: string | null; items: [number, string[], string | null][]; person: boolean; auto: number }>();
+      const [triage, waits] = await db.together(() => Promise.all([loadTriage(db), pipelineWriteWaits(db, "labels-apply", ctx.tracked)]));
+      for (const { facts, actions } of triage) {
+        for (const a of actions) {
+          if (a.kind !== "label" || triageRefusal(facts, a, "pipeline") !== null) continue;
+          const add = Array.isArray(a.params?.add) ? (a.params.add as unknown[]).map(String) : [];
+          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [], person: false, auto: 0 }).get(facts.repo)!;
+          d.items.push([facts.number, add, facts.updatedAt]);
+          if (facts.person) d.person = true;
+          else d.auto++;
+        }
       }
-      const repos = ctx.tracked.filter((repo) => due.has(repo));
-      return (await withWriteRoom(db, ctx, "labels-apply", "labels-apply", repos)).map((repo) => ({ step: "labels-apply", params: { repo } }));
+      // Label pacing (registry LABEL_AUTO_PER_HOUR): with the hour's room used up only repos with an item a person started get a
+      // job; the rest wait for the next hour, whose start is part of the input while items wait, so a job runs again then.
+      // Only the items of repos that can get a job count against the room: tracked repos whose write budget has room.
+      const { labelRoom } = await import("../labels/github.ts");
+      const jobRepos = await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked.filter((repo) => due.has(repo)), waits);
+      const auto = jobRepos.reduce((n, repo) => n + due.get(repo)!.auto, 0);
+      const { room, next } = auto ? await labelRoom(db) : { room: Infinity, next: 0 };
+      const capped = room < auto;
+      if (capped) {
+        ctx.wake.push(next);
+        ctx.notes["labels-apply"] ??= `Label pacing: ${auto - room} labels on items no person started wait for the hourly cap until ${hhmm(next)}`;
+      }
+      return jobRepos.filter((repo) => room > 0 || due.get(repo)!.person).map((repo) => {
+        const d = due.get(repo)!;
+        const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]), ...(capped ? { hour: next } : {}) });
+        return { step: "labels-apply", params: { repo }, input };
+      });
     },
   },
   {
@@ -177,8 +233,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async () => String(Math.floor(Date.now() / 3_600_000)),
     detect: async (db, ctx) => {
       if (!ctx.tracked.length) return [];
-      const marks = await loadGroomMarks(db);
-      const [merged, due] = await Promise.all([loadReposWithNewMerges(db, ctx.tracked, marks), loadReposWithDueRefs(db, GROOM_MAX_FAILURES)]);
+      const [{ marks, merged, due }, waits] = await db.together(() => Promise.all([loadGroomDue(db, ctx.tracked, GROOM_MAX_FAILURES), pipelineWriteWaits(db, "groom-comment", ctx.tracked)]));
       const t = Date.now();
       const sweeps = new Set<string>(), repos: string[] = [];
       for (const repo of ctx.tracked) {
@@ -187,11 +242,13 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (next <= t) sweeps.add(repo); else ctx.wake.push(next);
         if (sweeps.has(repo) || merged.has(repo) || due.has(repo)) repos.push(repo);
       }
-      return (await withWriteRoom(db, ctx, "groom", "groom-comment", repos)).map((repo) => ({ step: "groom", params: { repo, sweep: sweeps.has(repo) ? "yes" : "no" } }));
+      return (await withWriteRoom(db, ctx, "groom", "groom-comment", repos, waits)).map((repo) => ({ step: "groom", params: { repo, sweep: sweeps.has(repo) ? "yes" : "no" } }));
     },
   },
   {
     // The hourly self-evaluation of AutoCraft's own records, while the setting eval_repo names a tracked repo (also one whose switch is off).
+    // An eval that ended at the crash limit (RUNNER_CRASH_LIMIT) would fail the same way each hour: none is queued until an operator
+    // acknowledges its warning (ackDeadline) or a later eval succeeds (loadCrashHold).
     name: "eval",
     topics: [],
     scope: "cleanup",
@@ -200,7 +257,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => {
       const repo = await evalRepo(db);
       if (!repo) return [];
-      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
+      const [held, lastPerStep] = await db.together(() => Promise.all([loadCrashHold(db, "eval"), loadLastJobPerStep(db, ["eval"])]));
+      if (held !== null) {
+        ctx.notes.eval = `eval job ${held} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
+        return [];
+      }
+      const last = lastPerStep.get("eval");
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
       return [{ step: "eval", params: { repo } }];
@@ -279,12 +341,16 @@ const wasIdle = (j: { items: number | null; acted: number | null }): boolean => 
 
 // ---- fingerprints ----------------------------------------------------------------
 
-/** What the lane's input looked like: the step, its repo, the counters of the topics it reads, its extra reading and the Task Runners. */
-export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra">, step: string, params: Params, seqs?: Record<string, number>): Promise<string> {
+/**
+ * What the lane's input looked like: the step, its repo, the counters of the topics it reads, its extra reading, a digest of the
+ * candidate's own input (Candidate.input; only when it has one, so other lanes' fingerprints stay as they were) and the Task Runners.
+ */
+export async function fingerprintOf(db: Db, lane: Pick<Lane, "topics" | "extra">, step: string, params: Params, seqs?: Record<string, number>, input?: string): Promise<string> {
   const repo = typeof params.repo === "string" ? params.repo : "";
   if (seqs === undefined) seqs = await db.seqs();
   const topics = lane.topics ?? INPUT_TOPICS;
-  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extraOf(db, lane.extra), await takersOf(db)].join("|");
+  const own = input === undefined ? [] : [createHash("sha256").update(input).digest("hex").slice(0, 16)];
+  return [step, repo, ...topics.map((t) => seqs[t] ?? 0), await extraOf(db, lane.extra), ...own, await takersOf(db)].join("|");
 }
 
 async function fpRecord(db: Db, step: string, repo: string | null): Promise<{ job: number | null; fp: string } | null> {
@@ -320,7 +386,7 @@ function unitsRan(keys: string | null): boolean {
   try { return (JSON.parse(keys ?? "[]") as string[]).some((k) => k.startsWith(UNITS_RAN)); } catch { return true; }
 }
 
-/** The part of a fingerprint (fingerprintOf) that decides whether work left for want of a taker can run now: step, repo, extra reading and takers. */
+/** The part of a fingerprint (fingerprintOf) that decides whether work left for want of a taker can run now: step, repo, extra reading, the candidate's own input and takers. */
 function takerPartOf(fp: string, topics: readonly string[]): string | null {
   const parts = fp.split("|");
   if (parts.length < topics.length + 4) return null;
@@ -353,8 +419,9 @@ const nextUtcMidnight = (ms: number): number => Date.parse(dayStart(ms)) + 86_40
 type LimitRow = { step: string; perDay: number | null };
 
 /**
- * Limits of steps the item core owns (the registry has no step for them): the merge limit its facts read (src/item/facts.ts)
- * and the first status comments of a day (src/prstatus/write.ts).
+ * Limits the item core owns, not a step's own (no job of a step counts toward them): the merge limit its facts read
+ * (src/item/facts.ts), which shares its name with the core's `merge` step, and the first status comments of a day
+ * (src/prstatus/write.ts). Their label comes before any step's title.
  */
 export const CORE_LIMITS: readonly { step: string; label: string; perDay: number }[] = [
   { step: "merge", label: "Merge", perDay: MERGE_PER_DAY },
@@ -407,48 +474,73 @@ export async function cliGate(db: Db, step: { name: string }, steps: Map<string,
   return await pauseReason(db, step.name, ms, { backoff: false });
 }
 
-/** The least wait after a job stopped for running past its deadline. */
-export const DEADLINE_BACKOFF_MS = 3600_000;
+/** The least wait after a job stopped at its deadline that saved nothing (src/runner/retry-on.ts). */
+export const DEADLINE_BACKOFF_MS = RETRY_DEADLINE_MIN_MS;
 /** How recently a repo's job of a step must have run for a success there to keep the whole step out of its failure backoff. */
 const STEP_LIVE_MS = 3600_000;
 
+/** A step's failure wait: `until` null waits only for the change `waitsFor` names. */
+export type FailureWait = { until: number | null; failures: number; waitsFor: string };
+
 /**
- * Failed autopilot jobs of the step (of the repo, when given) since its last success: when it may run again, else null. After a single
- * failure a changed input (`fp` given and different from the one the failed job saw) ends it; later failures wait out the backoff.
- * Without `repo` it is the whole step's: the step waits only while every repo that is live (its newest job failed, or it ran within
- * STEP_LIVE_MS) does, until the first of them may run again.
+ * Failed autopilot jobs of the step (of the repo, when given) since its last success: the wait before it may run again, else null.
+ * Each failure waits on what its error depends on (src/runner/retry-on.ts); `fp` given and different from the one the failed job
+ * saw is a changed input. Without `repo` it is the whole step's: the step waits only while every repo that is live (its newest job
+ * failed, or it ran within STEP_LIVE_MS) does, until the first of them may run again.
  */
-export async function failureBackoff(db: Db, step: string, ms: number = Date.now(), o: { repo?: string | null; fp?: string } = {}): Promise<{ until: number; failures: number } | null> {
+export async function failureBackoff(db: Db, step: string, ms: number = Date.now(), o: { repo?: string | null; fp?: string } = {}): Promise<FailureWait | null> {
   const all = (await readsOf(db, ms)).inputs.streaks.filter((r) => r.step === step && r.lane_number === null);
   if (o.repo !== undefined) return await streakBackoff(db, step, ms, all.filter((r) => o.repo === null || r.repo === o.repo), o);
   const groups = new Map<string, typeof all>();
   for (const r of all) (groups.get(r.repo ?? "") ?? groups.set(r.repo ?? "", []).get(r.repo ?? "")!).push(r);
-  let first: { until: number; failures: number } | null = null;
+  let first: FailureWait | null = null;
   for (const rows of groups.values()) {
     const newest = rows.reduce((a, b) => (b.id > a.id ? b : a));
     if (newest.state !== "failed" && ms - Date.parse(newest.ended_at ?? "") > STEP_LIVE_MS) continue;
     const b = await streakBackoff(db, step, ms, rows, { repo: newest.repo });
     if (!b) return null;
-    if (!first || b.until < first.until) first = b;
+    if (!first || (b.until ?? Infinity) < (first.until ?? Infinity)) first = b;
   }
   return first;
 }
 
+/** Core health (releases and layer checks), read once per pass and only by a pass that has a failure to weigh. */
+const coreHealthExtra = async (db: Db): Promise<string> => JSON.stringify(await loadCoreHealth(db));
+
 /** The backoff of one streak: `streak` are its jobs, any order (newest first, back to the first success, at most 12, are read). */
-async function streakBackoff(db: Db, step: string, ms: number, streak: LaneInputs["streaks"], o: { repo?: string | null; fp?: string }): Promise<{ until: number; failures: number } | null> {
+async function streakBackoff(db: Db, step: string, ms: number, streak: LaneInputs["streaks"], o: { repo?: string | null; fp?: string }): Promise<FailureWait | null> {
   const rows = [...streak].sort((a, b) => b.id - a.id).slice(0, 12);
   let failures = 0;
   while (failures < rows.length && rows[failures]!.state === "failed") failures++;
   if (!failures || !rows[0]!.ended_at) return null;
-  // A job stopped for its deadline did paid work that a rerun would repeat: a changed input does not end the wait.
-  const stopped = DEADLINE_ERROR.test(rows[0]!.error ?? "");
-  if (o.fp !== undefined && failures === 1 && !stopped) {
+  const last = rows[0]!, endedMs = Date.parse(last.ended_at!);
+  const on = jobFailureDependency(last.error, endedMs, progressThisRun(last));
+  let inputChanged = false;
+  // A changed input ends the wait after a single failure, and past the series (src/runner/retry-on.ts series).
+  if (o.fp !== undefined && (failures === 1 || failures >= RETRY_TRIES_MAX)) {
     const rec = await fpRecord(db, step, o.repo ?? null);
-    if (rec && rec.job === rows[0]!.id && rec.fp !== o.fp) return null;
+    inputChanged = !!rec && rec.job === last.id && rec.fp !== o.fp;
   }
-  const until = Date.parse(rows[0]!.ended_at) + (stopped ? Math.max(DEADLINE_BACKOFF_MS, failureDelayMs(failures)) : failureDelayMs(failures));
-  return until > ms ? { until, failures } : null;
+  const health = coreHealthOf(await extraOf(db, coreHealthExtra));
+  const ends = (await readsOf(db, ms)).inputs.ends;
+  const codeAt = codeChangedAt(health);
+  const v = retryVerdict(on, endedMs, failures, {
+    ms, inputChanged,
+    newCodeSince: (t) => codeAt !== null && codeAt > t,
+    // The layer's health check passed after the failure, or a later job of the same step and repo succeeded through it. Another
+    // step's success says nothing of whether this step's error was the layer's.
+    layerWorksSince: (layer, t) => {
+      const seen = health.layers[layer as InfraLayer];
+      if (seen?.healthy && Date.parse(seen.at) > t) return true;
+      return ends.some((e) => e.state === "done" && e.step === step && e.repo === last.repo && e.lane_number === null && Date.parse(e.ended_at ?? "") > t);
+    },
+  });
+  return v.retry ? null : { until: v.until, failures, waitsFor: v.waitsFor };
 }
+
+/** A failure wait as a status line: when it retries, or what ends it. */
+export const failureLine = (b: FailureWait, where = ""): string =>
+  `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; ${b.until === null ? `waits for ${b.waitsFor}` : `retry at ${hhmm(b.until)}`}`;
 
 /** Why the step cannot start jobs now and when that can lift by itself (null: only a write lifts it, such as a limit change), or null when it is not paused. */
 export async function pauseOf(db: Db, step: string, ms: number = Date.now(), o: { backoff?: boolean } = {}): Promise<{ why: string; wakeAt: number | null } | null> {
@@ -456,7 +548,7 @@ export async function pauseOf(db: Db, step: string, ms: number = Date.now(), o: 
   if (l.perDay === 0) return { why: "paused: the daily limit is 0", wakeAt: null };
   if (l.perDay !== null && used >= l.perDay) return { why: `daily limit of ${l.perDay} items reached; resumes at 00:00 UTC`, wakeAt: nextUtcMidnight(ms) };
   const b = o.backoff === false ? null : await failureBackoff(db, step, ms);
-  if (b !== null) return { why: `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row; retry at ${hhmm(b.until)}`, wakeAt: b.until };
+  if (b !== null) return { why: failureLine(b), wakeAt: b.until };
   return null;
 }
 
@@ -487,12 +579,12 @@ export async function setEnabled(db: Db, enabled: boolean, by: string, mode: "of
   await switchesChanged(db, [null]);
 }
 
-/** Jobs the runner stopped for running past their step's limit that nobody has acknowledged and no later job of the step has beaten. */
+/** Jobs the runner stopped for running past their step's limit, or that ended at the crash limit, that nobody has acknowledged and no later job of the step has beaten. */
 export async function deadlineStops(db: Db): Promise<DeadlineStop[]> {
   return await loadDeadlineStops(db);
 }
 
-/** An operator acknowledges the deadline stops of a step: they leave the warnings until the next one. */
+/** An operator acknowledges the deadline stops and crash-limit ends of a step: they leave the warnings until the next one, and an eval held by one is queued again. */
 export async function ackDeadline(db: Db, step: string, by: string): Promise<void> {
   await ackDeadlines(db, [step], by);
 }
@@ -530,7 +622,8 @@ export async function resetLimitCount(db: Db, step: unknown, by: string): Promis
 
 /** What a step is doing now: running, queued, or why it is not (the planner's last reading); null when unknown. */
 async function stepStatus(db: Db, step: string, why: string | undefined): Promise<string | null> {
-  const jobs = (await readsOf(db)).inputs.live.filter((j) => j.step === step);
+  // A core limit counts no job of the step that shares its name (CORE_LIMITS): the merge job's state is not the Merge limit's.
+  const jobs = CORE_LIMITS.some((c) => c.step === step) ? [] : (await readsOf(db)).inputs.live.filter((j) => j.step === step);
   const j = jobs.find((x) => x.state === "running") ?? jobs[0];
   return j ? j.state : why ?? null;
 }
@@ -540,7 +633,7 @@ export async function stageLimits(db: Db): Promise<StageLimit[]> {
   const [reads, why] = await db.together(() => Promise.all([loadReads(db, ms), stageStatus(db)]));
   return await withPassReads(db, { reads }, async () => await Promise.all(LIMIT_STEPS.map(async (step) => {
     const [l, usedToday, pausedReason, status] = await Promise.all([limitRow(db, step), usageToday(db, step), pauseReason(db, step), stepStatus(db, step, why[step])]);
-    return { step, title: steps.get(step)?.title ?? CORE_LIMITS.find((c) => c.step === step)?.label ?? step, perDay: l.perDay, usedToday, pausedReason, status };
+    return { step, title: CORE_LIMITS.find((c) => c.step === step)?.label ?? steps.get(step)?.title ?? step, perDay: l.perDay, usedToday, pausedReason, status };
   })));
 }
 
@@ -558,8 +651,14 @@ export type PlanOptions = { lanes?: Lane[]; nowMs?: number; log?: (line: string)
 
 /** A job the detection pass wants queued; `params` include the `limit` the gate set. */
 export type Proposal = { lane: string; step: string; params: Params; fp?: string };
-/** `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each step without a proposal is not starting. */
-export type Detected = { proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string> };
+/**
+ * `wakeAt`: when a wait the pass found ends (ms), null when none. `status`: why each step without a proposal is not starting.
+ * `paths`: the per-path rows of the thread that detected (src/db/path-meter.ts takePaths), which the runner writes with its own.
+ */
+export type Detected = { proposals: Proposal[]; logs: string[]; wakeAt?: number | null; status?: Record<string, string>; paths?: StatRow[] };
+
+/** The path of a lane's detection: `planner:<lane>`. */
+const PLANNER_PATH = "planner:";
 
 /** The fewest proposals of one lane: one per repo, in order, so that when the first is refused at enqueue the next repo's goes in. */
 const PROPOSALS_PER_LANE = 3;
@@ -602,7 +701,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
   const note = (stepName: string, why: string) => { status[stepName] ??= why; };
 
   /** The job's `limit` (undefined when the step has none), or null when it cannot start now. With `lane`, the input checks apply too. */
-  const gate = async (stepName: string, params: Params, lane?: Lane, poll = false, precheck = false): Promise<{ limit?: number } | null> => {
+  const gate = async (stepName: string, params: Params, lane?: Lane, poll = false, precheck = false, input?: string): Promise<{ limit?: number } | null> => {
     const step = steps.get(stepName);
     if (!step) return null;
     const pending: Active[] = proposals.filter((p) => p.step === stepName).map((p) => ({ ...wantOf(p.step, p.params), id: 0, state: "proposed", number: null }));
@@ -613,14 +712,14 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     const waits = repo === null ? null : await untaken({ step: stepName, repo, params });
     if (waits !== null) { note(stepName, waits); return null; }
     if (lane) {
-      const fp = await fingerprintOf(db, lane, stepName, params, seqs);
+      const fp = await fingerprintOf(db, lane, stepName, params, seqs, input);
       const b = await failureBackoff(db, stepName, ms, { repo, fp });
       if (b) {
-        ctx.wake.push(b.until);
-        const where = repo === null ? "" : ` on ${repo}`;
-        note(stepName, `failed ${b.failures} time${b.failures === 1 ? "" : "s"} in a row${where}; retry at ${hhmm(b.until)}`);
-        const key = `${stepName}:${repo ?? ""}:${b.until}`;
-        if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: failed ${b.failures} times in a row${where}; retry at ${hhmm(b.until)}`); }
+        if (b.until !== null) ctx.wake.push(b.until);
+        const line = failureLine(b, repo === null ? "" : ` on ${repo}`);
+        note(stepName, line);
+        const key = `${stepName}:${repo ?? ""}:${b.until ?? b.waitsFor}:${b.failures}`;
+        if (!warned.has(key)) { warned.add(key); log(`autopilot: ${stepName}: ${line}`); }
         return null;
       }
       // The last job ended waiting for the GitHub write budget: it is not queued again before the time the budget frees.
@@ -646,17 +745,22 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
     try {
       // A lane whose steps cannot start is not worth detecting.
       if (lane.steps && !(await Promise.all(lane.steps.map(async (s) => !!await gate(s, {}, undefined, false, true)))).some(Boolean)) continue;
-      const candidates = await lane.detect(db, ctx);
+      // One `planner:<lane>` round (src/db/path-meter.ts): the lane's detection, its candidates as units.
+      const candidates = await metered(db, `${PLANNER_PATH}${lane.name}`, async () => {
+        const found = await lane.detect(db, ctx);
+        noteUnits(found.length);
+        return found;
+      });
       if (!candidates.length) { for (const s of lane.steps ?? []) note(s, "nothing to do"); continue; }
       const scope = new Set(await reposFor(db, ctx, lane.scope ?? "work"));
       let taken = 0;
       for (const c of candidates) {
         const repo = repoOf(c);
         if (repo !== null && !scope.has(repo)) { note(c.step, "outside the pipeline scope"); continue; }
-        const g = await gate(c.step, c.params, lane, c.poll);
+        const g = await gate(c.step, c.params, lane, c.poll, false, c.input);
         if (!g) continue;
         const params: Params = { ...c.params, ...(g.limit === undefined ? {} : { limit: g.limit }) };
-        proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs) });
+        proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, c.input) });
         if (++taken >= Math.max(PROPOSALS_PER_LANE, Math.min(cap, 16))) break;
       }
     } catch (e) {

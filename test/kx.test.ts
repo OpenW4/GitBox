@@ -78,6 +78,17 @@ both("jsonEachField reads one key of each object and takes any other text for an
   return null;
 });
 
+both("jsonObjectValues reads one key of each value of the object at a path, and gives no rows for anything else", async (db) => {
+  const of = async (text: string | null) => {
+    const f = kx.jsonObjectValues(db, "v.j", "$.calls", "call", "e");
+    return (await db.all(k(db).selectFrom(kx.valuesTable(db, [{ j: text }], { j: "text" }, "v")).crossJoin(f.from).select(f.value.as("call")))).map((r) => r.call).sort();
+  };
+  const read = await of(JSON.stringify({ plan: { x: 1 }, calls: { "pass 1": { call: "12", login: "bob" }, "pass 2": { call: "7" }, odd: "s", none: { login: "bob" } } }));
+  assert.deepEqual(read, ["12", "7", null, null]);
+  for (const text of [null, "not json", "", "5", '{"calls":[{"call":"1"}]}', '{"plan":{}}', '{"calls":"x"}', '[{"calls":{"a":{"call":"1"}}}]']) assert.deepEqual(await of(text), [], String(text));
+  return read;
+});
+
 both("jsonEach joins array elements as `value` after the table it reads", async (db) => {
   const arr = await db.all(k(db).selectFrom("t").crossJoin(kx.jsonEach(db, kx.jsonText(db, "t.j", "$.arr"), "e")).select(["t.id", "e.value"]).where("t.id", "=", 1).orderBy("e.value"));
   assert.deepEqual(arr, [{ id: 1, value: "p" }, { id: 1, value: "q" }]);

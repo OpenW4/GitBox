@@ -62,7 +62,7 @@ async function insertAll(db: Db, table: string, rows: Record<string, unknown>[])
 async function seed(db: Db): Promise<void> {
   const repos = Array.from({ length: REPOS }, (_, i) => `repo${i}`);
   await insertAll(db, "repos", repos.map((name, i) => ({ name, visibility: i % 5 === 4 ? "private" : "public" })));
-  // A new database tracks the default repos.
+  // Track only the bench repos, whatever the database tracked before.
   await db.run(db.k.deleteFrom("tracked_repos"));
   await insertAll(db, "tracked_repos", repos.map((name, i) => ({ name, pipeline: i % 2 })));
   await insertAll(db, "access", [{ login: "op", role: "operator" }, { login: "mt", role: "maintainer" }, { login: "vw", role: "viewer" }]);

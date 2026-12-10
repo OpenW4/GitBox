@@ -220,3 +220,25 @@ test("the dashboard's send gives the permission-read reason only when the write 
   assert.ok(unread.includes(why), unread);
   for (const line of [await refused("vic", "viewer", false), await refused("mira", "maintainer", true)]) assert.ok(!line.includes(why), line);
 });
+
+test("an agent's command or skill with the head its user saw starts and approves the work at that head, not at the newer one AutoCraft has", async () => {
+  // The mirror's head ("h1") moved past the one get_item showed the user.
+  const seen = "a".repeat(40);
+  const c = world();
+  await sendCommandV2(null as never, USER, { items: [ITEM], text: "merge", head: seen }, opts(c));
+  assert.deepEqual([c.row().approved?.head, c.row().acceptedHead], [seen, seen]);
+  const s = world();
+  const r = await runSkillV2(null as never, USER, { items: [ITEM], skill: "review", approveMerge: true, head: seen }, opts(s));
+  assert.ok(r.ok);
+  assert.deepEqual([s.row().approved?.head, s.row().started?.head, s.row().acceptedHead], [seen, seen, seen]);
+});
+
+test("the head an agent's user saw belongs to the item the command is on, not to another item its text names", async () => {
+  const seen = "a".repeat(40);
+  const w = world();
+  const r = await request(null as never, { actor: { login: "mira", githubId: null }, on: ITEM, items: [], text: "merge: photocraft#13", via: "agent", head: seen }, { ...opts(w), refuseWithoutRunner: true });
+  assert.equal(r.kind, "applied");
+  const sent = w.events.filter((e) => e.kind === "command");
+  assert.deepEqual(sent.map((e) => e.item.number), [13]);
+  assert.ok(sent.every((e) => e.kind === "command" && !e.head), "no head goes with the other item's command");
+});

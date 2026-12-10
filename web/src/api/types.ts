@@ -279,6 +279,10 @@ export interface AccessEntry {
   note: string | null;
   /** active sessions */
   sessions: number;
+  /** An operator's limit for the login's live agent workspaces; null: the instance setting. */
+  agentWorkspaces: number | null;
+  /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
+  agentBuilds: number | null;
 }
 
 export interface SessionInfo {
@@ -307,6 +311,10 @@ export interface DiscordChannel {
   guildName: string | null;
   name: string | null;
   watched: boolean;
+  /** A review channel: people without write access post their own pull requests and issues there to have them reviewed (threads count under it). */
+  review: boolean;
+  /** `/autocraft runner setup` and `connect` are allowed here: members with an allowed role connect their own restricted Task Runner (threads count under it). */
+  runner: boolean;
   /** Tracked repo whose new-issue page the bot's "File a new issue" button opens; null uses the top search result's repo. */
   defaultRepo: string | null;
   /** Name of the category the channel sits in; null when it has none. The list arrives in Discord's sidebar order. */
@@ -339,6 +347,11 @@ export interface DiscordSetup {
   links: { id: string; login: string; linkedAt: string }[];
   usage: DiscordUsage;
   rolePanel: DiscordRolePanel;
+  /**
+   * Restricted Task Runners: each guild's roles by name (highest first, as Discord orders them), and the roles that allow connecting one
+   * (`allowed`). With no runner channel or no allowed role, nobody can connect one.
+   */
+  runnerRoles: { guildId: string; roles: { id: string; name: string }[]; allowed: string[] }[];
 }
 
 /** The contributor role panel: the channel its Verify button is posted in and the role it gives (null when off). `posted` is what the runner last did there. */
@@ -415,6 +428,8 @@ export interface AccessOverview {
   entries: AccessEntry[];
   sessions: SessionInfo[];
   tokens: AccessToken[];
+  /** The instance settings a login without an operator's limit gets: agent_workspaces_per_login and agent_build_slots_per_login. */
+  agentDefaults: { workspaces: number; builds: number };
 }
 
 export interface AuditEntry {
@@ -562,6 +577,26 @@ export interface JobUsage {
   costUsd: number | null;
 }
 
+/** A job's statements at one call site (its loader's label, or the code that sent the statement), over all its runs. */
+export interface JobDbSite {
+  /** The site; "other" sums the sites past the top ones. */
+  site: string;
+  statements: number;
+  /** Postgres round trips, a write's BEGIN and COMMIT included; 0 on SQLite. */
+  roundTrips: number;
+  rows: number;
+  ms: number;
+}
+
+/** What a job cost the database over all its runs (staff only). */
+export interface JobDb {
+  statements: number;
+  roundTrips: number;
+  ms: number;
+  /** The top sites by round trips, then statements, and "other" last; they add up to `statements` and `roundTrips`. Empty for a job that recorded none. */
+  sites: JobDbSite[];
+}
+
 export interface Job {
   id: number;
   step: string;
@@ -581,6 +616,8 @@ export interface Job {
   models: string[];
   /** Why the queued job does not start, e.g. "No Task Runner takes photocraft"; null otherwise. */
   waiting: string | null;
+  /** What the job cost the database, by call site: in a staff reader's job list asked with `db=1` and in a job's detail (null there for viewers); absent otherwise. */
+  db?: JobDb | null;
 }
 
 /** An item a job handled and what happened to it. */
@@ -596,6 +633,8 @@ export interface JobDetail extends Job {
   /** The end of the job's log, with anything token-like replaced; null for viewers. */
   log: string | null;
   logTruncated: boolean;
+  /** What the job cost the database, by call site; null for viewers. */
+  db: JobDb | null;
 }
 
 export interface JobList {
@@ -1051,7 +1090,15 @@ export type Requires = Partial<Pick<Capabilities, "os" | "arch" | "display" | "g
   services?: string[];
 };
 export type EnvKind = "local-sandbox" | "remote" | "kubernetes";
-export type EnvTask = { id: number; step: string; repo: RepoName; number: number | null; current: string | null; startedAt: string };
+export type EnvTask = {
+  id: number; step: string; repo: RepoName; number: number | null;
+  /**
+   * The plan steps running now: the first step without a result, or the step the log is on when that comes later. When that step is in a
+   * parallel run of a kubernetes environment, every step of the run without a result. Empty when every step has a result.
+   */
+  runningSteps: string[];
+  startedAt: string;
+};
 export type BuildEnv = {
   id: string; label: string; kind: EnvKind;
   enabled: boolean; online: boolean; lastSeenAt: string | null;
@@ -1087,6 +1134,12 @@ export type KubeSettings = {
   nodeReserveCpu: string; nodeReserveMemory: string;
   /** An operator's priority class for every build pod; null: each pod's own class (src/build/pods.ts buildPriorityClass). */
   priorityClassName: string | null;
+  /**
+   * Priority of workspaces and the pods their sessions start: `craft` gives workspace pods `craft-workspace-v2` and their fetch,
+   * build and moved build pods `craft-session-build`; `cluster-default` names no priority class on any of them, so the cluster's
+   * default priority applies and those classes need not exist (src/build/workspace-pods.ts).
+   */
+  workspacePriority: "craft" | "cluster-default";
   /** Size and storage class of the task's volume. */
   storage: string; storageClass: string;
   /** Longest a task may take from its first pod to its last. */
@@ -1175,7 +1228,7 @@ export type TaskBatch = { id: number; branch: string; fork: string | null; commi
 /** `checkouts`: the CI gate's extra checkouts, in the instance's configured order, with the commit each step got (null: none). */
 export type SandboxEnv = { image: string; baseImage: string; packages: string[]; checkouts: { repo: string; ref: string | null }[] };
 /** Worker-sent text: shown as plain text only, never as markup. */
-export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean };
+export type BuildTaskDetail = BuildTask & { /** null (with the patch) for viewers: staff only. */ logTail: string | null; logBytes: number; logTruncated: boolean; patch: string | null; /** The caller may cancel the task: an operator, or a maintainer with write access to its repo. The server sets it per request. */ canCancel: boolean; /** The plan steps running now, as in EnvTask; empty unless the task is claimed or running. */ runningSteps: string[] };
 export type TaskFilter = { state?: TaskState | "active"; env?: string; repo?: string; cursor?: string; limit?: number };
 export type TaskPage = { tasks: BuildTask[]; next: string | null };
 /** Queued and running tasks and the slots left over the online, enabled environments (the flowchart's Verify node). */
@@ -1197,7 +1250,7 @@ export type BuildSummary = { queued: number; running: number; slots: number; fre
 // ---- Health (GET /api/health) ---------------------------------------------------
 
 /** A thing that needs attention; `to` is the page where it is fixed. `info` problems do not break "all healthy". */
-export type HealthProblem = { id: string; area: "pipeline" | "runner" | "workers" | "breaker" | "limit" | "account" | "jev" | "main-ci" | "jobs" | "sync" | "deadline" | "liveness" | "database"; tone: "bad" | "warn"; text: string; to: string; since: string | null; /** Set on a job stopped for running past its step's limit: the step an operator acknowledges to clear the warning. */ ackStep?: string; /** Another warning an operator clears by acknowledging it. */ ack?: "app-foreign-install"; /** `to` is a server page (an authorization flow), opened with a full page load that returns here. */ fullPage?: true };
+export type HealthProblem = { id: string; area: "pipeline" | "runner" | "workers" | "breaker" | "limit" | "account" | "jev" | "main-ci" | "jobs" | "sync" | "deadline" | "liveness" | "database"; tone: "bad" | "warn"; text: string; to: string; since: string | null; /** Set on a job stopped for running past its step's limit or ended at the crash limit: the step an operator acknowledges to clear the warning. */ ackStep?: string; /** Another warning an operator clears by acknowledging it. */ ack?: "app-foreign-install"; /** `to` is a server page (an authorization flow), opened with a full page load that returns here. */ fullPage?: true };
 export type Health = {
   pipeline: { enabled: boolean; by: string | null; at: string | null };
   problems: HealthProblem[];
@@ -1293,7 +1346,7 @@ export type FindingSeverity = "critical" | "high" | "medium" | "low";
 export type FindingState = "new" | "dismissed" | "backlog" | "fixing" | "ready" | "landing" | "landed" | "advisory" | "awaiting-admin" | "published";
 
 /** One of the signed-in user's agent tokens for the MCP Connector; the token itself is shown only when made. `canAnswer`: the token's agent may send commands. */
-export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
 export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */
@@ -1450,6 +1503,8 @@ export type AgentBuildQueue = {
   logins: { login: string; workspaces: { state: string; count: number }[]; running: number; waiting: number }[];
   running: { login: string; workspace: number | null; call: number | null; since: string }[];
   line: { place: number; login: string; workspace: number | null; call: number | null; since: string }[];
+  /** The reader's own caps: build pods at once and live agent workspaces, and whether each is an operator's limit for the reader. */
+  limits: { builds: number; workspaces: number; buildsOverride: boolean; workspacesOverride: boolean };
 };
 
 export type WorkspaceSession = {

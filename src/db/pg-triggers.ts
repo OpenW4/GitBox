@@ -6,14 +6,14 @@
 // insert queues a deferred constraint trigger, which runs at commit: it locks the touched change_seq rows in sorted order, then
 // plan_full, then the plan_full_causes rows in sorted order, and bumps each once. Every transaction locks counters in that one
 // order, so two cannot deadlock on them, and the bump commits with the data (a sequence would show before the commit).
-// A topic in NOTIFY_TOPICS also sends a notification on its channel at that flush, for `Db.listen`.
+// A topic of a NOTIFY_CHANNELS channel also sends a notification on that channel at that flush, for `Db.listen`.
 // A rolled-back savepoint undoes its settings, its live_flush row and the queued trigger together.
 //
 // item_changes rows are inserted by the row triggers themselves; the old core's planner consumes them by key (src/db/plan-triggers.ts).
 // The bulk marker is the transaction-local setting `ac.bulk` (PG_BULK).
 import { widenTaskKindsPg } from "./task-kinds.ts";
 import { createHash } from "node:crypto";
-import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_TOPICS, TOPICS } from "./live.ts";
+import { BOOKKEEPING_COLUMNS, CHANGE_SEQ_TABLE, liveTriggers, NOTIFY_CHANNELS, TOPICS } from "./live.ts";
 import { blockerFill, blockerSync, PG_BULK, PLAN_TABLES, planTriggers } from "./plan-triggers.ts";
 import { pgExpr } from "../core/pg-expr.ts";
 import { PIN_SEARCH_PATH, pgSchemaSql, pgSchemaStamp, withMigrationLock, type MigrationOpts, type PgClient } from "./pg-migrate.ts";
@@ -21,6 +21,7 @@ import { translateSqlite } from "./pg-schema.ts";
 import { pgScopeViews, SCOPED_SCHEMA } from "./scoped.ts";
 import { featuresRepoOnlyPg, FEATURES_REPO_ONLY_VERSION } from "./feature-repo-only.ts";
 import { sonarOptionalPg, SONAR_OPTIONAL_VERSION } from "./sonar-optional.ts";
+import { sonarPrefixPg, SONAR_PREFIX_VERSION } from "./sonar-prefix.ts";
 import { repoSwitchPg, REPO_SWITCH_VERSION } from "./repo-switch.ts";
 import { switchOffUnapprovedPg, SWITCH_OFF_VERSION } from "./switch-off-unapproved.ts";
 import { runsRecheckPg, RUNS_RECHECK_VERSION } from "./runs-recheck.ts";
@@ -28,11 +29,14 @@ import { ownersExplicitPg, OWNERS_EXPLICIT_VERSION } from "./owners-explicit.ts"
 import { linksOnRowsPg, LINKS_ON_ROWS_VERSION } from "./links-on-rows.ts";
 import { weightAutoPg, WEIGHT_AUTO_VERSION } from "./weight-auto.ts";
 import { workspacesOffPg, WORKSPACES_OFF_VERSION } from "./workspaces-off.ts";
+import { passRecordsEndedPg, PASS_RECORDS_ENDED_VERSION } from "./pass-records-ended.ts";
+import { inboxKeysPg, INBOX_KEYS_VERSION } from "./inbox-keys.ts";
 import { runnerMaxCallsPg, RUNNER_MAX_CALLS_VERSION } from "./runner-max-calls.ts";
 import { takeoverHoursPg, TAKEOVER_HOURS_VERSION } from "./takeover-hours.ts";
 import { buildClassAutoPg, BUILD_CLASS_AUTO_VERSION } from "./build-class-auto.ts";
 import { backfillRefusalsPg } from "./refused-runs.ts";
 import { backfillRunTokensPg } from "./run-tokens.ts";
+import { backfillItemSessionsPg } from "./item-session-flags.ts";
 import { PG_SCHEMA_GENERATION } from "./pg-generation.ts";
 import { builtAfterCopy, copyStatePg, FAILED_ALONE_EJECTIONS, RETIRED_BATCH_SIZE_DELETE } from "./state-copy.ts";
 
@@ -79,7 +83,7 @@ BEGIN
   IF cardinality(topics) > 0 THEN
     PERFORM 1 FROM change_seq WHERE topic = ANY (topics) ORDER BY topic FOR UPDATE;
     UPDATE change_seq SET seq = seq + 1 WHERE topic = ANY (topics);
-${NOTIFY_TOPICS.map((t) => `    IF '${t}' = ANY (topics) THEN PERFORM pg_notify('${t}', ''); END IF;`).join("\n")}
+${Object.entries(NOTIFY_CHANNELS).map(([c, ts]) => `    IF topics && ARRAY[${ts.map((t) => `'${t}'`).join(", ")}]::text[] THEN PERFORM pg_notify('${c}', ''); END IF;`).join("\n")}
   END IF;
   IF cardinality(causes) > 0 THEN
     INSERT INTO plan_full (id, seq) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
@@ -196,7 +200,7 @@ const retired = (name: keyof typeof RETIRED_MIGRATIONS): string => `${name} ${RE
 /** The schema stamp a migrated Postgres database stores in settings: the schema file's stamp and the trigger and view generators. */
 export function pgStamp(): string {
   return stamp ??= createHash("sha256").update(pgSchemaStamp()).update(pgTriggerSql()).update(JSON.stringify(pgScopeViews("app"))).update(PIN_SEARCH_PATH)
-    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`workspaces-off ${WORKSPACES_OFF_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).update(`takeover-hours ${TAKEOVER_HOURS_VERSION}`).update(`build-class-auto ${BUILD_CLASS_AUTO_VERSION}`).digest("hex").slice(0, 16);
+    .update(JSON.stringify(BOOKKEEPING_COLUMNS)).update(retired("trip-split")).update(`features-repo-only ${FEATURES_REPO_ONLY_VERSION}`).update(retired("pings-settled")).update(retired("fixup-diff-held")).update(`sonar-optional ${SONAR_OPTIONAL_VERSION}`).update(`repo-switch ${REPO_SWITCH_VERSION}`).update(retired("postmerge-held")).update(`switch-off-unapproved ${SWITCH_OFF_VERSION}`).update(`runs-recheck ${RUNS_RECHECK_VERSION}`).update(retired("unsure-rereview")).update(`owners-explicit ${OWNERS_EXPLICIT_VERSION}`).update(retired("workflows-refusals")).update(`links-on-rows ${LINKS_ON_ROWS_VERSION}`).update(`weight-auto ${WEIGHT_AUTO_VERSION}`).update(`workspaces-off ${WORKSPACES_OFF_VERSION}`).update(`runner-max-calls ${RUNNER_MAX_CALLS_VERSION}`).update(`takeover-hours ${TAKEOVER_HOURS_VERSION}`).update(`build-class-auto ${BUILD_CLASS_AUTO_VERSION}`).update(`sonar-prefix ${SONAR_PREFIX_VERSION}`).update(`pass-records-ended ${PASS_RECORDS_ENDED_VERSION}`).update(`inbox-keys ${INBOX_KEYS_VERSION}`).digest("hex").slice(0, 16);
 }
 
 export type { PgClient };
@@ -268,7 +272,9 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "features", run: () => featuresRepoOnlyPg(client) });
     await m.step({ label: "refused runs", table: "agent_runs", run: () => backfillRefusalsPg(client) });
     await m.step({ label: "run tokens", table: "agent_runs", run: () => backfillRunTokensPg(client) });
+    await m.step({ label: "item session turns", table: "remote_calls", run: () => backfillItemSessionsPg(client) });
     await m.step({ label: "optional checks", table: "settings", run: () => sonarOptionalPg(client) });
+    await m.step({ label: "sonarcloud prefix in optional checks", table: "settings", run: () => sonarPrefixPg(client) });
     await m.step({ label: "repo switches", table: "tracked_repos", run: () => repoSwitchPg(client) });
     await m.step({ label: "switch off unapproved repos", table: "tracked_repos", run: () => switchOffUnapprovedPg(client) });
     await m.step({ label: "recheck refused CI runs", table: "ci_run_approvals", run: () => runsRecheckPg(client) });
@@ -279,6 +285,8 @@ export async function migratePg(client: PgClient, opts: MigrationOpts = {}): Pro
     await m.step({ label: "Max calls at once per Task Runner", table: "remote_helpers", run: () => runnerMaxCallsPg(client) });
     await m.step({ label: "review takeover in hours", table: "settings", run: () => takeoverHoursPg(client) });
     await m.step({ label: "automatic build priority classes", table: "build_envs", run: () => buildClassAutoPg(client) });
+    await m.step({ label: "pass records of ended tasks", table: "task_runs", run: () => passRecordsEndedPg(client) });
+    await m.step({ label: "inbox event keys", table: "item_event_inbox", run: () => inboxKeysPg(client) });
     await m.step({ label: "plan task kind", table: "tasks", run: () => widenTaskKindsPg(client) });
     // A table made before owners were explicit keeps the column's old default; an insert must name the owner.
     await m.step({ label: "repos owner: no default", table: "repos", sql: ["ALTER TABLE repos ALTER COLUMN owner DROP DEFAULT"] });

@@ -42,12 +42,28 @@ export async function loadLanding(db: Db, items: readonly HeadKey[]): Promise<Ma
   const out = new Map<string, { refusal: LandingRefusal | null; resolution: Resolution | null }>();
   if (!items.length) return out;
   const q = queryDb(db);
+  const t = landingQueries(db, items.map((k) => [k.repo, k.number] as const));
+  const [refusals, resolutions] = await Promise.all([q.all(t.refusals, { label: "landing.refusals" }), q.all(t.resolutions, { label: "landing.resolutions" })]);
+  return landingFrom(refusals, resolutions, items);
+}
+
+/** loadLanding's statements for the items `refs`, at any head. */
+export function landingQueries(db: Db, refs: readonly (readonly [string, number])[]) {
+  const q = queryDb(db);
+  return {
+    refusals: q.k.selectFrom("landing_refusals as l").select(kx.cols("landing_refusals", "l")).where(kx.refIn(db, "l", refs)),
+    resolutions: q.k.selectFrom("resolutions as r").select(kx.cols("resolutions", "r")).where(kx.refIn(db, "r", refs)).orderBy("r.id"),
+  };
+}
+
+/** loadLanding from the rows of landingQueries: what is at each item's head. */
+export function landingFrom(
+  refusals: readonly { repo: string; number: number; head: string; why: string; detail: string; at: string }[],
+  resolutions: readonly { repo: string; number: number; head: string; commit_sha: string | null; base: string; remote: string | null; branch: string | null; at: string }[],
+  items: readonly HeadKey[],
+): Map<string, { refusal: LandingRefusal | null; resolution: Resolution | null }> {
+  const out = new Map<string, { refusal: LandingRefusal | null; resolution: Resolution | null }>();
   const heads = new Map(items.map((k) => [refOf(k.repo, k.number), k.head]));
-  const refs = items.map((k) => [k.repo, k.number] as const);
-  const [refusals, resolutions] = await Promise.all([
-    q.all(q.k.selectFrom("landing_refusals as l").selectAll().where(kx.refIn(db, "l", refs)), { label: "landing.refusals" }),
-    q.all(q.k.selectFrom("resolutions as r").selectAll().where(kx.refIn(db, "r", refs)).orderBy("r.id"), { label: "landing.resolutions" }),
-  ]);
   const entry = (key: string) => out.get(key) ?? out.set(key, { refusal: null, resolution: null }).get(key)!;
   for (const r of refusals) {
     const key = refOf(r.repo, Number(r.number));

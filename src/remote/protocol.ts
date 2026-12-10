@@ -42,7 +42,7 @@ export const ROUTES = {
   tarball: "/api/remote/tarball",
   /** Lease secret. One tool call of a server the bundle lists, without MCP: `POST ${tool}/<server>/<tool>`, body the tool's arguments, reply `ToolReply`. A long call (`check`, the workspace tools) sends whitespace before the JSON while it runs. */
   tool: "/api/remote/tool",
-  /** Lease secret. Streamable HTTP MCP servers with only this call's tools, one per server name: `/mcp/task/<name>` (items, build, reference, workspace). */
+  /** Lease secret. Streamable HTTP MCP servers with only this call's tools, one per server name: `/mcp/task/<name>` (items, build, reference, consumers, workspace). */
   mcp: "/mcp/task",
   /** No credential. Body `LoginStart`, reply `LoginStartReply`: a Task Runner asks to have the credential it made approved by a signed-in user. */
   loginStart: "/api/remote/login/start",
@@ -113,7 +113,7 @@ export type Claim = {
   wait?: number;
   /**
    * Protocol 6 only: the helper can hand steer messages to a running call (TaskBundle.steer). The server makes a lease steerable
-   * only for a claude claim and a call whose `claude` hints stream JSON output.
+   * only for a claude claim from a helper of STEER_HELPER (calls.ts) or newer, and a call whose `claude` hints stream JSON output.
    */
   steer?: boolean;
 };
@@ -421,6 +421,11 @@ export type LoginStartReply = {
   interval: number;
   /** Seconds until the login expires unapproved. */
   expiresIn: number;
+  /**
+   * While an operator allows connecting restricted Task Runners from Discord: the bot command that approves this login there
+   * (`/autocraft runner connect <userCode>`, src/discord/runner-connect.ts). Absent otherwise.
+   */
+  discordConnect?: string;
 };
 /** `approved`: the credential works on the runner routes as it is. `denied` and `expired` are final; the runner starts a new login. */
 export type LoginState = "pending" | "approved" | "denied" | "expired";

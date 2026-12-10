@@ -4,7 +4,7 @@
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { commandsOf } from "../../commands/request.ts";
-import type { CannotBlock, DescriptionChange, DescriptionEdit, FailedEnd, FollowUp, OutcomeEnd, SessionReport, TaskResult } from "../contract.ts";
+import { severityOf, type CannotBlock, type DescriptionChange, type DescriptionEdit, type FailedEnd, type FollowUp, type OutcomeEnd, type SessionReport, type TaskResult } from "../contract.ts";
 
 const str = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
 const ints = (v: unknown): v is number[] => Array.isArray(v) && v.every((n) => Number.isInteger(n) && n > 0);
@@ -134,15 +134,33 @@ export function unreadQuestionEnd(r: SessionReport, result: TaskResult): FailedE
   };
 }
 
+/**
+ * The report's follow-ups: each with a title, its body, and where given its file (cut to 300 characters, without a leading
+ * /work/src/), its line (a positive integer, only with a file) and its severity (high, medium or low, case aside).
+ */
 export function followUpsOf(r: SessionReport): FollowUp[] | undefined {
-  const list = (Array.isArray(r.followUps) ? r.followUps : []).filter((f) => f && str(f.title)).map((f) => ({ title: f.title.trim(), body: str(f.body) ? f.body : "" }));
+  const list = (Array.isArray(r.followUps) ? r.followUps : []).filter((f) => f && str(f.title)).map((f): FollowUp => {
+    const o = f as unknown as Record<string, unknown>;
+    const file = str(o.file) ? o.file.trim().slice(0, 300).replace(/^\/?work\/src\//, "").replace(/^\.?\//, "") : "";
+    const line = typeof o.line === "number" && Number.isInteger(o.line) && o.line > 0 ? o.line : undefined;
+    const severity = severityOf(o.severity);
+    return { title: f.title.trim(), body: str(f.body) ? f.body : "", ...(file && { file }), ...(file && line && { line }), ...(severity && { severity }) };
+  });
   return list.length ? list : undefined;
 }
 
-/** A failed try; `cannot` only for a protected file the change needs, the one person-only blocker a task finds. */
-export function failedOf(r: SessionReport): FailedEnd {
+/**
+ * The report's `cannot` a failed end keeps: only a protected file the change needs, with its path or reason, the one person-only
+ * blocker a task finds. Any other rule, or one with no detail, is a plain failed try.
+ */
+export function protectedCannot(r: SessionReport): CannotBlock | undefined {
   const c = r.cannot as CannotBlock | undefined;
-  const cannot = c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
+  return c && c.rule === "protected-file" && str(c.detail) ? { rule: c.rule, detail: c.detail.trim() } : undefined;
+}
+
+/** A failed try; `cannot` only for a protected file the change needs (protectedCannot). */
+export function failedOf(r: SessionReport): FailedEnd {
+  const cannot = protectedCannot(r);
   return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary }, ...(cannot && { cannot }) };
 }
 

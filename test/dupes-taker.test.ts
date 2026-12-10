@@ -181,6 +181,40 @@ test("a verdict that cannot be stored does not take the answers stored with it a
   assert.deepEqual(stored.map((s) => s.a).sort((x, y) => x - y), [3, 5, 7], "the other pairs' verdicts are stored");
 });
 
+test("a batch that fails on a lock timeout is not written again entry by entry", async () => {
+  const w = await (await world()).repo();
+  const width = 4;
+  for (let i = 1; i <= 2 * width; i++) await w.issue(i, { title: `crash ${i}` });
+  await fillEmbedHashes(w.db);
+  await runnerOf(w.db);
+  await saveSettings(w.db, [{ key: "jev_parallel", value: String(width) }], "test");
+  const keys: PairKey[] = [];
+  for (let k = 0; k < width; k++) keys.push({ repo: "app", a: 2 * k + 1, b: 2 * k + 2, a_hash: await hashOf(w.db, 2 * k + 1), b_hash: await hashOf(w.db, 2 * k + 2), similarity: 0.9 });
+  await w.db.run(w.db.k.insertInto("duplicate_pairs").values(keys.map((k) => ({ ...k, created_at: T0 }))));
+  // The requests' saves are written together once the requests end; that write waits out the writer lock and fails.
+  let failed = 0;
+  const write = w.db.write.bind(w.db);
+  w.db.write = async (fn, opts) => {
+    if (w.db.inTransaction("write")) return write(fn, opts);
+    failed++;
+    throw Object.assign(new Error("database is locked"), { errcode: 5 });
+  };
+  let waiting: (() => void)[] = [];
+  const check = {
+    jev: async (a: DupeAsk) => {
+      await new Promise<void>((r) => { waiting.push(r); if (waiting.length === width) for (const go of waiting.splice(0)) go(); });
+      return Object.fromEntries(a.candidates.map((c) => [c.ref, 0.97]));
+    },
+    haiku: async () => null,
+    now: () => new Date(T0),
+  };
+  await assert.rejects(checkPairs(w.db, keys, check), /database is locked/);
+  assert.equal(failed, 1, "the batch is tried once, not again for each of its entries");
+  w.db.write = write;
+  const stored = await w.db.all(w.db.k.selectFrom("duplicate_pairs").select("a").where("checked_at", "is not", null));
+  assert.equal(stored.length, 0, "none of its saves is stored");
+});
+
 test("pairs of two repos with the same numbers go in separate requests, each answer named for its own pair", () => {
   const item = (number: number): PairItem => ({ number, kind: "issue", state: "OPEN", title: `crash ${number}`, body: "" });
   const pairs: DupePair[] = [];

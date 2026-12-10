@@ -42,6 +42,7 @@ before(async () => {
   // Each login's history is bound to the account the lookup below gives it.
   for (const l of ["veteran", "steady", "newbie"]) await db.prepare("INSERT INTO author_ids (login, id) VALUES (?, ?)").run(l, 5000 + l.length);
   await putRepos(db, [{ name: "photocraft", visibility: "public", open_prs: 2, open_issues: 0 }, { name: "not-yet", visibility: "public", open_prs: 5, open_issues: 7 }]);
+  await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }));
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
@@ -113,6 +114,8 @@ const WRITES: [string, unknown][] = [
   ["/api/access/add", { login: "someone", role: "operator" }],
   ["/api/access/remove", { login: "boss" }],
   ["/api/access/role", { login: "viewer1", role: "operator" }],
+  // A maintainer writing their own agent limit, and a viewer anyone's.
+  ["/api/access/limits", { login: "maint", workspaces: 50 }],
   ["/api/access/sessions/revoke", { id: 1 }],
 ];
 
@@ -246,5 +249,25 @@ describe("admin api", () => {
     const bySecond = await boss.get<AuditPage>("/api/audit?login=second");
     assert.deepEqual(bySecond.entries.map((e) => e.action), ["access-remove", "access-role", "session-revoke", "sign-in", "access-add"]);
     await boss.get("/api/audit?action=nope", 400);
+  });
+
+  test("access: an operator sets and clears one login's agent limits; a bad value is refused and nothing is written", async () => {
+    const boss = await signedIn("boss");
+    const entry = (a: AccessOverview) => a.entries.find((e) => e.login === "maint")!;
+    const before = await auditRows();
+    let a = await boss.post<AccessOverview>("/api/access/limits", { login: "maint", workspaces: 2 });
+    assert.deepEqual([entry(a).agentWorkspaces, entry(a).agentBuilds], [2, null]);
+    assert.ok(a.entries.filter((e) => e.login !== "maint").every((e) => e.agentWorkspaces === null && e.agentBuilds === null), "other logins keep the defaults");
+    assert.ok(a.agentDefaults.workspaces > 2 && a.agentDefaults.builds > 2);
+    for (const bad of [{ workspaces: 1001 }, { builds: 1.5 }, { builds: -1 }, { workspaces: "3" }, {}, { workspaces: 2, extra: 1 }]) await boss.post("/api/access/limits", { login: "maint", ...bad }, 400);
+    await boss.post("/api/access/limits", { login: "nobody-here", builds: 2 }, 400);
+    assert.equal(await auditRows(), before + 1);
+    assert.deepEqual({ ...await lastAudit() }, { login: "boss", action: "access-agent-limits", target: "maint" });
+    a = await boss.post<AccessOverview>("/api/access/limits", { login: "maint", workspaces: null, builds: 3 });
+    assert.deepEqual([entry(a).agentWorkspaces, entry(a).agentBuilds], [null, 3]);
+    a = await boss.post<AccessOverview>("/api/access/limits", { login: "maint", builds: 0 });
+    assert.deepEqual([entry(a).agentWorkspaces, entry(a).agentBuilds], [null, null]);
+    // Maintainers do not read the audit rows of access changes.
+    await (await signedIn("maint")).get("/api/audit?action=access-agent-limits", 400);
   });
 });

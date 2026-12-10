@@ -2,8 +2,8 @@
 import type { Api } from "../client";
 import { nowMs } from "../../lib/format";
 import { mockRole } from "./mockApi";
-import { parseItemQuery, PRESETS } from "../../../../src/core/item-query.ts";
-import type { CostResponse, HeadlineResponse, HomeResponse, MonitorResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
+import { parseItemQuery, PRESETS, updatedRange } from "../../../../src/core/item-query.ts";
+import type { CostResponse, HeadlineResponse, HomeResponse, OverviewResponse, RatesResponse, SpendTotals, ItemEntry, ItemEventsResponse, ItemResponse, ItemsResponse, ItemsRow, CarFeedEntry, CarLanding, QueueCarShape, QueueCheckShape, QueueEntryShape, QueueResponse, QuestionShape, RequestResult, RowFacts, ViewLabel } from "../v2";
 
 const wait = <T,>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Waiting", "Needs answer", "On hold", "Backlog", "Merged", "Closed"];
@@ -11,6 +11,13 @@ const LABELS: ViewLabel[] = ["Not started", "Working", "Waiting for author", "Wa
 const question: QuestionShape = {
   id: 7, askedAt: "2026-11-29T01:00:00Z", kind: "decision", text: "The review found one blocking problem in src/parse.ts: the new branch never reads the trailing byte.",
   yesRuns: [{ word: "fix", parts: null }, { word: "merge", fullReview: false }], yesLine: "Fix the parser, then merge it when CI is green.", options: [],
+};
+/** The question of a planned issue's plan: words that are no command change the plan at once. */
+const planQuestion: QuestionShape = {
+  id: 9, askedAt: "2026-11-29T03:00:00Z", kind: "recommendation", text: "Plan revision 2 is ready (size S). Implement it as planned? Or reply with changes to the plan.",
+  yesRuns: [{ word: "implement", thenMerge: false }], yesLine: "Implement plan revision 2.",
+  options: [{ label: "Implement", commands: [{ word: "implement", thenMerge: false }] }, { label: "Implement and merge", commands: [{ word: "implement", thenMerge: true }] }, { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
+  planFeedback: true,
 };
 const base = { head: null, goal: null, fullReview: false, weight: 5, people: { startedBy: null, approvedBy: null, heldBy: null, answeredBy: null }, queue: null, task: null, delayed: false };
 const rowFacts = { priority: null, size: null, ci: null, comments: 0, reactions: 0, discord: 0, linked: null, labels: [] as string[], team: false, asksYou: false, waitsForRunner: false, duplicate: false };
@@ -22,6 +29,8 @@ const task = (id: number, kind: "review" | "implement" | "ci-fix" | "fix", runne
 const rows: ItemsRow[] = [
   row("photocraft", 12031, "pr", "Fix trailing byte in the PNG chunk reader", "mira", { state: "asking" as never, label: "Needs answer", line: "Needs an answer: fix the parser, then merge it when CI is green.", question, people: { ...base.people, startedBy: "mira" } },
     { asksYou: true, priority: "P1", size: "S", ci: "green", comments: 6, reactions: 2, discord: 3, linked: 12029, labels: ["bug", "png"], updatedAt: "2026-11-29T10:31:00Z" }),
+  row("designcraft", 1497, "issue", "CSV export has no header row", "ana", { state: "asking" as never, label: "Needs answer", goal: "review", line: "Needs an answer: implement plan revision 2.", question: planQuestion, people: { ...base.people, startedBy: "mira" } },
+    { asksYou: true, priority: "P2", comments: 2, labels: ["export"], updatedAt: "2026-11-29T10:25:00Z" }),
   row("photocraft", 12040, "pr", "Add a crop tool shortcut", "lee", { state: "working" as never, label: "Working", line: "mira's Task Runner is reviewing 3f2a1c0", task: task(3, "review", "mira") },
     { priority: "P3", size: "S", ci: "pending", comments: 1, labels: ["enhancement"], team: true, updatedAt: "2026-11-29T10:20:00Z" }),
   row("designcraft", 1484, "issue", "Palette export loses alpha", "sam", { label: "Not started", line: "Not started. Say review, implement or merge to start it." },
@@ -100,6 +109,7 @@ const INVESTIGATION: NonNullable<ItemResponse["investigation"]> = {
 const detail = (r: ItemsRow): ItemResponse => ({
   ...r, head: r.kind === "pr" ? "3f2a1c0" : null, parts: [{ n: 1, title: "Read the trailing byte", state: "planned" }, { n: 2, title: "Add a regression test", state: "planned" }] as never, link: null, canAct: mockRole() !== "viewer", heldOutside: r.item.number === 12040,
   plan: r.kind === "issue" ? PLAN : null, planned: r.kind === "issue", investigation: r.kind === "issue" ? INVESTIGATION : null,
+  breaks: r.kind === "pr" ? [{ consumer: "photocraft", uses: 12 }] : [],
   wait: r.label === "Waiting" ? { text: "Waiting for a build pod: #7 of 31, all 80 busy.", order: mockRole() === "viewer" ? null : "Order: priority -5, waited 40 min." } : null,
   // One item of each composer state: a runner of the sender's own, other users' Interactive slots all in use, and none. Viewers get none.
   talk: mockRole() === "viewer" ? null : r.item.number === 12025 ? { state: "none", changes: false } : r.item.number === 12040 ? { state: "busy", ahead: 3, changes: false } : { state: "own", changes: true },
@@ -150,9 +160,19 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
     v2: {
       enabled: () => wait({ on: true }, 10),
       items: (q) => {
-        // The mock applies the label and the search's words; qualifiers are the server's (src/data/views/core-query.ts).
-        const words = q.q ? parseItemQuery(q.q).text.toLowerCase() : "";
-        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)));
+        // The mock applies the label, the search's words, `updated:` and `sort:activity`; the other qualifiers are the server's (src/data/views/core-query.ts).
+        const query = q.q ? parseItemQuery(q.q) : null;
+        const words = query ? query.text.toLowerCase() : "";
+        const inRange = (at: string | null, v: string) => {
+          const { gte, lt } = updatedRange(v);
+          return at !== null && (!gte || at >= gte) && (!lt || at < lt);
+        };
+        const updated = (r: ItemsRow) => (query?.terms ?? []).every((t) => t.key !== "updated" || t.values.some((v) => inRange(r.updatedAt, v)) !== t.not);
+        const shown = rows.filter((r) => (!q.label || r.label === q.label) && (!words || `${r.item.repo}#${r.item.number} ${r.title}`.toLowerCase().includes(words)) && updated(r));
+        if (query?.sort.by === "activity") {
+          const dir = query.sort.asc ? 1 : -1;
+          shown.sort((a, b) => dir * (a.updatedAt ?? "").localeCompare(b.updatedAt ?? "") || a.item.repo.localeCompare(b.item.repo) || b.item.number - a.item.number);
+        }
         const presets = Object.fromEntries(PRESETS.map((p) => [p.id, p.id === "needs" ? rows.filter((r) => r.question).length : rows.length]));
         return wait<ItemsResponse>({ rows: shown, counts, presets, unknown: [], repos: [...new Set(rows.map((r) => r.item.repo))], next: null });
       },
@@ -192,7 +212,6 @@ export function createV2Mock(me: { login: string }): Pick<Api, "v2"> {
       statsCost: (days) => (mockRole() === "viewer" ? Promise.reject(new Error("operators and maintainers only")) : wait(mockCost(days))),
       statsRates: (window) => wait(mockRates(window)),
       overview: () => wait(mockOverview(mockRole() !== "viewer")),
-      monitor: () => wait(mockMonitor(mockRole() !== "viewer")),
       request: (b) => {
         const text = b.text.trim();
         // Mock: a message containing "fail" shows the failed send.
@@ -339,38 +358,6 @@ function mockRates(window: "24h" | "7d"): RatesResponse {
   };
 }
 
-/** The monitor's read (src/dash/api/v2/monitor.ts): a red car stalled on photocraft with the merge drought it causes folded under it, and a rate drop for staff. */
-function mockMonitor(staff: boolean): MonitorResponse {
-  const now = nowMs();
-  const ago = (min: number) => new Date(now - min * 60_000).toISOString();
-  const pr = (n: number) => ({ repo: "photocraft", number: n });
-  const drought = {
-    key: "drought:photocraft", detector: "merge-drought", rule: "A repo's approved PRs wait in its merge queue longer than twice its landed cars' 7-day p95 (at least 2 hours) and no car has landed since the oldest of them was queued.",
-    summary: "2 pieces of evidence", impact: 7.5, blocked: [pr(12090), pr(12091)], blockedCount: 2, ageMs: 225 * 60_000, firstSeen: ago(225), lastSeen: ago(130), count: 2,
-    evidence: [{ id: "item:photocraft#12091", at: ago(130), note: "photocraft#12091 queued to merge 2 h 10 min (bound 2 h 0 min); last landing 4 h 5 min ago", ref: pr(12091), link: "/items/photocraft/12091" }],
-    link: "/items/photocraft/12091", folded: [],
-  };
-  const car = {
-    key: "car-stalled:photocraft", detector: "car-stalled", rule: "An open merge train car with nothing running on it or below it: its first failure is older than twice the repo's car CI p95 (at least 30 minutes) with no CI run, build or fix started after it, or it has not changed for twice that p95 (at least 45 minutes).",
-    summary: "1 piece of evidence", impact: 52, blocked: [pr(12088), pr(12089), pr(12090), pr(12091)], blockedCount: 4, ageMs: 195 * 60_000, firstSeen: ago(190), lastSeen: ago(195), count: 1,
-    evidence: [{ id: "car:812", at: ago(195), note: "car 812 of photocraft (open, 2 PRs) red since 3 h 15 min (build (macos-14)) with no run, build or fix after it; nothing runs on it; 1 car and 2 PRs above it wait", ref: null, link: "/merge-train?repo=photocraft" }],
-    link: "/merge-train?repo=photocraft", folded: [drought],
-  };
-  const rate = {
-    key: "rate-drop:call:review:claude", detector: "rate-drop", rule: "Model calls of one step and harness, item tasks of one kind or jobs of one step finish far fewer per hour than their 24-hour rate while they fail, or succeed far less often, over the last 15 or 60 minutes.",
-    summary: "12 pieces of evidence", impact: 0.3, blocked: [], blockedCount: 0, ageMs: 16 * 60_000, firstSeen: ago(16), lastSeen: ago(1), count: 12,
-    evidence: [{ id: "agent-run:9921", at: ago(1), note: "review model calls on claude: 2 done and 12 failed in the last 15 min against 85 done expected from 24 h (98% succeeded); this one: stopped after 900 s without progress", ref: null, link: "/agents" }],
-    link: "/agents", folded: [],
-  };
-  return {
-    now: new Date(now).toISOString(), repo: null, since: null,
-    findings: staff ? [car, rate] : [car],
-    trains: [{ repo: "photocraft", link: "/merge-train?repo=photocraft", lastLanding: ago(245), cars: 2, oldestRed: ago(195), ejections: 1 }],
-    unread: [],
-    capacity: staff ? { runners: 5, slots: { total: 40, busy: 17 }, waiting: 3, oldestWait: ago(7), buildPods: { inUse: 5, slots: 12 }, workspacePods: { inUse: 3, slots: 8 } } : null,
-  };
-}
-
 /** The Overview page's read (src/dash/api/v2/overview.ts): a day with some merges, a queue on photocraft and one car job stuck queued. */
 function mockOverview(staff: boolean): OverviewResponse {
   const now = nowMs();
@@ -410,7 +397,7 @@ function mockOverview(staff: boolean): OverviewResponse {
       finished: { reviews: 31, fixups: 12, implementations: 4, link: "/agents" },
     },
     train: [{
-      repo: "photocraft", link: "/merge-train?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
+      repo: "photocraft", link: "/landing-queue?repo=photocraft", queued: 6, inCi: 2, minutesLeft: 25,
       rebuilt: [{ reason: "outside", n: 2 }, { reason: "left", n: 1 }],
       waitingJobs: [{ car: 812, pr: 12090, name: "build (macos-14)", since: ago(34), url: null }],
     }],
