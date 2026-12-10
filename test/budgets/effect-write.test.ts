@@ -1,12 +1,14 @@
 // The round-trip budget of the outbox's writes (src/effects/outbox.ts runOutbox): due merge checks of queued PRs, read a page of
 // due rows at a time, each claimed, audited and settled around its GitHub call. A page reads the switches, the rows' checks and
-// their repos' gates once for its writes; each write adds its claim, the audit row before the call (one statement with its BEGIN
-// and COMMIT), and its settle, which stores the check and finishes the audit row and the effect in one pipelined message. Merge
+// their repos' gates once for its writes; each write adds its claim with the audit row before the call (one message with its
+// BEGIN and COMMIT), and its settle, which stores the check and finishes the audit row and the effect in one pipelined message. Merge
 // checks, not comments: GitHub's pace of content writes (src/github/write.ts PACE_PER_MINUTE) holds back a hundred comments.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { sql } from "kysely";
+import { queryDb } from "../../src/db/query-db.ts";
 import type { Exec } from "../../src/github/exec.ts";
-import { installEffectWriters, runOutbox } from "../../src/effects/outbox.ts";
+import { EFFECTS_AT_ONCE, installEffectWriters, runOutbox } from "../../src/effects/outbox.ts";
 import { installFactsDeps } from "../../src/item/facts.ts";
 import { queueMergeCheckEffects, writeMergeCheck } from "../../src/merge/check.ts";
 import { setup } from "../helpers/queue-world.ts";
@@ -19,8 +21,8 @@ const AT = new Date(T1).toISOString();
 const PAGE = 50;
 /** Statements each further check adds: its claim, its audit row, and its settle's four (check, audit row, effect, mark). */
 const PER_WRITE = 6;
-/** Round trips each further check adds on Postgres: its claim, its audit row and its settle, one each. */
-const TRIPS_PER_WRITE = 3;
+/** Round trips each further check adds on Postgres: its claim with its audit row, and its settle. */
+const TRIPS_PER_WRITE = 2;
 /** Statements and round trips each further page of due rows adds: the due rows, the settings, the rows' checks and their repos' gates. */
 const PER_PAGE = 4;
 
@@ -35,6 +37,11 @@ test("the outbox's writes cost a fixed amount per write, and a fixed amount per 
     const w = await setup(k);
     installEffectWriters({ "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec, mint: async () => "installation-token", ...(batch && { batch }) }) });
     assert.equal(await queueMergeCheckEffects(w.db, AT), k);
-    return { db: w.db, file: w.file, run: async (on) => assert.equal((await asJob(on, () => runOutbox(on, AT))).sent, k, "every check is created") };
+    return {
+      db: w.db, file: w.file,
+      // The pool opens a connection for each item the run sends at once, as a running service has them open.
+      warm: async (on) => await Promise.all(Array.from({ length: EFFECTS_AT_ONCE }, () => on.write(async () => await queryDb(on).get(queryDb(on).k.selectNoFrom(sql<number>`1`.as("one"))), { rows: true }))),
+      run: async (on) => assert.equal((await asJob(on, () => runOutbox(on, AT))).sent, k, "every check is created"),
+    };
   }, { perUnit: PER_WRITE, tripsPerUnit: TRIPS_PER_WRITE, chunk: PAGE, perChunk: PER_PAGE });
 });

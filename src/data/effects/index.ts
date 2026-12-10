@@ -130,6 +130,21 @@ export async function claimEffects(db: Db, ids: readonly number[], now: string, 
   return new Set(rows.map((r) => Number(r.id)));
 }
 
+/**
+ * claimEffects of one row inside the caller's write: false when another run claimed or settled it first. In a pipelined write
+ * it is deferred (predicted: the row was still pending and due), so it goes out with the write's next message; a mismatch fails
+ * the write, which runs once more without the pipeline and finds the row taken.
+ */
+export async function claimEffectIn(db: Db, id: number, now: string, leaseUntil: string): Promise<boolean> {
+  const q = queryDb(db);
+  const update = q.k.updateTable("main.effects").set({ next_at: leaseUntil, leased_until: leaseUntil }).where("id", "=", id).where("state", "=", "pending").where("next_at", "<=", now);
+  if (q.defers()) {
+    await q.defer(q.k.with("w", () => update.returning("id")).selectNoFrom([kx.deferredCheck("w", 1, `claim of effect ${id}`)]));
+    return true;
+  }
+  return (await q.all(update.returning("id"))).length > 0;
+}
+
 /** Gives back claimed effects that were not sent: each due again at the next_at it had, while the lease is still this one. */
 export async function releaseEffects(db: Db, rows: readonly { id: number; nextAt: string }[], leaseUntil: string): Promise<void> {
   if (!rows.length) return;
