@@ -259,7 +259,11 @@ test("Olli connects a restricted Task Runner through the real path: login start,
   const buttons = (rest.answers.get(`tok${ids}`)?.at(-1)?.edit?.components ?? []) as { components: { label: string; custom_id: string }[] }[];
   const approve = buttons.flatMap((r) => r.components).find((b) => b.label === "Approve");
   assert.ok(approve, "the connect reply carries an Approve button");
-  assert.match(await interact({ type: 3, data: { custom_id: approve.custom_id, values: [] } }), /Connected/);
+  // The press is acknowledged first (a deferred update) and edited into its answer after.
+  await interact({ type: 3, data: { custom_id: approve.custom_id, values: [] } });
+  const edited = (): string => JSON.stringify((rest.answers.get(`tok${ids}`) ?? []).filter((a) => a.edit));
+  for (let k = 0; k < 400 && !edited().includes("Connected"); k++) await new Promise((r) => setTimeout(r, 5));
+  assert.match(edited(), /Connected/);
   const poll = await call("POST", ROUTES.loginPoll, credential);
   assert.equal(poll.status, 200, poll.text);
   assert.equal((JSON.parse(poll.text) as { state: string }).state, "approved");
