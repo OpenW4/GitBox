@@ -21,7 +21,7 @@ import { ROLE_CHANNEL_KEY, ROLE_ID_KEY, RoleConfigError, rolePanelState, setRole
 import type { Req } from "../types.ts";
 import type { Db } from "../../db/index.ts";
 import { interactiveTakers } from "../../health-checks.ts";
-import { removeRestricted } from "../../remote/restricted.ts";
+import { removeRestricted, removeUnqualified } from "../../remote/restricted.ts";
 
 const PRIVACY_PATH = DISCORD_PRIVACY_PATH;
 
@@ -167,7 +167,9 @@ export async function putChannel(db: Db, req: Req, o: { via?: string } = {}): Pr
     }
     if (typeof runner === "boolean") {
       if (!await markRunner(db, id, runner)) throw new HttpError(404, "the bot has not reported that channel");
-      await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, details);
+      // A server with no runner channel left allows nobody: the restricted Task Runners connected there end.
+      const runners = runner ? [] : await removeUnqualified(db);
+      await audit(db, req.user.login, runner ? "discord-runner-channel" : "discord-unrunner-channel", id, runners.length ? { ...details, runners: runners.length } : details);
     }
   });
   return await setupOf(db);
@@ -187,7 +189,10 @@ export async function putRunnerRoles(db: Db, req: Req, o: { via?: string } = {})
   const ids = [...new Set(roleIds as string[])].sort();
   await db.write(async () => {
     const before = await setRunnerRoles(db, guildId, ids);
-    if (before.join(",") !== ids.join(",")) await audit(db, req.user.login, "discord-runner-roles", guildId, { before, after: ids, ...(o.via ? { via: o.via } : {}) });
+    if (before.join(",") === ids.join(",")) return;
+    // The restricted Task Runners whose member held none of the roles still allowed end.
+    const runners = await removeUnqualified(db);
+    await audit(db, req.user.login, "discord-runner-roles", guildId, { before, after: ids, ...(o.via ? { via: o.via } : {}), ...(runners.length ? { runners: runners.length } : {}) });
   });
   return await setupOf(db);
 }

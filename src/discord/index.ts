@@ -21,8 +21,8 @@ import { addFilingRepo, filingReposWithMode, FilingRepoError, offerState, remove
 import { forgetLink } from "./links.ts";
 import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
-import { installRunnerCommands } from "./runner-connect.ts";
-import { removeRestricted } from "../remote/restricted.ts";
+import { installRunnerCommands, watchRunnerMembers } from "./runner-connect.ts";
+import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
 import { Alerts, installAlertCommands } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
 import { dropIssueTexts, installIssueNew } from "./issue-new.ts";
@@ -58,7 +58,8 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
     // @everyone (the role whose id is the guild's) is not stored, as the guild snapshot leaves it out: allowing it would let nobody connect.
     if (x.guild_id && x.role) { guildPerms.setRole(x.guild_id, x.role); if (x.role.id !== x.guild_id) await saveGuildRole(db, { guildId: x.guild_id, ...named(x.role) }); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_ROLE_DELETE") {
-    if (x.guild_id && x.role_id) { guildPerms.deleteRole(x.guild_id, x.role_id); await removeGuildRole(db, x.guild_id, x.role_id); await reviewGuild(x.guild_id); }
+    // A deleted allowed role, channel or server ends the restricted Task Runners it alone allowed (src/remote/restricted.ts removeUnqualified).
+    if (x.guild_id && x.role_id) { guildPerms.deleteRole(x.guild_id, x.role_id); await removeGuildRole(db, x.guild_id, x.role_id); await removeUnqualified(db); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_MEMBER_UPDATE") {
     if (x.guild_id && x.user?.id && x.user.id === guildPerms.botId) { guildPerms.setBotRoles(x.guild_id, (x as { roles?: string[] }).roles ?? []); await reviewGuild(x.guild_id); }
   } else if (type === "GUILD_CREATE" && x.id) {
@@ -85,8 +86,10 @@ export async function handleMeta(db: Db, type: string, d: unknown): Promise<void
     await saveChannels(db, threads(x.guild_id, x.threads ?? []));
   } else if ((type === "CHANNEL_DELETE" || type === "THREAD_DELETE") && x.id) {
     await removeChannelTree(db, { channelOrParentId: x.id });
+    if (type === "CHANNEL_DELETE") await removeUnqualified(db);
   } else if (type === "GUILD_DELETE" && x.id && !x.unavailable) {
     await removeChannelTree(db, { guildId: x.id });
+    await removeUnqualified(db);
   }
 }
 
@@ -149,6 +152,7 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   installRolePanel(interactions, { db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null });
   watchRolePanel(db, rest, log, signal);
   watchRoleGrants(db, keys, rest, log, signal);
+  watchRunnerMembers(db, keys, rest, log, signal);
   const results = new ThreadResults({ db, keys, rest, log });
   results.start(signal);
   const review = new ReviewChannel({ db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null, followed: () => void results.sync() });
@@ -230,7 +234,9 @@ async function discord(args: string[]): Promise<void> {
       console.log(`${c.watched ? "watched " : "-       "} ${c.review ? "review " : "-      "} ${c.runner ? "runner " : "-      "} ${c.channelId} ${c.guildName ?? "?"} / #${c.name ?? "?"}`);
   } else if (sub === "runner-channel" && a && (b === "on" || b === "off")) {
     if (!await markRunner(db, a, b === "on")) die("no such channel; the bot has not reported it");
-    await audit(db, "cli", b === "on" ? "discord-runner-channel" : "discord-unrunner-channel", a);
+    // A server with no runner channel left allows nobody: the restricted Task Runners connected there end.
+    const gone = b === "on" ? [] : await removeUnqualified(db);
+    await audit(db, "cli", b === "on" ? "discord-runner-channel" : "discord-unrunner-channel", a, gone.length ? { runners: gone.length } : undefined);
     // Switched on, it lets nobody connect until a role of the channel's server is allowed.
     const guild = b === "on" ? (await loadRunnerChannels(db, [a])).get(a)?.guildId : undefined;
     const allowed = guild !== undefined && (await loadRunnerRoles(db, guild)).length > 0;
@@ -241,7 +247,9 @@ async function discord(args: string[]): Promise<void> {
     for (const r of roles) console.log(`${r.guildId} ${r.roleId} ${r.name ?? "?"}`);
   } else if (sub === "runner-role" && (a === "add" || a === "remove") && b && /^\d+$/.test(b) && args[3] && /^\d+$/.test(args[3])) {
     const changed = await changeRunnerRole(db, b, args[3], a === "add");
-    if (changed) await audit(db, "cli", a === "add" ? "discord-runner-role-add" : "discord-runner-role-remove", args[3], { guild: b });
+    // The restricted Task Runners whose member held none of the roles still allowed end.
+    const gone = changed && a === "remove" ? await removeUnqualified(db) : [];
+    if (changed) await audit(db, "cli", a === "add" ? "discord-runner-role-add" : "discord-runner-role-remove", args[3], { guild: b, ...(gone.length ? { runners: gone.length } : {}) });
     console.log(changed ? `role ${args[3]} ${a === "add" ? "allows" : "no longer allows"} connecting a Task Runner` : "nothing changed");
   } else if (sub === "roles") {
     for (const r of (await listGuildRoles(db)).filter((x) => !a || x.guildId === a)) console.log(`${r.guildId} ${r.roleId} ${r.name}`);

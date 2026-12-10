@@ -271,7 +271,10 @@ CREATE TABLE IF NOT EXISTS mcp_tokens (
   can_agent INTEGER NOT NULL DEFAULT 0,
   parent_id INTEGER,                  -- the token that made this one (create_token); revoking the parent revokes it
   restricted INTEGER NOT NULL DEFAULT 0, -- 1: a restricted Task Runner (src/remote/restricted.ts), connected from Discord; no agent, answering or command scope
-  discord_user TEXT                   -- restricted: the keyed hash of the Discord user who connected it
+  discord_user TEXT,                  -- restricted: the keyed hash of the Discord user who connected it
+  discord_guild TEXT,                 -- restricted: the Discord server they connected it on
+  discord_roles TEXT,                 -- restricted: the role ids they held there (at connect, then at each member check), space-separated with a space at each end
+  discord_user_sealed TEXT            -- restricted: the Discord user id, sealed with the Discord key (AAD restrictedAad), for the member check
 );
 -- Leases that ended without a release or a reply (lost heartbeat, past a time limit), at most one per token in 10 minutes
 -- and one per call and token in 2 hours, newest 2 hours kept; counted per token toward its cool-off (src/remote/cooloff.ts).

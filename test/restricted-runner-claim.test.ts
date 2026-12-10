@@ -48,7 +48,7 @@ before(async () => {
   await linkProven(db, "hash-olli", "olli", startedAt);
   const credential = randomToken(16);
   const { userCode } = await startLogin(db, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "h", platform: "linux", arch: "x64" }, helperVersion: "1.16.5" }, "10.0.0.1", "http://x");
-  const r = await approveRestrictedLogin(db, "olli", "hash-olli", userCode.replace("-", ""));
+  const r = await approveRestrictedLogin(db, "olli", "hash-olli", { guild: "g1", roles: ["r1"], userSealed: "" }, userCode.replace("-", ""));
   assert.ok(r && r !== "taken");
   const tokenId = Number(r.row.id);
   await storeStatus(db, tokenId, "olli", parseStatus({ slots: 4, busy: 0, readiness: "ready", harness: "claude", models: { top: "opus" }, reserve: { fiveHour: 0, weekly: 0 } }), t0);
