@@ -123,7 +123,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         rows = queued;
         seen = new Set(rows.map(markOf));
         const queue = await rankedQueue(db, repo, rows);
-        const o: PassOptions = { emit: apply, log, dryRun, ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
+        const o: PassOptions = { emit: apply, log, dryRun, ...(held ? { lane: job.id } : {}), ...(paused.size ? { paused } : {}), ...(deps.failure ? { failure: deps.failure } : {}), ...(deps.timeUp ? { timeUp: deps.timeUp } : {}) };
         const pass = await trainPass(db, repo, queue.entries, o, deps.train);
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
         if (pass.left) left = true;

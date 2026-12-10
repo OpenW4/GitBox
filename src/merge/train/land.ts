@@ -3,7 +3,7 @@
 // whose green head already descends from main's tip, with the train empty, lands with no new run. A PR a writer's changes-requested review holds, read live right
 // before the push, does not land.
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
-import { openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
+import { keepMergeLane, MERGE_LANE_LEASE_MS, openBurst, openSuccessMergeChecks, recordCarLanded, saveMainMark, updateCars, type MergeCheckRow } from "../../data/merge/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { guardLand, guardRepo, liveOf } from "../../github/guard.ts";
 import { ghFastForward, type Writer } from "../../github/write.ts";
@@ -255,6 +255,10 @@ export async function land(ctx: PassCtx, train: Train, plan: LandPlan): Promise<
     }
     let r: Awaited<ReturnType<typeof ghFastForward>>;
     try {
+      // The repo's lane is still this pass's job's, or another job's pass of the repo may run beside it: no push then.
+      if (ctx.lane !== undefined && !(await keepMergeLane(ctx.db, repo, ctx.lane, new Date(ctx.deps.now().getTime() + MERGE_LANE_LEASE_MS).toISOString()))) {
+        throw new Error(`the merge lane of ${repo} is no longer held by job ${ctx.lane}; the landing of ${topCar.branch} stopped before its push`);
+      }
       for (const m of members) await ctx.emit({ kind: "merge-started", item: { repo, number: m.number }, head: m.head, call: { by: "batch", batch: topCar.id } });
       r = await ghFastForward(w, g, ctx.git, { repo, branch: await branchOf(ctx.db, repo), expected: plan.expected, tip }, { car: topCar.branch, carried: landing.slice(0, -1).map((c) => c.branch) });
     } catch (e) {

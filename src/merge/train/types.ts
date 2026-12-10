@@ -23,7 +23,7 @@
 //   `batch:<car id>`. Both reach the core as `car-place` events (events.ts).
 // - Steps of a pass take a `PassCtx` and the train as it stands and return the train after the step; they emit item events through
 //   `ctx.emit` and write their own rows. Pure deciders (closeRule, orderLayers, decideFailure, planLanding) take plain values.
-import type { EndedCarBranch, MergeCheckRow } from "../../data/merge/index.ts";
+import type { EndedCarBranch, MergeCheckRow, TrainMarks } from "../../data/merge/index.ts";
 import type { BatchState } from "../../data/merge/types.ts";
 import type { Resolution } from "../../data/landing/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -466,6 +466,10 @@ export type PassCtx = {
   log: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun: boolean;
+  /** The merge job that holds the repo's merge lane (src/data/merge/lanes.ts): a landing checks it still does right before its push. */
+  lane?: number;
+  /** The repo's train marks (src/data/merge/train.ts TrainMarks), changed and stored by the pass's steps. Absent: none are kept. */
+  marks?: TrainMarks;
   /**
    * Reads of the pass's first wave that later steps use while the pass has not changed what they show: the merge checks left as
    * success (land.ts landedAlready, unless it recorded a landing) and the ended cars' branches (sweep.ts, unless a car of `cars`,

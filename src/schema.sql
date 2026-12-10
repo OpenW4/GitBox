@@ -3569,8 +3569,8 @@ CREATE TABLE IF NOT EXISTS merge_lanes (
   repo TEXT PRIMARY KEY,
   due_at TEXT,                        -- when the next pass is due; null: asleep until a wake
   waited_from TEXT,                   -- the due_at the current or last claim took (its queue age runs from it)
-  lease_until TEXT,                   -- the holder's pass ends by then, or the lane is free to claim again; null: free
-  holder TEXT,                        -- job:<id> of the merge job that holds it
+  holder_job INTEGER,                 -- jobs.id of the merge job that holds it; held only while that job runs. null: free
+  lease_until TEXT,                   -- fallback: a holder whose job still reads running past this is taken to be gone
   claimed_at TEXT,
   passed_at TEXT,                     -- when the last pass ended
   pass_ms INTEGER                     -- how long the last pass took

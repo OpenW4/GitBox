@@ -1,25 +1,51 @@
 // Merge lanes: one row per repo (merge_lanes) saying when its next merge pass is due and which merge job holds it. A merge job's
-// workers claim due lanes under a lease, `FOR UPDATE SKIP LOCKED` on Postgres (SQLite writes one at a time), so repos pass side
-// by side in as many jobs as run, and a slow repo holds only its own lane. A lane wakes when its repo's merge queue changes (the
-// core's `request-merge` and `leave-merge` effects), when its own pass left work (the queue or a car in flight: polled, since CI
-// and the default branch move outside AutoCraft), and when a holder's lease runs out. Every statement here is one round trip.
+// workers claim due lanes, `FOR UPDATE SKIP LOCKED` on Postgres (SQLite writes one at a time), so repos pass side by side in as
+// many jobs as run, and a slow repo holds only its own lane. A lane is held while its holder job runs, as a work lease is
+// (src/data/jobs/leases.ts): a job that ended, was killed or went back to the queue holds nothing, and a job that resumes takes its
+// own lanes back first. A held lane is asleep (due_at null) until a wake during the pass sets it. A lane wakes when its repo's merge
+// queue changes (the core's `request-merge` and `leave-merge` effects), on a push to its default branch or a car's CI that ended,
+// when the train's wait ends, and when its own pass left work (the queue or a car in flight: polled, since CI and the default
+// branch move outside AutoCraft). Every statement here is one round trip.
+import type { ExpressionBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
+import type { DB } from "../../db/types.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
 import { ACTIVE_BATCH } from "./types.ts";
 
-/** A lane a worker claimed: its repo, and when it came due (its queue age runs from then). */
+/**
+ * A lane is its holder's while the holder job runs. The lease is the fallback for a job row left running by a holder that is gone:
+ * longer than any merge job lives (its deadline, grace and kill), and renewed before each landing's push (keepMergeLane).
+ */
+export const MERGE_LANE_LEASE_MS = 60 * 60_000;
+
+/** A lane a worker claimed: its repo, and when it came due (its queue age runs from then; null: its own lane taken back). */
 export type ClaimedLane = { repo: string; dueAt: string | null };
 
-/** Tracked repos with a merge queue or a car in flight whose lane is missing or asleep: a wake that never came is made up for. */
-const busyAsleep = (db: Db) => {
+/**
+ * Whether lane `l` is free at `at`: no holder, a holder job that is not running (ended, killed, back in the queue), or a holder
+ * whose job still reads running past the lease, the fallback for a job row that was never ended.
+ */
+const laneFree = (b: ExpressionBuilder<DB, any>, l: "l" | "c", at: string) => {
+  // The lane's alias is the caller's: the builder is typed for its own tables.
+  const eb = b as unknown as ExpressionBuilder<DB & Record<typeof l, DB["merge_lanes"]>, typeof l>;
+  return eb.or([
+    eb(`${l}.holder_job`, "is", null),
+    eb(`${l}.lease_until`, "<=", at),
+    eb.not(eb.exists(eb.selectFrom("jobs as hj").select(eb.lit(1).as("one")).whereRef("hj.id", "=", `${l}.holder_job`).where("hj.state", "=", "running"))),
+  ]);
+};
+
+/** Tracked repos with a merge queue or a car in flight whose lane is missing, or asleep and free: a wake that never came is made up for. */
+const busyAsleep = (db: Db, at: string) => {
   const k = queryDb(db).k;
   return k.selectFrom((eb) => eb.selectFrom("item_state").select("repo").where("merge_head", "is not", null)
     .union(eb.selectFrom("merge_batches").select("repo").where("state", "in", ACTIVE_BATCH)).as("b"))
     .select("b.repo")
     .where("b.repo", "in", (eb) => eb.selectFrom("tracked_repos").select("name"))
-    .where((eb) => eb.not(eb.exists(eb.selectFrom("merge_lanes as l").select(eb.lit(1).as("one")).whereRef("l.repo", "=", "b.repo").where("l.due_at", "is not", null))));
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("merge_lanes as l").select(eb.lit(1).as("one")).whereRef("l.repo", "=", "b.repo")
+      .where((e) => e.or([e("l.due_at", "is not", null), e.not(laneFree(e, "l", at))])))));
 };
 
 /** The due wakes: pending `kinds` effects (the merge wakes) whose time has come. */
@@ -27,13 +53,14 @@ const dueWakes = (db: Db, kinds: readonly string[], now: string) =>
   queryDb(db).k.selectFrom("effects").where("kind", "in", kinds).where("state", "=", "pending").where("next_at", "<=", now);
 
 /**
- * Wakes lanes: each repo with a due wake (`kinds`) is due at `at`, and so is each busy repo whose lane is missing or asleep; the
- * wakes are done. A lane already due earlier keeps its time. One round trip: the lanes' upsert, then the wakes of repos whose lane
- * is due by then (a wake stored between the two stays pending for the next call). Returns the wakes it took.
+ * Wakes lanes: each tracked repo with a due wake (`kinds`) is due at `at`, and so is each busy repo whose lane is missing, or asleep
+ * and free; the wakes are done, and so are the due wakes of repos no longer tracked, which no pass takes. A lane already due earlier
+ * keeps its time. One round trip: the lanes' upsert, then the wakes of repos whose lane is due by then (a wake stored between the
+ * two stays pending for the next call). Returns the wakes it took.
  */
 export async function wakeMergeLanes(db: Db, kinds: readonly string[], now: string, at: string): Promise<number> {
   const q = queryDb(db);
-  const woken = (k: typeof q.k) => k.selectFrom(() => dueWakes(db, kinds, now).select("repo").union(busyAsleep(db)).as("w"))
+  const woken = (k: typeof q.k) => k.selectFrom(() => dueWakes(db, kinds, now).select("repo").union(busyAsleep(db, at)).as("w"))
     .select((eb) => ["w.repo", eb.val(at).as("due_at")])
     .where("w.repo", "in", (eb) => eb.selectFrom("tracked_repos").select("name"));
   const [, done] = await retryRows(db, () => q.batch([
@@ -42,7 +69,11 @@ export async function wakeMergeLanes(db: Db, kinds: readonly string[], now: stri
         .where((eb) => eb.or([eb("merge_lanes.due_at", "is", null), eb("merge_lanes.due_at", ">", eb.ref("excluded.due_at"))]))),
     q.k.updateTable("effects").set((eb) => ({ state: "done", tries: eb("tries", "+", 1), done_at: now }))
       .where("kind", "in", kinds).where("state", "=", "pending").where("next_at", "<=", now)
-      .where("repo", "in", (eb) => eb.selectFrom("merge_lanes").select("repo").where("due_at", "<=", at)),
+      .where((eb) => eb.or([
+        eb("repo", "in", eb.selectFrom("merge_lanes").select("repo").where("due_at", "<=", at)),
+        eb("repo", "is", null),
+        eb("repo", "not in", eb.selectFrom("tracked_repos").select("name")),
+      ])),
   ], { rows: true }));
   return done?.changes ?? 0;
 }
@@ -56,23 +87,37 @@ export async function wakeMergeLane(db: Db, repo: string, at: string): Promise<v
 }
 
 /**
- * Claims up to `limit` due lanes for `holder` until `leaseUntil`, the earliest due first: lanes free, or held by `holder` itself (a
- * job that resumed). The lane's due time becomes the lease's end, so a holder that never finishes leaves it due again then. One
- * statement; on Postgres a lane another worker is claiming is passed over, not waited for.
+ * Claims up to `limit` due and free lanes (laneFree) for job `holder` until `leaseUntil`, the earliest due first; with `own` (the
+ * job's first claim) also the lanes `holder` itself holds, due or not: a job that resumed after a stop takes back the lanes it held.
+ * `skip`: the repos whose passes run in the caller now. A claimed lane is asleep while held: a wake during the pass makes it due. One statement; on Postgres a lane another worker is
+ * claiming is passed over, not waited for.
  */
-export async function claimMergeLanes(db: Db, o: { holder: string; at: string; leaseUntil: string; limit: number }): Promise<ClaimedLane[]> {
+export async function claimMergeLanes(db: Db, o: { holder: number; at: string; leaseUntil: string; limit: number; own?: boolean; skip?: readonly string[] }): Promise<ClaimedLane[]> {
   if (o.limit <= 0) return [];
   const q = queryDb(db);
   const [r] = await q.batch([q.k.updateTable("merge_lanes")
-    .set((eb) => ({ waited_from: eb.ref("due_at"), due_at: o.leaseUntil, lease_until: o.leaseUntil, holder: o.holder, claimed_at: o.at }))
+    .set((eb) => ({ waited_from: eb.ref("due_at"), due_at: null, lease_until: o.leaseUntil, holder_job: o.holder, claimed_at: o.at }))
     .where("repo", "in", (eb) => eb.selectFrom("merge_lanes as c").select("c.repo")
-      .where("c.due_at", "<=", o.at)
-      .where((e) => e.or([e("c.lease_until", "is", null), e("c.lease_until", "<=", o.at), e("c.holder", "=", o.holder)]))
+      .where((e) => e.or([
+        e.and([e("c.due_at", "<=", o.at), laneFree(e, "c", o.at)]),
+        ...(o.own ? [e("c.holder_job", "=", o.holder)] : []),
+      ]))
       .where("c.repo", "in", (e) => e.selectFrom("tracked_repos").select("name"))
+      .$if(!!o.skip?.length, (b) => b.where("c.repo", "not in", [...o.skip!]))
       .orderBy("c.due_at").orderBy("c.repo").limit(o.limit)
       .$if(db.dialect === "postgres", (b) => b.forUpdate().skipLocked()))
     .returning(["repo", "waited_from"])], { rows: true });
   return (r?.rows ?? []).map((x) => ({ repo: String(x.repo), dueAt: (x.waited_from as string | null) ?? null }));
+}
+
+/**
+ * Whether job `holder` still holds `repo`'s lane, renewing its lease to `leaseUntil`: a landing asks right before it pushes, so a
+ * pass whose lane another job took (its own job was taken to be gone) does not push beside that job's pass. One statement.
+ */
+export async function keepMergeLane(db: Db, repo: string, holder: number, leaseUntil: string): Promise<boolean> {
+  const q = queryDb(db);
+  const [r] = await q.batch([q.k.updateTable("merge_lanes").set({ lease_until: leaseUntil }).where("repo", "=", repo).where("holder_job", "=", holder).returning(["repo"])], { rows: true });
+  return (r?.rows ?? []).length > 0;
 }
 
 /**
@@ -81,11 +126,11 @@ export async function claimMergeLanes(db: Db, o: { holder: string; at: string; l
  * it (`queued`: the rows it read, as src/merge/adapter.ts queueMark writes them), at `pollAt` when the repo still has a merge
  * queue or a car in flight, asleep otherwise. Returns when the lane is due (null: asleep, or not `holder`'s). One statement.
  */
-export async function finishMergeLane(db: Db, o: { repo: string; holder: string; at: string; passMs: number; again: string | null; failed: boolean; pollAt: string; queued?: readonly string[] }): Promise<string | null> {
+export async function finishMergeLane(db: Db, o: { repo: string; holder: number; at: string; passMs: number; again: string | null; failed: boolean; pollAt: string; queued?: readonly string[] }): Promise<string | null> {
   const q = queryDb(db);
   const [r] = await q.batch([q.k.updateTable("merge_lanes").set((eb) => {
-    // A wake during the pass moved due_at before the lease's end (claimMergeLanes set it to the end).
-    const woken = eb.case().when(eb.and([eb("due_at", "is not", null), eb("lease_until", "is not", null), eb("due_at", "<", eb.ref("lease_until"))])).then(eb.ref("due_at"));
+    // A wake during the pass made the lane due (claimMergeLanes left it asleep).
+    const woken = eb.case().when("due_at", "is not", null).then(eb.ref("due_at"));
     const busy = eb.or([
       eb.exists(eb.selectFrom("item_state").select(eb.lit(1).as("one")).where("item_state.repo", "=", o.repo).where("item_state.merge_head", "is not", null)),
       eb.exists(eb.selectFrom("merge_batches").select(eb.lit(1).as("one")).where("merge_batches.repo", "=", o.repo).where("merge_batches.state", "in", ACTIVE_BATCH)),
@@ -98,8 +143,8 @@ export async function finishMergeLane(db: Db, o: { repo: string; holder: string;
     const due = o.again !== null ? woken.else(eb.val<string | null>(o.again)).end()
       : o.failed ? woken.else(eb.val<string | null>(o.pollAt)).end()
       : (queuedAfter ? woken.when(queuedAfter).then(eb.val<string | null>(o.at)) : woken).when(busy).then(eb.val<string | null>(o.pollAt)).else(eb.val<string | null>(null)).end();
-    return { holder: null, lease_until: null, passed_at: o.at, pass_ms: Math.round(o.passMs), due_at: due };
-  }).where("repo", "=", o.repo).where("holder", "=", o.holder).returning(["due_at"])], { rows: true });
+    return { holder_job: null, lease_until: null, passed_at: o.at, pass_ms: Math.round(o.passMs), due_at: due };
+  }).where("repo", "=", o.repo).where("holder_job", "=", o.holder).returning(["due_at"])], { rows: true });
   return (r?.rows?.[0]?.due_at as string | null | undefined) ?? null;
 }
 
@@ -111,23 +156,23 @@ export async function mergeLanesDue(db: Db, kinds: readonly string[], now: strin
   const q = queryDb(db);
   const [wake, lanes, asleep] = await db.together(() => Promise.all([
     q.get(dueWakes(db, kinds, now).select("id").limit(1)),
-    q.get(q.k.selectFrom("merge_lanes").select((eb) => eb.fn.countAll<number>().as("n")).where("due_at", "<=", at)
-      .where((eb) => eb.or([eb("lease_until", "is", null), eb("lease_until", "<=", at)]))
-      .where("repo", "in", (eb) => eb.selectFrom("tracked_repos").select("name"))),
-    q.get(busyAsleep(db).limit(1)),
+    q.get(q.k.selectFrom("merge_lanes as l").select((eb) => eb.fn.countAll<number>().as("n")).where("l.due_at", "<=", at)
+      .where((eb) => laneFree(eb, "l", at))
+      .where("l.repo", "in", (eb) => eb.selectFrom("tracked_repos").select("name"))),
+    q.get(busyAsleep(db, at).limit(1)),
   ]));
   return { wake: !!wake, lanes: Number(lanes?.n ?? 0), asleep: !!asleep };
 }
 
-/** Whether a merge pass holds `repo`'s lane at `at`. */
+/** Whether a merge pass holds `repo`'s lane at `at` (laneFree). */
 export async function mergeLaneHeld(db: Db, repo: string, at: string): Promise<boolean> {
   const q = queryDb(db);
-  return !!(await q.get(q.k.selectFrom("merge_lanes").select("repo").where("repo", "=", repo).where("lease_until", ">", at)));
+  return !!(await q.get(q.k.selectFrom("merge_lanes as l").select("l.repo").where("l.repo", "=", repo).where((eb) => eb.not(laneFree(eb, "l", at)))));
 }
 
 /** Every lane, for views and tests. */
-export async function loadMergeLanes(db: Db): Promise<{ repo: string; dueAt: string | null; leaseUntil: string | null; holder: string | null; passedAt: string | null; passMs: number | null }[]> {
+export async function loadMergeLanes(db: Db): Promise<{ repo: string; dueAt: string | null; leaseUntil: string | null; holder: number | null; passedAt: string | null; passMs: number | null }[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_lanes").select(["repo", "due_at", "lease_until", "holder", "passed_at", "pass_ms"]).orderBy("repo"));
-  return rows.map((r) => ({ repo: r.repo, dueAt: r.due_at, leaseUntil: r.lease_until, holder: r.holder, passedAt: r.passed_at, passMs: r.pass_ms === null ? null : Number(r.pass_ms) }));
+  const rows = await q.all(q.k.selectFrom("merge_lanes").select(["repo", "due_at", "lease_until", "holder_job", "passed_at", "pass_ms"]).orderBy("repo"));
+  return rows.map((r) => ({ repo: r.repo, dueAt: r.due_at, leaseUntil: r.lease_until, holder: r.holder_job === null ? null : Number(r.holder_job), passedAt: r.passed_at, passMs: r.pass_ms === null ? null : Number(r.pass_ms) }));
 }

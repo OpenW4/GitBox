@@ -41,7 +41,7 @@ import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
 import { claimRun, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, SETTINGS, writeSetting } from "../data/control/index.ts";
-import { claimMergeLanes, finishMergeLane, mergeLanesDue, wakeMergeLanes, type ClaimedLane } from "../data/merge/index.ts";
+import { claimMergeLanes, finishMergeLane, MERGE_LANE_LEASE_MS, mergeLanesDue, wakeMergeLanes, type ClaimedLane } from "../data/merge/index.ts";
 import { release, take } from "./leases.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
@@ -725,7 +725,7 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   const log = o.log ?? (() => {});
   const timeUp = o.timeUp;
   const job: MergeJob = o.job ?? { id: 0, resumes: 0 };
-  const holder = `job:${job.id}`;
+  const holder = job.id;
   // The lanes' clock: the step's time, advanced by how long the step has run (the wall clock, or the simulator's).
   const t0 = Date.parse(clock());
   const laneMs = (): number => Date.parse(now) + Date.parse(clock()) - t0;
@@ -797,6 +797,10 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   let stopped: StoppedError | null = null;
   // A pass whose lane is due again by the time it ended (a row queued meanwhile, work left): the job claims again.
   let dueAgain = false;
+  // Passes of each repo in this job: past MERGE_REPASSES_MAX a lane due again waits for the poll instead.
+  const passesOf = new Map<string, number>();
+  // Repos whose passes run now: the job's claims pass over them.
+  const inPass = new Set<string>();
   const passOf = async (lane: ClaimedLane): Promise<void> => {
     const repo = lane.repo;
     const start = laneMs();
@@ -806,6 +810,8 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
     let wakeAt: string | undefined;
     passed.add(repo);
     ran.add("merge");
+    const nth = (passesOf.get(repo) ?? 0) + 1;
+    passesOf.set(repo, nth);
     // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass as one unit, aged from when its lane came due, its lane's
     // release included.
     await metered(db, `merge:${repo}`, async () => {
@@ -838,8 +844,11 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
         // simulator's) cannot keep the job claiming the lane again.
         const wake = wakeAt === undefined ? NaN : Date.parse(wakeAt);
         const pollAt = new Date(wake < end + QUEUE_POLL_MS ? Math.max(wake, end + 1000) : end + QUEUE_POLL_MS).toISOString();
-        const due = await finishMergeLane(db, { repo, holder, at: endAt, passMs: end - start, again: left ? now : null, failed, pollAt, ...(queued ? { queued } : {}) })
-          .catch((e) => { log(`merge lane: ${repo}: not released (${e instanceof Error ? e.message : String(e)}); free again at ${new Date(start + MERGE_LANE_LEASE_MS).toISOString().slice(11, 16)} UTC`); return null; });
+        // A queue that changes during every pass leaves the repo's next pass to the poll once it passed MERGE_REPASSES_MAX times.
+        const again = nth >= MERGE_REPASSES_MAX ? undefined : queued;
+        if (queued && !again) log(`merge pass: ${repo}: passed ${nth} times in this job; what was queued meanwhile waits for the poll`);
+        const due = await finishMergeLane(db, { repo, holder, at: endAt, passMs: end - start, again: left ? now : null, failed, pollAt, ...(again ? { queued: again } : {}) })
+          .catch((e) => { log(`merge lane: ${repo}: not released (${e instanceof Error ? e.message : String(e)}); free again once this job ends`); return null; });
         if (due !== null && due <= endAt) dueAgain = true;
       }
     });
@@ -857,10 +866,12 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
       const t = laneMs();
       const claim: boolean = room > 0 && (more || dueAgain);
       dueAgain = false;
-      const lanes: ClaimedLane[] = claim ? await claimMergeLanes(db, { holder, at: new Date(t).toISOString(), leaseUntil: new Date(t + MERGE_LANE_LEASE_MS).toISOString(), limit: room }) : [];
+      // The first claim also takes back the lanes this job held before it was stopped and resumed.
+      const lanes: ClaimedLane[] = claim ? await claimMergeLanes(db, { holder, at: new Date(t).toISOString(), leaseUntil: new Date(t + MERGE_LANE_LEASE_MS).toISOString(), limit: room, own: first, skip: [...inPass] }) : [];
       if (claim) more = lanes.length === room;
       for (const lane of lanes) {
-        const p: Promise<void> = passOf(lane).finally(() => running.delete(p));
+        inPass.add(lane.repo);
+        const p: Promise<void> = passOf(lane).finally(() => { running.delete(p); inPass.delete(lane.repo); });
         running.add(p);
       }
       if (!running.size) break;
@@ -895,8 +906,8 @@ export const QUEUE_POLL_MS = 60_000;
 export const MERGE_PASSES_AT_ONCE = 8;
 /** Merge jobs the schedule keeps live at most: a further one starts on due lanes while the others' passes run. */
 export const MERGE_JOBS_AT_ONCE = 3;
-/** How long a claimed lane stays its holder's: past the merge step's deadline, so only a holder that died loses it. */
-export const MERGE_LANE_LEASE_MS = 20 * 60_000;
+/** Passes of one repo in one merge job after which a lane due again at once (its queue changed during the pass) waits for the poll. */
+export const MERGE_REPASSES_MAX = 20;
 /** The work lease of the CI read: one merge job reads at a time. */
 const CI_READ_LEASE = "merge-ci-read";
 

@@ -249,6 +249,36 @@ export async function saveOutsideSeen(db: Db, repo: string, seen: OutsideSeen | 
     .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["outside_sha", "outside_at", "outside_first", "updated_at"])))), { locks: [mergeDomain(repo)] });
 }
 
+/**
+ * What the train remembers of the repo's PRs from pass to pass, by PR number: `unreadable`, a head its clone could not read (src/merge/train/pass.ts
+ * unreadable heads: `fails` in a row, out of cars until `until`, null past the last period); `single`, the PR head and default branch
+ * head of the last car-of-one try. `at`: when each was noted. `version`: the code version that noted them (a release forgets them).
+ */
+export type TrainMarks = {
+  version: string | null;
+  unreadable: Record<string, { head: string; why: string; fails: number; until: string | null; at: string }>;
+  single: Record<string, { head: string; main: string; at: string }>;
+};
+
+/** The repo's train marks (empty when none are stored). 1 statement. */
+export async function loadTrainMarks(db: Db, repo: string): Promise<TrainMarks> {
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectFrom("merge_repo_state").select(["train_marks"]).where("repo", "=", repo));
+  try {
+    const v = JSON.parse(r?.train_marks ?? "{}") as Partial<TrainMarks>;
+    return { version: v.version ?? null, unreadable: v.unreadable ?? {}, single: v.single ?? {} };
+  } catch {
+    return { version: null, unreadable: {}, single: {} };
+  }
+}
+
+/** Stores the repo's train marks. 1 statement, a row write. */
+export async function saveTrainMarks(db: Db, repo: string, marks: TrainMarks, at: string): Promise<void> {
+  const q = queryDb(db);
+  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: at, train_marks: JSON.stringify(marks) })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["train_marks", "updated_at"])))], { rows: true });
+}
+
 /** Records the runs of car `car` (a run read again replaces its row). */
 export async function recordCarRuns(db: Db, repo: string, car: number, runs: readonly CarRun[]): Promise<void> {
   if (!runs.length) return;

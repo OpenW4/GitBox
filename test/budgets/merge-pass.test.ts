@@ -16,10 +16,13 @@ import { asJob, expectBudget } from "./budget.ts";
 const AT = new Date(T1).toISOString();
 /** Statements each further queued PR adds on main today. */
 const PER_PR = 0;
-/** Round trips of the repo's pass on Postgres today (its `merge:<repo>` round: its reads, its place writes, its lane's release). */
-const PASS_TRIPS = 8;
+/**
+ * Round trips of the repo's pass on Postgres today (its `merge:<repo>` round: its reads, its place writes, its lane's release). The
+ * fresh world adds two writes a steady pass does not make: the default branch head seen first, and the first PR's car-of-one try.
+ */
+const PASS_TRIPS = 9;
 /** Statements of the repo's pass today. */
-const PASS_STATEMENTS = 30;
+const PASS_STATEMENTS = 32;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 
