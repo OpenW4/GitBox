@@ -7,7 +7,9 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
-import { taskEnded } from "./ended.ts";
+import { sql } from "kysely";
+import { wakeJobsParts, wakeKey } from "../jobs/index.ts";
+import { ENDED_CHANNEL, endedByWrite, taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
 import { ARTIFACT_KEEP_MS, KEEP_MS, LOST_AFTER_MS, MAX_ATTEMPTS, MAX_LOG_BYTES, MAX_QUEUED, QueueFullError, TaskAccessError, TERMINAL } from "./types.ts";
@@ -251,13 +253,30 @@ export async function touchTasks(db: Db, envId: string, ids: number[], at: strin
 export async function finishTask(db: Db, envId: string, id: number, r: { results: TaskResult[]; summary: string | null; sandbox: SandboxEnv | null; failed: boolean }): Promise<{ state: TaskState }> {
   const q = queryDb(db);
   const ok = !r.failed && r.results.length > 0 && r.results.every((x) => x.exitCode === 0 && !x.timedOut);
-  const done = await q.get(q.k.updateTable("build_tasks").set((eb) => ({
+  const at = new Date().toISOString();
+  const update = (k: any) => k.updateTable("build_tasks").set((eb: any) => ({
     state: eb.case().when("cancel_requested_at", "is not", null).then("cancelled").else(ok ? "done" : "failed").end(),
-    ended_at: new Date().toISOString(), results: JSON.stringify(r.results), summary: r.summary, sandbox_env: r.sandbox ? JSON.stringify(r.sandbox) : null,
-  })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN).returning("state"));
-  if (done) {
-    await taskEnded(db, [id]);
-    return { state: done.state as TaskState };
+    ended_at: at, results: JSON.stringify(r.results), summary: r.summary, sandbox_env: r.sandbox ? JSON.stringify(r.sandbox) : null,
+  })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN);
+  if (db.dialect === "postgres") {
+    // One statement: the end, the wake of the jobs parked on the task and the end's notifications, sent at its commit.
+    const k = q.k as any;
+    const wake = wakeJobsParts(db, [wakeKey.build(id)], at);
+    const stmt = k.with("t", (c: any) => update(c).returning(["id", "state", "step", "number", "patch", "repo", "head_sha"]))
+      .with("w", (c: any) => wake.update(c, (eb: any) => eb.exists(eb.selectFrom("t").select("t.id"))))
+      .selectFrom("t").select((eb: any) => ["t.id", "t.state", "t.step", "t.number", "t.patch", "t.repo", "t.head_sha", sql`pg_notify(${ENDED_CHANNEL}, ${String(id)})`.as("ended"), ...wake.notifies(eb, "w")]);
+    const [out] = await retryRows(db, () => q.batch([stmt], { rows: true }));
+    const t = out!.rows[0] as { id: unknown; state: string; step: string; number: unknown; patch: string | null; repo: string; head_sha: string } | undefined;
+    if (t) {
+      await endedByWrite(db, [{ id, repo: t.repo, number: t.number === null ? null : Number(t.number), head_sha: t.head_sha, step: t.step, patch: t.patch }]);
+      return { state: t.state as TaskState };
+    }
+  } else {
+    const done = await q.get(update(q.k).returning("state")) as { state: string } | undefined;
+    if (done) {
+      await taskEnded(db, [id]);
+      return { state: done.state as TaskState };
+    }
   }
   const now = await q.get(q.k.selectFrom("build_tasks").select(["state", "env_id"]).where("id", "=", id));
   if (!now) throw new TaskAccessError(404, "no such task");
