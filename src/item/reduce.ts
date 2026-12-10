@@ -221,8 +221,9 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   if (event.kind === "health-changed" && event.recovered) items.push(...(await d.itemsWithOpenQuestion(db, "cannot")));
   // An item also re-checked for another reason (a question's cause, new code, the red-main PR) takes the full step.
   for (const other of items.slice(keyed.length)) woken.delete(itemId(other));
-  // Each item once; a part (`rounds`) takes them in the order of their ids from where the earlier part got to, ROUND_SIZE at a
-  // time: `stop` is asked before each ROUND_SIZE items, and `after` moves past each item as its round's outcomes are read.
+  // Each item once; a part (`rounds`) takes them in the order of their ids from where the earlier part got to, and `after` moves
+  // past each item as its round's outcomes are read. A part with a deadline (`stop`) asks it before each item, so each item is a
+  // round of its own; without one, rounds of ROUND_SIZE items.
   const seen = new Set<string>();
   const todo = items.filter((item) => { const id = itemId(item); if (seen.has(id)) return false; seen.add(id); return true; });
   if (!rounds) {
@@ -241,9 +242,10 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   const order = todo.filter((item) => from === null || itemId(item) > from).sort((a, b) => (itemId(a) < itemId(b) ? -1 : itemId(a) > itemId(b) ? 1 : 0));
   const out: Reduced[] = [];
   let failures = 0;
-  for (let i = 0; i < order.length; i += ROUND_SIZE) {
+  const size = rounds.stop ? 1 : ROUND_SIZE;
+  for (let i = 0; i < order.length; i += size) {
     if (rounds.stop && (await rounds.stop())) return out;
-    const part = order.slice(i, i + ROUND_SIZE);
+    const part = order.slice(i, i + size);
     const done = await recheckSome(db, event, part, woken, d);
     for (const item of part) {
       const id = itemId(item);
