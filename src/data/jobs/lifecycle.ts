@@ -284,7 +284,9 @@ export async function openJobPulse(db: Db, row: PulseRow, o: { minMs: number }):
   const itemsBefore = row.resumes ? Number(row.items ?? 0) : 0, actedBefore = row.resumes ? Number(row.acted ?? 0) : 0;
   const claimedAt = row.started_at ?? nowIso();
   let pending: JobPatch = {};
-  let flags: JobFlags | null = null, flagsAt = 0;
+  // The claimed row's flags, when it carries them, are as fresh as a pulse read now.
+  let flags: JobFlags | null = row.cancel_requested_at !== undefined && row.error !== undefined ? { cancel_requested_at: row.cancel_requested_at, error: row.error, started_at: row.started_at ?? null } : null;
+  let flagsAt = flags ? Date.now() : 0;
   /** The job's item rows not written yet: each write takes one batch of them. */
   let rows: NewJobItem[] = [];
   // Pulses run one after another, so an older count never lands after a newer one.
