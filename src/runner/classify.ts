@@ -74,14 +74,16 @@ const WAIT_STEP_MS = 5_000;
 
 /**
  * Sleeps until `untilMs`, calling `show` at each step (progress lines are throttled); false when the job was cancelled meanwhile.
- * `current` reads the wait again at each step: the sleep ends when it is over (another call cleared it) and follows a change of its end.
+ * `current` reads the wait again at each step: the sleep ends when it is over (another call cleared it) and follows a change of its end,
+ * but ends as soon as the end reaches `sliceEnd` (the job's slice end), so the caller's own check ends the pass instead of the job sleeping past its slice.
  */
-async function sleepUntil(untilMs: number, cancelled: () => Promise<boolean>, show: () => Promise<void>, current: () => Promise<number | null>): Promise<boolean> {
+async function sleepUntil(untilMs: number, cancelled: () => Promise<boolean>, show: () => Promise<void>, current: () => Promise<number | null>, sliceEnd: number | null): Promise<boolean> {
   for (let left = untilMs - Date.now(); left > 0; left = untilMs - Date.now()) {
     if (await cancelled()) return false;
     const now = await current();
     if (now === null) break;
     untilMs = now;
+    if (sliceEnd !== null && untilMs >= sliceEnd) break;
     left = untilMs - Date.now();
     if (left <= 0) break;
     await show();
@@ -110,8 +112,8 @@ export async function jevPass(ctx: StepContext, run: string, todo: Item[], hashe
         break;
       }
       ctx.log(`${line}; waiting before the next chunk`);
-      if (!await sleepUntil(until, ctx.cancelled, () => ctx.progress(line), () => jevRateLimitedUntil(db))) break;
-      // Read again: a parallel call may have lengthened the wait.
+      if (!await sleepUntil(until, ctx.cancelled, () => ctx.progress(line), () => jevRateLimitedUntil(db), end)) break;
+      // Read again: a parallel call may have lengthened the wait, past the slice too (then the check above ends the pass).
       continue;
     }
     if (!await more()) break;
