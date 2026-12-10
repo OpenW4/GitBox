@@ -1333,11 +1333,24 @@ export async function labelBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o: 
   }
 }
 
-/** Approves one Actions run that waits for a maintainer's approval (a run from an outside contributor's PR). */
+/** GitHub's answer for a run that waits for no approval any more. */
+export const NOT_WAITING = /not waiting for approval/i;
+const NOT_WAITING_ANSWER = "not waiting for approval";
+
+/**
+ * Approves one Actions run that waits for a maintainer's approval (a run from an outside contributor's PR). GitHub's answer that the run
+ * waits for no approval is returned as GitHub gave it (a non-zero exit) and audited as an answered write, with `answer` in its details:
+ * asking again gets the same answer, so it is no failed write.
+ */
 export async function ghApproveRun(w: Writer, exec: Exec, g: Guarded<"approve-ci">, runId: number, details: Details = {}): Promise<ExecResult> {
   exec = await laneExec(w, g, exec);
-  return viaGh(w, idOf(w, g), exec, "ci-run-approve", refOf(g.repo, g.number), { ...details, run: runId },
-    ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${runId}/approve`], undefined, onceKey(runId));
+  const identity = idOf(w, g);
+  const notWaiting = (r: ExecResult): boolean => r.code !== 0 && NOT_WAITING.test(`${r.stderr} ${r.stdout}`);
+  return recorded(w, identity, "ci-run-approve", refOf(g.repo, g.number), { ...details, run: runId },
+    async () => exec("gh", ["api", "-X", "POST", `repos/${slugOf(g.repo)}/actions/runs/${runId}/approve`], await identity === "legacy" ? { inherit: true } : undefined),
+    (r) => (notWaiting(r) ? { answer: NOT_WAITING_ANSWER } : { url: urlOf(r.stdout) }),
+    (r) => (r.code === 0 || notWaiting(r) ? null : oneLine(r.stderr || r.stdout) || `exit code ${r.code}`),
+    { key: onceKey(runId), replay: (d) => (d.answer === NOT_WAITING_ANSWER ? { code: 1, stdout: "", stderr: NOT_WAITING_ANSWER } : ghReplay(d)) });
 }
 
 /**

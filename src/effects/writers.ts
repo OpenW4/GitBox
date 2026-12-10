@@ -14,7 +14,7 @@ import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
@@ -25,8 +25,8 @@ import { CI_RERUN_ID, ciRepos, rerunCi } from "../autoci/index.ts";
 import { readLive } from "../github/live.ts";
 import { loadItemRow } from "../data/item/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
-import { NOT_WAITING, NO_PERMISSION } from "../merge/ci-approval.ts";
+import { loadRunApprovals, notWaitingKey, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
+import { NO_PERMISSION } from "../merge/ci-approval.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -216,7 +216,11 @@ async function waitingRuns(db: Db, d: WriterDeps, item: ItemKey, head: string): 
   return { runs, failed: stored?.failed ?? {} };
 }
 
-/** Approves the fork's runs waiting at the head. A refusal of the identity is stored (RUNS_DENIED), which the facts read as `forkApprovalRefused`. */
+/**
+ * Approves the fork's runs waiting at the head. A refusal of the identity is stored (RUNS_DENIED), which the facts read as
+ * `forkApprovalRefused`. A run GitHub answered 'not waiting for approval' for gets its notWaitingKey mark, which keeps it from being
+ * approved again or counted as waiting at this head once a checks sync lists it again.
+ */
 async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const g = await guardCoreRuns(db, e.item, "approve-ci", e.head, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
@@ -225,10 +229,11 @@ async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: Ef
   const fails: Record<string, number> = { ...before };
   let denied = false, other: string | null = null;
   for (const run of runs) {
-    if (run.event !== "pull_request") { left.push(run); continue; }
+    if (run.event !== "pull_request" || notWaitingKey(run.id) in fails) { left.push(run); continue; }
     const r = await ghApproveRun({ db, login: ACTOR }, d.exec, g, run.id, { head: e.head, workflow: run.name, effect: row.id });
     const text = `${r.stderr} ${r.stdout}`;
-    if (r.code === 0 || NOT_WAITING.test(text)) done.push(run.id);
+    if (r.code === 0) done.push(run.id);
+    else if (NOT_WAITING.test(text)) { done.push(run.id); fails[notWaitingKey(run.id)] = 1; }
     else if (NO_PERMISSION.test(text)) { denied = true; left.push(run); }
     else { other = oneLine(text) || `exit code ${r.code}`; fails[String(run.id)] = (fails[String(run.id)] ?? 0) + 1; left.push(run); }
   }
