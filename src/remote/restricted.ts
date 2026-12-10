@@ -6,8 +6,10 @@
 // (a RestrictedCaller, src/dash/mcp/tokens.ts): the dashboard API, MCP and the command routes refuse it. It ends, with its posting
 // authorization, when its member removes it (removeRestricted), when the account's link goes or is replaced by another login's
 // (removeUnlinked), and when its server stops allowing it: no runner channel of the server left, or none of the roles the member held
-// when connecting still allowed (removeUnqualified, after every change of the allowed channels and roles and Discord's deletes). A
-// role the member loses in Discord itself is not seen: the gateway does not receive other members' updates.
+// when connecting still allowed (removeUnqualified, after every change of the allowed channels and roles and Discord's deletes). The
+// member's roles are read from Discord again every 15 minutes (src/discord/runner-connect.ts sweepRunnerMembers, with the user id
+// sealed on the credential): a member who left the server or lost every allowed role loses the runner then; a member Discord could
+// not be asked about keeps it until the next check.
 //
 // What it leases (claimRestricted): only calls marked restricted (`remote_calls.restricted`: the turns of a restricted review's run,
 // src/task/session.ts) that are bound to its login (forLogin), and their follow-ups in its own sessions, and only while the call's one

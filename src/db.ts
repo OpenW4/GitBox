@@ -793,6 +793,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // ends when the server stops allowing them (src/remote/restricted.ts removeUnqualified).
   ["mcp_tokens", "discord_guild", "TEXT"],
   ["mcp_tokens", "discord_roles", "TEXT"],
+  // A restricted Task Runner's Discord user id, sealed with the Discord key: the periodic member check reads the member's roles with it.
+  ["mcp_tokens", "discord_user_sealed", "TEXT"],
   // A channel where `/autocraft runner connect` and `setup` are allowed (a thread counts under its parent's).
   ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.

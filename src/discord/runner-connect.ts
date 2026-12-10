@@ -19,7 +19,9 @@ import type { Db } from "../db/index.ts";
 import { loadRunnerChannels, loadRunnerRoles } from "../data/discord/index.ts";
 import { approveRestrictedLogin, denyLogin, normalizeCode, pendingLogin, showCode } from "../remote/device-login.ts";
 import type { RestrictedHeld } from "../data/access/index.ts";
-import { removeRestricted } from "../remote/restricted.ts";
+import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
+import { listRestrictedMembers, setRestrictedRoles } from "../data/access/index.ts";
+import { exclusive } from "../async-seq.ts";
 import { ROUTES } from "../remote/protocol.ts";
 import { t } from "../i18n/index.ts";
 import { audit } from "./audit.ts";
@@ -27,6 +29,12 @@ import type { Call, Interactions } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
 import { plain } from "./reply.ts";
+
+/** How often the member check (sweepRunnerMembers) reads each restricted Task Runner's member from Discord. */
+const MEMBER_CHECK_MS = 15 * 60_000;
+
+/** What a restricted Task Runner's sealed Discord user id is bound to: the keyed hash stored beside it. */
+export const restrictedAad = (userHash: string): string => `mcp_tokens:restricted:${userHash}`;
 
 /** Code entries per Discord user within a minute, so a waiting login's code cannot be guessed by repeating the command. */
 const TRIES = { n: 5, ms: 60_000 };
@@ -66,7 +74,8 @@ export async function qualify(d: RunnerConnectDeps, call: Pick<Call, "interactio
     missing.push(base ? t("your GitHub account is not verified (verify at {url})", { url: `${base}${VERIFY_PATH}` }) : t("your GitHub account is not verified (verify on AutoCraft's /verify page)"));
   }
   if (missing.length) return { ok: false, line: t("Not allowed: {what}.", { what: missing.join("; ") }) };
-  return { ok: true, login: login!, userHash: keys.hash("author", call.userId), held: { guild: guildId!, roles: [...held] } };
+  const userHash = keys.hash("author", call.userId);
+  return { ok: true, login: login!, userHash, held: { guild: guildId!, roles: [...held], userSealed: keys.sealText(call.userId, restrictedAad(userHash)) } };
 }
 
 /** The steps of `setup` for a qualifying caller on `platform` (linux or macos), with the dashboard's address filled in. */
@@ -173,4 +182,53 @@ export function installRunnerCommands(ix: Interactions, d: RunnerConnectDeps): v
     if (gone.length) await audit(db, gone[0]!, "discord-runner-remove", gone[0]!, { by: "discord", user });
     await call.edit({ content: gone.length ? t("Removed your Task Runner and AutoCraft's authorization to post as you.") : t("You have no Task Runner connected.") });
   });
+}
+
+/** The one Discord read of the member check: a member's role ids, null when they are not a member of the server (404). */
+export type MemberRest = { memberRoles(guildId: string, userId: string): Promise<string[] | null> };
+
+/**
+ * The member check of the restricted Task Runners: reads each runner's member from Discord (one member at a time, which needs no
+ * privileged intent), stores the roles they hold now (none when they left the server), and ends every runner that no longer qualifies
+ * (src/remote/restricted.ts removeUnqualified: credential, helper row, posting authorization). A member Discord could not be asked
+ * about (an error, a rate limit, no answer) keeps their runner and stored roles until the next check. One read and one write.
+ */
+export async function sweepRunnerMembers(db: Db, keys: DiscordKeys, rest: MemberRest, log: (l: string) => void): Promise<string[]> {
+  const members = await listRestrictedMembers(db);
+  if (!members.length) return [];
+  const now: { id: number; roles: string[] }[] = [];
+  for (const m of members) {
+    const userId = keys.openText(m.userSealed, restrictedAad(m.discordUser));
+    if (!userId) continue;
+    try {
+      const roles = await rest.memberRoles(m.guild, userId);
+      const next = [...new Set(roles ?? [])].sort();
+      if (next.join(" ") !== [...m.roles].sort().join(" ")) now.push({ id: m.id, roles: next });
+    } catch (e) {
+      log(`discord: the member check of a restricted Task Runner could not ask Discord: ${(e as Error).message}`);
+    }
+  }
+  if (!now.length) return [];
+  return await db.write(async () => {
+    await setRestrictedRoles(db, now);
+    const gone = await removeUnqualified(db);
+    for (const login of gone) await audit(db, login, "discord-runner-remove", login, { by: "member-check" });
+    return gone;
+  });
+}
+
+/** Runs sweepRunnerMembers now and every MEMBER_CHECK_MS until `signal` aborts. */
+export function watchRunnerMembers(db: Db, keys: DiscordKeys, rest: MemberRest, log: (l: string) => void, signal: AbortSignal): void {
+  const sweep = exclusive(async () => {
+    try {
+      const gone = await sweepRunnerMembers(db, keys, rest, log);
+      if (gone.length) log(`discord: ended ${gone.length} restricted Task Runner${gone.length === 1 ? "" : "s"} whose member no longer qualifies`);
+    } catch (e) {
+      log(`discord: the member check of restricted Task Runners failed: ${(e as Error).message}`);
+    }
+  });
+  void sweep.skip();
+  const timer = setInterval(() => void sweep.skip(), MEMBER_CHECK_MS);
+  timer.unref();
+  signal.addEventListener("abort", () => clearInterval(timer), { once: true });
 }

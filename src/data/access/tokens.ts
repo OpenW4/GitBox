@@ -188,8 +188,11 @@ export async function loadRestrictedOf(db: Db, login: Login): Promise<{ id: numb
   return r ? { id: Number(r.id), discordUser: r.discord_user } : null;
 }
 
-/** The Discord server and the roles the member held there when they connected a restricted Task Runner (src/discord/runner-connect.ts). */
-export type RestrictedHeld = { guild: string; roles: readonly string[] };
+/**
+ * The Discord server and the roles the member held there when they connected a restricted Task Runner (src/discord/runner-connect.ts),
+ * and their user id sealed with the Discord key, which the periodic member check opens.
+ */
+export type RestrictedHeld = { guild: string; roles: readonly string[]; userSealed: string };
 
 /** approveRunnerLoginRestricted found the runner login no longer pending when it came to mark it: the whole approval is rolled back. */
 export class LoginNotPendingError extends Error {
@@ -216,7 +219,7 @@ export async function approveRunnerLoginRestricted(db: Db, login: Login, discord
     if (had) await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", had.id));
     const token = await q.get(q.k.insertInto("mcp_tokens").values({
       login, token_hash: r.secret_hash, label: r.label, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
-      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles),
+      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed,
     // A conflict target repeats a partial index's predicate as written there: a bound value does not match it.
     }).onConflict((oc) => oc.column("login").where("restricted", "=", kx.literal(1)).where("kind", "=", kx.literal("runner")).doNothing()).returning(TOKEN_COLS));
     if (!token) return "taken";
@@ -254,9 +257,29 @@ export async function revokeRestrictedUnlinked(db: Db, discordUser: string): Pro
   return rows.map((r) => ({ id: Number(r.id), login: r.login }));
 }
 
+/** A restricted runner credential as the periodic member check reads it. */
+export type RestrictedMember = { id: number; login: string; discordUser: string; guild: string; roles: string[]; userSealed: string };
+
+/** Every restricted runner credential with a server and a sealed Discord user id, for the periodic member check. One read. */
+export async function listRestrictedMembers(db: Db): Promise<RestrictedMember[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("mcp_tokens").select(["id", "login", "discord_user", "discord_guild", "discord_roles", "discord_user_sealed"])
+    .where("restricted", "=", 1).where("discord_user", "is not", null).where("discord_guild", "is not", null).where("discord_user_sealed", "is not", null));
+  return rows.map((r) => ({ id: Number(r.id), login: r.login, discordUser: r.discord_user!, guild: r.discord_guild!, roles: (r.discord_roles ?? "").split(" ").filter(Boolean), userSealed: r.discord_user_sealed! }));
+}
+
+/** Stores the roles the member holds now on their restricted runner credentials (by id); none for a member who left the server. */
+export async function setRestrictedRoles(db: Db, rows: readonly { id: number; roles: readonly string[] }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  await db.write(async () => {
+    for (const r of rows) await q.run(q.k.updateTable("mcp_tokens").set({ discord_roles: heldRoles(r.roles) }).where("id", "=", r.id).where("restricted", "=", 1));
+  });
+}
+
 /**
  * Deletes the restricted runner credentials whose Discord server no longer allows connecting one: no channel of the server allows
- * `/autocraft runner` any more, or none of the roles the member held when they connected is still an allowed role of the server. One
+ * `/autocraft runner` any more, or none of the roles the member holds (as stored at connect and by the member check) is still an allowed role of the server. One
  * statement; returns their ids and logins.
  */
 export async function revokeRestrictedUnqualified(db: Db): Promise<{ id: number; login: string }[]> {

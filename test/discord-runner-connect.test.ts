@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
 import { Interactions, type Interaction } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
-import { installRunnerCommands } from "../src/discord/runner-connect.ts";
+import { installRunnerCommands, sweepRunnerMembers } from "../src/discord/runner-connect.ts";
 import type { CommandDef, DiscordRest, EditBody, MessageBody } from "../src/discord/rest.ts";
 import { linkProven } from "../src/data/access/index.ts";
 import { changeRunnerRole, markRunner } from "../src/data/discord/index.ts";
@@ -189,5 +189,21 @@ test("an expired restricted runner makes room for a new one", async () => {
 test("a server whose operator turns off its last runner channel ends the restricted runners connected there", async () => {
   assert.equal((await restricted()).length, 1, "the runner of the test before");
   await putChannel(db, { user: { login: "op", role: "operator" }, json: { channelId: "dev", runner: false } } as never);
+  assert.deepEqual(await restricted(), []);
+});
+
+test("the member check ends a runner whose member lost every allowed role, and keeps it while Discord cannot be asked", async () => {
+  await markRunner(db, "dev", true);
+  const { code } = await waiting();
+  await runner("connect", "u1", { roles: [SENIOR], code: showCode(code) });
+  assert.match(await press(buttonOf("Approve"), "u1"), /^Connected/);
+  const asked: string[] = [];
+  const failing = { memberRoles: async (_g: string, user: string) => { asked.push(user); throw new Error("HTTP 503"); } };
+  assert.deepEqual(await sweepRunnerMembers(db, keys, failing, () => {}), []);
+  assert.deepEqual(asked, ["u1"], "the member is read by their own Discord user id");
+  assert.equal((await restricted()).length, 1, "kept while Discord cannot be asked");
+
+  const lost = { memberRoles: async () => [OTHER] };
+  assert.deepEqual(await sweepRunnerMembers(db, keys, lost, () => {}), ["olli"]);
   assert.deepEqual(await restricted(), []);
 });

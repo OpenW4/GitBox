@@ -21,7 +21,7 @@ import { addFilingRepo, filingReposWithMode, FilingRepoError, offerState, remove
 import { forgetLink } from "./links.ts";
 import { Search } from "./search.ts";
 import { installAccountCommands } from "./commands.ts";
-import { installRunnerCommands } from "./runner-connect.ts";
+import { installRunnerCommands, watchRunnerMembers } from "./runner-connect.ts";
 import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
 import { Alerts, installAlertCommands } from "./alerts.ts";
 import { installSearchCommands } from "./search-commands.ts";
@@ -152,6 +152,7 @@ export async function startDiscord(db: Db, signal: AbortSignal, log: (l: string)
   installRolePanel(interactions, { db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null });
   watchRolePanel(db, rest, log, signal);
   watchRoleGrants(db, keys, rest, log, signal);
+  watchRunnerMembers(db, keys, rest, log, signal);
   const results = new ThreadResults({ db, keys, rest, log });
   results.start(signal);
   const review = new ReviewChannel({ db, keys, rest, log, baseUrl: envVar("BASE_URL") ?? null, followed: () => void results.sync() });
