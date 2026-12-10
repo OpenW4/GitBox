@@ -1124,7 +1124,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
-    volumes.push({ name: `src-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } }, { name: `tmp-${i}`, emptyDir: { sizeLimit: "2Gi" } });
+    // /tmp gets the step's ephemeral limit, as /src does: compilers and build scripts write large temporary
+    // files there (a clippy run of artcraft-services passed 2Gi), and the pod's total limit still bounds both.
+    volumes.push({ name: `src-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } }, { name: `tmp-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } });
     // A step at the CI paths works in the runner's checkout path; /src is the same directory, for scripts that name it.
     const mounts: object[] = [
       { name: "work", mountPath: "/pristine", subPath: "src", readOnly: true },
