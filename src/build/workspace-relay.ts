@@ -544,6 +544,9 @@ export class WorkspaceServer {
     // Served once its LISTEN is in effect too: a call queued before then sent its wake to nobody.
     s.#sub = db.listen(CALL_CHANNEL, (p) => { if (p === null || p === String(ws.id)) void s.serve().catch(() => s.onMissed?.()); },
       { onListening: (on) => { if (on) void s.serve().catch(() => s.onMissed?.()); } });
+    // The channel may be listened on in this process already (another server, the runner's own listening): its LISTEN is in
+    // effect and no listening change follows, but a call queued before this subscription sent its wake before the handler existed.
+    if (s.#sub?.listening()) void s.serve().catch(() => s.onMissed?.());
     return s;
   }
 

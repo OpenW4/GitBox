@@ -473,6 +473,40 @@ test("a call of the job that ends while the park waits for its row lock is not l
   await s.t.close();
 });
 
+test("a build task that ends while a park holds its row wakes the job the park left waiting on it", { skip: needsPg }, async () => {
+  const s = await setup(true);
+  const { createEnv, hello } = await import("../src/build/envs.ts");
+  const { claim, createTaskSet, finishTask, startTask } = await import("../src/build/tasks.ts");
+  const { putRepos } = await import("./helpers/repos.ts");
+  const caps = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["node-24"] };
+  await s.db.run(s.db.k.insertInto("tracked_repos").values({ name: item.repo, pipeline: 1 }).onConflict((oc) => oc.column("name").doNothing()));
+  await putRepos(s.db, { name: item.repo, visibility: "public" });
+  await createEnv(s.db, { id: "env", label: "env", kind: "local-sandbox", slots: 1 }, "op");
+  await hello(s.db, "env", { version: "1.0", capabilities: caps, slots: 1 });
+  const [id] = await createTaskSet(s.db, [{ step: "verify", repo: item.repo, headSha: HEAD, plan: [{ name: "t", cmd: ["true"], network: "none" as const, timeoutSec: 10 }] }]);
+  assert.equal((await claim(s.db, "env", 1)).tasks.length, 1);
+  await startTask(s.db, "env", id!);
+  // Another connection parks the job: it reads the task's row for share, as a park does, and leaves the job waiting on it.
+  const other = await s.t.open({ app: true });
+  let release!: () => void, holding!: () => void;
+  const held = new Promise<void>((r) => { release = r; }), locked = new Promise<void>((r) => { holding = r; });
+  const parking = other.write(async () => {
+    await other.all(other.k.selectFrom("build_tasks").select("id").where("id", "=", id!).forShare());
+    await other.run(other.k.updateTable("jobs").set({ state: "waiting", wake_key: `|build:${id}|`, wake_at: new Date(Date.now() + 3600_000).toISOString(), pid: null }).where("id", "=", s.jobId));
+    holding();
+    await held;
+  });
+  await locked;
+  const finishing = finishTask(s.db, "env", id!, { results: [{ step: "t", exitCode: 0, durationMs: 1, timedOut: false }], summary: "ok" });
+  await sleep(300);
+  release();
+  await parking;
+  assert.equal((await finishing).state, "done");
+  assert.equal((await s.job()).state, "queued", "the end woke the job the park left waiting");
+  await other.close();
+  await s.t.close();
+});
+
 test("the runner tick wakes a parked job whose time came, and only that one", async () => {
   const s = await setup(true);
   const now = new Date().toISOString();

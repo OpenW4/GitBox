@@ -1049,7 +1049,9 @@ export type Outcome =
  * What an await serves while its call is leased: the tool calls of its workspace. `tools`: whether those tool calls reach the
  * await's workspace server by their own wake now (WorkspaceServer.listening); while one does not, the call is polled. `parks`:
  * the await parks its job at a read of the call while a Task Runner runs it (the pool's host serves its tools), so such a
- * call is read as often as a queued one and parks about PARK_AFTER_MS into its wait (src/runner/park.ts).
+ * call is read as often as a queued one and parks about PARK_AFTER_MS into its wait (src/runner/park.ts). `missed`: the next read
+ * serves every queued tool call of the workspace, also one its listening server may take on its wake: the call's first read, the
+ * read after its server starts to listen (a wake sent before that reached nobody), and after a failed serve.
  */
 type Held = { workspaceId: number | null; tools?: () => boolean; parks?: boolean; missed?: boolean };
 
@@ -1124,7 +1126,7 @@ class CallPoller {
     const off = onWake(this.#db, [wakeKey.call(id)], () => this.wake(id));
     // Subscribed before its first read: a call on its wakes now misses none, and is read at its first wait.
     const on = wakeListening(this.#db) && (o.tools?.() ?? true);
-    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), off, on });
+    this.#held.set(id, { n: 1, workspaceId: o.workspaceId ?? null, ...(o.tools && { tools: o.tools }), ...(o.parks && { parks: true }), missed: true, off, on });
   }
   /** A tool call of call `id`'s workspace its server missed (a failed serve): the call's next read, at once, serves it. */
   missed(id: number): void {
@@ -1220,7 +1222,10 @@ class CallPoller {
     // or a tool call's, may have been missed before, so it is read once more.
     for (const [id, h] of this.#held) {
       const on = this.#onWakes(id, listening);
-      if (on && !h.on) this.#woken.add(id);
+      if (on && !h.on) {
+        this.#woken.add(id);
+        h.missed = true;
+      }
       h.on = on;
     }
     // The calls read on their wakes whose read is not due stay waiting.
@@ -1258,17 +1263,19 @@ class CallPoller {
       // A server that listens takes its tool calls on their wake, so only those its wake missed are served from here: a failed serve
       // (onMissed), or a call still queued past UNTAKEN_TOOL_CALL_MS.
       const untakenBefore = new Date(now - UNTAKEN_TOOL_CALL_MS).toISOString();
+      const full = new Set<number>();
       const workspaces = ids.flatMap((id) => {
         const h = this.#held.get(id);
         if (h?.workspaceId == null) return [];
-        const missed = h.missed === true;
-        h.missed = false;
-        return [{ callId: id, workspaceId: h.workspaceId, ...(!missed && listening && h.tools?.() && { queuedBefore: untakenBefore }) }];
+        if (h.missed === true) full.add(id);
+        return [{ callId: id, workspaceId: h.workspaceId, ...(!full.has(id) && listening && h.tools?.() && { queuedBefore: untakenBefore }) }];
       });
       // The counters are read in the same statement as the polls, so a write after them moves the counters; none for calls read on their wakes.
       const [stamp, polls, tools] = await db.together(() => Promise.all([
         polled.length ? this.#stampOf() : Promise.resolve(""), runners.loadCallPolls(db, ids, now), loadQueuedWorkspaces(db, workspaces),
       ]));
+      // Cleared once the read went through: a failed read keeps the next one whole.
+      for (const id of full) { const h = this.#held.get(id); if (h) h.missed = false; }
       // A done call's poll carries the reply this wave takes, so it is never served again from here.
       for (const id of ids) {
         const poll = polls.get(id)!;
@@ -1485,7 +1492,8 @@ async function pollCall(db: Db, id: number, opts: AwaitOptions, ws: WorkspaceSer
         }
       }
     }
-    if (r.state === "leased" && ws && poll.tools) await ws.serve();
+    // A serve that fails (also one this joined, started by a wake) is made good at the call's next read.
+    if (r.state === "leased" && ws && poll.tools) await ws.serve().catch(() => poller.missed(id));
     // A running call needs nothing of this process when the pool's host serves its tools: its end, or its lease's loss, wakes the job.
     if (r.state === "leased" && !ws && opts.park) await opts.park(Infinity, true);
     if (r.progress !== null && r.progress !== lastProgress) {
