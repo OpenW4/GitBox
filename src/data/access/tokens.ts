@@ -176,32 +176,52 @@ export async function loadRestrictedCaller(db: Db, hash: string): Promise<Restri
   return { id: Number(row.id), login: row.login, discordUser: row.discord_user, expiresAt: row.expires_at };
 }
 
-/** The live restricted runner credential of a login, or null. One per login (approveRestrictedLogin). */
+/**
+ * The live restricted runner credential of a login while the Discord account that connected it is still linked to the login (as
+ * loadRestrictedCaller reads it), or null. One per login (approveRunnerLoginRestricted).
+ */
 export async function loadRestrictedOf(db: Db, login: Login): Promise<{ id: number; discordUser: string | null } | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("mcp_tokens").select(["id", "discord_user"]).where("login", "=", login).where("kind", "=", "runner")
-    .where("restricted", "=", 1).where("expires_at", ">", iso(Date.now())).orderBy("id", "desc").limit(1));
+  const r = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("main.discord_links as l", "l.user_hash", "t.discord_user").select(["t.id", "t.discord_user"])
+    .where("t.login", "=", login).where("t.kind", "=", "runner").where("t.restricted", "=", 1).where("t.expires_at", ">", iso(Date.now()))
+    .where((eb) => kx.ciEq(db, "l.login", "t.login")).orderBy("t.id", "desc").limit(1));
   return r ? { id: Number(r.id), discordUser: r.discord_user } : null;
 }
 
+/** The Discord server and the roles the member held there when they connected a restricted Task Runner (src/discord/runner-connect.ts). */
+export type RestrictedHeld = { guild: string; roles: readonly string[] };
+
+/** approveRunnerLoginRestricted found the runner login no longer pending when it came to mark it: the whole approval is rolled back. */
+export class LoginNotPendingError extends Error {
+  constructor() { super("the runner login is no longer waiting for approval"); }
+}
+
+/** Space-separated with a space at each end, so one role id is matched as ` <id> ` (revokeRestrictedUnqualified). */
+const heldRoles = (roles: readonly string[]): string => ` ${[...new Set(roles)].join(" ")} `;
+
 /**
  * Atomic: approves the pending runner login of `code` as `login`'s restricted runner credential, with no agent, answering or command
- * scope whatever the runner asked for, bound to the Discord user (keyed hash) who approved it. One write. Null when no such login is
- * pending; "taken" when the login already has a live restricted runner (nothing written).
+ * scope whatever the runner asked for, bound to the Discord user (keyed hash) who approved it and the server and roles they held
+ * (`held`). Null when no such login is pending; "taken" when the login already has a live restricted runner (a unique index keeps it
+ * to one per login; an expired one is deleted to make room). Throws LoginNotPendingError when the login stopped waiting meanwhile
+ * (another approval or a denial), which rolls the approval back.
  */
-export async function approveRunnerLoginRestricted(db: Db, login: Login, discordUser: string, code: string, nowMs: number): Promise<{ token: McpTokenRow; machine: string | null; helperVersion: string | null } | "taken" | null> {
+export async function approveRunnerLoginRestricted(db: Db, login: Login, discordUser: string, held: RestrictedHeld, code: string, nowMs: number): Promise<{ token: McpTokenRow; machine: string | null; helperVersion: string | null } | "taken" | null> {
   const q = queryDb(db);
   return await db.write(async () => {
     const r = await loadPendingLogin(db, code, nowMs);
     if (!r) return null;
-    const live = await q.get(q.k.selectFrom("mcp_tokens").select("id").where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 1).where("expires_at", ">", iso(nowMs)));
-    if (live) return "taken";
+    const had = await q.get(q.k.selectFrom("mcp_tokens").select(["id", "expires_at"]).where("login", "=", login).where("kind", "=", "runner").where("restricted", "=", 1));
+    if (had && had.expires_at > iso(nowMs)) return "taken";
+    if (had) await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", had.id));
     const token = await q.get(q.k.insertInto("mcp_tokens").values({
       login, token_hash: r.secret_hash, label: r.label, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
-      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, discord_user: discordUser,
-    }).returning(TOKEN_COLS));
-    if (!token) return null;
-    await q.run(q.k.updateTable("runner_logins").set({ state: "approved", login, token_id: token.id }).where("id", "=", r.id));
+      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles),
+    // A conflict target repeats a partial index's predicate as written there: a bound value does not match it.
+    }).onConflict((oc) => oc.column("login").where("restricted", "=", kx.literal(1)).where("kind", "=", kx.literal("runner")).doNothing()).returning(TOKEN_COLS));
+    if (!token) return "taken";
+    const marked = await q.get(q.k.updateTable("runner_logins").set({ state: "approved", login, token_id: token.id }).where("id", "=", r.id).where("state", "=", "pending").returning("id"));
+    if (!marked) throw new LoginNotPendingError();
     return { token, machine: r.machine, helperVersion: r.helper_version };
   });
 }
@@ -218,6 +238,35 @@ export async function loadRestrictedLoginOf(db: Db, discordUser: string): Promis
 export async function revokeRestrictedOf(db: Db, discordUser: string): Promise<{ id: number; login: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.deleteFrom("mcp_tokens").where("discord_user", "=", discordUser).where("restricted", "=", 1).returning(["id", "login"]));
+  return rows.map((r) => ({ id: Number(r.id), login: r.login }));
+}
+
+/**
+ * Deletes the restricted runner credentials the Discord user (keyed hash) connected whose login the account is no longer linked to
+ * (the link went, or now names another login); returns their ids and logins.
+ */
+export async function revokeRestrictedUnlinked(db: Db, discordUser: string): Promise<{ id: number; login: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.deleteFrom("mcp_tokens").where("discord_user", "=", discordUser).where("restricted", "=", 1)
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.discord_links as l").select(eb.lit(1).as("one"))
+      .whereRef("l.user_hash", "=", "mcp_tokens.discord_user").where(kx.ciEq(db, "l.login", "mcp_tokens.login")))))
+    .returning(["id", "login"]));
+  return rows.map((r) => ({ id: Number(r.id), login: r.login }));
+}
+
+/**
+ * Deletes the restricted runner credentials whose Discord server no longer allows connecting one: no channel of the server allows
+ * `/autocraft runner` any more, or none of the roles the member held when they connected is still an allowed role of the server. One
+ * statement; returns their ids and logins.
+ */
+export async function revokeRestrictedUnqualified(db: Db): Promise<{ id: number; login: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.deleteFrom("mcp_tokens").where("restricted", "=", 1).where((eb) => eb.or([
+    eb("discord_guild", "is", null),
+    eb.not(eb.exists(eb.selectFrom("main.discord_channels as c").select(eb.lit(1).as("one")).whereRef("c.guild_id", "=", "mcp_tokens.discord_guild").where("c.runner", "=", 1))),
+    eb.not(eb.exists(eb.selectFrom("main.discord_runner_roles as r").select(eb.lit(1).as("one")).whereRef("r.guild_id", "=", "mcp_tokens.discord_guild")
+      .where(kx.like(db, "mcp_tokens.discord_roles", kx.concat(kx.concat(eb.val("% "), "r.role_id"), eb.val(" %")))))),
+  ])).returning(["id", "login"]));
   return rows.map((r) => ({ id: Number(r.id), login: r.login }));
 }
 

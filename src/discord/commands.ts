@@ -7,7 +7,7 @@ import type { Call, Interactions } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { forgetReporter } from "./file-issue.ts";
 import { forgetVerifyRows } from "../data/discord/index.ts";
-import { removeRestricted } from "../remote/restricted.ts";
+import { removeRestricted, removeUnlinked } from "../remote/restricted.ts";
 import { forgetLink, loginOf, mayCommand, redeemLinkCode } from "./links.ts";
 import { t } from "../i18n/index.ts";
 import type { ReadDeps } from "../commands/read.ts";
@@ -211,7 +211,9 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     if (!code) return void (await call.edit({ content: "Link needs the option code." }));
     const login = await redeemLinkCode(db, keys, code, call.userId);
     if (!login) return void (await call.edit({ content: "That code is not valid, was already used, or has expired." }));
-    await audit(db, login, "discord-link", login);
+    // A restricted Task Runner the account connected for another login ends with that login's link.
+    const runners = await removeUnlinked(db, keys.hash("author", call.userId));
+    await audit(db, login, "discord-link", login, runners.length ? { runners: runners.length } : undefined);
     await call.edit({ content: `Linked to ${plain(login)}` });
   });
   ix.command("autocraft account unlink", null, async (call) => {
