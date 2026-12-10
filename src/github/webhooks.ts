@@ -15,7 +15,7 @@ import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { listItems, loadStoredComment, loadStoredUpdates, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
-import { activeBatchRepos, clearRunDenials } from "../data/merge/index.ts";
+import { activeBatchRepos, clearRunDenials, wakeMergeLane } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
 import { enqueueJobs } from "../data/jobs/index.ts";
 
@@ -120,14 +120,16 @@ const isoS = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 const CORE_USER = "core";
 
 /**
- * A push to the default branch of a repo with a merge queue or cars in flight: a `merge` job now, so its merge pass sees the new
- * head (an outside push rebuilds the train on it, the train's own landing is confirmed) without waiting for the queue poll. A job
- * already queued takes it. A failure is logged; the queue poll is the backstop.
+ * A push to the default branch of a repo with a merge queue or cars in flight, or a check suite that completed in a repo with cars
+ * in flight (`carsOnly`): the repo's merge lane is due now and a `merge` job is queued, so its merge pass sees the new head (an
+ * outside push rebuilds the train on it, the train's own landing is confirmed) or the car's CI without waiting for the queue poll.
+ * A job already queued takes it. A failure is logged; the queue poll is the backstop.
  */
-async function wakeMergePass(db: Db, repo: string): Promise<void> {
+async function wakeMergePass(db: Db, repo: string, o: { carsOnly?: boolean } = {}): Promise<void> {
   try {
-    const [queued, cars] = await Promise.all([mergeQueueRepos(db), activeBatchRepos(db)]);
+    const [queued, cars] = await Promise.all([o.carsOnly ? Promise.resolve<string[]>([]) : mergeQueueRepos(db), activeBatchRepos(db)]);
     if (!queued.includes(repo) && !cars.includes(repo)) return;
+    await wakeMergeLane(db, repo, new Date().toISOString());
     await enqueueJobs(db, [{ step: "merge", params: {}, repo: null, by: CORE_USER }]);
   } catch (e) {
     console.log(`webhook push in ${repo}: merge pass not woken: ${String((e as Error)?.message ?? e).slice(0, 200)}`);
@@ -173,6 +175,7 @@ export async function queueDelivery(db: Db, event: string, payload: unknown, now
   }
   if (touchesDefaultBranch(event, p)) await saveSyncState(db, { main_ci_polled_at: null });
   if (event === "push" && touchesDefaultBranch(event, p)) await wakeMergePass(db, repo);
+  else if (event === "check_suite" && p.action === "completed") await wakeMergePass(db, repo, { carsOnly: true });
   let numbers = await itemNumbers(db, repo, event, p);
   if (numbers.length === 1 && await holdsOwnChange(db, repo, numbers[0]!, event, p, appSlug)) numbers = [];
   if (!numbers.length) return 0;

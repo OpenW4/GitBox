@@ -2070,6 +2070,18 @@ export interface MergeHolds {
   held_at: string;
 }
 
+export interface MergeLanes {
+  repo: string;
+  due_at: string | null;
+  waited_from: string | null;
+  holder_job: number | null;
+  holder_epoch: number | null;
+  lease_until: string | null;
+  claimed_at: string | null;
+  passed_at: string | null;
+  pass_ms: number | null;
+}
+
 export interface MergeOdds {
   stage: string;
   n: number;
@@ -2089,6 +2101,7 @@ export interface MergeRepoState {
   outside_sha: string | null;
   outside_at: string | null;
   outside_first: string | null;
+  train_marks: string | null;
 }
 
 export interface MergeState {
@@ -3733,6 +3746,7 @@ export interface DB {
   merge_checks: MergeChecks;
   merge_ejections: MergeEjections;
   merge_holds: MergeHolds;
+  merge_lanes: MergeLanes;
   merge_odds: MergeOdds;
   merge_repo_state: MergeRepoState;
   merge_state: MergeState;
@@ -4006,6 +4020,7 @@ export interface DB {
   "main.merge_checks": MergeChecks;
   "main.merge_ejections": MergeEjections;
   "main.merge_holds": MergeHolds;
+  "main.merge_lanes": MergeLanes;
   "main.merge_odds": MergeOdds;
   "main.merge_repo_state": MergeRepoState;
   "main.merge_state": MergeState;
@@ -4283,8 +4298,9 @@ export const COLUMNS = {
   merge_checks: ["repo", "number", "head", "check_id", "status", "text", "final", "updated_at"],
   merge_ejections: ["id", "repo", "number", "head", "batch_id", "at", "source", "reason", "outcome"],
   merge_holds: ["repo", "number", "held_by", "held_at"],
+  merge_lanes: ["repo", "due_at", "waited_from", "holder_job", "holder_epoch", "lease_until", "claimed_at", "passed_at", "pass_ms"],
   merge_odds: ["stage", "n", "merged", "computed_at"],
-  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at", "outside_sha", "outside_at", "outside_first"],
+  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at", "outside_sha", "outside_at", "outside_first", "train_marks"],
   merge_state: ["repo", "number", "head", "since", "reads", "rereads", "stuck"],
   merges: ["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "reason", "ci", "mergeable"],
   model_checks: ["id", "run_id", "step", "repo", "number", "head", "command", "crate", "test_name", "task_id", "outcome", "started_at", "ended_at"],
