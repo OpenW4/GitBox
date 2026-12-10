@@ -8,7 +8,7 @@ import { addAudit } from "../control/index.ts";
 import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
 import { sql } from "kysely";
-import { wakeJobsParts, wakeKey } from "../jobs/index.ts";
+import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { ENDED_CHANNEL, endedByWrite, taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
 import { loadCancelIds, loadCloneSources, loadTasks } from "./tasks-load.ts";
@@ -262,15 +262,20 @@ export async function finishTask(db: Db, envId: string, id: number, r: { results
     ended_at: at, results: JSON.stringify(r.results), summary: r.summary, sandbox_env: r.sandbox ? JSON.stringify(r.sandbox) : null,
   })).where("id", "=", id).where("env_id", "=", envId).where("state", "in", OPEN);
   if (db.dialect === "postgres") {
-    // One statement: the end, the wake of the jobs parked on the task and the end's notifications, sent at its commit.
+    // The end and its notification in one statement. The parked jobs' wake follows as a statement of its own, after the commit: a
+    // park that held the task's row for share commits its waiting job before the end goes through, and a statement that started
+    // with the end would not see that job. A failed wake is logged; the parked job's own deadline wakes it.
     const k = q.k as any;
-    const wake = wakeJobsParts(db, [wakeKey.build(id)], at);
     const stmt = k.with("t", (c: any) => update(c).returning(["id", "state", "step", "number", "patch", "repo", "head_sha"]))
-      .with("w", (c: any) => wake.update(c, (eb: any) => eb.exists(eb.selectFrom("t").select("t.id"))))
-      .selectFrom("t").select((eb: any) => ["t.id", "t.state", "t.step", "t.number", "t.patch", "t.repo", "t.head_sha", sql`pg_notify(${ENDED_CHANNEL}, ${String(id)})`.as("ended"), ...wake.notifies(eb, "w")]);
+      .selectFrom("t").select(["t.id", "t.state", "t.step", "t.number", "t.patch", "t.repo", "t.head_sha", sql`pg_notify(${ENDED_CHANNEL}, ${String(id)})`.as("ended")]);
     const [out] = await retryRows(db, () => q.batch([stmt], { rows: true }));
     const t = out!.rows[0] as { id: unknown; state: string; step: string; number: unknown; patch: string | null; repo: string; head_sha: string } | undefined;
     if (t) {
+      const wake = async (): Promise<void> => {
+        await wakeJobs(db, [wakeKey.build(id)]).catch((e: unknown) => console.error(`build: the jobs parked on task ${id} were not woken: ${e instanceof Error ? e.message : String(e)}`));
+      };
+      if (db.inTransaction("write")) db.afterCommit(wake);
+      else await wake();
       await endedByWrite(db, [{ id, repo: t.repo, number: t.number === null ? null : Number(t.number), head_sha: t.head_sha, step: t.step, patch: t.patch }]);
       return { state: t.state as TaskState };
     }

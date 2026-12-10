@@ -12,8 +12,8 @@ import { putRepos } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
 
-/** Round trips one finish costs on Postgres. */
-const TRIPS = 1;
+/** Round trips one finish costs on Postgres: the end with its notification, then the wake of the jobs parked on the task. */
+const TRIPS = 2;
 const SHA = "a".repeat(40);
 const CAPS = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["node-24"] };
 /** The most step results a finish may carry. */

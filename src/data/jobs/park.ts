@@ -188,26 +188,6 @@ export async function notifyWakes(db: Db, keys: readonly string[]): Promise<void
 }
 
 /**
- * wakeJobs as parts of a caller's own statement (Postgres), for a write that ends the rows `keys` name and wakes their jobs in the same
- * round trip: `update`, the update of the parked jobs, for a data-modifying CTE (it returns `dispatched_at`; `guard` adds the
- * caller's condition, such as its own CTE having changed a row), and `notifies(cte)`, the select-list expressions that send the keys
- * on WAKE_CHANNEL and, when the CTE named `cte` woke a dispatched job, JOBS_READY_CHANNEL, delivered at the commit. At most
- * kx.BATCH_ROWS keys.
- */
-export function wakeJobsParts(db: Db, keys: readonly string[], at: string): { update: (k: any, guard?: (eb: kx.AnyEb) => any) => any; notifies: (eb: kx.AnyEb, cte: string) => unknown[] } {
-  const list = [...new Set(keys)].filter((k) => KEY.test(k)).slice(0, kx.BATCH_ROWS);
-  return {
-    update: (k, guard) => k.updateTable("jobs").set(woken(at)).where("state", "=", "waiting")
-      .where((eb: kx.AnyEb) => eb.or(list.map((key) => kx.like(db, "wake_key", eb.val(`%|${key}|%`)))))
-      .$if(!!guard, (b: any) => b.where(guard!)).returning("dispatched_at"),
-    notifies: (eb, cte) => [
-      ...kx.pgNotifies(WAKE_CHANNEL, wakePayloads(list)),
-      (eb as any).selectFrom(cte).select(kx.pgNotify(JOBS_READY_CHANNEL).as("n")).where(`${cte}.dispatched_at`, "is not", null).limit(1).as("ready"),
-    ],
-  };
-}
-
-/**
  * wakeJobs as writes deferred in the open pipelined write (QueryDb.defer, Postgres): each a statement of its own, sent after the
  * statements queued before it; a dispatched job's NOTIFY goes from the statement itself (pg_notify, delivered at the commit as
  * Db.notify's is). The woken count is not known when it returns.
