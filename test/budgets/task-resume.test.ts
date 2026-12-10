@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { allocation } from "../../src/agents/call.ts";
+import { allocation, setCallContext } from "../../src/agents/call.ts";
 import { claimCall, STEER_HELPER, submitCall } from "../../src/remote/calls.ts";
 import { PROTOCOL_VERSION } from "../../src/remote/protocol.ts";
 import { saveSettings } from "../../src/data/control/settings.ts";
@@ -60,9 +60,13 @@ const inputs: SessionDeps["inputs"] = {
   reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, consumers: async () => [],
 };
 
-/** Runs `fn` as job `jobId`'s run that its host is stopping: every wait parks at its first look. Returns what it threw. */
+/**
+ * Runs `fn` as job `jobId`'s run that its host is stopping: every wait parks at its first look. Returns what it threw. The run's
+ * calls carry the job, as a job's do, so its park waits on all of them (parkJob), whichever pass parked first.
+ */
 const parked = (db: Db, jobId: number, waits: number, fn: () => Promise<unknown>): Promise<ParkedError> =>
   new JobScope(jobId, () => {}).run(async () => {
+    setCallContext({ jobId, step: "task", stage: 0, cancelled: async () => false });
     stopParking();
     const e = await withParking({ db, jobId, waits }, fn).then(() => null, (x: unknown) => x);
     assert.ok(e instanceof ParkedError, `the run parked: ${String(e)}`);
