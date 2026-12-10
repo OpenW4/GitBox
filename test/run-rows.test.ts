@@ -1,10 +1,12 @@
 // A task run's kept rows (src/task/run-rows.ts): a wake reads the run's rows in one statement and serves each once; a later wake of
 // the same run in the same process skips the environments, repo and item while their counters stand, and reads them again after a
 // write to their tables; calls are read on every wake; inside a write transaction every part is read; the steer record a stop
-// check read is the one the turn's steering gets, and a write to it is seen at the next look.
+// check read is the one the turn's steering gets, and a write to it is seen at the next look; a wake with the run's try reads its
+// history (runs, earlier tries, earlier tasks of the item's live sessions) in the same statement, as separate reads give it.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { bindTaskSession, insertRun, insertSession, insertTask, moveTask, noteRun, readRunRows, saveSteerRecord } from "../src/data/task/index.ts";
+import { bindTaskSession, endRun, insertRun, insertSession, insertTask, moveTask, noteRun, readRunRows, saveSteerRecord } from "../src/data/task/index.ts";
+import { sessionInput } from "../src/task/session.ts";
 import { RunRows } from "../src/task/run-rows.ts";
 import type { ReviewSteer } from "../src/task/contract.ts";
 import { T0, T1, world, type World } from "./world-db.ts";
@@ -119,4 +121,38 @@ test("the steer record is read at each read of the steering, so a write after a 
   await rows.taskState();
   assert.ok(await saveSteerRecord(s.db, s.run.id, { ...record, at: 2 }));
   assert.equal((await rows.steerRecord())?.at, 2);
+});
+
+test("a wake with the run's try reads its history in the same statement: the note it gives is the one separate reads give", async () => {
+  const s = await setup();
+  const db = s.db;
+  // A pushing session with an ended task, and two earlier runs of this task: a try that failed, and an infra end, which is no try.
+  const push = await insertSession(db, { item, form: "push", workspaceId: null, head: HEAD, lastCallId: null, startedAt: T1 });
+  const done = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, T1);
+  await bindTaskSession(db, done.id, push.id);
+  await moveTask(db, done.id, ["queued"], { state: "done", at: T1, outcome: "replied", result: { summary: "Looked at it." } });
+  const failed = await insertRun(db, { taskId: s.task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: T1 });
+  await endRun(db, failed.id, { end: "outcome", outcome: "failed", why: "the tests failed" }, { at: T1 });
+  const infra = await insertRun(db, { taskId: s.task.id, try: 2, runner: null, callId: null, workspaceId: null, claimedAt: T1 });
+  await endRun(db, infra.id, { end: "infra", layer: "runner", error: "gone" }, { at: T1 });
+  const run = { ...s.run, try: 2 };
+  const rows = new RunRows(db, s.task.id, s.run.id);
+  const { stats } = await db.meter(() => rows.wake({ item, callId: null, workspaceId: null, try: run.try }));
+  assert.equal(stats.statements, 1, "one statement");
+  assert.deepEqual(rows.runs()?.map((r) => r.id).sort(), [s.run.id, failed.id, infra.id].sort());
+  const inputs = {
+    item: async () => ({ title: "t", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+    ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, isPr: async () => false, reference: async () => false, consumers: async () => [],
+  };
+  const pushTask = { ...s.task, kind: "fix" as const, pushes: true };
+  const read = (await sessionInput(db, pushTask, push, { run, inputs })).input.earlier;
+  assert.match(read ?? "", /Task \d+ \(fix\): replied\. Looked at it\.[\s\S]*Try 1 of this task ended failed/);
+  const kept = await db.meter(() => sessionInput(db, pushTask, push, { run, inputs, rows }));
+  assert.equal(kept.value.input.earlier, read, "the wake's history gives the same note");
+  assert.equal(kept.stats.statements, 0, "and reads nothing for it");
+  // A session the run inserted has no earlier task; one the wake did not read is read.
+  const fresh = await insertSession(db, { item, form: "read-only", workspaceId: null, head: HEAD, lastCallId: null, startedAt: T1 });
+  assert.equal(rows.earlierTasks(fresh.id), undefined);
+  rows.newSession(fresh.id);
+  assert.deepEqual(rows.earlierTasks(fresh.id), []);
 });
