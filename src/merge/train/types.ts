@@ -23,6 +23,7 @@
 //   `batch:<car id>`. Both reach the core as `car-place` events (events.ts).
 // - Steps of a pass take a `PassCtx` and the train as it stands and return the train after the step; they emit item events through
 //   `ctx.emit` and write their own rows. Pure deciders (closeRule, orderLayers, decideFailure, planLanding) take plain values.
+import type { EndedCarBranch, MergeCheckRow } from "../../data/merge/index.ts";
 import type { BatchState } from "../../data/merge/types.ts";
 import type { Resolution } from "../../data/landing/index.ts";
 import type { Db } from "../../db/index.ts";
@@ -246,13 +247,15 @@ export type Params = {
  * every pass, no `until`); `slots`: K runs are in flight (a run ending frees one, no `until`); `repin`: the top car waits for its
  * repin (src/merge/train/repin.ts), so no car is built on its tip yet (its lockfile rebuild ending, or failing, ends it; no `until`).
  */
-export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red";
+/** `publish`: cars of the repo did not publish past the backoff's last period; a release, a move of the default branch or a newly queued PR ends it. */
+export type CloseWaitKind = "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red" | "publish";
 export type CloseWait = { kind: CloseWaitKind; until?: string };
 /**
  * What a PR in the queue waits for: the close rule's wait, or (`unreadable`) its own head, which AutoCraft's clone could not read
- * even after a repair; the cars are built without it until `until` (registry "Unreadable PR head"), and a new head ends it.
+ * even after a repair; the cars are built without it until `until` (registry "Unreadable PR head"; absent once its periods are
+ * over), and a new head ends it.
  */
-export type QueueWait = CloseWait | { kind: "unreadable"; until: string; why: string };
+export type QueueWait = CloseWait | { kind: "unreadable"; until?: string; why: string };
 
 /** A car in flight as the close rule sees it. */
 export type InFlight = { car: number; startedAt: string; /** Expected CI time left (C minus time run, at least 0). */ leftMs: number };
@@ -463,4 +466,10 @@ export type PassCtx = {
   log: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun: boolean;
+  /**
+   * Reads of the pass's first wave that later steps use while the pass has not changed what they show: the merge checks left as
+   * success (land.ts landedAlready, unless it recorded a landing) and the ended cars' branches (sweep.ts, unless a car of `cars`,
+   * the train's cars at the read, ended in the pass). Absent: each step reads its own.
+   */
+  early?: { openChecks: MergeCheckRow[]; ended: EndedCarBranch[]; cars: ReadonlySet<number> };
 };

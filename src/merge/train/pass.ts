@@ -4,7 +4,7 @@
 //
 // Safety: the default branch moves only to a car tip that is green on that exact commit, or whose ended runs fail nothing new against
 // the failing set the default branch itself has at its head (never against a car below's failing set the branch does not have).
-import { loadCarRepin, loadCars, loadOutsideSeen, loadPublishFailures, loadTrain, openBurst, saveOutsideSeen, updateCars } from "../../data/merge/index.ts";
+import { loadCarRepin, loadCars, loadEndedCarBranches, loadOutsideSeen, loadPublishFailures, loadTrain, openBurst, openSuccessMergeChecks, saveOutsideSeen, updateCars } from "../../data/merge/index.ts";
 import { ACTIVE_BATCH } from "../../data/merge/types.ts";
 import type { Db } from "../../db/index.ts";
 import { exec } from "../../github/exec.ts";
@@ -14,6 +14,7 @@ import { pipelineActor } from "../../github/pipeline-account.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import { mainFailingAt, newAgainst } from "../../mainci/no-new.ts";
 import { ownerOf } from "../../owners.ts";
+import { loadCoreHealth } from "../../runner/core-health.ts";
 import { CAR_PUBLISH_BACKOFF_MIN, CAR_PUBLISH_RETRY_MIN, CAR_PUBLISH_TRIES, HEAD_UNREADABLE_RETRY_MIN } from "../../stages/registry.ts";
 import { BatchGit } from "../batch-git.ts";
 import { queueAuthors } from "./authors.ts";
@@ -30,7 +31,7 @@ import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
 import { advanceRepin, repinAsked, repinEnvFor, repinFailedText, repinHook, type RepinProgress } from "./repin.ts";
 import { aloneOf, forgetStale, staleRisk } from "./risk.ts";
 import { placesOf } from "./status.ts";
-import { sweep } from "./sweep.ts";
+import { BRANCH_SWEEP, sweep } from "./sweep.ts";
 import type { Car, CarCi, CarCiReading, CarMember, CloseDecision, CloseWait, InFlight, NewCar, Params, PassCtx, QueueWait, Train, TrainDeps, Waiting } from "./types.ts";
 
 export type PassOptions = {
@@ -95,13 +96,17 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   };
   const git = new BatchGit(d.exec, d.root, repo);
   const ci: CarCi = d.ci ?? githubCarCi(db, d, { log });
-  const params = await loadParams(db, repo, now);
-  const before = await loadTrain(db, repo);
-  const branch = await branchOf(db, repo);
+  // The repo's parameters, its train, its default branch, the outside push series it waits on (stored in merge_repo_state: each
+  // merge job may run in a process of its own) and the later steps' reads (PassCtx.early), in one wave.
+  const [params, before, branch, seen, openChecks, ended] = await db.together(() => Promise.all([
+    loadParams(db, repo, now), loadTrain(db, repo), branchOf(db, repo), dryRun ? Promise.resolve(null) : loadOutsideSeen(db, repo),
+    dryRun ? Promise.resolve(null) : openSuccessMergeChecks(db, repo), dryRun ? Promise.resolve(null) : loadEndedCarBranches(db, repo, BRANCH_SWEEP * 5),
+  ]));
+  const early = openChecks && ended ? { early: { openChecks, ended, cars: new Set(before.cars.map((c) => c.id)) } } : {};
   const mainHead = await d.mainHead(repo, branch);
   // The stale-CI risk (risk.ts) reads git once the default branch head is known: the close and every repack see the same reasons.
   const queue = mainHead ? await staleRisk(git, repo, branch, mainHead, queued, log) : queued;
-  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, ...(o.paused?.size ? { paused: o.paused } : {}) };
+  const ctx: PassCtx = { db, repo, deps: d, ci, git, params, queue, now, emit, log, dryRun, gone, ...(o.paused?.size ? { paused: o.paused } : {}), ...early };
 
   // A repo in dry run stays frozen: its cars are left as they are until dry run goes off, the cut-over included.
   let train = dryRun ? before : await cutOver(ctx, before);
@@ -112,8 +117,6 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   // 1. An outside push first: it records the head on first sight, and rebuilds the train on a head it did not put there once the
   // default branch settled. While it settles nothing lands or starts: every car stands on the old head; their CI runs on.
   const rebuild: RebuildOptions = o.failure?.rebuild ?? {};
-  // The series of outside pushes the train waits on is stored (merge_repo_state): each merge job may run in a process of its own.
-  const seen = dryRun ? null : await loadOutsideSeen(db, repo);
   if (await isOutsidePush(ctx, train, mainHead)) {
     if (!dryRun && stackOf(train).length) {
       const settle = outsideSettle(seen, mainHead, now);
@@ -185,14 +188,17 @@ export async function trainPass(db: Db, repo: string, queued: readonly Waiting[]
   const decision = closeOf(train, waitingOf(train), params, now);
   let wait: CloseWait | null = decision.close ? null : decision.wait;
   const redStays = red !== null && train.cars.some((c) => c.id === red!.id);
-  const backoff = decision.close && !dryRun && !redStays ? await publishBackoff(ctx) : null;
+  const backoff = decision.close && !dryRun && !redStays ? await publishBackoff(ctx, train) : null;
   if (decision.close && redStays) {
     // A car stacked on a car that does not land as it is cannot land either: its PRs wait to be packed once that car is resolved.
     log(`merge ${repo}: no car is stacked on ${red!.branch}, which failed and does not land as it is`);
     wait = { kind: "red" };
+  } else if (backoff?.until) {
+    log(`merge ${repo}: cars of the repo did not publish; the next car starts after ${backoff.until.slice(11, 16)} UTC`);
+    wait = { kind: "pace", until: backoff.until };
   } else if (backoff) {
-    log(`merge ${repo}: cars of the repo did not publish; the next car starts after ${backoff.slice(11, 16)} UTC`);
-    wait = { kind: "pace", until: backoff };
+    log(`merge ${repo}: ${backoff.failures} cars in a row did not publish; the next car starts once new code is released, the default branch moves or a PR is queued`);
+    wait = { kind: "publish" };
   } else if (decision.close) {
     const built = await buildAndStart(ctx, train, decision.layers, train.main?.sha ?? mainHead, branch, rebuild.who);
     train = built.train;
@@ -244,14 +250,34 @@ async function sweepQuietly(ctx: PassCtx, train: Train): Promise<void> {
 /**
  * The repo-level car publish backoff (registry "Car publish backoff"): after cars in a row ended because their CI never started, the
  * next car starts only after each CAR_PUBLISH_BACKOFF_MIN period in turn from the last of them in the last 24 hours; a car whose PR
- * opened ends the series. The time the next car may start, or null when it may start now.
+ * opened ends the series. Past the last period another car starts only once something it depends on changed since the last
+ * failure (publishWait). The time the next car may start (`until`), or that it waits for such a change (no `until`); null when it
+ * may start now.
  */
-async function publishBackoff(ctx: PassCtx): Promise<string | null> {
+async function publishBackoff(ctx: PassCtx, train: Train): Promise<PublishWait | null> {
   const now = ctx.now.getTime();
-  const { count, lastAt } = await loadPublishFailures(ctx.db, ctx.repo, new Date(now - 24 * 3_600_000).toISOString(), PUBLISH_FAILED_NOTE);
-  if (!count || !lastAt) return null;
-  const until = Date.parse(lastAt) + CAR_PUBLISH_BACKOFF_MIN[Math.min(count - 1, CAR_PUBLISH_BACKOFF_MIN.length - 1)]! * 60_000;
-  return until > now ? new Date(until).toISOString() : null;
+  const [failures, health] = await ctx.db.together(() => Promise.all([
+    loadPublishFailures(ctx.db, ctx.repo, new Date(now - 24 * 3_600_000).toISOString(), PUBLISH_FAILED_NOTE), loadCoreHealth(ctx.db),
+  ]));
+  return publishWait(failures, { mainAt: train.main?.at ?? null, queuedAt: ctx.queue.map((w) => w.queuedAt), releasedAt: health.releasedAt ?? null }, now);
+}
+
+export type PublishWait = { until?: string; failures: number };
+
+/**
+ * publishBackoff's rule over what it read: within the series, the period of the window's failures in a row (`count`) from the last
+ * of them; past it (`inRow` over the series), a wait with no time that a change after the last failure of the row ends: a
+ * release (`releasedAt`), a move of the default branch (`mainAt`), or a PR queued (`queuedAt`).
+ */
+export function publishWait(f: { count: number; inRow: number; lastAt: string | null; lastInRowAt: string | null }, since: { mainAt: string | null; queuedAt: readonly string[]; releasedAt: string | null }, now: number): PublishWait | null {
+  const last = f.lastInRowAt;
+  if (last && f.inRow > CAR_PUBLISH_BACKOFF_MIN.length) {
+    const changed = (since.mainAt !== null && since.mainAt > last) || since.queuedAt.some((at) => at > last) || (since.releasedAt !== null && since.releasedAt > last);
+    return changed ? null : { failures: f.inRow };
+  }
+  if (!f.count || !f.lastAt) return null;
+  const until = Date.parse(f.lastAt) + CAR_PUBLISH_BACKOFF_MIN[f.count - 1]! * 60_000;
+  return until > now ? { until: new Date(until).toISOString(), failures: f.count } : null;
 }
 
 /** The close rule over `waiting` as the pass and the queue view read it: the cars whose CI runs, and when the newest started. */
@@ -587,10 +613,10 @@ function stillRead(before: Train, after: Train, readings: ReadonlyMap<number, Ca
 /**
  * PR heads the car builder could not read even after repairing the clone (build.ts LaterPr `unreadable`), by `repo#number`, in this
  * process: `fails` in a row at `head`. The first is read again on the next pass; from the second the PR stays out of cars until
- * `until` (registry "Unreadable PR head"), with a named wait on its row. A car that takes the PR, a new head or the PR leaving the
- * queue ends it.
+ * `until` (registry "Unreadable PR head"), with a named wait on its row; past the last period (`until` null) only what the read
+ * depends on ends it: a new head, or new code (a new process). A car that takes the PR or the PR leaving the queue ends it too.
  */
-const unreadableHeads = new Map<string, { head: string; why: string; fails: number; until: string }>();
+const unreadableHeads = new Map<string, { head: string; why: string; fails: number; until: string | null }>();
 
 function noteUnreadable(repo: string, later: readonly LaterPr[], merged: readonly number[], now: Date): void {
   for (const n of merged) unreadableHeads.delete(`${repo}#${n}`);
@@ -598,8 +624,8 @@ function noteUnreadable(repo: string, later: readonly LaterPr[], merged: readonl
     if (!l.unreadable) continue;
     const k = `${repo}#${l.number}`, had = unreadableHeads.get(k);
     const fails = had?.head === l.head ? had.fails + 1 : 1;
-    const min = fails < 2 ? 0 : HEAD_UNREADABLE_RETRY_MIN[Math.min(fails - 2, HEAD_UNREADABLE_RETRY_MIN.length - 1)]!;
-    unreadableHeads.set(k, { head: l.head, why: l.why, fails, until: new Date(now.getTime() + min * 60_000).toISOString() });
+    const min = fails < 2 ? 0 : HEAD_UNREADABLE_RETRY_MIN[fails - 2];
+    unreadableHeads.set(k, { head: l.head, why: l.why, fails, until: min === undefined ? null : new Date(now.getTime() + min * 60_000).toISOString() });
   }
 }
 
@@ -612,13 +638,13 @@ function forgetUnreadable(repo: string, queue: readonly Waiting[]): void {
 /** Whether the PR stays out of cars now: its head failed to read twice or more in a row, and its wait has not ended. */
 function setAside(repo: string, w: Waiting, now: Date): boolean {
   const u = unreadableHeads.get(`${repo}#${w.item.number}`);
-  return !!u && u.head === w.head && u.fails >= 2 && Date.parse(u.until) > now.getTime();
+  return !!u && u.head === w.head && u.fails >= 2 && (u.until === null || Date.parse(u.until) > now.getTime());
 }
 
 /** The PR's own queue wait while its head failed to read twice or more in a row at this head. */
 function unreadableWait(repo: string, w: Waiting): QueueWait | null {
   const u = unreadableHeads.get(`${repo}#${w.item.number}`);
-  return u && u.head === w.head && u.fails >= 2 ? { kind: "unreadable", until: u.until, why: u.why } : null;
+  return u && u.head === w.head && u.fails >= 2 ? { kind: "unreadable", why: u.why, ...(u.until === null ? {} : { until: u.until }) } : null;
 }
 
 /** Car-of-one tries per PR head and default branch head in this process: the check reads GitHub, so one try per pair. */

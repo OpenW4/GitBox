@@ -292,7 +292,7 @@ export type QueueCheckShape = {
  * arrive) or `hold` (the oldest PR's hold limit) until `until`, `pace` (time between car starts) until `until`, `value` (stacking on
  * the running cars does not pay yet), `slots` (every CI run in use).
  */
-export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red"; until: string | null };
+export type QueueWaitShape = { kind: "now" | "quiet" | "hold" | "pace" | "value" | "slots" | "repin" | "red" | "publish"; until: string | null };
 /** A PR ejected from a car in the last day, with the one-line reason. */
 export type QueueEjectedShape = { item: ItemKey; title: string; at: string; reason: string | null };
 /** A car that landed: its integration PR, its members and when the default branch moved to its tip. */

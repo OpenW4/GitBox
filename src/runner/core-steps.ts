@@ -795,49 +795,64 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
   // The events of one pass share the facts' repo-wide reads (src/item/pass-reads.ts), and a pass whose time is up stops at its
   // next clean point (between rounds, between places told), leaving its lane due at once.
   let stopped: StoppedError | null = null;
+  // A pass whose lane is due again by the time it ended (a row queued meanwhile, work left): the job claims again.
+  let dueAgain = false;
   const passOf = async (lane: ClaimedLane): Promise<void> => {
     const repo = lane.repo;
     const start = laneMs();
     let left = false;
     let failed = false;
+    let queued: string[] | undefined;
     passed.add(repo);
     ran.add("merge");
-    try {
-      // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass as one unit, aged from when its lane came due.
-      await metered(db, `merge:${repo}`, () => withSharedReads(db, async () => {
-        noteUnits(1, lane.dueAt ? { ages: [Math.max(0, start - Date.parse(lane.dueAt))] } : {});
-        // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
-        // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
-        const flush = () => flushPlaces(repo);
-        let pass: Awaited<ReturnType<typeof merge.run>>;
-        try { pass = await merge.run(db, repo, job, apply, { flush, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
-        did += pass.events.length + pass.batches.length;
-        if (pass.left) { left = true; unread.push({ pass: "merge", repo }); }
-        await emitPass(db, pass, clock());
-      }));
-    } catch (e) {
-      // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
-      if (e instanceof StoppedError) { stopped ??= e; left = true; } else {
-        const error = e instanceof Error ? e.message : String(e);
-        log(`merge pass: ${repo}: ${error}`);
-        passes.push({ pass: "merge", repo, error });
-        failed = true;
+    // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass as one unit, aged from when its lane came due, its lane's
+    // release included.
+    await metered(db, `merge:${repo}`, async () => {
+      try {
+        await withSharedReads(db, async () => {
+          noteUnits(1, lane.dueAt ? { ages: [Math.max(0, start - Date.parse(lane.dueAt))] } : {});
+          // Its places are applied before the cars' re-checks (emitPass), which read them, and also when the pass failed. The adapter
+          // flushes them under the repo's lease; the `finally` writes what one that does not left buffered.
+          const flush = () => flushPlaces(repo);
+          let pass: Awaited<ReturnType<typeof merge.run>>;
+          try { pass = await merge.run(db, repo, job, apply, { flush, held: true, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
+          did += pass.events.length + pass.batches.length;
+          queued = pass.queued;
+          if (pass.left) { left = true; unread.push({ pass: "merge", repo }); }
+          await emitPass(db, pass, clock());
+        });
+      } catch (e) {
+        // A stop of the job ends the job once the passes already running are done; any other failure is this repo's alone.
+        if (e instanceof StoppedError) { stopped ??= e; left = true; } else {
+          const error = e instanceof Error ? e.message : String(e);
+          log(`merge pass: ${repo}: ${error}`);
+          passes.push({ pass: "merge", repo, error });
+          failed = true;
+        }
+      } finally {
+        const end = laneMs();
+        const endAt = new Date(end).toISOString();
+        const due = await finishMergeLane(db, { repo, holder, at: endAt, passMs: end - start, again: left ? now : null, failed, pollAt: new Date(end + QUEUE_POLL_MS).toISOString(), ...(queued ? { queued } : {}) })
+          .catch((e) => { log(`merge lane: ${repo}: not released (${e instanceof Error ? e.message : String(e)}); free again at ${new Date(start + MERGE_LANE_LEASE_MS).toISOString().slice(11, 16)} UTC`); return null; });
+        if (due !== null && due <= endAt) dueAgain = true;
       }
-    } finally {
-      const end = laneMs();
-      await finishMergeLane(db, { repo, holder, at: new Date(end).toISOString(), passMs: end - start, again: left ? now : null, failed, pollAt: new Date(end + QUEUE_POLL_MS).toISOString() })
-        .catch((e) => log(`merge lane: ${repo}: not released (${e instanceof Error ? e.message : String(e)}); free again at ${new Date(start + MERGE_LANE_LEASE_MS).toISOString().slice(11, 16)} UTC`));
-    }
+    });
   };
-  // Claims as many due lanes as passes may start, and one more claim each time a pass ends; none once time is up or the job stops.
+  // Claims as many due lanes as passes may start; each time a pass ends it claims again while the last claim found more due lanes
+  // than it had room for, or a lane of its own is due again. None once time is up or the job stops. Lanes that come due otherwise
+  // meanwhile are the next merge job's (the schedule keeps one queued beside the running ones).
   const mergePasses = async (): Promise<void> => {
     const running = new Set<Promise<void>>();
     let late = false;
+    let more = true;
     for (let first = true; ; first = false) {
       if (!first && !late && timeUp && (await timeUp())) late = true;
       const room = stopped || late ? 0 : MERGE_PASSES_AT_ONCE - running.size;
       const t = laneMs();
-      const lanes = room > 0 ? await claimMergeLanes(db, { holder, at: new Date(t).toISOString(), leaseUntil: new Date(t + MERGE_LANE_LEASE_MS).toISOString(), limit: room }) : [];
+      const claim: boolean = room > 0 && (more || dueAgain);
+      dueAgain = false;
+      const lanes: ClaimedLane[] = claim ? await claimMergeLanes(db, { holder, at: new Date(t).toISOString(), leaseUntil: new Date(t + MERGE_LANE_LEASE_MS).toISOString(), limit: room }) : [];
+      if (claim) more = lanes.length === room;
       for (const lane of lanes) {
         const p: Promise<void> = passOf(lane).finally(() => running.delete(p));
         running.add(p);

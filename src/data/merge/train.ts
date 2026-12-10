@@ -227,8 +227,9 @@ const BATCH_SIZE_COLUMN = 20;
 /** Sets the default branch head the train accepted, and ends the series of outside pushes it waited on (OutsideSeen). 1 statement. */
 export async function saveMainMark(db: Db, repo: string, mark: MainMark): Promise<void> {
   const q = queryDb(db);
-  await db.write(() => q.run(q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
-    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])))), { locks: [mergeDomain(repo)] });
+  // An upsert of one row with values computed beforehand: a row write, one round trip.
+  await q.batch([q.k.insertInto("merge_repo_state").values({ repo, batch_size: BATCH_SIZE_COLUMN, updated_at: mark.at, main_sha: mark.sha, main_by: mark.by, main_at: mark.at, outside_sha: null, outside_at: null, outside_first: null })
+    .onConflict((oc) => oc.column("repo").doUpdateSet(kx.excluded(["main_sha", "main_by", "main_at", "updated_at", "outside_sha", "outside_at", "outside_first"])))], { rows: true });
 }
 
 /** The outside push the train waits on to settle (src/merge/train/outside.ts outsideSettle): its head, since when, and the series' start. */
@@ -404,22 +405,26 @@ export async function loadCarsNoted(db: Db, prefix: string): Promise<Car[]> {
 }
 
 /**
- * The repo's cars in a row, newest first among those created at or after `since`, that ended because their CI never started (state
- * failed, summary starting with `prefix`), up to the newest car whose integration PR opened, and when the last of them ended. 1 statement.
+ * The repo's cars in a row among its newest 50, newest first, that ended because their CI never started (state failed, summary
+ * starting with `prefix`), up to the newest car whose integration PR opened: `inRow` of them, `count` of those created at or after
+ * `since`, and when the last of those (`lastAt`) and of all of them (`lastInRowAt`) ended. 1 statement.
  */
-export async function loadPublishFailures(db: Db, repo: string, since: string, prefix: string): Promise<{ count: number; lastAt: string | null }> {
+export async function loadPublishFailures(db: Db, repo: string, since: string, prefix: string): Promise<{ count: number; inRow: number; lastAt: string | null; lastInRowAt: string | null }> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("merge_batches").select(["state", "pr_number", "summary", "updated_at"]).where("repo", "=", repo)
-    .where("created_at", ">=", since).where("burst_id", "is not", null).orderBy("id", "desc").limit(50), { label: "merge.publishFailures" });
-  let count = 0;
-  let lastAt: string | null = null;
+  const rows = await q.all(q.k.selectFrom("merge_batches").select(["state", "pr_number", "summary", "created_at", "updated_at"]).where("repo", "=", repo)
+    .where("burst_id", "is not", null).orderBy("id", "desc").limit(50), { label: "merge.publishFailures" });
+  let count = 0, inRow = 0;
+  let lastAt: string | null = null, lastInRowAt: string | null = null;
   for (const r of rows) {
     if (r.pr_number !== null) break;
     if (r.state !== "failed" || !(r.summary ?? "").startsWith(prefix)) continue;
+    inRow++;
+    if (lastInRowAt === null || r.updated_at > lastInRowAt) lastInRowAt = r.updated_at;
+    if (r.created_at < since) continue;
     count++;
     if (lastAt === null || r.updated_at > lastAt) lastAt = r.updated_at;
   }
-  return { count, lastAt };
+  return { count, inRow, lastAt, lastInRowAt };
 }
 
 /** An ended car whose integration branch was pushed and is not deleted yet. */

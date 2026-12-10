@@ -9,7 +9,7 @@ import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
 import { rateLimited } from "../github/unsent.ts";
 import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, settingKey } from "../data/control/index.ts";
-import { anyOpenMergeCheck, clearMergeCheckUnseen, landedCarTips, loadMergeCheck, mergeCheckCandidates, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
+import { anyOpenMergeCheck, clearMergeCheckUnseen, landedCarTips, loadMergeCheck, mergeCheckCandidates, mergeLaneHeld, mergeCheckDueRepos, saveMergeCheck, touchMergeCheck, saveMergeCheckDenied, type MergeCheckRow, type MergeCheckStatus } from "../data/merge/index.ts";
 import { enqueue } from "../effects/outbox.ts";
 import { pendingEffects } from "../data/effects/index.ts";
 import { loadItemRow } from "../data/item/index.ts";
@@ -332,10 +332,11 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
   } else prev = await loadMergeCheck(db, repo, number);
   const skipped = staleBy(prev, e, row.createdAt);
   if (skipped) return { posted: false, skipped };
-  // The success a landing posted on the item's head stays while a merge pass holds the repo's queue: the landing puts the check back
+  // The success a landing posted on the item's head stays while a merge pass holds the repo's queue (its merge lane, or the work
+  // lease of a pass run outside the lanes): the landing puts the check back
   // in progress itself (reopenMergeCheck) when its push does not go through, and an in_progress run written here could make a
   // ruleset that requires the check refuse that push.
-  if (prev && !prev.final && prev.status === "success" && prev.head === e.head && e.status === "in_progress" && (await loadHeldLeaseKeys(db)).has(queueLease(repo))) {
+  if (prev && !prev.final && prev.status === "success" && prev.head === e.head && e.status === "in_progress" && (await mergePassHolds(db, repo))) {
     return { posted: false, skipped: "a merge pass is landing in this repository" };
   }
   const { final, person } = await flagsOf(db, e);
@@ -375,3 +376,9 @@ export const commands = {
     },
   },
 };
+
+/** Whether a merge pass holds `repo`'s queue now: its merge lane is held, or a pass outside the lanes holds the repo's work lease. */
+async function mergePassHolds(db: Db, repo: string): Promise<boolean> {
+  const [lane, keys] = await db.together(() => Promise.all([mergeLaneHeld(db, repo, new Date().toISOString()), loadHeldLeaseKeys(db)]));
+  return lane || keys.has(queueLease(repo));
+}

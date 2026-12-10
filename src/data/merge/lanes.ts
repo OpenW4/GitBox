@@ -4,6 +4,7 @@
 // core's `request-merge` and `leave-merge` effects), when its own pass left work (the queue or a car in flight: polled, since CI
 // and the default branch move outside AutoCraft), and when a holder's lease runs out. Every statement here is one round trip.
 import type { Db } from "../../db/index.ts";
+import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { retryRows } from "../../db/rows.ts";
 import { ACTIVE_BATCH } from "./types.ts";
@@ -32,7 +33,7 @@ const dueWakes = (db: Db, kinds: readonly string[], now: string) =>
  */
 export async function wakeMergeLanes(db: Db, kinds: readonly string[], now: string, at: string): Promise<number> {
   const q = queryDb(db);
-  const woken = (k: typeof q.k) => k.selectFrom((eb) => dueWakes(db, kinds, now).select("repo").union(busyAsleep(db)).as("w"))
+  const woken = (k: typeof q.k) => k.selectFrom(() => dueWakes(db, kinds, now).select("repo").union(busyAsleep(db)).as("w"))
     .select((eb) => ["w.repo", eb.val(at).as("due_at")])
     .where("w.repo", "in", (eb) => eb.selectFrom("tracked_repos").select("name"));
   const [, done] = await retryRows(db, () => q.batch([
@@ -68,23 +69,30 @@ export async function claimMergeLanes(db: Db, o: { holder: string; at: string; l
 
 /**
  * Ends `holder`'s pass of `repo`'s lane: free again; due when a wake came during the pass (at the wake's time), at `again` when
- * the pass left work (its time was up), at `pollAt` when it failed or the repo still has a merge queue or a car in flight, asleep
- * otherwise. One statement.
+ * the pass left work (its time was up), at `pollAt` when it failed; else at `at` when a row joined the queue after the pass read
+ * it (`queued`: the rows it read, as src/merge/adapter.ts queueMark writes them), at `pollAt` when the repo still has a merge
+ * queue or a car in flight, asleep otherwise. Returns when the lane is due (null: asleep, or not `holder`'s). One statement.
  */
-export async function finishMergeLane(db: Db, o: { repo: string; holder: string; at: string; passMs: number; again: string | null; failed: boolean; pollAt: string }): Promise<void> {
+export async function finishMergeLane(db: Db, o: { repo: string; holder: string; at: string; passMs: number; again: string | null; failed: boolean; pollAt: string; queued?: readonly string[] }): Promise<string | null> {
   const q = queryDb(db);
-  await q.batch([q.k.updateTable("merge_lanes").set((eb) => {
+  const [r] = await q.batch([q.k.updateTable("merge_lanes").set((eb) => {
     // A wake during the pass moved due_at before the lease's end (claimMergeLanes set it to the end).
     const woken = eb.case().when(eb.and([eb("due_at", "is not", null), eb("lease_until", "is not", null), eb("due_at", "<", eb.ref("lease_until"))])).then(eb.ref("due_at"));
     const busy = eb.or([
       eb.exists(eb.selectFrom("item_state").select(eb.lit(1).as("one")).where("item_state.repo", "=", o.repo).where("item_state.merge_head", "is not", null)),
       eb.exists(eb.selectFrom("merge_batches").select(eb.lit(1).as("one")).where("merge_batches.repo", "=", o.repo).where("merge_batches.state", "in", ACTIVE_BATCH)),
     ]);
+    // A queue row the pass did not read: queued (or queued again at another head) meanwhile.
+    const queuedAfter = o.queued === undefined ? null : eb.exists(eb.selectFrom("item_state").select(eb.lit(1).as("one"))
+      .where("item_state.repo", "=", o.repo).where("item_state.merge_head", "is not", null)
+      .$if(o.queued.length > 0, (b) => b.where((e) => e(kx.concat(kx.concat(kx.concat(kx.concat("item_state.number", e.val("@")), "item_state.merge_head"), e.val("@")),
+        e.fn.coalesce("item_state.merge_queued_at", e.val("null"))), "not in", [...o.queued!]))));
     const due = o.again !== null ? woken.else(eb.val<string | null>(o.again)).end()
       : o.failed ? woken.else(eb.val<string | null>(o.pollAt)).end()
-      : woken.when(busy).then(eb.val<string | null>(o.pollAt)).else(eb.val<string | null>(null)).end();
+      : (queuedAfter ? woken.when(queuedAfter).then(eb.val<string | null>(o.at)) : woken).when(busy).then(eb.val<string | null>(o.pollAt)).else(eb.val<string | null>(null)).end();
     return { holder: null, lease_until: null, passed_at: o.at, pass_ms: Math.round(o.passMs), due_at: due };
-  }).where("repo", "=", o.repo).where("holder", "=", o.holder)], { rows: true });
+  }).where("repo", "=", o.repo).where("holder", "=", o.holder).returning(["due_at"])], { rows: true });
+  return (r?.rows?.[0]?.due_at as string | null | undefined) ?? null;
 }
 
 /**
