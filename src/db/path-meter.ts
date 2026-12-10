@@ -10,6 +10,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ChildProcess } from "node:child_process";
 import { performance, type EventLoopUtilization } from "node:perf_hooks";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Db, DbStats } from "./index.ts";
 import { dbBusy } from "./handle.ts";
 import { addStats, timeRoundTrip } from "../data/jobs/stats.ts";
@@ -291,15 +292,17 @@ const IDLE_WAIT_MS = 10_000;
 const IDLE_POLL_MS = 250;
 
 /**
- * Starts this process's minute timer (unref'd): each minute it records `process:<role>` (the event-loop use since the last minute,
- * and one `SELECT 1` timed while no statement of this process was in flight and no transaction or wave open, skipped when none came within
+ * Starts this process's minute timer: each minute it records `process:<role>` (the event-loop use since the last minute, and one
+ * `SELECT 1` timed while no statement of this process was in flight and no transaction or wave open, skipped when none came within
  * IDLE_WAIT_MS), then writes the finished minutes (flushPaths), or, with `toParent`, hands all rows to the parent (handOffPaths).
- * `stop()` ends the timer and writes or hands off what is left.
+ * Only the minute interval is unref'd: while a tick waits for an idle moment, its poll timer keeps the process alive, so the tick
+ * always ends. `stop()` ends the timer, ends a running tick's wait for an idle moment at once, waits for that tick, and writes or
+ * hands off what is left; its own wait therefore always settles, and a job that stops it at its end does not exit with it pending.
  */
 export function startPathFlush(db: Db, role: string, o: { toParent?: boolean; everyMs?: number } = {}): { stop: () => Promise<void> } {
   let last: EventLoopUtilization = performance.eventLoopUtilization();
   let running: Promise<void> | null = null;
-  let stopped = false;
+  const stopping = new AbortController();
   const tick = async (): Promise<void> => {
     const now = performance.eventLoopUtilization();
     const use = performance.eventLoopUtilization(now, last).utilization;
@@ -308,7 +311,7 @@ export function startPathFlush(db: Db, role: string, o: { toParent?: boolean; ev
     const e = entry(scope, minute);
     e.rounds++;
     e.loopUse = Math.max(e.loopUse, Math.round(use * 1000));
-    const rtt = await idleRoundTrip(db, () => stopped);
+    const rtt = await idleRoundTrip(db, stopping.signal);
     // Whole ms, at least 1: 0 means no reading was taken.
     // The entry is taken again: a hand-off during the wait took the first out of the accumulator.
     if (rtt !== null) { const x = entry(scope, minute); x.idleRttMs = Math.max(x.idleRttMs, Math.max(1, Math.round(rtt))); }
@@ -321,8 +324,8 @@ export function startPathFlush(db: Db, role: string, o: { toParent?: boolean; ev
   timer.unref();
   return {
     stop: async () => {
-      stopped = true;
       clearInterval(timer);
+      stopping.abort();
       await running;
       if (o.toParent) await handOffPaths(db);
       else await flushPaths(db, { all: true });
@@ -330,12 +333,20 @@ export function startPathFlush(db: Db, role: string, o: { toParent?: boolean; ev
   };
 }
 
-/** One `SELECT 1` timed at a moment this process has nothing else open on the database; null when none came, or it failed. */
-async function idleRoundTrip(db: Db, stopped: () => boolean): Promise<number | null> {
+/**
+ * One `SELECT 1` timed at a moment this process has nothing else open on the database; null when none came, or it failed, or
+ * `stop` was aborted first. Its poll timer is not unref'd, so the wait keeps the process alive until it ends; aborting `stop`
+ * ends it at once.
+ */
+async function idleRoundTrip(db: Db, stop: AbortSignal): Promise<number | null> {
   const until = Date.now() + IDLE_WAIT_MS;
   while (dbBusy()) {
-    if (stopped() || Date.now() >= until) return null;
-    await new Promise((r) => setTimeout(r, IDLE_POLL_MS).unref());
+    if (stop.aborted || Date.now() >= until) return null;
+    try {
+      await sleep(IDLE_POLL_MS, undefined, { signal: stop });
+    } catch {
+      return null;
+    }
   }
   try {
     return await timeRoundTrip(db);
