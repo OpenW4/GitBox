@@ -51,7 +51,10 @@ export const PATHS: Readonly<Record<string, PathDef>> = {
 export const PATH_PREFIXES: Readonly<Record<string, PathDef>> = {
   "merge:": { targetMs: null, budget: null, units: "merge events of the repo's pass" },
   "planner:": { targetMs: null, budget: null, units: "candidates the lane found" },
+  "chore:": { targetMs: null, budget: null, units: "what the chore handled (heads, items, repos; a due chore that ran counts 1)" },
 };
+/** The paths of the sync chores, one per chore (`chore:main-ci`, `chore:activity`; src/mirror.ts syncChores). */
+export const CHORE_PREFIX = "chore:";
 /** The paths of the periodic process's sync lanes (`lane:reread`, `lane:bulk`, `lane:chores`; src/sync/lanes.ts). */
 export const LANE_PREFIX = "lane:";
 /** A process's minute: event-loop use and an idle round trip. */
