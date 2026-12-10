@@ -1190,12 +1190,13 @@ export type RunRowsRead = {
 /**
  * A task run's rows in one statement: the counters of RUN_ROW_TOPICS, the task, workspace `workspaceId` when given and run
  * `runId`'s steer record when given (its passes record too with `wake`); with `wake`, also the parts RunRowsWake names; with
- * `slow`, that item's and repo's rows and the environments; with `envs`, the environments. A kept part (one of RUN_ROW_TOPICS)
+ * `slow`, that item's and repo's rows and the environments; with `envs`, the environments; with `earlierOf`, the ended tasks of
+ * that session (earlierTasks). A kept part (one of RUN_ROW_TOPICS)
  * whose topic's counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read
  * it. The sessions, calls and runs have no counter of their own and are read whenever asked for. Inside a write transaction every
  * part is read, as Postgres moves the counters only at commit.
  */
-export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; runId?: number; wake?: RunRowsWake; slow?: ItemKey; envs?: boolean; kept: Partial<Record<RunRowPart, number>> }): Promise<RunRowsRead> {
+export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; runId?: number; wake?: RunRowsWake; slow?: ItemKey; envs?: boolean; earlierOf?: number; kept: Partial<Record<RunRowPart, number>> }): Promise<RunRowsRead> {
   const k = queryDb(db).k;
   const fresh = db.inTransaction("write");
   const part = (query: SelectQueryBuilder<any, any, any>, name: RunRowPart): kx.ColumnRead => {
@@ -1230,6 +1231,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
       }
     }
   }
+  if (o.earlierOf !== undefined && !w) cols.earlier = earlierTasksQuery(db, { sessionId: o.earlierOf }, o.taskId);
   if (slow || o.envs) cols.envs = part(envsColumns(db).envs, "envs");
   if (slow) {
     cols.repo = part(reposQuery(db, { names: [slow.repo] }), "repo");
@@ -1256,6 +1258,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
       }
     }
   }
+  if (o.earlierOf !== undefined && !w) out.earlier = earlierTasksOf(r.earlier ?? []);
   if (cols.envs && r.envs !== null) out.envs = envsOf(r.envs ?? [], [], []);
   if (slow) {
     if (r.repo !== null) out.repo = reposOf(r.repo ?? []).get(slow.repo) ?? null;

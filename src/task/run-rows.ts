@@ -12,11 +12,13 @@
 // of its own each (src/task/session.ts cutOff, the turn that adopts the call, the item's inputs, the turn's prompt), each once,
 // except the call's origin (fixed when the call is queued, so it is served on every read), the environments (kept for every turn,
 // read again at a look after a write to their table) and the history: no other process writes a task's runs while one of them
-// runs, so the run keeps them for its whole execution and changes them with its own writes (`stopMarked`, `gateRecorded`), and
-// the ended tasks of a session the run inserted are none (`newSession`). A later read of a part taken reads again.
+// runs, so the run keeps them for its whole execution and changes them with its own writes (`stopMarked`, `gateRecorded`). The
+// ended tasks of a session can change while the run waits for its workspace: another task of the item may end in it. A later read
+// of a part taken reads again.
 //
 // A start that may wait for its workspace (a first start, or one going on from a stop) marks the environments, the repo and the
-// item stale (`dropSlow`); the look after the wait (`refresh`) reads those whose counters moved. They change seldom: they are kept
+// item stale (`dropSlow`); the look after the wait (`refresh`) reads those whose counters moved, and the ended tasks of the
+// session the run goes on in. The environments, repo and item change seldom: they are kept
 // per database handle and run, so the run's next wake in the same process skips reading them again while their counters stand;
 // they are dropped when the run ends (`end`), and the oldest are dropped past KEPT_RUNS_MAX runs (a run that parked here may end
 // in another process).
@@ -87,7 +89,7 @@ export class RunRows {
    * One look: the counters, and the rows whose counter moved (all of them at the first look, and for a workspace not read yet).
    * After a wake every look reads the environments at their counter too; `slow` also the repo and item.
    */
-  async #look(workspaceId: number | null, o: { wake?: { item: ItemKey; callIds: readonly number[]; try?: number; records?: boolean }; slow?: boolean } = {}): Promise<void> {
+  async #look(workspaceId: number | null, o: { wake?: { item: ItemKey; callIds: readonly number[]; try?: number; records?: boolean }; slow?: boolean; earlierOf?: number } = {}): Promise<void> {
     if (workspaceId !== null && workspaceId !== this.#workspaceId) {
       this.#workspaceId = workspaceId;
       this.#workspace = undefined;
@@ -108,7 +110,7 @@ export class RunRows {
     };
     const r = await readRunRows(this.#db, {
       taskId: this.taskId, workspaceId: this.#workspaceId, ...(this.runId !== null && { runId: this.runId }), ...(wake && { wake }), ...(slow && !wake && { slow: item! }),
-      ...(item !== null && { envs: true }), kept: seqs,
+      ...(item !== null && { envs: true }), ...(o.earlierOf !== undefined && !wake && { earlierOf: o.earlierOf }), kept: seqs,
     });
     if (r.task !== undefined) {
       this.#task = r.task;
@@ -132,6 +134,7 @@ export class RunRows {
       this.#once.items = new Map(k.item?.key === key ? [[key, k.item.value]] : []);
     }
     if (this.runId !== null && item !== null) Object.assign(keptOf(this.#db, this.runId), k);
+    if (o.earlierOf !== undefined && !wake && r.earlier) this.#history?.earlier.set(o.earlierOf, r.earlier.get(o.earlierOf) ?? []);
     if (!wake) return;
     if (r.runs && r.tries && r.earlier) {
       // The live sessions the wake read have the ended tasks it read, none at all included.
@@ -157,9 +160,12 @@ export class RunRows {
     await this.#look(Number.isSafeInteger(ws) ? ws : null, { wake: { item: o.item, callIds: Number.isSafeInteger(id) ? [id] : [], ...(o.try !== undefined && { try: o.try, records: o.records === true }) } });
   }
 
-  /** After a wait (dropSlow): one look that reads the environments, repo and item again where their counters moved. */
-  async refresh(): Promise<void> {
-    if (this.#stale) await this.#look(null, { slow: true });
+  /**
+   * After a wait (dropSlow): one look that reads the environments, repo and item again where their counters moved, and the ended
+   * tasks of session `sessionId`, the one the run goes on in.
+   */
+  async refresh(sessionId?: number): Promise<void> {
+    if (this.#stale) await this.#look(null, { slow: true, ...(sessionId !== undefined && this.#history && { earlierOf: sessionId }) });
   }
 
   /** The task as it is now; null when it is gone. */
@@ -265,8 +271,8 @@ export class RunRows {
   }
 
   /**
-   * The ended tasks other than this one of session `id` (earlierTasks), when the wake read it live or the run inserted it
-   * (`newSession`); undefined otherwise.
+   * The ended tasks other than this one of session `id` (earlierTasks), as the wake read them for a session live then, or the
+   * look after the wait (`refresh`) for the session it named; undefined otherwise.
    */
   earlierTasks(id: number): readonly EarlierTask[] | undefined {
     return this.#history?.earlier.get(id);
@@ -276,11 +282,6 @@ export class RunRows {
   records(id: number): RunRecords | null | undefined {
     const r = this.#history?.records;
     return r ? r.get(id) ?? null : undefined;
-  }
-
-  /** The run inserted session `id`: no other task has ended in it. */
-  newSession(id: number): void {
-    this.#history?.earlier.set(id, []);
   }
 
   /** The run marked stop run `id` as gone on from or not (markStop). */

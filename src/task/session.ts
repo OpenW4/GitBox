@@ -218,17 +218,12 @@ const ageMs = (s: ItemSession, at: string): number => Date.parse(at) - Date.pars
  * shares a tree or a harness session with another task.
  */
 export async function sessionFor(db: Db, item: ItemKey, form: SessionForm, at: string, o: { fresh?: boolean; workspace?: WorkspaceDeps } = {}): Promise<ItemSession> {
-  return (await sessionForRun(db, item, form, at, o)).session;
-}
-
-/** sessionFor, with whether the session was inserted for this call. */
-async function sessionForRun(db: Db, item: ItemKey, form: SessionForm, at: string, o: { fresh?: boolean; workspace?: WorkspaceDeps } = {}): Promise<{ session: ItemSession; inserted: boolean }> {
   if (form === "push") {
     const live = await liveSession(db, item, "push");
-    if (live && !o.fresh && live.turns <= SESSION_TURNS_MAX && ageMs(live, at) <= SESSION_AGE_MS) return { session: live, inserted: false };
+    if (live && !o.fresh && live.turns <= SESSION_TURNS_MAX && ageMs(live, at) <= SESSION_AGE_MS) return live;
     if (live) await endSession(db, live, at, o.workspace);
   }
-  return { session: await insertSession(db, { item, form, workspaceId: null, head: null, lastCallId: null, startedAt: at }), inserted: true };
+  return await insertSession(db, { item, form, workspaceId: null, head: null, lastCallId: null, startedAt: at });
 }
 
 /** Ends a session and releases its workspace: the one read and, when a workspace request committed since, the one the ended row holds. */
@@ -487,7 +482,7 @@ const CONSUMER_KINDS: readonly Task["kind"][] = ["review", "plan", "implement", 
 export async function sessionInput(db: Db, task: Task, session: ItemSession, o: { run: TaskRun; inputs?: Partial<InputDeps>; kind?: KindModule; upstreams?: UpstreamClones; movedOk?: boolean; rows?: KeptRows }): Promise<{ input: SessionInput; files: InputFile[] }> {
   const d: InputDeps = { ...inputDeps, ...o.inputs };
   // After a wait for the workspace, the rows the wake read are read again where they changed: one look.
-  await o.rows?.refresh?.();
+  await o.rows?.refresh?.(session.id);
   // The kind's own diff (a delta's, what a merge landed) takes the place of the PR's diff when it gives one. An issue's task
   // starts at the default branch head, so a head alone does not make the item a PR.
   const context = o.kind?.context ? await o.kind.context(db, task) : null;
@@ -1004,12 +999,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
         (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
     }
-    if (cut) session = cut.session;
-    else {
-      const s = await sessionForRun(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
-      if (s.inserted) rows.newSession(s.session.id);
-      session = s.session;
-    }
+    session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
     const seed = await pinnedSeed(db, task, run, kind, session) ?? await seedOf(db, task, kind, d);
     // The wait for the workspace can be long: the environments, repo and item the wake read are read again after it.

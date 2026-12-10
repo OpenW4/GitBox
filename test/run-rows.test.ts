@@ -2,7 +2,8 @@
 // the same run in the same process skips the environments, repo and item while their counters stand, and reads them again after a
 // write to their tables; calls are read on every wake; inside a write transaction every part is read; the steer record a stop
 // check read is the one the turn's steering gets, and a write to it is seen at the next look; a wake with the run's try reads its
-// history (runs, earlier tries, earlier tasks of the item's live sessions) in the same statement, as separate reads give it.
+// history (runs, earlier tries, earlier tasks of the item's live sessions) in the same statement, as separate reads give it, and
+// the look after a wait for the workspace reads the ended tasks of the run's session again.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 import { bindTaskSession, endRun, insertRun, insertSession, insertTask, moveTask, noteRun, readRunRows, saveSteerRecord } from "../src/data/task/index.ts";
@@ -150,9 +151,15 @@ test("a wake with the run's try reads its history in the same statement: the not
   const kept = await db.meter(() => sessionInput(db, pushTask, push, { run, inputs, rows }));
   assert.equal(kept.value.input.earlier, read, "the wake's history gives the same note");
   assert.equal(kept.stats.statements, 0, "and reads nothing for it");
-  // A session the run inserted has no earlier task; one the wake did not read is read.
+  // A task that ends in the session while the run waits for its workspace is in the note: the look after the wait reads them.
+  const later = await insertTask(db, { item, kind: "fix", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, T1);
+  await bindTaskSession(db, later.id, push.id);
+  await moveTask(db, later.id, ["queued"], { state: "done", at: T1, outcome: "replied", result: { summary: "Ended meanwhile." } });
+  rows.dropSlow();
+  const waited = await db.meter(() => sessionInput(db, pushTask, push, { run, inputs, rows }));
+  assert.match(waited.value.input.earlier ?? "", new RegExp(`Task ${later.id} \\(fix\\): replied\\. Ended meanwhile\\.`));
+  assert.equal(waited.stats.statements, 1, "in the one look after the wait");
+  // A session the wake did not read is read on its own.
   const fresh = await insertSession(db, { item, form: "read-only", workspaceId: null, head: HEAD, lastCallId: null, startedAt: T1 });
   assert.equal(rows.earlierTasks(fresh.id), undefined);
-  rows.newSession(fresh.id);
-  assert.deepEqual(rows.earlierTasks(fresh.id), []);
 });
