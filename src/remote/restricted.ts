@@ -14,7 +14,8 @@
 //
 // Where a review goes (src/runner/core-route.ts restrictedRoute): a review whose start is a review channel's goes to its starter's
 // restricted Task Runner while it is fresh, ready, claiming and has room; otherwise to shared runners as before, never to the
-// starter's own other runners. The review then runs restricted (tasks.restricted) and its result is used for no decision: the
+// starter's own other runners, and only within the poster's daily limit of reviews on shared runners, toward which it then counts
+// (core-route.ts sharedCount). A maintainer's start takes the item over (src/commands/apply.ts) and cancels the restricted review. The review then runs restricted (tasks.restricted) and its result is used for no decision: the
 // reducer ends the poster's review goal, records no finding, recommendation or question, and posts the review, labelled as run on
 // the author's own Task Runner, as the user (their GitHub App user authorization, kept in user_tokens; src/effects/writers.ts
 // ownReview); a reply that failed the review's checks is never posted. A later start or approval by a maintainer reviews the item

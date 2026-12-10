@@ -6,7 +6,8 @@ import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { before, test } from "node:test";
 import { linkProven } from "../src/data/access/index.ts";
-import { addReviewStart } from "../src/data/discord/index.ts";
+import { addReviewStart, countReviewStart } from "../src/data/discord/index.ts";
+import { loadRunnerSnapshot } from "../src/data/runners/index.ts";
 import { randomToken, sha256hex } from "../src/dash/server/crypto.ts";
 import type { RestrictedCaller } from "../src/dash/mcp/tokens.ts";
 import { enqueueCall, parseClaim, REQUIRED_HELPER } from "../src/remote/calls.ts";
@@ -75,3 +76,17 @@ test("once a maintainer approves the item, its owner's restricted runner no long
   assert.equal(r.lease, null);
   assert.equal((await stateOf(again)).state, "queued");
 });
+
+test("a review-channel start claimed on a shared runner counts toward its poster's daily limit, and none past it", async () => {
+  const marks = async () => (await loadRunnerSnapshot(db, Date.now(), { started: async () => ({ live: [], prs: [] }), denials: async () => new Map() })).reviewMarks;
+  // Pia has no restricted runner; her start that went uncounted is read all the same, so routing can count it.
+  assert.deepEqual(pick((await marks())?.get("photocraft#5")), { login: "pia", counted: false, used: 0 });
+  await addReviewStart(db, { author: "hash-pia", repo: "photocraft", number: 6, head: "sha6", at: startedAt });
+  const now = new Date().toISOString();
+  assert.equal(await countReviewStart(db, { repo: "photocraft", number: 5 }, startedAt, 1, now), false, "at the limit it does not count");
+  assert.equal(await countReviewStart(db, { repo: "photocraft", number: 5 }, startedAt, 2, now), true);
+  assert.deepEqual(pick((await marks())?.get("photocraft#5")), { login: "pia", counted: true, used: 2 });
+  assert.equal(await countReviewStart(db, { repo: "photocraft", number: 5 }, startedAt, 2, now), true, "a counted start stays counted");
+});
+
+const pick = (m: { login: string; counted?: boolean; used?: number } | undefined) => m && { login: m.login, counted: m.counted, used: m.used };

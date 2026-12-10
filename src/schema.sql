@@ -3114,7 +3114,7 @@ CREATE TABLE IF NOT EXISTS discord_review_starts (
   number INTEGER NOT NULL,
   head TEXT,
   at TEXT NOT NULL,
-  shared INTEGER NOT NULL DEFAULT 1   -- 0: the review went to the poster's own restricted Task Runner and does not count toward the limit
+  shared INTEGER NOT NULL DEFAULT 1   -- 0: the review went to the poster's own restricted Task Runner and does not count toward the limit; set to 1 when it is claimed on a shared one
 );
 CREATE INDEX IF NOT EXISTS discord_review_starts_author ON discord_review_starts (author, at);
 CREATE INDEX IF NOT EXISTS discord_review_starts_at ON discord_review_starts (at);
