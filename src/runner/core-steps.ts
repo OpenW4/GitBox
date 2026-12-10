@@ -15,8 +15,6 @@ import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
-import * as kx from "../db/kx.ts";
-import type { ColumnRead } from "../db/kx.ts";
 import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
@@ -41,7 +39,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOf, type TaskJobRows } from "../data/task/index.ts";
+import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOfCarried, type CarriedColumns, type TaskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
@@ -429,7 +427,7 @@ type ClaimLoaded = NonNullable<Awaited<ReturnType<typeof preloadFactsMany>>>;
  * The facts load of task `taskId`'s item whose statement also reads the task's candidate row, the routing view and the environments
  * afresh, and the columns in `carry`. Null when it fails: the caller reads as without it.
  */
-async function claimLoad(db: Db, now: string, taskId: number, item: ItemKey, carry: Readonly<Record<string, ColumnRead>> = {}): Promise<ClaimLoaded | null> {
+async function claimLoad(db: Db, now: string, taskId: number, item: ItemKey, carry: CarriedColumns = {}): Promise<ClaimLoaded | null> {
   return await preloadFactsMany(db, [item], now, { deps: { with: { carry: { ...carry, cand: queuedRouteCandsQuery(db, { taskId }) }, fresh: ["route", "envs"] } } })
     .catch((e: unknown) => {
       console.error(`core: claim read of task ${taskId} failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -444,10 +442,8 @@ async function claimLoad(db: Db, now: string, taskId: number, item: ItemKey, car
  */
 async function startRead(db: Db, now: string, taskId: number, item: ItemKey): Promise<{ rows: TaskJobRows; loaded: ClaimLoaded } | null> {
   const loaded = await claimLoad(db, now, taskId, item, taskJobColumns(db, taskId, [SETTINGS.coreV2.name]));
-  const carried = loaded?.pre.g?.withRead?.rows;
-  if (!loaded || !carried?.task || !carried.settings) return null;
-  const col = (name: string): Record<string, unknown>[] => [...(kx.columnRows(carried[name]) ?? [])];
-  const rows = taskJobRowsOf({ task: col("task"), live: col("live"), ended: col("ended"), settings: col("settings") });
+  const rows = loaded ? taskJobRowsOfCarried(loaded.pre.g?.withRead?.rows) : null;
+  if (!loaded || !rows) return null;
   return rows.task && itemId(rows.task.item) === itemId(item) ? { rows, loaded } : null;
 }
 

@@ -1,5 +1,5 @@
 // Reads and writes of tasks and task_runs (design 8.1), on SQLite and Postgres. T1.2. Sessions: ./sessions.ts (T1.5).
-import { sql, type AliasedExpression, type SelectQueryBuilder } from "kysely";
+import type { AliasedExpression, SelectQueryBuilder } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -955,9 +955,7 @@ export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" |
 export async function nextRunId(db: Db): Promise<number | null> {
   if (db.dialect !== "postgres" || !db.defers()) return null;
   const q = queryDb(db);
-  // The table itself, not a scoped view of it (src/db/scoped.ts): the schema on the search path that holds it as a table.
-  const r = await q.get(q.k.selectNoFrom(sql<string>`nextval(pg_get_serial_sequence((select quote_ident(n.nspname) || '.task_runs' from pg_class c join pg_namespace n on n.oid = c.relnamespace
-    where c.relname = 'task_runs' and c.relkind = 'r' and n.nspname = any(current_schemas(false)) order by array_position(current_schemas(false), n.nspname) limit 1), 'id'))::text`.as("id")));
+  const r = await q.get(q.k.selectNoFrom(kx.nextSerial("task_runs", "id").as("id")));
   return r ? Number(r.id) : null;
 }
 
@@ -1445,6 +1443,19 @@ export function taskJobColumns(db: Db, taskId: number, keys: readonly string[]) 
     task: queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where("id", "=", taskId),
     live: liveRunsQuery(db, { taskId }), ended: endedRunsQuery(db, { taskId }), settings: settingsQuery(db, keys),
   };
+}
+
+/** Columns a statement reads beside its own (`kx.readColumns`, a facts load's `carry`). */
+export type CarriedColumns = Readonly<Record<string, kx.ColumnRead>>;
+
+/**
+ * TaskJobRows from taskJobColumns read as columns of another statement (`carried`: its rows by column name); null when that
+ * statement did not carry them.
+ */
+export function taskJobRowsOfCarried(carried: Readonly<Record<string, unknown>> | undefined): TaskJobRows | null {
+  if (!carried?.task || !carried.settings) return null;
+  const col = (name: string): Record<string, unknown>[] => [...(kx.columnRows(carried[name]) ?? [])];
+  return taskJobRowsOf({ task: col("task"), live: col("live"), ended: col("ended"), settings: col("settings") });
 }
 
 /** TaskJobRows from taskJobColumns' rows. Pure. */

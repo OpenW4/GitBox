@@ -716,6 +716,15 @@ export type Eb = AnyEb;
 export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
 
 /**
+ * Postgres: the next value of `table`'s serial column `column`, as text: the table itself, not a scoped view of it (src/db/scoped.ts),
+ * found as the table of that name in the first schema on the search path that holds one.
+ */
+export function nextSerial(table: string, column: string): RawBuilder<string> {
+  return sql<string>`nextval(pg_get_serial_sequence((select quote_ident(n.nspname) || '.' || ${sql.lit(table)} from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relname = ${sql.lit(table)} and c.relkind = 'r' and n.nspname = any(current_schemas(false)) order by array_position(current_schemas(false), n.nspname) limit 1), ${sql.lit(column)}))::text`;
+}
+
+/**
  * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
  * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
  * cannot evaluate it ahead of the CASE. The label is a parameter, so the statement's text does not change with it (the call-site

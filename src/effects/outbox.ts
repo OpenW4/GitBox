@@ -1,7 +1,7 @@
 // The outbox worker (design 3.6): sends due effects through src/github/write.ts, idempotently, retried by the infra rule. T1.7.
 import type { Db } from "../db/index.ts";
 import { claimEffectIn, claimEffects, clearEffectError, dueEffects, insertEffects, ORDERED_KINDS, recordEffectFailed, releaseEffects, settleEffect } from "../data/effects/index.ts";
-import { atomically, retryRows } from "../db/rows.ts";
+import { retryRows } from "../db/rows.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { loadItemRow, loadItemRows, lockItemRow, writeItemRow } from "../data/item/index.ts";
 import { carryEndedKey, itemId, type ItemKey } from "../item/contract.ts";
