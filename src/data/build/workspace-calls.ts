@@ -9,7 +9,6 @@ import { runsOfCall } from "../inference/fragments.ts";
 import { domainLocks, streamDomain } from "../../db/domains.ts";
 import { leaseHeldExpr } from "../runners/cross.ts";
 import { patchRows } from "./row-patch.ts";
-import { sql } from "kysely";
 import type { CallAccounting, NewWorkspaceCall, ToolCallQuery, WorkspaceCallRow } from "./types.ts";
 import { LIVE_STATES } from "./types.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
@@ -92,15 +91,15 @@ export async function queueToolCall(db: Db, callId: number, workspaceId: number,
   const q = queryDb(db);
   const v = kx.valuesTable(db, [{ workspace_id: workspaceId, ...row }], { workspace_id: "bigint", run_id: "bigint", tool: "text", args: "text", created_at: "text" }, "v");
   const insert = (k: any) => k.insertInto("main.workspace_calls").columns(["workspace_id", "run_id", "tool", "args", "state", "created_at"])
-    .expression(k.selectFrom(v).select(["v.workspace_id", "v.run_id", "v.tool", "v.args", sql.lit("queued").as("state"), "v.created_at"])
+    .expression(k.selectFrom(v).select(["v.workspace_id", "v.run_id", "v.tool", "v.args", kx.literal("queued").as("state"), "v.created_at"])
       .where((eb: any) => eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.id", "=", "v.workspace_id").where("w.state", "in", LIVE_STATES)
         .where((x: any) => x("w.id", "=", boundIdOf(x, callId))))));
   if (db.dialect === "postgres") {
     const lock = domainLocks([streamDomain("workspace_calls", workspaceId)])[0]!;
     const k = q.k as any;
     const [, out] = await q.batch([
-      k.selectNoFrom(sql.raw(`pg_advisory_xact_lock(${lock.k1}, ${lock.k2})`).as("locked")),
-      k.with("ins", (c: any) => insert(c).returning(["id", "workspace_id"])).selectFrom("ins").select(["ins.id", sql`pg_notify(${channel}, ins.workspace_id::text)`.as("n")]),
+      k.selectNoFrom(kx.advisoryXactLock(lock).as("locked")),
+      k.with("ins", (c: any) => insert(c).returning(["id", "workspace_id"])).selectFrom("ins").select(["ins.id", kx.pgNotifyOf(channel, "ins.workspace_id").as("n")]),
     ], { rows: true });
     const id = (out!.rows[0] as { id?: unknown } | undefined)?.id;
     return id === undefined ? null : Number(id);
@@ -122,7 +121,7 @@ export async function loadCallPoll(db: Db, id: number, o: { lease?: { secret: st
   const ended = (eb: any) => eb("c.state", "in", ["done", "failed"]);
   const r = await q.get(q.k.selectFrom("main.workspace_calls as c").select((eb) => [
     "c.state", "c.result", "c.deadline_at", "c.workspace_id", "c.run_id",
-    (o.lease ? eb.case().when(ended(eb)).then(sql.lit(null)).when(leaseHeldExpr(db, eb, o.lease.secret, o.lease.callId, o.now)).then(1).else(0).end() as any : sql.lit(null)).as("live"),
+    (o.lease ? eb.case().when(ended(eb)).then(eb.lit(null)).when(leaseHeldExpr(db, eb, o.lease.secret, o.lease.callId, o.now)).then(1).else(0).end() as any : eb.lit(null)).as("live"),
     eb.case().when(eb.and([ended(eb), eb(kx.jsonType(db, "c.result", "$.images[0].data"), "=", "text")])).then(
       eb.selectFrom("main.workspace_calls as p").select((x) => x.fn.countAll().as("n")).whereRef("p.workspace_id", "=", "c.workspace_id").whereRef("p.id", "<", "c.id")
         .where(kx.inList(db, "p.tool", IMAGE_TOOLS)).where((x) => x.or([x.and([x("c.run_id", "is", null), x("p.run_id", "is", null)]), x("p.run_id", "=", x.ref("c.run_id"))]))

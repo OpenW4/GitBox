@@ -1,6 +1,5 @@
 // Reads and writes of the core's item tables (design 8.1): item_state, questions, item_events and effects, on SQLite and
 // Postgres. Rows come back as the contract's types; JSON columns are parsed here and nowhere else. T1.2.
-import { sql } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -330,9 +329,12 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
     .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
   const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
     .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
-    .where(sql`coalesce((select string_agg(t.id::text || ':' || t.state, ',' order by t.id) from tasks t where t.repo = st.repo and t.number = st.number and t.state in ('queued', 'running')), '')`, "=", sql.ref("v.live"))
-    .where(sql`(select qn.id from questions qn where qn.repo = st.repo and qn.number = st.number and qn.state = 'open' order by qn.id limit 1)`, "is not distinct from", sql.ref("v.qid"))
-    .where(sql<boolean>`not exists (select 1 from item_events e where e.repo = st.repo and e.number = st.number and e.event_key in (select json_array_elements_text(v.keys::json)))`)
+    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), ",", "t.id").as("s"))
+      .whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number").where(kx.literalIn("t.state", ["queued", "running"])), eb.val("")), "=", eb.ref("v.live")))
+    .where((eb: any) => eb(eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
+      .where("qn.state", "=", "open").orderBy("qn.id").limit(1), "is not distinct from", eb.ref("v.qid")))
+    .where((eb: any) => eb.not(eb.exists(eb.selectFrom("item_events as e").select(eb.lit(1).as("one")).whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number")
+      .where("e.event_key", "in", eb.selectFrom(kx.jsonEach(db, "v.keys", "j")).select("j.value")))))
     .orderBy("st.repo").orderBy("st.number");
   await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
 }

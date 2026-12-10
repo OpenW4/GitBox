@@ -7,7 +7,6 @@ import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/index.ts";
 import { endedTaskJob } from "../jobs/fragments.ts";
 import { lockTaskRows, removeArtifactRows } from "./artifacts.ts";
-import { sql } from "kysely";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { ENDED_CHANNEL, endedByWrite, taskEnded } from "./ended.ts";
 import { idsIn } from "./rows.ts";
@@ -267,7 +266,7 @@ export async function finishTask(db: Db, envId: string, id: number, r: { results
     // with the end would not see that job. A failed wake is logged; the parked job's own deadline wakes it.
     const k = q.k as any;
     const stmt = k.with("t", (c: any) => update(c).returning(["id", "state", "step", "number", "patch", "repo", "head_sha"]))
-      .selectFrom("t").select(["t.id", "t.state", "t.step", "t.number", "t.patch", "t.repo", "t.head_sha", sql`pg_notify(${ENDED_CHANNEL}, ${String(id)})`.as("ended")]);
+      .selectFrom("t").select(["t.id", "t.state", "t.step", "t.number", "t.patch", "t.repo", "t.head_sha", ...kx.pgNotifies(ENDED_CHANNEL, [String(id)])]);
     const [out] = await retryRows(db, () => q.batch([stmt], { rows: true }));
     const t = out!.rows[0] as { id: unknown; state: string; step: string; number: unknown; patch: string | null; repo: string; head_sha: string } | undefined;
     if (t) {
