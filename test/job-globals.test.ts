@@ -241,7 +241,6 @@ const ALLOWED: Record<string, string> = {
   "runner/core-route.ts:aheadKept": CACHE,
   "runner/core-steps.ts:executing": PROCESS,
   "runner/core-steps.ts:runnableKept": CACHE,
-  "runner/job-log.ts:queue": PROCESS,
   "runner/job-scope.ts:root": SCOPE,
   "runner/nice.ts:failureLogged": PROCESS,
   "runner/scale.ts:loopDelay": PROCESS,
