@@ -178,9 +178,10 @@ export async function reduce(db: Db, event: Event, o?: { after?: string; dueBy?:
 
 /**
  * A re-check applied in parts (the inbox drain, src/item/events.ts; the time-due re-check): its items go in the order of their ids,
- * those up to `after` are skipped (an earlier part did them), and before each the part ends when `stop` says so. `after` moves past
- * each item tried; an item whose step fails on its own is logged and left to the sweep, so one item never holds the rest, while a
- * failure that is not the item's (stepFailureIsOwn) ends the part with `after` on the last item tried. `done` once every item was tried.
+ * those up to `after` are skipped (an earlier part did them), and before each round of them (src/item/batch.ts roundSize) the part
+ * ends when `stop` says so. `after` moves past each item tried; an item whose step fails on its own is logged and left to the
+ * sweep, so one item never holds the rest, while a failure that is not the item's (stepFailureIsOwn) ends the part with `after` on
+ * the last item tried. `done` once every item was tried.
  */
 export type RecheckRounds = { after: string | null; stop?: () => Promise<boolean>; done?: boolean };
 
@@ -222,8 +223,8 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   // An item also re-checked for another reason (a question's cause, new code, the red-main PR) takes the full step.
   for (const other of items.slice(keyed.length)) woken.delete(itemId(other));
   // Each item once; a part (`rounds`) takes them in the order of their ids from where the earlier part got to, and `after` moves
-  // past each item as its round's outcomes are read. A part with a deadline (`stop`) asks it before each item, so each item is a
-  // round of its own; without one, rounds of ROUND_SIZE items.
+  // past each item as its round's outcomes are read. The deadline (`stop`) is asked before each round of roundSize() items: a part
+  // ends at most one round (a few round trips) past it.
   const seen = new Set<string>();
   const todo = items.filter((item) => { const id = itemId(item); if (seen.has(id)) return false; seen.add(id); return true; });
   if (!rounds) {
@@ -242,7 +243,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   const order = todo.filter((item) => from === null || itemId(item) > from).sort((a, b) => (itemId(a) < itemId(b) ? -1 : itemId(a) > itemId(b) ? 1 : 0));
   const out: Reduced[] = [];
   let failures = 0;
-  const size = rounds.stop ? 1 : ROUND_SIZE;
+  const size = roundSize();
   for (let i = 0; i < order.length; i += size) {
     if (rounds.stop && (await rounds.stop())) return out;
     const part = order.slice(i, i + size);
@@ -358,7 +359,7 @@ export async function sweepDry(db: Db, item: ItemKey, at: string, loaded: { row:
 export const REVIEW_IDS = "review-ids:";
 
 export { FOLDS, reduceBatch, reduceRound } from "./batch.ts";
-import { reduceRound, ROUND_SIZE, type RoundOutcome } from "./batch.ts";
+import { reduceRound, roundSize, type RoundOutcome } from "./batch.ts";
 
 // ---- the pure part --------------------------------------------------------------------------------------------------------
 

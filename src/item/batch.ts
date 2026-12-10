@@ -19,6 +19,14 @@ import { depsOf, REVIEW_IDS, step, type Probe, type ReduceDeps } from "./reduce.
 /** Items one round loads and writes together. */
 export const ROUND_SIZE = 100;
 
+let sizeForTests: number | null = null;
+/** Tests only: rounds of `n` items (null: ROUND_SIZE). */
+export function useRoundSize(n: number | null): void {
+  sizeForTests = n;
+}
+/** Items per round: ROUND_SIZE, or what a test set (useRoundSize). */
+export const roundSize = (): number => sizeForTests ?? ROUND_SIZE;
+
 /** Rounds an item is taken again in after its row changed under the round's load, before it takes its own step. */
 export const ROUNDS = 3;
 
@@ -45,7 +53,7 @@ export type RoundUnit = { item: ItemKey; events: readonly ItemEvent[]; at: strin
 export type RoundOptions = {
   /** Items whose rows the caller made just before (createItemRows): their steps tell them as new while the rows are as made. */
   made?: ReadonlySet<string>;
-  /** Items per round (default ROUND_SIZE). */
+  /** Items per round (default roundSize()). */
   size?: number;
   /** A round whose facts load fails sends its items to their own steps instead of throwing (re-checks). */
   ownIfLoadFails?: boolean;
@@ -61,7 +69,7 @@ export type RoundOutcome = { ok: true; reduced: Reduced } | { ok: false; error: 
 export async function reduceRound(db: Db, units: readonly RoundUnit[], deps?: Partial<ReduceDeps>, o: RoundOptions = {}): Promise<Map<string, RoundOutcome>> {
   const d = depsOf(deps);
   const out = new Map<string, RoundOutcome>();
-  const size = o.size ?? ROUND_SIZE;
+  const size = o.size ?? roundSize();
   const own: Own[] = [];
   let pending: Own[] = units.map((u) => ({ u }));
   for (let r = 0; r < ROUNDS && pending.length; r++) {
