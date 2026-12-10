@@ -4,9 +4,8 @@
 // first, which re-plans those items too: a PR red only with an older head's failures goes on without waiting for that CI.
 import type { Db } from "../db/index.ts";
 import { freshConfig, SETTINGS } from "../data/control/index.ts";
-import { failuresFrom, failuresKey, mainFailuresQuery, type MainFailures } from "../data/merge/index.ts";
-import { decidingFrom, decidingHeadsQuery, loadLatestMainHeads, settledRedFailuresQuery } from "../data/mirror/index.ts";
-import { queryDb } from "../db/query-db.ts";
+import { failuresFrom, failuresKey, loadMainFailuresOf, type MainFailures } from "../data/merge/index.ts";
+import { loadDecidingHeads, loadLatestMainHeads, loadSettledRedFailureRows } from "../data/mirror/index.ts";
 import { emitOn } from "../item/events.ts";
 import { failuresOf } from "../item/facts.ts";
 import { refs, type Event, type FailingTest } from "../item/contract.ts";
@@ -36,9 +35,8 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number; coreOn?: 
   const nowMs = o.nowMs ?? Date.now();
   const at = new Date(nowMs).toISOString();
   const gh = o.gh ?? ghExec;
-  const q = queryDb(db);
-  const [deciding, latest, failureRows] = await db.together(() => Promise.all([q.all(decidingHeadsQuery(db, [])), loadLatestMainHeads(db), q.all(settledRedFailuresQuery(db))]));
-  const settled = settledFrom(decidingFrom(deciding), nowMs);
+  const [deciding, latest, failureRows] = await db.together(() => Promise.all([loadDecidingHeads(db, []), loadLatestMainHeads(db), loadSettledRedFailureRows(db)]));
+  const settled = settledFrom(deciding, nowMs);
   let stored = failuresFrom<MainFailures>(failureRows);
   const events: Event[] = [];
   const marks: (() => void)[] = [];
@@ -67,7 +65,7 @@ export async function emitMainCi(db: Db, o: { gh?: Gh; nowMs?: number; coreOn?: 
     if (!again) fresh.push(repo);
   }
   if (fresh.length) {
-    const read = failuresFrom<MainFailures>(await q.all(mainFailuresQuery(db, fresh.map((repo) => [repo, settled.get(repo)!.sha] as const))));
+    const read = await loadMainFailuresOf(db, fresh.map((repo) => [repo, settled.get(repo)!.sha] as const));
     stored = new Map([...stored, ...read]);
   }
   for (const [repo, head] of settled) {

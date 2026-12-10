@@ -3,7 +3,7 @@
 // typed properties of `config(db)` and never key strings. The functions after the registry are the string-keyed reads.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../../db/index.ts";
-import { onSettingsWrite } from "../../db/handle.ts";
+import { onControlWrite } from "../../db/handle.ts";
 import { parseDomainClasses } from "../../db/domains.ts";
 import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
@@ -394,10 +394,12 @@ type Store = {
 /** The snapshot of the pass running in the current async context, for the handle it was read on. */
 const pass = new AsyncLocalStorage<Store>();
 
-// A watching snapshot (a job's) reads the table again after any write to it on its handle, whoever issues the write,
-// so a step reads back what it wrote. A planner pass writes its cursors through writeSetting, which keeps its map current.
-onSettingsWrite((db) => {
+// A write of the settings or the tracked repos on a handle, whoever issues it, drops the process's held readings on it (held.ts).
+// A watching snapshot (a job's) reads the settings again after any write to them on its handle, so a step reads back what it
+// wrote. A planner pass writes its cursors through writeSetting, which keeps its map current.
+onControlWrite((db, table) => {
   dropHeld(db);
+  if (table !== "settings") return;
   const s = pass.getStore();
   if (s?.watch && s.db === db) {
     s.dirty = true;

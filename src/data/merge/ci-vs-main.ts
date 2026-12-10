@@ -58,6 +58,10 @@ export const failuresKey = (repo: string, sha: string): string => `${repo}@${sha
 /** The stored failures of default-branch heads `pairs` (repo, sha): loadMainFailures' statement over a set. */
 export const mainFailuresQuery = (db: Db, pairs: readonly (readonly [string, string])[]) => queryDb(db).k.selectFrom("main_ci_failures as f")
   .select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.tupleIn(db, ["f.repo", "f.head_sha"], pairs, ["text", "text"]));
+/** The stored failures of default-branch heads `pairs` (repo, sha), by failuresKey. */
+export async function loadMainFailuresOf(db: Db, pairs: readonly (readonly [string, string])[]): Promise<Map<string, MainFailures>> {
+  return failuresFrom<MainFailures>(await queryDb(db).all(mainFailuresQuery(db, pairs), { label: "merge.loadMainFailuresOf" }));
+}
 /** The stored failures of PR heads `pairs` (repo, sha): loadPrHeadFailures' statement over a set. */
 export const prHeadFailuresQuery = (db: Db, pairs: readonly (readonly [string, string])[]) => queryDb(db).k.selectFrom("pr_head_failures as f")
   .select(["f.repo", "f.head_sha", "f.state", "f.keys", "f.reason", "f.read_at"]).where(kx.tupleIn(db, ["f.repo", "f.head_sha"], pairs, ["text", "text"]));

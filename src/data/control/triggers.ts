@@ -1,5 +1,5 @@
 // The live topics this module's tables feed (src/db/live.ts).
-import { registerTriggerSource, shownSettings } from "../../db/live.ts";
+import { registerTriggerSource, settingsTopicKeys } from "../../db/live.ts";
 import { GITHUB_ACTIONS } from "../../github/actions.ts";
 
 registerTriggerSource("repos",
@@ -17,10 +17,11 @@ registerTriggerSource("limits",
   { table: "stage_trips" },
 );
 
-// Settings a page shows, the Fix red main approvals and the tracked repos with their switches (also on `repos`): every process that
-// holds a reading of them (src/data/control/held.ts) hears of a change through this topic's notification.
+// Settings a page shows but the build switches (on `build-features`, no planner input), the Fix red main approvals and the tracked
+// repos with their switches (also on `repos`): every process that holds a reading of them (src/data/control/held.ts) hears of a
+// change through the `settings` channel, which both topics notify (src/db/live.ts NOTIFY_CHANNELS).
 registerTriggerSource("settings",
-  { table: "settings", when: shownSettings("new_key") },
+  { table: "settings", when: settingsTopicKeys("new_key") },
   { table: "repo_step_approvals" },
   { table: "tracked_repos" },
 );

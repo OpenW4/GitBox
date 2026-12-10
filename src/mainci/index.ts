@@ -9,7 +9,7 @@ import { autocraftTexts } from "./fix-status.ts";
 import { classify, derive, type Culprit, type HeadRow, type MainCheck, type MainCiState } from "./classify.ts";
 import { knownOwner, ownerOf } from "../owners.ts";
 import type { HiddenRepos } from "../hidden-sql.ts";
-import { loadDecidingHeads, loadRepos, loadSyncState, recheckFrom, runningMainHeadsQuery, saveMainCiPoll, type MainHead, type MainHeadSummary } from "../data/mirror/index.ts";
+import { loadDecidingHeads, loadRepos, loadRunningMainHeads, loadSyncState, recheckFrom, saveMainCiPoll, type MainHead, type MainHeadSummary } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
 import { warmPass } from "../build/warm-queue.ts";
@@ -18,7 +18,6 @@ import type { RedMain } from "./no-new.ts";
 import { CI_CHECK_NAME } from "../autoci/report.ts";
 import { perAlias, type Field } from "../github/aliased.ts";
 import { freshConfig, listSettings, REPO_SETTINGS, SETTINGS } from "../data/control/index.ts";
-import { queryDb } from "../db/query-db.ts";
 import { ghExec, type Gh } from "../github/gh.ts";
 import { CHORE_PREFIX, metered, noteUnits } from "../db/path-meter.ts";
 
@@ -151,7 +150,7 @@ type PollInputs = { repos: string[]; optional: (repo: string) => string[]; ours:
 
 async function pollInputs(db: Db, only: string | undefined, since: string, perRepo: number): Promise<PollInputs> {
   const [known, tracked, settings, config, running] = await db.together(() => Promise.all([
-    loadRepos(db), trackedNames(db), listSettings(db, { scope: "repo" }), freshConfig(db, [SETTINGS.coreV2.name]), queryDb(db).all(runningMainHeadsQuery(db, since, perRepo)),
+    loadRepos(db), trackedNames(db), listSettings(db, { scope: "repo" }), freshConfig(db, [SETTINGS.coreV2.name]), loadRunningMainHeads(db, since, perRepo),
   ]));
   // A repo without a known owner is left out (the sync records it as failing); one such repo never stops the others' reads.
   const repos = tracked.filter((r) => known.get(r)?.synced_at != null && (!only || r === only) && knownOwner(r) !== null);

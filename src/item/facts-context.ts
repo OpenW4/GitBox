@@ -43,7 +43,8 @@ export type SlotUseRows = Parameters<typeof slotUseOf>[0];
 const PART_TOPICS: Record<ContextPart, readonly string[]> = {
   tracked: ["repos"],
   repos: ["repos"],
-  settings: ["settings"],
+  // The build switches move `build-features` (src/db/live.ts settingsTopicKeys).
+  settings: ["settings", "build-features"],
   trips: ["limits"],
   limits: ["limits"],
   app: ["plan-inputs"],

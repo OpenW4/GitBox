@@ -2,9 +2,9 @@
 // and pass the process runs on that handle, so a step reads them again only once they changed (M05 control-a).
 //
 // Postgres only. A reading is current while the handle listens on the `settings` notification channel, no notification arrived
-// and no write to the settings table on the handle began since it was read, and it is younger than SAFETY_MS. The `settings`
-// topic notifies at the commit of every settings write except the bookkeeping keys (src/db/live.ts), and the tracked-repo
-// writers (repos.ts) notify the channel too; a bookkeeping key is served from a reading younger than BOOKKEEPING_MS only, the
+// and no write to the settings table on the handle began since it was read, and it is younger than SAFETY_MS. The channel is
+// notified at the commit of every settings write except the bookkeeping keys, through the `settings` topic or, for the build
+// switches, the `build-features` topic (src/db/live.ts NOTIFY_CHANNELS), and of every tracked-repo write; a bookkeeping key is served from a reading younger than BOOKKEEPING_MS only, the
 // bound a running job's snapshot has always had. A reading made inside a transaction is not kept: it may hold that
 // transaction's own uncommitted writes. SQLite has no notifications, and its statements cost no round trip: nothing is held there.
 import type { Db, Subscription } from "../../db/index.ts";

@@ -221,7 +221,7 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
   // One request per item; the candidates whose answer is kept are not asked again. The requests' answers are stored SAVE_EVERY
   // requests at a time and when the requests end, so a job interrupted later (a restart while it waits for a Task Runner) does
   // not ask Jev for them again. Their runs are one round (src/agents/runs.ts inRound), written together the same way.
-  const saving: Promise<void>[] = [];
+  const saving: Promise<{ e: unknown } | null>[] = [];
   gathering = true;
   try {
     await inRound(db, async () => await pool(asks.map((full) => async () => {
@@ -240,17 +240,15 @@ export async function checkPairs(db: Db, keys: PairKey[], deps: CheckDeps, o: Ch
         else c.jev++;
         o.onHandled?.(sent.add(ref).size);
       }
-      const saved = settle(ask.candidates.map((x) => x.ref));
-      // Awaited once the requests end; caught here so a failed write is not an unhandled rejection meanwhile.
-      saved.catch(() => {});
-      saving.push(saved);
+      // Awaited once the requests end; a failed write is held as a value meanwhile, so it is no unhandled rejection, and thrown then.
+      saving.push(settle(ask.candidates.map((x) => x.ref)).then(() => null, (e: unknown) => ({ e })));
     }), (await loadLiveConfig(db)).jevParallel));
   } finally {
     gathering = false;
     if (queued.length) writing ??= writeQueued();
     await writing;
   }
-  await Promise.all(saving);
+  for (const failed of await Promise.all(saving)) if (failed) throw failed.e;
   await settle([...kept.answers.keys()]);
   // In pair order, so a resumed job makes the same Haiku batches and adopts their calls.
   const second = [...pairs.keys()].filter((ref) => jevP.has(ref) && !jevVerdict(ref));

@@ -4,7 +4,6 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
-import { sql } from "../../db/sql.ts";
 import { keptRuns } from "../runners/fragments.ts";
 import { USAGE_SET, usageDbRows, type UsageDbRow } from "./usage.ts";
 import { ERROR_MAX, MAX_ITEM_REFS, RUN_KEEP_MS, TEXT_KEEP_MS, TEXT_MAX, packText, type RunEnd, type RunStart, type ToolRow, type UsageRow } from "./types.ts";
@@ -102,20 +101,24 @@ async function insertRuns(db: Db, runs: readonly RunDbRow[], items: readonly { o
     const uv = kx.valuesTable(db, usage, {
       ord: "bigint", run_id: "text", agent: "text", stage: "text", model: "text", items: "bigint", input_tokens: "bigint", output_tokens: "bigint", cache_read_tokens: "bigint",
       cache_write_tokens: "bigint", started_at: "text", ended_at: "text", cost_usd: "numeric",
-    }, "u");
-    const list = (names: readonly string[], prefix = "") => sql.join(names.map((c) => sql.raw(`${prefix}${c}`)));
-    const textsCte = texts.length
-      ? sql`, t AS (INSERT INTO ${sql.table("main.agent_run_texts")} (run_id, prompt, output) SELECT ids.id, t.prompt, t.output FROM ${kx.blobTable(db, texts, { ord: "bigint", prompt: "bytea", output: "bytea" }, "t")} JOIN ids ON ids.ord = t.ord)`
-      : sql``;
+    }, "w");
     // The runs are inserted in `ord` order, and one statement's identity values rise in the order it inserts its rows: numbering
     // the returned ids in order gives each its `ord`, which the item, text and usage rows join on.
-    const stmt = sql<{ id: number }>`WITH r AS (INSERT INTO ${sql.table("main.agent_runs")} (${list(RUN_COLS)}) SELECT ${list(RUN_COLS, "v.")} FROM ${v} ORDER BY v.ord RETURNING id),
-ids AS (SELECT id, row_number() OVER (ORDER BY id) AS ord FROM r),
-i AS (INSERT INTO ${sql.table("main.agent_run_items")} (run_id, repo, number) SELECT ids.id, x.repo, x.number FROM ${iv} JOIN ids ON ids.ord = x.ord ON CONFLICT DO NOTHING)${textsCte},
-u AS (INSERT INTO ${sql.table("main.token_usage")} (${list(USAGE_INSERT_COLS)}) SELECT COALESCE(u.run_id, ids.id::text), ${list(USAGE_INSERT_COLS.slice(1), "u.")} FROM ${uv} LEFT JOIN ids ON ids.ord = u.ord
-  ON CONFLICT (run_id, agent) DO UPDATE SET ${sql.join(USAGE_SET.map((c) => sql.raw(`${c} = excluded.${c}`)))})
-SELECT id FROM ids ORDER BY ord`;
-    return (await retryRows(db, () => atomically(db, 1, () => q.all({ compile: () => stmt.compile(q.k) })))).map((r) => Number(r.id));
+    const k = q.k as any;
+    let stmt = k
+      .with("r", (k: any) => k.insertInto("main.agent_runs").columns([...RUN_COLS]).expression(k.selectFrom(v).select(RUN_COLS.map((c) => `v.${c}`)).orderBy("v.ord")).returning("id"))
+      .with("ids", (k: any) => k.selectFrom("r").select((eb: kx.Eb) => ["r.id", eb.fn.agg<number>("row_number").over((o) => o.orderBy("r.id")).as("ord")]))
+      .with("i", (k: any) => k.insertInto("main.agent_run_items").columns(["run_id", "repo", "number"])
+        .expression(k.selectFrom(iv).innerJoin("ids", "ids.ord", "x.ord").select(["ids.id", "x.repo", "x.number"])).onConflict((oc: any) => oc.doNothing()));
+    if (texts.length) {
+      stmt = stmt.with("t", (k: any) => k.insertInto("main.agent_run_texts").columns(["run_id", "prompt", "output"])
+        .expression(k.selectFrom(kx.blobTable(db, texts, { ord: "bigint", prompt: "bytea", output: "bytea" }, "b")).innerJoin("ids", "ids.ord", "b.ord").select(["ids.id", "b.prompt", "b.output"])));
+    }
+    stmt = stmt.with("u", (k: any) => k.insertInto("main.token_usage").columns([...USAGE_INSERT_COLS])
+      .expression(k.selectFrom(uv).leftJoin("ids", "ids.ord", "w.ord")
+        .select((eb: kx.Eb) => [eb.fn.coalesce("w.run_id", eb.cast("ids.id", "text")).as("run_id"), ...USAGE_INSERT_COLS.slice(1).map((c) => `w.${c}`)]))
+      .onConflict((oc: any) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_SET))));
+    return (await retryRows(db, () => atomically(db, 1, () => q.all(stmt.selectFrom("ids").select("id").orderBy("ord")) as Promise<{ id: number }[]>))).map((r) => Number(r.id));
   }
   const write = async (): Promise<number[]> => {
     const ids: number[] = [];

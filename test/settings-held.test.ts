@@ -51,6 +51,11 @@ test("a held settings reading gives way to every change: another process's, the 
     await writeSetting(a, "jev_parallel", "7");
     assert.equal((await freshConfig(a, ["jev_parallel"])).jevParallel, 7, "the handle's own write is read at once");
 
+    // A build switch moves `build-features`, not the planner's `settings` input, and still reaches a held reading at once.
+    await settingsReading(a);
+    await writeSetting(b, "build_feature:nightly:app", "1");
+    await soon(async () => (await setting(a, "build_feature:nightly:app")) === "1", "another process's build switch too");
+
     await settingsReading(a);
     assert.equal(await setting(a, "warm_report"), "r1");
     await writeSetting(b, "warm_report", "r2");

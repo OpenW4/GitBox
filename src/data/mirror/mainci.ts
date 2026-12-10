@@ -212,6 +212,16 @@ export const settledRedFailuresQuery = (db: Db) => {
       eb.selectFrom(rankedHeads(db, []).as("s")).select(["s.repo", "s.head_sha"]).whereRef("s.rn", "=", "s.settled_rn").where("s.result", "=", "red") as any));
 };
 
+/** settledRedFailuresQuery's rows: main_ci_failures' columns, for src/data/merge/ci-vs-main.ts failuresFrom. */
+export async function loadSettledRedFailureRows(db: Db): Promise<unknown[]> {
+  return await queryDb(db).all(settledRedFailuresQuery(db), { label: "mirror.loadSettledRedFailureRows" });
+}
+
+/** runningMainHeadsQuery's rows: the running heads a poll may read again, before the tips are known. */
+export async function loadRunningMainHeads(db: Db, since: string, perRepo: number): Promise<{ repo: string; head_sha: string; branch: string }[]> {
+  return await queryDb(db).all(runningMainHeadsQuery(db, since, perRepo), { label: "mirror.loadRunningMainHeads" });
+}
+
 /** When each kept default-branch head of `repo` was first seen and committed, oldest first, tracked or not (the no-new-failures rule's run bases). */
 export async function loadMainHeadTimes(db: Db, repo: string): Promise<{ head_sha: string; first_seen_at: string; committed_at: string | null }[]> {
   const q = queryDb(db);
