@@ -13,7 +13,7 @@ import { isFenced } from "../db/fence.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { ensureOwner, knownOwner, ownedBy, ownerOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
-import { listItems, loadStoredComment, loadStoredUpdates, loadSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
+import { listItems, loadStoredComment, loadStoredUpdates, nextSyncRequests, queueSyncRequests, removeSyncRequests, saveSyncState, type SyncRequestRow } from "../data/mirror/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { activeBatchRepos, clearRunDenials } from "../data/merge/index.ts";
 import { mergeQueueRepos } from "../data/item/index.ts";
@@ -262,9 +262,13 @@ export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: Dr
   let done = 0;
   let taken = 0;
   let stopped = false;
+  // The requests of the last batch, removed with the next batch's claim (nextSyncRequests), or alone once the drain ends.
+  let finished: { repo: string; number: number; requestedAt: string }[] = [];
   while (taken < limit && Date.now() < until) {
     const now = opts.now ?? new Date();
-    const rows = (await loadSyncRequests(db, Math.min(DRAIN_BATCH, limit - taken), { ...(opts.only ? { only: opts.only } : {}), now })).filter((r) => !handled.has(key(r)));
+    const claimed = await nextSyncRequests(db, finished, Math.min(DRAIN_BATCH, limit - taken), { ...(opts.only ? { only: opts.only } : {}), now });
+    finished = [];
+    const rows = claimed.filter((r) => !handled.has(key(r)));
     if (!rows.length) break;
     for (const r of rows) handled.add(key(r));
     taken += rows.length;
@@ -311,12 +315,13 @@ export async function drainSyncRequestsCounted(db: Db, client: Querier, opts: Dr
     // are, so a command in another process (the runner's, src/github/commands.ts) that waits while its new item's read is queued
     // finds the item's core row when it goes on.
     await backgroundWritesApplied(db);
-    await removeSyncRequests(db, gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at })));
+    finished = gone.map((r) => ({ repo: r.repo, number: r.number, requestedAt: r.requested_at }));
     // The `rereads` round (src/sync/lanes.ts, the re-read lane): the items read, aged from their request; the oldest left queued.
     const ageOf = (r: SyncRequestRow): number => now.getTime() - Date.parse(r.requested_at);
     const left = due.filter((r) => !gone.includes(r));
     noteUnits(read.length, { ages: read.map((x) => ageOf(x.r)), oldest: left.length ? Math.max(...left.map(ageOf)) : null });
     if (low || transient) { stopped = true; break; }
   }
+  await removeSyncRequests(db, finished);
   return { done, taken, full: !stopped && taken >= limit };
 }
