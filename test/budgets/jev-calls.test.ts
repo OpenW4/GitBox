@@ -156,12 +156,15 @@ test("a classify chunk's write that waits on counters another writer holds commi
       await held;
     }, { rows: true });
     await holding;
-    const write = a.meter(() => saveJevChunk(a, chunkOf(3)));
+    let released = false;
+    const write = a.meter(() => saveJevChunk(a, chunkOf(3))).then((m) => ({ ...m, waited: released }));
     // The chunk's commit waits for the counters' row locks; the other writer commits while it waits.
     await new Promise((r) => setTimeout(r, 300));
+    released = true;
     release();
     await other;
-    const { value: result, stats } = await write;
+    const { value: result, stats, waited } = await write;
+    assert.ok(waited, "the write waited for the other writer's commit");
     assert.equal(result.stored.size, 3, "every verdict is saved");
     assert.equal(stats.roundTrips, 1, "the write went out once");
     assert.equal((await loadVerdicts(a, [{ repo: "a", number: 1 }], "run1")).size, 1);

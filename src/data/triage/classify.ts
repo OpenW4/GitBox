@@ -305,16 +305,18 @@ export async function saveJevChunk(db: Db, c: { runs?: readonly RunRecord[]; scr
   const runs = c.runs ?? [];
   const rest = [...usageWrites(db, c.usage ?? [], { keepEarlier: c.keepEarlier }), ...jevFailedWrites(db, c.failed)];
   const runsPg = db.dialect === "postgres" ? recordRunsStatement(db, runs, c.scrub) : null;
+  // The verdicts go first: one that fails stops the write before the rest ran. Inside an open transaction on SQLite, which has no
+  // savepoint around it (QueryDb.attempt), the rest would otherwise stay written and be written again without the verdicts.
   const write = (verdicts: Compilable<unknown>[]) => retryRows(db, async () => {
     if (runsPg || !runs.length) {
-      const all = [...(runsPg ? [runsPg] : []), ...rest, ...verdicts];
+      const all = [...verdicts, ...(runsPg ? [runsPg] : []), ...rest];
       if (all.length) await q.batch(all, { rows: true });
       return;
     }
     // SQLite: the runs' rows join on the ids their insert returns; one transaction, in-process.
     await db.write(async () => {
+      if (rest.length || verdicts.length) await q.batch([...verdicts, ...rest], { rows: true });
       await recordRuns(db, runs, c.scrub);
-      if (rest.length || verdicts.length) await q.batch([...rest, ...verdicts], { rows: true });
     }, { rows: true });
   });
   return await storeVerdicts(db, c.verdicts, write);
