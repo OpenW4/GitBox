@@ -294,7 +294,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const resolution = resolutionLookup(ctx.db, repo, ctx.git);
   const fix = carFixLookup(ctx.db, repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
-  const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo));
+  const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo), ctx.queue);
   const below = kept.length ? kept[kept.length - 1]! : null;
   const root = kept.length ? kept[0]!.root : base;
   const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));

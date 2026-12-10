@@ -91,13 +91,13 @@ export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number
 
 /**
  * The repo's PRs whose conflict resolution on AutoCraft's side is being made now (a live `conflict` task with `batchResolve`), each at
- * the head it resolves, oldest task first.
+ * the head it resolves with the time its task was made, oldest task first.
  */
-export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string }[]> {
+export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string; at: string }[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", repo).where("kind", "=", "conflict")
     .where("state", "in", ["queued", "running"]).orderBy("id"));
-  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart }] : []));
+  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart, at: t.createdAt }] : []));
 }
 
 /** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
