@@ -134,9 +134,9 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
 export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number): Promise<number | null> {
   if (r.sibling || r.forLogin === undefined) throw new BuildError(400, "a noted workspace call holds its workspace alone, on a bound Task Runner");
   const { bundle, referenceRepo } = workspaceCallBundle(r);
-  const level = r.level ?? await callLevel(db, r.items[0]);
+  // The claim level is read in the queueing statement, from the call's item.
   const out = await enqueueBoundCall(db, {
-    promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
+    promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, maxAttempts: r.maxAttempts ?? 1,
     ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
     forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }), ...(r.lane && { lane: r.lane }),
     bundle, workspaceId: r.workspaceId,

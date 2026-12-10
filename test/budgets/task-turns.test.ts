@@ -33,19 +33,19 @@ const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
  * on when the stand-in runner takes the call: 21 to 25 in repeated runs.
  */
 const TRIPS = 25;
-/** Statements of the same on SQLite, where the runner takes each call after the wait's first look: 65. */
-const STATEMENTS = 65;
+/** Statements of the same on SQLite, where the runner takes each call after the wait's first look: 63. */
+const STATEMENTS = 63;
 /**
- * What K tool calls or beats may add: none. The allowance covers only the wait's reads, which vary from run to run with when the
- * stand-in runner takes the call (up to 8 statements and 4 round trips between two runs on Postgres), not with the tool calls.
+ * What K tool calls or beats may add: none. The slack covers only the wait's reads, which vary from run to run with when the
+ * stand-in runner takes the call (35 to 55 statements and 21 to 25 round trips on Postgres), not with the tool calls.
  */
-const NONE = { perUnit: 0.08, tripsPerUnit: 0.04 };
+const NONE = { perUnit: 0, slack: 16, tripsSlack: 4 };
 /**
- * What each tool call adds when the run's job serves it (workspace_tool_host `job`): the serves run in the job's workspace server,
- * outside the run's own statements; a served tool call's wake can bring a read of the call forward, about one read per ten tool
- * calls (8 more statements for 99 more tool calls on Postgres).
+ * What each tool call adds when the run's job serves it (workspace_tool_host `job`): none. The serves run in the job's workspace
+ * server, outside the run's own statements. The slack covers the wait's reads, which vary from run to run with when the
+ * stand-in runner takes the call (60 to 82 statements and 36 to 42 round trips on Postgres at either size), not with the tool calls.
  */
-const JOB_TOOL = { perUnit: 0.1 };
+const JOB_TOOL = { perUnit: 0, slack: 20, tripsSlack: 5 };
 
 /**
  * Before the meter, the measured handle listens for the wakes of waits, as a running job's does: a wait on a handle not listening

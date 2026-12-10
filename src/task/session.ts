@@ -105,8 +105,6 @@ export type TurnRequest = {
    * turn that takes it uses it in place of `queued`.
    */
   notes?: { runId: number; told?: (callId: string) => void };
-  /** The claim level of the turn's calls, read once for the run's turns (callLevel); read for each call when absent. */
-  level?: () => Promise<number>;
   /** Added to the prompt of the fresh call a turn taken back (`adopt`) falls back to, when that prompt does not hold it already. */
   freshNote?: string;
   /**
@@ -789,18 +787,14 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     rows.gateRecorded(runId, g);
   };
   // A turn takes what the wake read for it: the adopted call's origin, and the environments' toolchains for its prompt. Turns that
-  // start together (sibling passes) share one read of the repo's toolchain; a later turn reads it again. Every turn takes the
-  // run's claim level, read once.
+  // start together (sibling passes) share one read of the repo's toolchain; a later turn reads it again.
   let chainRead: Promise<ToolchainChoice> | null = null;
-  // The claim level of the run's calls: read with its first call, kept for the run's later turns in this execution.
-  let levelRead: Promise<number> | null = null;
-  const level = (): Promise<number> => (levelRead ??= callLevel(db, task.item).catch((e: unknown) => { levelRead = null; throw e; }));
   const deps: SessionDeps = { ...given, rows, turn: async (o) => {
     const origin = o.adopt === undefined || o.origin ? null : rows.origin(Number(o.adopt));
     const envs = o.toolchains ? undefined : rows.envs();
     const toolchains = o.toolchains ?? (envs && toolchainsOf(buildEnvsOf(envs)));
     const toolchain = o.toolchain ?? (() => (chainRead ??= repoToolchain(db, task.item.repo, toolchains).finally(() => { chainRead = null; })));
-    return await given.turn({ ...o, ...(origin && { origin }), ...(toolchains && { toolchains }), toolchain, level: o.level ?? level });
+    return await given.turn({ ...o, ...(origin && { origin }), ...(toolchains && { toolchains }), toolchain });
   } };
   const stateOf = deps.taskState ?? (async () => await rows.taskState());
   const stopIfEnded = async (): Promise<void> => {
@@ -1792,10 +1786,9 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   const queue = async (parent: string | null, prompt = o.prompt): Promise<number> => {
     let id: number;
     try {
-      // The call's settings and its item's level are read in one round trip; the level once for the run's turns when it keeps it.
-      const [request, level] = await db.together(() => Promise.all([turnCallRequest(db, p, { ...o, prompt }, parent), o.level ? o.level() : callLevel(db, o.task.item)]));
-      // A noted call is queued, bound and noted on the run in one write, which refuses while the task does not run: the turn's stop check.
-      const noted = o.notes ? await queueNotedWorkspaceCall(db, { ...request, level }, o.notes.runId) : undefined;
+      // A noted call is queued, bound and noted on the run in one write, which reads the call's claim level and refuses while the
+      // task does not run: the turn's stop check.
+      const noted = o.notes ? await queueNotedWorkspaceCall(db, await turnCallRequest(db, p, { ...o, prompt }, parent), o.notes.runId) : undefined;
       if (noted === null) {
         const state = (await loadTask(db, o.task.id))?.state ?? null;
         if (state !== "running") throw new TaskStoppedError(o.task.id, state);
@@ -1805,7 +1798,8 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
         return noted;
       }
       // Not noted: a turn that notes none, or a run that ended under a task that still runs (the call goes on unnoted, as the
-      // run's record of it would be dropped).
+      // run's record of it would be dropped). Its settings and its item's level are read in one round trip.
+      const [request, level] = await db.together(() => Promise.all([turnCallRequest(db, p, { ...o, prompt }, parent), callLevel(db, o.task.item)]));
       id = await queueWorkspaceCall(db, { ...request, level });
       await checked(id);
       await o.queued?.(String(id));
@@ -1889,10 +1883,12 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   }
   if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} call ${id} was not taken by the session's Task Runner`);
   // A turn its helper ended at a progress limit or a cut is the session's stop or cut, not the call's failure: the task goes on
-  // from the workspace. The turn's record ends the call's run (turnRecorded), and takes a done call's reply, which the wait left.
+  // from the workspace. Its run ends here, so its cost stays whatever the run does next; a done call's reply, which the wait left,
+  // is taken and its run ended by the turn's record (turnRecorded).
   if (out.state === "failed" && out.stop) {
+    await finishCallRun(db, out);
     const limit: TurnStopLimit = out.stop.limit;
-    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null }, ended: out };
+    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
   }
   if (out.state === "failed") {
     await finishCallRun(db, out);

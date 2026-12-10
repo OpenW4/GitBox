@@ -170,7 +170,7 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
  * workspace and noted on task run `runId` in one write, under the job's calls domain and `locks`; refused, queuing nothing, while
  * the run's task does not run, the workspace is not live or another call holds it.
  */
-export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
+export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
   const s = stepOf(c.promptId), q = callQueue(c.promptId);
   const { dataRepos: _, ...call } = c;
   const r = await runners.enqueueBoundCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } }, { ...o, locks: [runners.jobCallsDomain(s.jobId), ...o.locks] }, nowMs);

@@ -12,6 +12,9 @@ import { DECLARED_CALLS_MAX, ITEM_WITHDRAWN_PREFIX, callDomain, callsWrite, drop
 import { itemsGoneExpr } from "./cross.ts";
 import { reuseKey } from "../../remote/reuse-key.ts";
 import type { NewCall } from "./types.ts";
+import { DEFAULT_BAND } from "../../rank/level.ts";
+import { LEVELS } from "../../priority/score.ts";
+import { TERMINAL_STATES } from "../../item/contract.ts";
 import { scoped } from "../../runner/job-scope.ts";
 
 /** Why a resumed job's earlier call is withdrawn: the resumed run asked the same prompt about its items with other input. */
@@ -197,20 +200,25 @@ export type BoundCallRefusal = { why: "stopped" } | { why: "not-live" } | { why:
  * live, or while another call bound to the workspace is queued or leased and is not the call's parent (bindWorkspaceCall's rule
  * for a call that holds its workspace alone). On Postgres one statement (a data-modifying WITH), sent with the write's BEGIN and
  * COMMIT; SQLite runs the same steps in one transaction. Unlike enqueueCalls it adopts no earlier call of a resumed job: the run
- * holds its call from the statement that queued it, and a resumed run takes it back from there.
+ * holds its call from the statement that queued it, and a resumed run takes it back from there. The call's claim level is read in
+ * the same statement from its first item (claimLevelExpr), so a weight set a moment before counts.
  */
-export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, now: number = Date.now()): Promise<{ id: number } | { refused: BoundCallRefusal }> {
+export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, now: number = Date.now()): Promise<{ id: number } | { refused: BoundCallRefusal }> {
   const workspaceId = c.workspaceId;
   if (c.forLogin === undefined || workspaceId === undefined) throw new Error("enqueueBoundCall: the call needs forLogin and workspaceId");
   const q = queryDb(db);
   const k = q.k as any;
-  const row = callRow(c, undefined, reuseKey(c.bundle, c.items), now);
+  const row = callRow({ ...c, level: DEFAULT_BAND }, undefined, reuseKey(c.bundle, c.items), now);
+  const level = (eb: Eb) => claimLevelExpr(eb, c.items[0]);
   const parentId = c.parentId;
   // The checks, each a column of one row: the run's task's state, whether the workspace is live, and the first other call bound to it.
   const other = () => k.selectFrom("main.remote_calls as o").where((eb: Eb) => eb.or([eb("o.workspace_id", "=", workspaceId), eb("o.id", "in", k.selectFrom("main.workspaces as w0").select("w0.remote_call_id").where("w0.id", "=", workspaceId))]))
     .where("o.state", "in", ["queued", "leased"]).$if(parentId !== undefined, (b: any) => b.where("o.id", "!=", parentId)).orderBy("o.id").limit(1);
   const checks = (kk: any) => kk.selectNoFrom((eb: Eb) => [
-    kk.selectFrom("main.task_runs as r").innerJoin("main.tasks as t", "t.id", "r.task_id").select("t.state").where("r.id", "=", o.runId).where("r.ended_at", "is", null).as("task_state"),
+    // On Postgres the task's row is read under a share lock: a cancel that updates it waits for this write, then finds its call
+    // bound (stopTasks), and a cancel that committed first is the state read here.
+    kk.selectFrom("main.task_runs as r").innerJoin("main.tasks as t", "t.id", "r.task_id").select("t.state").where("r.id", "=", o.runId).where("r.ended_at", "is", null)
+      .$if(db.dialect === "postgres", (b: any) => b.forShare("t")).as("task_state"),
     eb.exists(kk.selectFrom("main.workspaces as w").select("w.id").where("w.id", "=", workspaceId).where("w.state", "in", [...o.liveStates])).as("live"),
     other().select("o.id").as("other_id"), other().select("o.state").as("other_state"),
   ]);
@@ -226,6 +234,7 @@ export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; l
     if (parentId !== undefined) stmt = stmt.with("p", (kk: any) => kk.selectFrom("main.remote_calls").select(["id", "user_login", "lane", "restricted"]).where("id", "=", parentId));
     // A follow-up takes the columns it does not give from its parent's row, as callRow does; a parent that is gone gives none.
     const pick = (eb: Eb, col: (typeof cols)[number]): any => {
+      if (col === "level") return level(eb);
       if (parentId === undefined || !(PARENT_COLS as readonly string[]).includes(col) || given[col as (typeof PARENT_COLS)[number]]) return eb.ref(`v.${col}`);
       if (col === "sticky_login") return eb.ref("p.user_login");
       if (col === "lane") return eb.case().when("p.id", "is", null).then(eb.ref("v.lane")).else(eb.ref("p.lane")).end();
@@ -239,7 +248,7 @@ export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; l
       ).returning("id"))
       .with("it", (kk: any) => kk.insertInto("main.remote_call_items").columns(["call_id", "pos", "repo", "number"]).expression(kk.selectFrom("ins").innerJoin(x, (j: any) => j.onTrue()).select(["ins.id", "x.pos", "x.repo", "x.number"])))
       .with("b", (kk: any) => kk.updateTable("main.workspaces").from("ins").set((eb: Eb) => ({ remote_call_id: eb.ref("ins.id"), updated_at: iso })).where("main.workspaces.id", "=", workspaceId))
-      .with("n", (kk: any) => kk.updateTable("main.task_runs").from("ins").set((eb: Eb) => ({ call_id: eb.cast("ins.id", "text"), first_call_id: eb.fn.coalesce("first_call_id", eb.cast("ins.id", "text")) })).where("main.task_runs.id", "=", o.runId))
+      .with("n", (kk: any) => kk.updateTable("main.task_runs").from("ins").set((eb: Eb) => ({ call_id: eb.cast("ins.id", "text"), first_call_id: eb.fn.coalesce("first_call_id", eb.cast("ins.id", "text")) })).where("main.task_runs.id", "=", o.runId).where("main.task_runs.ended_at", "is", null))
       .selectFrom("chk").select((eb: Eb) => [k.selectFrom("ins").select("ins.id").as("id"), "chk.task_state", "chk.live", "chk.other_id", "chk.other_state"]);
     const [r] = await q.batch([stmt], { locks: o.locks });
     const got = r!.rows[0] as { id: unknown; task_state: string | null; live: unknown; other_id: unknown; other_state: string | null };
@@ -251,18 +260,31 @@ export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; l
     const [chk, parent] = await Promise.all([q.get(checks(q.k)), parentId === undefined ? undefined : q.get(q.k.selectFrom("main.remote_calls").select(["user_login", "for_login", "bound_slot", "lane", "restricted"]).where("id", "=", parentId))]);
     const refused = refusal(chk as any);
     if (refused) return { refused };
-    const [ins] = await q.all(q.k.insertInto("main.remote_calls").values(callRow(c, parent as ParentRow | undefined, row.bundle_hash, now)).returning("id"));
+    const [ins] = await q.all(q.k.insertInto("main.remote_calls").values({ ...callRow({ ...c, level: DEFAULT_BAND }, parent as ParentRow | undefined, row.bundle_hash, now), level: (eb: Eb) => claimLevelExpr(eb, c.items[0]) } as any).returning("id"));
     const id = Number(ins!.id);
     if (c.items.length) await q.run(q.k.insertInto("main.remote_call_items").values(c.items.map((it, pos) => ({ call_id: id, pos, repo: it.repo, number: it.number }))));
     await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: id, updated_at: iso }).where("id", "=", workspaceId));
-    await q.run(q.k.updateTable("main.task_runs").set((eb) => ({ call_id: String(id), first_call_id: eb.fn.coalesce("first_call_id", eb.val(String(id))) })).where("id", "=", o.runId));
+    await q.run(q.k.updateTable("main.task_runs").set((eb) => ({ call_id: String(id), first_call_id: eb.fn.coalesce("first_call_id", eb.val(String(id))) })).where("id", "=", o.runId).where("ended_at", "is", null));
     return { id };
   });
   return "refused" in out ? out : { id: queued(db, c, out.id) };
 }
 
+/**
+ * The claim level of a call about `item` (src/remote/level.ts claimLevels), as an expression: started work (an item with a goal,
+ * not merged or closed) by its weight above every band; else the priority band of its stored rank, DEFAULT_BAND unrated.
+ */
+function claimLevelExpr(eb: Eb, item: { repo: string; number: number } | undefined): any {
+  if (!item) return eb.val(DEFAULT_BAND);
+  const w = schemaEb(eb) as any;
+  const started = w.selectFrom("main.item_state as ls").select((e: any) => e(e.lit(LEVELS.length - 1), "+", e.cast("ls.weight", "bigint")).as("l"))
+    .where("ls.repo", "=", item.repo).where("ls.number", "=", item.number).where("ls.goal", "is not", null).where("ls.state", "not in", [...TERMINAL_STATES]);
+  const band = w.selectFrom("main.item_rank as lr").select((e: any) => e(e.cast("lr.score", "bigint"), "/", e.lit(10000)).as("b")).where("lr.repo", "=", item.repo).where("lr.number", "=", item.number);
+  return w.fn.coalesce(started, band, w.val(DEFAULT_BAND));
+}
+
 /** After a call was queued: its job adopted it, and the queue's cache is dropped. Returns `id`. */
-function queued(db: Db, c: NewCall, id: number): number {
+function queued(db: Db, c: Pick<NewCall, "job">, id: number): number {
   if (c.job.jobId !== null) adopt(db, adoptions().adopted, id);
   dropQueueCache(db);
   return id;
