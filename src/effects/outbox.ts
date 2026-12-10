@@ -18,8 +18,9 @@ import { itemDomain } from "../db/domains.ts";
 
 /**
  * What one outbox run shares with the writers it calls for one read of due rows (a round): those rows, and `memo`, which runs a
- * load once for them under its key (a load that fails is run again by the next writer that asks). A writer reads what must be
- * current for its own write itself; a shared load is for what the run's rows need alike. `reads`: what the item core's grant
+ * load once for them under its key (a load that fails is run again by the next writer that asks). A shared load is for what the
+ * round's rows need alike and may be as old as the round (a page of due rows): what a write sent over a row that changed meanwhile
+ * would get wrong for good, a writer reads itself. `reads`: what the item core's grant
  * reads (src/github/guard.ts guardCoreEffect), once for the round: the core switch, the rows' item rows and their repos' gates.
  * `budget`: the round's GitHub write budget (src/github/write.ts writeBudget).
  */
@@ -181,7 +182,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
         await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
           while (!failure && next < queue.length && !over()) {
             try {
-              await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch.budget);
+              await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch);
             } catch (e) {
               failure ??= { e };
             }
@@ -209,7 +210,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
  * run holds that one) is given back, and so is the rest once the run's time is over (`stop`), or an ordered kind (ORDERED_KINDS)
  * after an older one of its kind that stayed pending.
  */
-async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, budget?: WriteBudget): Promise<void> {
+async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, batch: OutboxBatch): Promise<void> {
   const leaseUntil = new Date(Date.parse(at) + EFFECT_LEASE_MS).toISOString();
   const claimed = await claimEffects(db, rows.map((r) => r.id), at, leaseUntil);
   const gap = rows.findIndex((r) => !claimed.has(r.id));
@@ -223,13 +224,13 @@ async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: str
       if (pendingKinds.has(row.effect.kind)) { giveBack.push(row); continue; }
       if (await stop()) { giveBack.push(row); out.left++; continue; }
       if (RUN_KINDS.includes(row.effect.kind)) {
-        const it = await loadItemRow(db, row.effect.item);
+        const it = batch.reads ? await batch.reads.itemRow(row.effect.item) : await loadItemRow(db, row.effect.item);
         if (it && (it.state === "parked" || it.state === "asking")) {
           if (await settleDone(db, row, now, { skipped: `item is ${it.state}` })) { out.sent++; (out.ids ??= []).push(row.id); }
           continue;
         }
       }
-      if (!(await sendOne(db, row, now, send, out, budget)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
+      if (!(await sendOne(db, row, now, send, out, batch.budget)) && ORDERED_KINDS.includes(row.effect.kind)) pendingKinds.add(row.effect.kind);
     }
   } finally {
     // A row given back is due again at once, as if never claimed; one the release misses is due when its lease ends. After a
@@ -345,10 +346,11 @@ const wasPaced = (row: EffectRow): boolean => pacedResultOf(row.result) !== null
 async function settleWith<T>(db: Db, held: HeldWrites, statements: number, settle: () => Promise<T>): Promise<T> {
   // A lone settleEffect is a write of its own.
   if (statements + held.length <= 1) return await settle();
-  const r = await retryRows(db, () => atomically(db, statements + held.length, async () => {
+  // Pipelined: the held writes and the settle are predictable writes (deferred), so the transaction goes out as one message.
+  const r = await retryRows(db, () => db.write(async () => {
     await writeHeld(db, held);
     return await settle();
-  }));
+  }, { rows: true, pipeline: true }));
   releaseHeld(held);
   return r;
 }

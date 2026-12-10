@@ -323,22 +323,38 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
  * the final details of the writes the send made, which the outbox records in the write that settles the effect (writeHeld).
  */
 export type EffectSend = { mayHaveSent: boolean; budget?: WriteBudget; held: HeldWrites };
-/** Writes finished but not yet recorded: each stays in flight (stopWrites waits for it) until releaseHeld. */
-export type HeldWrites = { id: number; details: Details }[];
+/**
+ * Writes finished but not yet recorded: each audit row stays in flight (stopWrites waits for it) until releaseHeld. A `record` is
+ * what the writer stores about its write once made (recordWithSettle), recorded in the same place as the audit rows.
+ */
+export type HeldWrites = ({ id: number; details: Details } | { record: () => Promise<void> })[];
 
 const sending = new AsyncLocalStorage<EffectSend>();
 
 /** Runs one effect's send with its context (EffectSend). */
 export const withEffectSend = <T>(ctx: EffectSend, fn: () => Promise<T>): Promise<T> => sending.run(ctx, fn);
 
-/** Records the held writes' final details, inside the caller's transaction: one statement each. releaseHeld follows once it commits. */
+/**
+ * Stores what a writer keeps about a GitHub write it made: in an effect's send (EffectSend) it is held for the outbox's settle
+ * and commits with it, in the same message; anywhere else it is written at once.
+ */
+export async function recordWithSettle(write: () => Promise<void>): Promise<void> {
+  const send = sending.getStore();
+  if (send) send.held.push({ record: write });
+  else await write();
+}
+
+/** Records the held writes, inside the caller's transaction: one statement each. releaseHeld follows once it commits. */
 export async function writeHeld(db: Db, held: HeldWrites): Promise<void> {
-  for (const h of held) await finishWrite(db, h.id, h.details);
+  for (const h of held) {
+    if ("record" in h) await h.record();
+    else await finishWrite(db, h.id, h.details);
+  }
 }
 
 /** The held writes are recorded: they leave the writes in flight. */
 export function releaseHeld(held: HeldWrites): void {
-  for (const h of held.splice(0)) untrack(h.id);
+  for (const h of held.splice(0)) if ("id" in h) untrack(h.id);
 }
 
 /**
@@ -349,11 +365,12 @@ export async function flushHeld(db: Db, held: HeldWrites): Promise<void> {
   let failure: { e: unknown } | undefined;
   for (const h of held.splice(0)) {
     try {
-      await finishWrite(db, h.id, h.details);
+      if ("record" in h) await h.record();
+      else await finishWrite(db, h.id, h.details);
     } catch (e) {
       failure ??= { e };
     } finally {
-      untrack(h.id);
+      if ("id" in h) untrack(h.id);
     }
   }
   if (failure) throw failure.e;

@@ -5,6 +5,7 @@ import { domainWrite } from "../../db/domain-write.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
+import { atomically, retryRows } from "../../db/rows.ts";
 import { GITHUB_ACTIONS } from "../../github/actions.ts";
 import { unclearWrite } from "../../github/unsent.ts";
 import type { AuditFilter, AuditPageFilter, AuditRow, AuditWhere, Details, NewAudit, PaceKey, WriteLogRow, WritePace } from "./types.ts";
@@ -198,7 +199,8 @@ export async function beginWrite(db: Db, o: { at: string; login: string; action:
   const insert = async (d: Details): Promise<number> => Number((await q.get(q.k.insertInto(AUDIT)
     .values({ at: o.at, login: o.login, action: o.action, target: o.target, details: JSON.stringify(d) }).returning(kx.rowid(AUDIT).as("rowid"))))!.rowid);
   const started = { ...o.details, state: "started" };
-  if (!o.pace) return { id: await insert(started), paceOwner: null };
+  // An unpaced row is an append no other row decides: one statement that takes only its row lock, sent with its BEGIN and COMMIT.
+  if (!o.pace) return { id: await retryRows(db, () => atomically(db, 1, () => insert(started))), paceOwner: null };
   const pace = o.pace;
   return await paceWrite(db, pace, async () => {
     const now = Date.parse(o.at);
@@ -231,7 +233,10 @@ export async function beginPacedWrite(db: Db, o: { at: string; pace: WritePace }
 /** Writes the final `done` or `failed` details; the caller keeps `paceOwner` in them. */
 export async function finishWrite(db: Db, id: number, details: Details): Promise<void> {
   const q = queryDb(db);
-  await q.run(q.k.updateTable(AUDIT).set({ details: JSON.stringify(details) }).where(kx.rowid(AUDIT), "=", id));
+  const update = q.k.updateTable(AUDIT).set({ details: JSON.stringify(details) }).where(kx.rowid(AUDIT), "=", id);
+  // Deferred in a pipelined write (predicted: the row is there).
+  if (q.defers()) await q.defer(q.k.with("w", () => update.returning(kx.rowid(AUDIT).as("rowid"))).selectNoFrom([kx.deferredCheck("w", 1, `audit ${id}`)]));
+  else await q.run(update);
 }
 
 /** Deletes `started` rows of writes parked at a stop. */

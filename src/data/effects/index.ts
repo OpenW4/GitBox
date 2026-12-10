@@ -166,7 +166,13 @@ export async function settleEffect(db: Db, id: number, patch: { state: EffectSta
   if (patch.nextAt !== undefined) set.next_at = patch.nextAt;
   if (patch.doneAt !== undefined) set.done_at = patch.doneAt;
   if (patch.result !== undefined) set.result = JSON.stringify(patch.result);
-  const r = await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.effects").set(set).where("id", "=", id).where("state", "=", "pending"))));
+  const update = q.k.updateTable("main.effects").set(set).where("id", "=", id).where("state", "=", "pending");
+  // Deferred in a pipelined write (predicted: the row was still pending).
+  if (q.defers()) {
+    await q.defer(q.k.with("w", () => update.returning("id")).selectNoFrom([kx.deferredCheck("w", 1, `effect ${id}`)]));
+    return true;
+  }
+  const r = await retryRows(db, () => atomically(db, 1, () => q.run(update)));
   return r.changes > 0;
 }
 
