@@ -292,7 +292,8 @@ async function flagsOf(db: Db, e: MergeCheckEffect): Promise<{ final: boolean; p
  * check as posted, in one statement. Only for an item the round sends one check of; an item with more than one reads its own
  * before each, as each write sees the check the one before it stored. Null outside a round. The round is short (a page of due
  * rows), and a write it sends over a row that moved meanwhile is corrected by the next queue pass, as one sent over a row that
- * moved during the write.
+ * moved during the write. An in-progress write reads the check as posted afresh (writeMergeCheck): one sent over a landing's
+ * success could make the landing's push refused, which no later pass corrects.
  */
 function roundReads(db: Db, batch: OutboxBatch | undefined, item: ItemKey): Promise<{ cands: Map<string, MergeCheckCandidate>; rows: Map<string, MergeCheckRow> }> | null {
   if (!batch) return null;
@@ -342,7 +343,9 @@ export async function writeMergeCheck(db: Db, e: MergeCheckEffect, row: EffectRo
   if (e.status === "in_progress") {
     // The candidate is an item still approved and in the queue, or with an open check: with neither, the item left before the first write.
     const [now] = shared ? [(await shared).cands.get(itemId(e.item))] : await mergeCheckCandidates(db, [repo], { items: [e.item] });
-    prev = now?.row ?? null;
+    // The check as posted is read afresh, not from the round's read: a landing may have posted its success since, which an
+    // in_progress run written over it would take back while the landing's push needs it.
+    prev = shared ? await loadMergeCheck(db, repo, number) : now?.row ?? null;
     takesBack = !!prev && !prev.final && prev.status === "success" && prev.head === e.head;
     if (!takesBack) {
       if (!on.has(repo)) return { posted: false, skipped: "the check is off for this repository" };

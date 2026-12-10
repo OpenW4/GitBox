@@ -204,6 +204,8 @@ export type WriteBudget = {
    * Read from the audit rows at most once per PAUSE_CHECK_MS per key, so a write on a slot costs no statement of its own.
    */
   pausedFor(pace: { identity: string; owner: string }, now: number): Promise<number>;
+  /** Gives back a slot `take` gave for a write that was not begun (its effect was another run's). */
+  giveBack?(pace: WritePace): Promise<void>;
   release(): Promise<void>;
 };
 
@@ -284,6 +286,12 @@ export function writeBudget(db: Db, targets: () => Promise<readonly BudgetTarget
     },
     spoil(pace) {
       spoiled.add(`${pace.identity}\t${pace.owner}`);
+    },
+    async giveBack(pace) {
+      const b = await keys.get(`${pace.identity}\t${pace.owner}`);
+      if (!b || b.used === 0) return;
+      b.used--;
+      if (pace.bulk && b.usedBulk > 0) b.usedBulk--;
     },
     async pausedFor(pace, now) {
       const key = `${pace.identity}\t${pace.owner}`;
@@ -410,6 +418,7 @@ async function tryBegin(w: Writer, action: string, target: string, details: Deta
   }
   if (pace && budget && await budget.take(pace, now)) {
     const r = await withClaim((claim) => beginWrite(w.db, { at, login: w.login, action, target, details: { ...details, paceOwner: owner }, pace: null, ...(claim && { claim }) }));
+    if ("lost" in r) await budget.giveBack?.(pace);
     return "id" in r ? { id: r.id, paceOwner: owner } : r;
   }
   const r = await withClaim((claim) => beginWrite(w.db, { at, login: w.login, action, target, details, pace, ...(claim && { claim }) }));

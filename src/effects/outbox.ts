@@ -189,7 +189,7 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
         await Promise.all(Array.from({ length: Math.min(o?.atOnce ?? EFFECTS_AT_ONCE, queue.length) }, async () => {
           while (!failure && next < queue.length && !over()) {
             try {
-              await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch, !o?.send);
+              await sendItem(db, queue[next++]!, now, clock(), (d, row) => send(d, row, batch), stop, out, batch, send === sendEffect);
             } catch (e) {
               failure ??= { e };
             }
@@ -220,7 +220,8 @@ export async function runOutbox(db: Db, now: string, o?: { limit?: number; send?
 async function sendItem(db: Db, rows: readonly EffectRow[], now: string, at: string, send: EffectSender, stop: () => Promise<boolean>, out: Tally, batch: OutboxBatch, writers: boolean): Promise<void> {
   const leaseUntil = new Date(Date.parse(at) + EFFECT_LEASE_MS).toISOString();
   // The writers' rows (CLAIMED_WITH_WRITE) are claimed one by one, each with its send's first write: none is claimed before it is
-  // sent, so none is given back. A sender passed in is not known to read only before its writes, so its rows are claimed here.
+  // sent, so none is given back. Only sendEffect's writers are known to read only before their writes; any other sender's rows
+  // are claimed here.
   if (writers && rows.every((r) => CLAIMED_WITH_WRITE.includes(r.effect.kind))) return await sendEach(db, rows, now, at, leaseUntil, send, stop, out, batch);
   const claimed = await claimEffects(db, rows.map((r) => r.id), at, leaseUntil);
   const gap = rows.findIndex((r) => !claimed.has(r.id));

@@ -433,8 +433,10 @@ function claimOf(loaded: ClaimLoaded, now: string, task: Task, login: string): C
  */
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   // A task job reads its task, the task's runs and the core switch in one statement. What it reads after a write of its own (a
-  // lost end sent again, a run lost) it reads again.
-  const started = o.taskId !== undefined && o.login !== undefined && o.item ? await startRead(db, now, o.taskId, o.item) : null;
+  // lost end sent again, a run lost) it reads again. A bound job's first start, which claims its task, reads them with the
+  // claim's facts load (startRead); a resumed one goes on from its open run and claims nothing.
+  const bound = o.taskId !== undefined && o.login !== undefined && o.item !== undefined && (o.job?.resumes ?? 0) === 0;
+  const started = bound ? await startRead(db, now, o.taskId!, o.item!) : null;
   const first = started?.rows ?? (o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null);
   if (!(first ? configOf(first.settings).coreV2 : await coreOn(db))) return OFF;
   if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
