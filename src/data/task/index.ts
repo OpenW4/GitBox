@@ -89,6 +89,17 @@ export async function liveTasksMany(db: Db, items: ItemKey[]): Promise<Map<strin
 export const liveTasksQuery = (db: Db, pairs: readonly (readonly [string, number])[]) =>
   queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where(kx.refIn(db, "tasks", pairs)).where("state", "in", ["queued", "running"]).orderBy("id");
 
+/**
+ * The repo's PRs whose conflict resolution on AutoCraft's side is being made now (a live `conflict` task with `batchResolve`), each at
+ * the head it resolves, oldest task first.
+ */
+export async function liveOwnSideResolutions(db: Db, repo: string): Promise<{ number: number; head: string }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("tasks").select(TASK_COLS).where("repo", "=", repo).where("kind", "=", "conflict")
+    .where("state", "in", ["queued", "running"]).orderBy("id"));
+  return rows.map((r) => taskOf(r as TaskDbRow)).flatMap((t) => (t.trigger.batchResolve && t.headAtStart ? [{ number: t.item.number, head: t.headAtStart }] : []));
+}
+
 /** Adds task rows (TASK_COLS) to `out`, by `repo#number`, in row order. */
 export function tasksFrom(rows: readonly unknown[], out = new Map<string, Task[]>()): Map<string, Task[]> {
   for (const r of rows) {

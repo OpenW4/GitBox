@@ -1,9 +1,11 @@
 // Conflicts inside a car: a PR that does not merge onto the tip of the clean layers asks the core for a conflict resolution onto that
-// tip (`needs-resolution {base}`), and the resolved PR joins the last car of a later build, after its clean PRs (build.ts).
+// tip (`needs-resolution {base}`), and the resolved PR joins the last car of a later build, after its clean PRs (build.ts). PRs whose
+// changes conflict with each other are asked one at a time (resolutionAsks).
 import type { Db } from "../../db/index.ts";
 import { carFixesOf, resolutionsAt, type CarFix } from "../../data/landing/index.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { MergeEvent } from "./events.ts";
+import type { BuildPr, LaterPr } from "./build.ts";
 import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
 
 /**
@@ -40,7 +42,49 @@ export function carFixLookup(db: Db, repo: string, git: BatchGit): CarFixLookup 
   };
 }
 
-/** One `needs-resolution` event per PR the build left out for want of a resolution. */
-export function resolutionEvents(repo: string, built: Pick<BuiltCar, "unresolved">): Extract<MergeEvent, { kind: "needs-resolution" }>[] {
-  return built.unresolved.map((u) => ({ kind: "needs-resolution", item: { repo, number: u.number }, head: u.head, base: u.base }));
+/**
+ * The `needs-resolution` asks of one train step, over each of its builds in order (`of`). A PR the build left out for want of a
+ * resolution is asked for one, unless its head conflicts with the head of a PR whose resolution comes first: one being made now
+ * (`resolving`, read once and only when a build leaves a PR out), one merged with its resolution in a car of this step, or one
+ * asked for earlier in this step. Such a PR waits in the queue (`waits`), and its turn comes once that resolution has landed in a
+ * car or its task ended. Two PRs whose own changes conflict cannot both land on the commit a resolution is made onto, so the
+ * second resolution would be made again on top of the first: asking them one at a time costs one resolution per PR, not one per
+ * PR and landing ahead of it.
+ */
+export function resolutionAsks(repo: string, git: BatchGit, resolving: () => Promise<readonly BuildPr[]>) {
+  let live: readonly BuildPr[] | null = null;
+  const mine: BuildPr[] = [];
+  const pairs = new Map<string, boolean>();
+  const conflict = async (a: BuildPr, b: BuildPr): Promise<boolean> => {
+    const k = a.head < b.head ? `${a.head}:${b.head}` : `${b.head}:${a.head}`;
+    let c = pairs.get(k);
+    if (c === undefined) {
+      // A pair git cannot merge (a head gone from the cache) holds nothing back: the PR is asked for its resolution.
+      try { c = !await git.mergeTree(a.head, b.head); } catch { c = false; }
+      pairs.set(k, c);
+    }
+    return c;
+  };
+  return {
+    async of(built: { merged: readonly { number: number; head: string; resolved: boolean }[]; unresolved: BuiltCar["unresolved"] }): Promise<{ asks: NeedsResolution[]; waits: LaterPr[] }> {
+      mine.push(...built.merged.filter((m) => m.resolved).map((m) => ({ number: m.number, head: m.head })));
+      const asks: NeedsResolution[] = [];
+      const waits: LaterPr[] = [];
+      if (!built.unresolved.length) return { asks, waits };
+      live ??= await resolving();
+      for (const u of built.unresolved) {
+        let first: BuildPr | null = null;
+        for (const c of [...live, ...mine]) if (c.number !== u.number && await conflict(c, u)) { first = c; break; }
+        if (first) {
+          waits.push({ number: u.number, head: u.head, why: `its changes conflict with #${first.number}'s, whose conflict resolution comes first` });
+          continue;
+        }
+        asks.push({ kind: "needs-resolution", item: { repo, number: u.number }, head: u.head, base: u.base });
+        mine.push({ number: u.number, head: u.head });
+      }
+      return { asks, waits };
+    },
+  };
 }
+
+type NeedsResolution = Extract<MergeEvent, { kind: "needs-resolution" }>;

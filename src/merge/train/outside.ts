@@ -5,7 +5,7 @@
 // `rebuildUnder` is that rebuild for a car below a moved car waiting for its triage, which it rebuilds with its triage kept.
 import { ACTIVE_BATCH, type RebuildReason } from "../../data/merge/types.ts";
 import { loadCars, openBurst, saveMainMark, updateCars } from "../../data/merge/index.ts";
-import { loadTask } from "../../data/task/index.ts";
+import { liveOwnSideResolutions, loadTask } from "../../data/task/index.ts";
 import { mergePausedRows } from "../../data/item/index.ts";
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
@@ -17,7 +17,7 @@ import { CAR_FIX_NOTE } from "./ci.ts";
 import { orderLayers } from "./order.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
 import { aloneOf } from "./risk.ts";
-import { carFixLookup, resolutionEvents, resolutionLookup } from "./resolve.ts";
+import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Task } from "../../task/contract.ts";
 import type { OutsideSeen } from "../../data/merge/index.ts";
 import type { Car, CarMember, MainMark, NewCar, PassCtx, Train } from "./types.ts";
@@ -294,6 +294,7 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   const resolution = resolutionLookup(ctx.db, repo, ctx.git);
   const fix = carFixLookup(ctx.db, repo, ctx.git);
   const authors = await queueAuthors(ctx.db, ctx.queue);
+  const asks = resolutionAsks(repo, ctx.git, () => liveOwnSideResolutions(ctx.db, repo));
   const below = kept.length ? kept[kept.length - 1]! : null;
   const root = kept.length ? kept[0]!.root : base;
   const repin = o.build ? undefined : repinHook(await repinEnvFor(ctx, root, who));
@@ -302,10 +303,11 @@ export async function rebuildFrom(ctx: PassCtx, train: Train, from: number, base
   let tip = base;
   for (const [i, l] of layers.entries()) {
     const built = await build(ctx.git, { repo, base: tip, prs: l.members.map((m) => ({ number: m.number, head: m.head })), who, authors, resolution, fix, ...(repin ? { repin } : {}) });
-    for (const e of resolutionEvents(repo, built)) await ctx.emit(e);
-    // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache) leaves the car and
-    // waits in the queue for the next one.
-    for (const x of built.later) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
+    const { asks: ask, waits } = await asks.of(built);
+    for (const e of ask) await ctx.emit(e);
+    // A PR the builder put off (it conflicts with a resolved PR ahead of it, or its head is not in the cache), or one whose
+    // resolution waits for another's, leaves the car and waits in the queue for the next one.
+    for (const x of [...built.later, ...waits]) await ctx.emit({ kind: "left-car", item: { repo, number: x.number }, car: l.parent.id, reason: x.why });
     if (!built.merged.length) continue;
     // A risky PR packed alone names why; a one-for-one rebuild of a car of one keeps its parent's reason.
     const same = !o.pack && built.merged.length === 1 && l.parent.members.length === 1 && l.parent.members[0]!.number === built.merged[0]!.number;

@@ -11,10 +11,11 @@ import type { RepairFetch } from "../src/build/clone-repair.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
 import { buildBurst, type BuildPr } from "../src/merge/train/build.ts";
 import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
+import { insertTask, liveOwnSideResolutions, moveTask } from "../src/data/task/index.ts";
 import { addCarRepin, loadCarRepin, type RepinPlan } from "../src/data/merge/index.ts";
 import { REPIN_MANY_TARGETS } from "../src/item/contract.ts";
 import { advanceRepin, lockFailure, reasonKey, repinFailedText, repinHook, type RepinEnv, type RepinProgress } from "../src/merge/train/repin.ts";
-import { resolutionLookup } from "../src/merge/train/resolve.ts";
+import { resolutionAsks, resolutionLookup } from "../src/merge/train/resolve.ts";
 import { AT, both } from "./data/app-db.ts";
 import { SCRATCH } from "./scratch.ts";
 
@@ -90,6 +91,38 @@ both("a resolution made onto a car's clean tip is reused when the car is built o
   const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: lookup, layers: [[{ number: 1, head: a1 }, { number: 4, head: d1 }, { number: 2, head: b1 }]] });
   assert.deepEqual(built.cars.map((c) => c.merged.map((m) => [m.number, m.resolved])), [[[1, false], [4, false], [2, true]]]);
   assert.deepEqual(built.unresolved, [], "no new resolution is asked for");
+});
+
+both("PRs whose changes conflict with each other are asked for their resolutions one at a time", async ({ db }) => {
+  const { git, commit } = await repo();
+  const main = await commit([], { "a.txt": "one\ntwo\nthree\n", "b.txt": "x\n" });
+  const a = await commit([main], { "a.txt": "ONE-A\ntwo\nthree\n", "b.txt": "X-A\n" });
+  const b = await commit([main], { "a.txt": "ONE-B\ntwo\nthree\n" });
+  const c = await commit([main], { "a.txt": "ONE-C\ntwo\nthree\n" });
+  const d = await commit([main], { "b.txt": "X-D\n" });
+  const lookup = resolutionLookup(db, "app", git);
+  const pr = (number: number, head: string): BuildPr => ({ number, head });
+  const step = async (prs: BuildPr[]) => {
+    const built = await buildBurst(git, { repo: "app", base: main, who: WHO, resolution: lookup, layers: [prs] });
+    const r = await resolutionAsks("app", git, () => liveOwnSideResolutions(db, "app")).of({ merged: built.cars.flatMap((x) => x.merged), unresolved: built.unresolved });
+    return { asked: r.asks.map((e) => e.item.number), waiting: r.waits.map((w) => w.number), why: r.waits.map((w) => w.why).join("; ") };
+  };
+
+  // #2, #3 and #4 all conflict with #1; #2 and #3 also with each other, so only one of them can land on the tip its resolution is made onto.
+  const first = await step([pr(1, a), pr(2, b), pr(3, c), pr(4, d)]);
+  assert.deepEqual(first.asked, [2, 4], "#3 is not asked while #2's resolution comes first; #4 conflicts with neither");
+  assert.deepEqual(first.waiting, [3]);
+
+  // #2's resolution is being made (it left the queue): #3 still waits for it, and no second resolution is asked for.
+  const task = await insertTask(db, { item: { repo: "app", number: 2 }, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { batchResolve: true }, requestedBy: null, headAtStart: b }, AT);
+  const during = await step([pr(1, a), pr(3, c), pr(4, d)]);
+  assert.deepEqual(during.waiting, [3]);
+  assert.match(during.why, /#2/, "the wait names the PR whose resolution comes first");
+
+  // Once that task ends, whatever its outcome, #3 is asked: the wait never outlives it.
+  await moveTask(db, task.id, ["queued"], { state: "cancelled", at: AT });
+  const after = await step([pr(1, a), pr(3, c), pr(4, d)]);
+  assert.ok(after.asked.includes(3), "#3 is asked once #2's task ended");
 });
 
 /** An upstream's cache holding its default branch: u1 then u2 then u3 (and on, to `n` commits), one line. */
