@@ -221,7 +221,7 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
     }
   }
   if (round.length) {
-    const done = await reduceRound(db, round.map((item) => ({ item, events: [], at: event.at, kind: event.kind })), d);
+    const done = await reduceRound(db, round.map((item) => ({ item, events: [], at: event.at, kind: event.kind })), d, { ownIfLoadFails: true });
     let failed: unknown;
     for (const item of round) {
       const r = done.get(itemId(item));

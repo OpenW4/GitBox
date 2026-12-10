@@ -29,6 +29,15 @@ export const ROUNDS = 3;
 export const FOLDS: readonly EventKind[] = ["opened", "reopened", "head-moved", "base-changed", "draft-changed", "mergeable-changed", "checks-changed",
   "files-read", "review-submitted", "comment", "merged", "closed", "links-changed"];
 
+/**
+ * Tests only: false sends every unit to its own locked step on the round's load, with no plan run and no round write: the path a
+ * round must agree with (test/round-equal.test.ts).
+ */
+let roundsOn = true;
+export function useRounds(on: boolean): void {
+  roundsOn = on;
+}
+
 /** One item of a round: its events in order (none for a re-check), and the kind its history line names. */
 export type RoundUnit = { item: ItemKey; events: readonly ItemEvent[]; at: string; kind: EventKind };
 
@@ -38,6 +47,8 @@ export type RoundOptions = {
   made?: ReadonlySet<string>;
   /** Items per round (default ROUND_SIZE). */
   size?: number;
+  /** A round whose facts load fails sends its items to their own steps instead of throwing (re-checks). */
+  ownIfLoadFails?: boolean;
 };
 
 /** An item's outcome in reduceRound: its step's result, or what the step failed with. */
@@ -69,7 +80,7 @@ export async function reduceRound(db: Db, units: readonly RoundUnit[], deps?: Pa
     const id = itemId(u.item);
     try {
       const reduced = await underEmitter(u.events.at(-1) ?? { kind: u.kind }, () => step(db, u.item, u.at, u.events, u.kind, d, {
-        readFirst: false, ...(load ? { given: load.pre, page: { facts: load.facts, later: load.later, ...(o.made?.has(id) ? { made: true } : {}) } } : {}),
+        ...(load ? { readFirst: false, given: load.pre, page: { facts: load.facts, later: load.later, ...(o.made?.has(id) ? { made: true } : {}) } } : {}),
       }));
       out.set(id, { ok: true, reduced });
     } catch (error) {
@@ -95,7 +106,8 @@ async function oneRound(db: Db, units: readonly RoundUnit[], d: ReduceDeps, o: R
   const own: Own[] = [], again: Own[] = [];
   const now = units.reduce((m, u) => (u.at > m ? u.at : m), units[0]!.at);
   const later = new Map<string, () => Promise<unknown>>();
-  const load = await d.preloadFactsMany(db, units.map((u) => u.item), now, { page: true, readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } });
+  const loading = d.preloadFactsMany(db, units.map((u) => u.item), now, { page: true, readLater: (k, read) => { if (!later.has(k)) later.set(k, read); } });
+  const load = o.ownIfLoadFails ? await loading.catch((e: unknown) => { console.error(`core: a round's facts load failed; each item takes its own step: ${e instanceof Error ? e.message : String(e)}`); return null; }) : await loading;
   const loadedAt = Date.now();
   if (!load) return { out, own: units.map((u) => ({ u })), again };
   // The page's routing view, environments and pool are handed on only while they are as fresh as a kept routing view may be.
@@ -112,6 +124,7 @@ async function oneRound(db: Db, units: readonly RoundUnit[], d: ReduceDeps, o: R
       return m;
     };
     if (!row || (facts && sensitiveDue(facts, u.at))) { own.push({ u, load: { facts, pre: preNow(), later: mine() } }); continue; }
+    if (!roundsOn) { own.push({ u, load: { facts, pre: preNow(), later: mine() } }); continue; }
     const probe: Probe = { writes: 0 };
     const planned = await underEmitter(u.events.at(-1) ?? { kind: u.kind }, () =>
       step(db, u.item, u.at, u.events, u.kind, d, { given: preNow(), loaded: { row: facts?.row ?? row, facts }, probe, ...(o.made?.has(id) ? { page: { facts, later: [], made: true } } : {}) }).catch(() => null));
