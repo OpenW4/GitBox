@@ -1,6 +1,8 @@
 // The reducer's rounds (src/item/batch.ts) against each item's own locked step: over the property test's random histories
 // (test/sim/generate.ts), run through the real core on the simulator once with rounds and once without, the item rows, tasks,
-// questions, history lines and effects must end the same. Runs on the suite's database (Postgres under `pnpm test:pg:suite`).
+// questions, history lines and effects must end the same. On SQLite only: on Postgres the simulator does not repeat its own runs
+// (a task step in flight waits on socket answers and wake-up notifications, which settle() does not wait for), so two runs of one
+// history differ there whatever the reducer does. test/round-guard.test.ts covers the round's guarded write on Postgres.
 // ROUND_EQUAL_SEEDS (a count, or `a-b`) changes the run.
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
@@ -46,7 +48,7 @@ async function dump(db: Db): Promise<Record<string, unknown[]>> {
 async function run(seed: number, rounds: boolean): Promise<Record<string, unknown[]>> {
   const forkWorkflows = seed % 2 === 0;
   const h = randomHistory(seed, forkWorkflows && seed % 4 === 0 ? { fork: true, conflicting: true, approved: true } : {});
-  const t = await testDatabase();
+  const t = await testDatabase("", "sqlite");
   const origError = console.error;
   console.error = () => undefined;
   useRounds(rounds);
