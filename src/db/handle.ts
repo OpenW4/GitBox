@@ -25,6 +25,8 @@ export interface Tx {
   lock?: string;
   /** The transaction takes no writer lock (WriteOptions.rows). */
   rows?: boolean;
+  /** Writes without options inside it join it (WriteOptions.joinWrites). */
+  joinWrites?: boolean;
   /** The writer-lock domains the transaction declared (WriteOptions.locks), deduplicated. */
   locks?: readonly string[];
   /** Set by the engine at BEGIN: the transaction holds the writer lock shared with its domains' locks (Postgres, domains enabled). */
@@ -1125,7 +1127,8 @@ export class Handle implements QueryDb {
       // one with domains joins a transaction under the writer lock exclusive (declared or not), or a shared one whose domains
       // cover its own; one without domains joins any but a named or rows one (code that reaches state outside the domains
       // calls requireWriter).
-      if (mode === "write" && !opts.rows && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
+      const joins = !!cur.rows && !!cur.joinWrites && !opts.lock && !opts.locks?.length && !opts.global;
+      if (mode === "write" && !opts.rows && !joins && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       // A global write needs every other write to stand still, which only the writer lock held exclusive gives.
       if (mode === "write" && opts.global && (cur.serializable || cur.shared)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       if (mode === "write" && opts.locks?.length && cur.shared && !domainsCover(cur.locks!, opts.locks)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
@@ -1138,6 +1141,7 @@ export class Handle implements QueryDb {
     const site = mode === "write" ? siteError() : undefined;
     const tx: Tx = {
       mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock,
+      ...(mode === "write" && opts.rows && opts.joinWrites ? { joinWrites: true } : {}),
       ...(mode === "write" && opts.locks?.length ? { locks: opts.locks } : {}), ...(mode === "write" && opts.global ? { global: true } : {}),
       ...(site ? { site } : {}),
       ...(mode === "write" && opts.pipeline && this.#engine.defer ? { pipeline: true } : {}),
