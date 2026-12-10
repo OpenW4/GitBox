@@ -47,6 +47,14 @@ export async function wakeMergeLanes(db: Db, kinds: readonly string[], now: stri
   return done?.changes ?? 0;
 }
 
+/** Makes `repo`'s lane due at `at` unless it is due earlier (a push to its default branch, a car's CI that ended). One statement. */
+export async function wakeMergeLane(db: Db, repo: string, at: string): Promise<void> {
+  const q = queryDb(db);
+  await retryRows(db, () => q.batch([q.k.insertInto("merge_lanes").values({ repo, due_at: at })
+    .onConflict((oc) => oc.column("repo").doUpdateSet({ due_at: (eb) => eb.ref("excluded.due_at") })
+      .where((eb) => eb.or([eb("merge_lanes.due_at", "is", null), eb("merge_lanes.due_at", ">", eb.ref("excluded.due_at"))])))], { rows: true }));
+}
+
 /**
  * Claims up to `limit` due lanes for `holder` until `leaseUntil`, the earliest due first: lanes free, or held by `holder` itself (a
  * job that resumed). The lane's due time becomes the lease's end, so a holder that never finishes leaves it due again then. One

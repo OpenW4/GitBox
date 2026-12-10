@@ -18,6 +18,7 @@ import { validating } from "./gql.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { loadMergeLanes } from "../src/data/merge/index.ts";
 
 const SECRET = "hook-secret";
 async function scratch() {
@@ -387,4 +388,21 @@ test("under the app identity a comment by the box account is a command; under th
   assert.equal(await send(db, 81), 0);
   await writeSetting(db, "github_identity", "app");
   assert.equal(await send(db, 82), 1);
+});
+
+test("a push to the default branch of a repo with a merge queue makes its merge lane due now; a repo without one is left alone", async () => {
+  const db = await scratch();
+  const push = (ref: string) => ({ ref, repository: { full_name: "storytold/a", name: "a", default_branch: "main" } });
+  const lane = async () => (await loadMergeLanes(db)).find((l) => l.repo === "a")?.dueAt ?? null;
+  await deliver(db, "push", push("refs/heads/main"));
+  assert.equal(await lane(), null, "no merge queue: no lane wakes");
+  await db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, wait_detail, merge_head, merge_mode, merge_queued_at, updated_at)
+    VALUES ('a', 1, 'pr', 'waiting', 'merge', 'ci', 'queue:a', '2026-01-01T00:00:00Z', '{"head":"h1"}', 'h1', 'direct', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`).run();
+  await db.run(db.k.insertInto("merge_lanes").values({ repo: "a", due_at: "2999-01-01T00:00:00.000Z" }));
+  await deliver(db, "push", push("refs/heads/feature"));
+  assert.equal(await lane(), "2999-01-01T00:00:00.000Z", "a push to another branch wakes nothing");
+  const before = new Date().toISOString();
+  await deliver(db, "push", push("refs/heads/main"));
+  const due = await lane();
+  assert.ok(due !== null && due >= before && due <= new Date().toISOString(), `the lane is due now: ${due}`);
 });

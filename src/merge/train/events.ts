@@ -59,4 +59,5 @@ export type MergeEvent =
 export type CarChange = "formed" | "ci-started" | "landed" | "dissolved";
 
 /** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before it told every place. */
-export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true };
+/** `wakeAt`: when the close rule's wait the pass told ends (the quiet time, the hold limit, the pace): the repo's next pass is due by then. */
+export type TrainPassResult = { events: MergeEvent[]; cars: { repo: string; car: number; change: CarChange }[]; left?: true; wakeAt?: string };

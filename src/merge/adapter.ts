@@ -33,9 +33,10 @@ export type BatchChange = CarChange;
 /** One pass: what happened to each item, and each car that moved; `left` when the job's time ran out before the pass was done. */
 /**
  * What a pass did. `queued`: of a pass run under its repo's merge lane (`held`), the queue rows it read, as queueMark gives them;
- * a row queued after the read is the lane's next pass's (src/data/merge/lanes.ts finishMergeLane).
+ * a row queued after the read is the lane's next pass's (src/data/merge/lanes.ts finishMergeLane). `wakeAt`: when the train's wait
+ * that pass told ends (TrainPassResult.wakeAt).
  */
-export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[]; left?: true; queued?: string[] };
+export type MergePass = { events: MergeEvent[]; batches: { repo: string; batch: number; change: BatchChange }[]; left?: true; queued?: string[]; wakeAt?: string };
 
 /**
  * Applies one merge event through the reducer (`merge-event`) and resolves once it is written. A `car-place` may instead be held
@@ -112,6 +113,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
       if (!held && !await take(db, queueLease(repo), job.id, "merge")) { busy(); break; }
       let seen: Set<string>;
       let rows: ItemRow[] = [];
+      let wakeAt: string | undefined;
       try {
         // The rows read under the lease are the whole queue of this round: a row queued after this read is a new round's. PRs a
         // merge pause or unread pins hold out of the queue stay in their cars until it lifts (ItemRow.mergePaused). Item steps take
@@ -125,6 +127,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
         const pass = await trainPass(db, repo, queue.entries, o, deps.train);
         batches.push(...pass.cars.map((c) => ({ repo: c.repo, batch: c.car, change: c.change })));
         if (pass.left) left = true;
+        wakeAt = pass.wakeAt;
       } finally {
         try {
           await deps.flush?.();
@@ -132,7 +135,7 @@ export async function runQueue(db: Db, repo: string, job: MergeJob, deps: PassDe
           if (!held) await release(db, queueLease(repo), job.id);
         }
       }
-      if (held) return { events, batches, ...(left ? { left: true as const } : {}), queued: rows.map(markOf) };
+      if (held) return { events, batches, ...(left ? { left: true as const } : {}), queued: rows.map(markOf), ...(wakeAt ? { wakeAt } : {}) };
       if (!(await mergeQueueRows(db, repo)).some((r) => !seen.has(markOf(r)))) break;
       if (round >= MAX_ROUNDS) { log(`merge ${repo}: the queue still changed after ${round} rounds; the rest waits for the next pass`); break; }
     }

@@ -803,6 +803,7 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
     let left = false;
     let failed = false;
     let queued: string[] | undefined;
+    let wakeAt: string | undefined;
     passed.add(repo);
     ran.add("merge");
     // One `merge:<repo>` round (src/db/path-meter.ts): the repo's pass as one unit, aged from when its lane came due, its lane's
@@ -818,6 +819,7 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
           try { pass = await merge.run(db, repo, job, apply, { flush, held: true, ...(timeUp ? { timeUp } : {}) }); } finally { await flush(); }
           did += pass.events.length + pass.batches.length;
           queued = pass.queued;
+          wakeAt = pass.wakeAt;
           if (pass.left) { left = true; unread.push({ pass: "merge", repo }); }
           await emitPass(db, pass, clock());
         });
@@ -832,7 +834,11 @@ export async function mergeStep(db: Db, now: string, deps?: Partial<CoreDeps>, o
       } finally {
         const end = laneMs();
         const endAt = new Date(end).toISOString();
-        const due = await finishMergeLane(db, { repo, holder, at: endAt, passMs: end - start, again: left ? now : null, failed, pollAt: new Date(end + QUEUE_POLL_MS).toISOString(), ...(queued ? { queued } : {}) })
+        // The poll, or the end of the train's wait when that comes first: never at once, so a wait read on another clock (the
+        // simulator's) cannot keep the job claiming the lane again.
+        const wake = wakeAt === undefined ? NaN : Date.parse(wakeAt);
+        const pollAt = new Date(wake < end + QUEUE_POLL_MS ? Math.max(wake, end + 1000) : end + QUEUE_POLL_MS).toISOString();
+        const due = await finishMergeLane(db, { repo, holder, at: endAt, passMs: end - start, again: left ? now : null, failed, pollAt, ...(queued ? { queued } : {}) })
           .catch((e) => { log(`merge lane: ${repo}: not released (${e instanceof Error ? e.message : String(e)}); free again at ${new Date(start + MERGE_LANE_LEASE_MS).toISOString().slice(11, 16)} UTC`); return null; });
         if (due !== null && due <= endAt) dueAgain = true;
       }
